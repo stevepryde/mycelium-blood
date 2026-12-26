@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.protocol
+
+fn global_pos(v: std.json.Value) -> [f64; 3] fails { Error } {
+    let a = array(v, 3)?
+    [real(a[0])?, real(a[1])?, real(a[2])?]
+}
+
+fn global_json(p: [f64; 3]) -> std.json.Value fails { Error } {
+    let items = std.buf.new<std.json.Value>()
+    for x in p {
+        if !std.f64.is_finite(x) { fail invalid("invalid global position") }
+        items.push(std.json.Value.from_f64(x))
+    }
+    .List(items)
+}
+
+fn bounds(v: std.json.Value) -> [math.Vec3; 2] fails { Error } {
+    let a = array(v, 2)?
+    [vector(a[0])?, vector(a[1])?]
+}
+
+fn bounds_json(b: [math.Vec3; 2]) -> std.json.Value fails { Error } {
+    write_list<math.Vec3>(b) { item => vector_json(item)? }?
+}
+
+@derive(Eq)
+pub enum LineageInfo {
+    Dynamic,
+    Prefab { file: str, prefab_slug: str, key_path: Vec<str> },
+    RegionStamp { file: str, region_slug: str, stamp_key: str, target: str },
+    ProcGen { stage_slug: str, chunk: mycelium.schema.ChunkCoord, rule_tag: str, instance_seed: u64 },
+}
+
+fn LineageInfo.read(v: std.json.Value) -> LineageInfo fails { Error } {
+    match string(required(v, "origin")?)? {
+        "dynamic" => .Dynamic,
+        "prefab" => .Prefab {
+            file: string(required(v, "file")?)?,
+            prefab_slug: string(required(v, "prefab_slug")?)?,
+            key_path: read_list<str>(list(required(v, "key_path")?)?) { item => string(item)? }?,
+        },
+        "region_stamp" => .RegionStamp {
+            file: string(required(v, "file")?)?,
+            region_slug: string(required(v, "region_slug")?)?,
+            stamp_key: string(required(v, "stamp_key")?)?,
+            target: string(required(v, "target")?)?,
+        },
+        "proc_gen" => .ProcGen {
+            stage_slug: string(required(v, "stage_slug")?)?,
+            chunk: chunk(required(v, "chunk")?)?,
+            rule_tag: string(required(v, "rule_tag")?)?,
+            instance_seed: uint(required(v, "instance_seed")?)?,
+        },
+        _ => fail invalid("unknown LineageInfo"),
+    }
+}
+
+fn LineageInfo.value_json(a: LineageInfo) -> std.json.Value {
+    let o = std.json.object()
+    match a {
+        .Dynamic => o.push("origin", .Str("dynamic")),
+        .Prefab { file, prefab_slug, key_path } => {
+            o.push("origin", .Str("prefab"))
+            o.push("file", std.json.Value.Str(file.clone()))
+            o.push("prefab_slug", std.json.Value.Str(prefab_slug.clone()))
+            o.push("key_path", write_list<str>(key_path) { item => std.json.Value.Str(item.clone()) })
+        },
+        .RegionStamp { file, region_slug, stamp_key, target } => {
+            o.push("origin", .Str("region_stamp"))
+            o.push("file", std.json.Value.Str(file.clone()))
+            o.push("region_slug", std.json.Value.Str(region_slug.clone()))
+            o.push("stamp_key", std.json.Value.Str(stamp_key.clone()))
+            o.push("target", std.json.Value.Str(target.clone()))
+        },
+        .ProcGen { stage_slug, chunk, rule_tag, instance_seed } => {
+            o.push("origin", .Str("proc_gen"))
+            o.push("stage_slug", std.json.Value.Str(stage_slug.clone()))
+            o.push("chunk", chunk_json(chunk))
+            o.push("rule_tag", std.json.Value.Str(rule_tag.clone()))
+            o.push("instance_seed", std.json.Value.from_u64(instance_seed))
+        },
+    }
+    o.finish()
+}
+
+pub fn LineageInfo.from_json(text: str) -> LineageInfo fails { Error } {
+    LineageInfo.read(parse_json(text)?)?
+}
+
+pub fn LineageInfo.to_json(x: LineageInfo) -> str {
+    x.value_json().encode()
+}
+
+@derive(Eq)
+pub struct DirectorPin {
+    pub asset_path: Option<str> = .None,
+    pub name: str = "",
+    pub chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+    pub local_pos: math.Vec3 = math.Vec3.ZERO,
+    pub global_pos: Option<[f64; 3]> = .None,
+    pub normal: math.Vec3 = math.Vec3.ZERO,
+    pub material: str = "",
+    pub entity: Option<u64> = .None,
+    pub lineage: LineageInfo = .Dynamic,
+    pub walkable: bool = false,
+    pub nav_island: Option<u32> = .None,
+    pub world_aabb: Option<[math.Vec3; 2]> = .None,
+    pub components: Option<std.json.Value> = .None,
+    pub thumbnail_path: Option<str> = .None,
+}
+
+fn DirectorPin.read(v: std.json.Value) -> DirectorPin fails { Error } {
+    if !v.is_object() { fail invalid("expected DirectorPin object") }
+    DirectorPin {
+        asset_path: match v.get_view("asset_path") { .Some(x) if !x.is_null() => .Some(string(x)?), _ => .None },
+        name: string(required(v, "name")?)?,
+        chunk: chunk(required(v, "chunk")?)?,
+        local_pos: vector(required(v, "local_pos")?)?,
+        global_pos: match v.get_view("global_pos") { .Some(x) if !x.is_null() => .Some(global_pos(x)?), _ => .None },
+        normal: vector(required(v, "normal")?)?,
+        material: string(required(v, "material")?)?,
+        entity: match v.get_view("entity") { .Some(x) if !x.is_null() => .Some(uint(x)?), _ => .None },
+        lineage: LineageInfo.read(required(v, "lineage")?)?,
+        walkable: boolean(required(v, "walkable")?)?,
+        nav_island: match v.get_view("nav_island") { .Some(x) if !x.is_null() => .Some(narrow(uint(x)?)?), _ => .None },
+        world_aabb: match v.get_view("world_aabb") { .Some(x) if !x.is_null() => .Some(bounds(x)?), _ => .None },
+        components: match v.get_view("components") { .Some(x) if !x.is_null() => .Some(copy_value(x)), _ => .None },
+        thumbnail_path: match v.get_view("thumbnail_path") { .Some(x) if !x.is_null() => .Some(string(x)?), _ => .None },
+    }
+}
+
+fn DirectorPin.value_json(a: DirectorPin) -> std.json.Value fails { Error } {
+    let o = std.json.object()
+    if a.asset_path is .Some(x) { o.push("asset_path", std.json.Value.Str(x.clone())) }
+    o.push("name", std.json.Value.Str(a.name.clone()))
+    o.push("chunk", chunk_json(a.chunk))
+    o.push("local_pos", vector_json(a.local_pos)?)
+    if a.global_pos is .Some(x) { o.push("global_pos", global_json(x)?) }
+    o.push("normal", vector_json(a.normal)?)
+    o.push("material", std.json.Value.Str(a.material.clone()))
+    o.push("entity", match a.entity { .Some(x) => std.json.Value.from_u64(x), .None => .Null })
+    o.push("lineage", a.lineage.value_json())
+    o.push("walkable", .Bool(a.walkable))
+    if a.nav_island is .Some(x) { o.push("nav_island", std.json.Value.from_u64(x.to_u64())) }
+    if a.world_aabb is .Some(x) { o.push("world_aabb", bounds_json(x)?) }
+    if a.components is .Some(x) { o.push("components", payload(x)?) }
+    o.push("thumbnail_path", match a.thumbnail_path { .Some(x) => std.json.Value.Str(x.clone()), .None => .Null })
+    o.finish()
+}
+
+@derive(Eq)
+pub struct DirectorZone {
+    pub name: str = "",
+    pub center_chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+    pub center_local: math.Vec3 = math.Vec3.ZERO,
+    pub half_extents: math.Vec3 = math.Vec3.ZERO,
+    pub cylinder: bool = false,
+}
+
+fn DirectorZone.read(v: std.json.Value) -> DirectorZone fails { Error } {
+    if !v.is_object() { fail invalid("expected DirectorZone object") }
+    DirectorZone {
+        name: string(required(v, "name")?)?,
+        center_chunk: chunk(required(v, "center_chunk")?)?,
+        center_local: vector(required(v, "center_local")?)?,
+        half_extents: vector(required(v, "half_extents")?)?,
+        cylinder: boolean(required(v, "cylinder")?)?,
+    }
+}
+
+fn DirectorZone.value_json(a: DirectorZone) -> std.json.Value fails { Error } {
+    let o = std.json.object()
+    o.push("name", std.json.Value.Str(a.name.clone()))
+    o.push("center_chunk", chunk_json(a.center_chunk))
+    o.push("center_local", vector_json(a.center_local)?)
+    o.push("half_extents", vector_json(a.half_extents)?)
+    o.push("cylinder", .Bool(a.cylinder))
+    o.finish()
+}
+
+@derive(Eq)
+pub struct DirectorClip {
+    pub name: str,
+    pub start_tick: u64,
+    pub end_tick: u64,
+}
+
+fn DirectorClip.read(v: std.json.Value) -> DirectorClip fails { Error } {
+    if !v.is_object() { fail invalid("expected DirectorClip object") }
+    DirectorClip {
+        name: string(required(v, "name")?)?,
+        start_tick: uint(required(v, "start_tick")?)?,
+        end_tick: uint(required(v, "end_tick")?)?,
+    }
+}
+
+fn DirectorClip.value_json(a: DirectorClip) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", std.json.Value.Str(a.name.clone()))
+    o.push("start_tick", std.json.Value.from_u64(a.start_tick))
+    o.push("end_tick", std.json.Value.from_u64(a.end_tick))
+    o.finish()
+}
+
+@derive(Eq)
+pub struct DirtyTunerValue {
+    pub target: str,
+    pub field: str,
+    pub value: std.json.Value,
+}
+
+fn DirtyTunerValue.read(v: std.json.Value) -> DirtyTunerValue fails { Error } {
+    if !v.is_object() { fail invalid("expected DirtyTunerValue object") }
+    DirtyTunerValue {
+        target: string(required(v, "target")?)?,
+        field: string(required(v, "field")?)?,
+        value: copy_value(required(v, "value")?),
+    }
+}
+
+fn DirtyTunerValue.value_json(a: DirtyTunerValue) -> std.json.Value fails { Error } {
+    let o = std.json.object()
+    o.push("target", std.json.Value.Str(a.target.clone()))
+    o.push("field", std.json.Value.Str(a.field.clone()))
+    o.push("value", payload(a.value)?)
+    o.finish()
+}
+
+@derive(Copy, Eq)
+pub enum AnnotationKind { Note, Rule, Instruction }
+
+fn AnnotationKind.label(x: AnnotationKind) -> str {
+    match x {
+        .Note => "note",
+        .Rule => "rule",
+        .Instruction => "instruction",
+    }
+}
+
+fn AnnotationKind.read(v: std.json.Value) -> AnnotationKind fails { Error } {
+    match string(v)? {
+        "note" => .Note,
+        "rule" => .Rule,
+        "instruction" => .Instruction,
+        _ => fail invalid("unknown AnnotationKind"),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AnnotationStatus { Saved, Queued, Working, NeedsInput, Ready, Resolved }
+
+fn AnnotationStatus.label(x: AnnotationStatus) -> str {
+    match x {
+        .Saved => "saved",
+        .Queued => "queued",
+        .Working => "working",
+        .NeedsInput => "needs_input",
+        .Ready => "ready",
+        .Resolved => "resolved",
+    }
+}
+
+fn AnnotationStatus.read(v: std.json.Value) -> AnnotationStatus fails { Error } {
+    match string(v)? {
+        "saved" => .Saved,
+        "queued" => .Queued,
+        "working" => .Working,
+        "needs_input" => .NeedsInput,
+        "ready" => .Ready,
+        "resolved" => .Resolved,
+        _ => fail invalid("unknown AnnotationStatus"),
+    }
+}
+
+@derive(Eq)
+pub struct AnnotationReply {
+    pub author: str,
+    pub text: str,
+}
+
+fn AnnotationReply.read(v: std.json.Value) -> AnnotationReply fails { Error } {
+    if !v.is_object() { fail invalid("expected AnnotationReply object") }
+    AnnotationReply {
+        author: string(required(v, "author")?)?,
+        text: string(required(v, "text")?)?,
+    }
+}
+
+fn AnnotationReply.value_json(a: AnnotationReply) -> std.json.Value {
+    let o = std.json.object()
+    o.push("author", std.json.Value.Str(a.author.clone()))
+    o.push("text", std.json.Value.Str(a.text.clone()))
+    o.finish()
+}
+
+@derive(Eq)
+pub struct DirectorAnnotation {
+    pub kind: AnnotationKind = .Note,
+    pub text: str = "",
+    pub author: str = "",
+    pub id: str = "",
+    pub revision: u64 = 0,
+    pub status: AnnotationStatus = .Saved,
+    pub replies: Vec<AnnotationReply> = [],
+    pub pins: Vec<DirectorPin> = [],
+    pub zone: Option<DirectorZone> = .None,
+    pub clip: Option<DirectorClip> = .None,
+    pub tick: u64 = 0,
+    pub camera_chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+    pub camera_local: math.Vec3 = math.Vec3.ZERO,
+    pub camera_forward: math.Vec3 = math.Vec3.ZERO,
+    pub fov_y_degrees: f32 = 0.0,
+    pub screenshot_path: Option<str> = .None,
+    pub tape_path: Option<str> = .None,
+}
+
+fn DirectorAnnotation.read(v: std.json.Value) -> DirectorAnnotation fails { Error } {
+    if !v.is_object() { fail invalid("expected DirectorAnnotation object") }
+    DirectorAnnotation {
+        kind: if v.get_view("kind") is .Some(x) { AnnotationKind.read(x)? } else { .Note },
+        text: if v.get_view("text") is .Some(x) { string(x)? } else { "" },
+        author: if v.get_view("author") is .Some(x) { string(x)? } else { "" },
+        id: if v.get_view("id") is .Some(x) { string(x)? } else { "" },
+        revision: if v.get_view("revision") is .Some(x) { uint(x)? } else { 0 },
+        status: if v.get_view("status") is .Some(x) { AnnotationStatus.read(x)? } else { .Saved },
+        replies: if v.get_view("replies") is .Some(x) { read_list<AnnotationReply>(list(x)?) { item => AnnotationReply.read(item)? }? } else { [] },
+        pins: if v.get_view("pins") is .Some(x) { read_list<DirectorPin>(list(x)?) { item => DirectorPin.read(item)? }? } else { [] },
+        zone: match v.get_view("zone") { .Some(x) if !x.is_null() => .Some(DirectorZone.read(x)?), _ => .None },
+        clip: match v.get_view("clip") { .Some(x) if !x.is_null() => .Some(DirectorClip.read(x)?), _ => .None },
+        tick: if v.get_view("tick") is .Some(x) { uint(x)? } else { 0 },
+        camera_chunk: if v.get_view("camera_chunk") is .Some(x) { chunk(x)? } else { mycelium.schema.ChunkCoord.ZERO },
+        camera_local: if v.get_view("camera_local") is .Some(x) { vector(x)? } else { math.Vec3.ZERO },
+        camera_forward: if v.get_view("camera_forward") is .Some(x) { vector(x)? } else { math.Vec3.ZERO },
+        fov_y_degrees: if v.get_view("fov_y_degrees") is .Some(x) { float32(x)? } else { 0.0 },
+        screenshot_path: match v.get_view("screenshot_path") { .Some(x) if !x.is_null() => .Some(string(x)?), _ => .None },
+        tape_path: match v.get_view("tape_path") { .Some(x) if !x.is_null() => .Some(string(x)?), _ => .None },
+    }
+}
+
+fn DirectorAnnotation.value_json(a: DirectorAnnotation) -> std.json.Value fails { Error } {
+    let o = std.json.object()
+    o.push("kind", .Str(a.kind.label()))
+    o.push("text", std.json.Value.Str(a.text.clone()))
+    o.push("author", std.json.Value.Str(a.author.clone()))
+    o.push("id", std.json.Value.Str(a.id.clone()))
+    o.push("revision", std.json.Value.from_u64(a.revision))
+    o.push("status", .Str(a.status.label()))
+    if !a.replies.is_empty() {
+        o.push("replies", write_list<AnnotationReply>(a.replies) { item => item.value_json() })
+    }
+    if !a.pins.is_empty() {
+        o.push("pins", write_list<DirectorPin>(a.pins) { item => item.value_json()? }?)
+    }
+    if a.zone is .Some(x) { o.push("zone", x.value_json()?) }
+    if a.clip is .Some(x) { o.push("clip", x.value_json()) }
+    if a.tick != 0 {
+        o.push("tick", std.json.Value.from_u64(a.tick))
+    }
+    if a.camera_chunk != mycelium.schema.ChunkCoord.ZERO {
+        o.push("camera_chunk", chunk_json(a.camera_chunk))
+    }
+    if a.camera_local != math.Vec3.ZERO {
+        o.push("camera_local", vector_json(a.camera_local)?)
+    }
+    if a.camera_forward != math.Vec3.ZERO {
+        o.push("camera_forward", vector_json(a.camera_forward)?)
+    }
+    if a.fov_y_degrees != 0.0 {
+        o.push("fov_y_degrees", float_json(a.fov_y_degrees)?)
+    }
+    if a.screenshot_path is .Some(x) { o.push("screenshot_path", std.json.Value.Str(x.clone())) }
+    if a.tape_path is .Some(x) { o.push("tape_path", std.json.Value.Str(x.clone())) }
+    o.finish()
+}
+
+pub fn DirectorAnnotation.from_json(text: str) -> DirectorAnnotation fails { Error } {
+    DirectorAnnotation.read(parse_json(text)?)?
+}
+
+pub fn DirectorAnnotation.to_json(x: DirectorAnnotation) -> str fails { Error } {
+    x.value_json()?.encode()
+}
+
+@derive(Eq)
+pub struct DirectorFocusState {
+    pub annotations: Vec<DirectorAnnotation> = [],
+    pub director_active: bool = false,
+    pub paused: bool = false,
+    pub tick: u64 = 0,
+    pub camera_chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+    pub camera_local: math.Vec3 = math.Vec3.ZERO,
+    pub camera_forward: math.Vec3 = math.Vec3.ZERO,
+    pub fov_y_degrees: f32 = 0.0,
+    pub pins: Vec<DirectorPin> = [],
+    pub zones: Vec<DirectorZone> = [],
+    pub clips: Vec<DirectorClip> = [],
+    pub dirty_tuners: Vec<DirtyTunerValue> = [],
+}
+
+fn DirectorFocusState.read(v: std.json.Value) -> DirectorFocusState fails { Error } {
+    if !v.is_object() { fail invalid("expected DirectorFocusState object") }
+    DirectorFocusState {
+        annotations: if v.get_view("annotations") is .Some(x) { read_list<DirectorAnnotation>(list(x)?) { item => DirectorAnnotation.read(item)? }? } else { [] },
+        director_active: boolean(required(v, "director_active")?)?,
+        paused: boolean(required(v, "paused")?)?,
+        tick: uint(required(v, "tick")?)?,
+        camera_chunk: chunk(required(v, "camera_chunk")?)?,
+        camera_local: vector(required(v, "camera_local")?)?,
+        camera_forward: vector(required(v, "camera_forward")?)?,
+        fov_y_degrees: float32(required(v, "fov_y_degrees")?)?,
+        pins: read_list<DirectorPin>(list(required(v, "pins")?)?) { item => DirectorPin.read(item)? }?,
+        zones: read_list<DirectorZone>(list(required(v, "zones")?)?) { item => DirectorZone.read(item)? }?,
+        clips: read_list<DirectorClip>(list(required(v, "clips")?)?) { item => DirectorClip.read(item)? }?,
+        dirty_tuners: read_list<DirtyTunerValue>(list(required(v, "dirty_tuners")?)?) { item => DirtyTunerValue.read(item)? }?,
+    }
+}
+
+fn DirectorFocusState.fields(a: DirectorFocusState, mut o: std.json.ObjectBuilder) fails { Error } {
+    o.push("annotations", write_list<DirectorAnnotation>(a.annotations) { item => item.value_json()? }?)
+    o.push("director_active", .Bool(a.director_active))
+    o.push("paused", .Bool(a.paused))
+    o.push("tick", std.json.Value.from_u64(a.tick))
+    o.push("camera_chunk", chunk_json(a.camera_chunk))
+    o.push("camera_local", vector_json(a.camera_local)?)
+    o.push("camera_forward", vector_json(a.camera_forward)?)
+    o.push("fov_y_degrees", float_json(a.fov_y_degrees)?)
+    o.push("pins", write_list<DirectorPin>(a.pins) { item => item.value_json()? }?)
+    o.push("zones", write_list<DirectorZone>(a.zones) { item => item.value_json()? }?)
+    o.push("clips", write_list<DirectorClip>(a.clips) { item => item.value_json() })
+    o.push("dirty_tuners", write_list<DirtyTunerValue>(a.dirty_tuners) { item => item.value_json()? }?)
+}
+
+fn DirectorFocusState.value_json(a: DirectorFocusState) -> std.json.Value fails { Error } {
+    let o = std.json.object()
+    a.fields(mut o)?
+    o.finish()
+}
+
+pub fn DirectorFocusState.from_json(text: str) -> DirectorFocusState fails { Error } {
+    DirectorFocusState.read(parse_json(text)?)?
+}
+
+pub fn DirectorFocusState.to_json(x: DirectorFocusState) -> str fails { Error } {
+    x.value_json()?.encode()
+}

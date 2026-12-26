@@ -36,7 +36,7 @@ Tools accept optional `target` (`"live"` / process ID / `fork_id`), defaulting t
 - **AGT-1 — Process & export lifecycle:** `list_processes`, `start_process`, `stop_process`, `restart_process`, `read_logs`, `export_game`.
 - **AGT-2 — `build_status`:** Latest `dev-hot` build generation, compile duration, `.ron`/`.wgsl`/asset reload summary, structured compiler/content errors (`file:line:col`), and recent runtime traps.
 - **AGT-3 — `get_director_focus` & Annotations:** Current mode, camera, tick, active `@pin`/`@zone`/`@clip` bookmarks with resolved `Lineage`, uncommitted `@tune` values, plus `list_annotations`, `add_annotation`, `update_annotation`, `delete_annotation` (with revision checks and per-thread FIFO delivery discipline).
-- **AGT-4 — `describe_schemas` & `present_tuners`:** Introspect registered `Component`, `Event`, `Tune`, `ProcGenStage`, `Prefab`, `Region`, and tactical action schemas; present/commit tuners.
+- **AGT-4 — `describe_schemas`, `present_tuners`, & `commit_tuners`:** Introspect registered `Component`, `Event`, `Tune`, `ProcGenStage`, `Prefab`, `Region`, and tactical action schemas; present and commit tuners.
 - **AGT-5 — ECS & causal trace queries:** `query_entities`, `inspect_entity`, `read_trace` (`ECS-12`).
 - **AGT-6 — `spatial_query` & `patch_world`:** Batch `raycast`, `sweep_capsule`, `ground_under`, `overlap_sphere`, `nav_path`, `line_of_sight`; ephemeral `spawn_prefab`, `despawn`, `set_component`, `teleport`, `set_time_scale`.
 - **AGT-7 — `observe_view` & `pick_pixel`:** Offscreen `AgentView` captures (`rgb`, `annotated`, `depth`, `normal`, `segmentation`, presets) without moving `PlayerView`, and exact pixel picking (`REN-11`, `REN-12`).

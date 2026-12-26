@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.protocol
+
+/// The caller owns locking, persistent ID generation and atomic file replacement.
+pub struct AnnotationStore { priv records: Vec<DirectorAnnotation> = [] }
+
+pub fn AnnotationStore.from_json(text: str) -> AnnotationStore fails { Error } {
+    AnnotationStore { records: parse_annotations_json(text)? }
+}
+
+pub fn AnnotationStore.records(s: AnnotationStore) -> [DirectorAnnotation] { s.records.view_of() }
+
+priv fn is_unicode_space(c: u32) -> bool {
+    c == 0x09 || c == 0x0a || c == 0x0b || c == 0x0c || c == 0x0d || c == 0x20
+        || c == 0x85 || c == 0xa0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn trim_unicode(s: str) -> str {
+    let bytes: [u8] = s
+    let start = 0u64
+    while start < bytes.len {
+        let ch = std.text.decode_char(s, start)
+        if !is_unicode_space(ch.c) { break }
+        start += ch.len
+    }
+    let end = start
+    let cursor = start
+    while cursor < bytes.len {
+        let ch = std.text.decode_char(s, cursor)
+        cursor += ch.len
+        if !is_unicode_space(ch.c) { end = cursor }
+    }
+    s[start..end].clone()
+}
+
+fn check_records(records: [DirectorAnnotation]) fails { Error } {
+    let ids = std.BTreeSet.new<str>()
+    for note in records {
+        if trim_unicode(note.id).is_empty() || !ids.insert(note.id.clone()) {
+            fail invalid("missing or duplicate annotation ID")
+        }
+        if trim_unicode(note.text).is_empty() { fail invalid("empty annotation text") }
+    }
+}
+
+pub fn parse_annotations_json(text: str) -> Vec<DirectorAnnotation> fails { Error } {
+    let root = parse_json(text)?
+    let records = read_list<DirectorAnnotation>(list(root)?) { item => DirectorAnnotation.read(item)? }?
+    check_records(records)?
+    records
+}
+
+pub fn encode_annotations_json(records: [DirectorAnnotation]) -> str fails { Error } {
+    check_records(records)?
+    let v = write_list<DirectorAnnotation>(records) { note => note.value_json()? }?
+    try { std.json.format_pretty(v.encode())? } catch { e => fail invalid(e.format()) }
+}
+
+priv fn label_key(name: str) -> str {
+    let start = 0u64
+    let bytes: [u8] = name
+    while start < bytes.len && bytes[start] == '@' { start += 1 }
+    name[start..].clone()
+}
+
+priv fn assign(mut used: std.BTreeSet<str>, name: str, prefix: str) -> str {
+    let key = label_key(name)
+    if !key.is_empty() && used.insert(move key) { return name.clone() }
+    let index = 1u64
+    while !used.insert("$prefix$index") { index += 1 }
+    "@$prefix$index"
+}
+
+priv fn revise(s: AnnotationStore, mut note: DirectorAnnotation, previous: u64) fails { Error } {
+    if previous == std.u64.MAX { fail invalid("annotation revision exhausted") }
+    note.text = trim_unicode(note.text)
+    if note.text.is_empty() { fail invalid("empty annotation text") }
+    // Use the wire encoder's checks on every nested coordinate and payload
+    // before changing the store, including component snapshots on pins.
+    let _ = note.value_json()?
+    let used = std.BTreeSet.new<str>()
+    for other in s.records {
+        if other.id == note.id { continue }
+        for p in other.pins { let _ = used.insert(label_key(p.name)) }
+        if other.zone is .Some(z) { let _ = used.insert(label_key(z.name)) }
+    }
+    for p in mut note.pins { p.name = assign(mut used, p.name, "") }
+    if note.zone is .Some(z) {
+        let zone = z.clone()
+        zone.name = assign(mut used, zone.name, "zone_")
+        note.zone = .Some(zone)
+    }
+    note.revision = previous + 1
+}
+
+pub fn AnnotationStore.insert_annotation(mut s: AnnotationStore, move note: DirectorAnnotation) -> DirectorAnnotation fails { Error } {
+    if trim_unicode(note.id).is_empty() { fail invalid("missing annotation ID") }
+    for other in s.records {
+        if other.id == note.id { fail invalid("duplicate annotation ID") }
+    }
+    let previous = note.revision
+    revise(s, mut note, previous)?
+    s.records.push(note.clone())
+    note
+}
+
+priv fn locate(s: AnnotationStore, id: str, revision: u64) -> u64 fails { Error } {
+    for i in 0..s.records.len() {
+        if s.records[i].id == id && s.records[i].revision == revision { return i }
+    }
+    fail invalid("annotation $id changed or was deleted")
+}
+
+pub fn AnnotationStore.replace_annotation(mut s: AnnotationStore, id: str, revision: u64, move note: DirectorAnnotation) -> DirectorAnnotation fails { Error } {
+    let index = locate(s, id, revision)?
+    note.id = id.clone()
+    revise(s, mut note, revision)?
+    s.records[index] = note.clone()
+    note
+}
+
+pub fn AnnotationStore.remove_annotation(mut s: AnnotationStore, id: str, revision: u64) fails { Error } {
+    let index = locate(s, id, revision)?
+    let _ = s.records.try_remove(index)
+}

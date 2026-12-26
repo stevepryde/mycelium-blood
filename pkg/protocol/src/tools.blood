@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.protocol
+
+pub struct ToolDef {
+    pub name: str,
+    pub description: str,
+    pub input_schema: std.json.Value,
+}
+
+priv fn object(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for f in fields { o.push(f.0, f.1) }
+    o.finish()
+}
+
+priv fn strings(xs: [str]) -> std.json.Value {
+    write_list<str>(xs) { x => std.json.Value.Str(x.clone()) }
+}
+
+priv fn schema(kind: str) -> std.json.Value {
+    object([("type", .Str(kind.clone()))])
+}
+
+priv fn bounded(minimum: u64, maximum: u64, fallback: u64) -> std.json.Value {
+    object([
+        ("type", .Str("integer")),
+        ("minimum", std.json.Value.from_u64(minimum)),
+        ("maximum", std.json.Value.from_u64(maximum)),
+        ("default", std.json.Value.from_u64(fallback)),
+    ])
+}
+
+priv fn choices(options: [str]) -> std.json.Value {
+    object([("type", .Str("string")), ("enum", strings(options))])
+}
+
+priv fn many(move item: std.json.Value) -> std.json.Value {
+    object([("type", .Str("array")), ("items", item)])
+}
+
+priv fn tool(name: str, description: str, properties: [(str, std.json.Value)], required_keys: [str]) -> ToolDef {
+    let props = std.json.object()
+    props.push("target", schema("string"))
+    for p in properties { props.push(p.0, p.1) }
+    ToolDef {
+        name: name.clone(),
+        description: description.clone(),
+        input_schema: object([
+            ("type", .Str("object")),
+            ("properties", props.finish()),
+            ("required", strings(required_keys)),
+        ]),
+    }
+}
+
+pub fn game_tools() -> Vec<ToolDef> {
+    [
+        tool("get_director_focus", "Read Director mode, camera, tick, bookmarks, annotations and uncommitted @tune values.", [], []),
+        tool("describe_schemas", "List component, event, tuner, procedural stage, prefab, region, probe and tactical action schemas.", [
+            ("filter", object([("type", .Str("string")), ("description", .Str("Optional substring filter on schema slug."))])),
+        ], []),
+        tool("present_tuners", "Open @tune fields in the Director drawer.", [
+            ("fields", object([("type", .Str("array")), ("items", schema("string")), ("description", .Str("List of `slug.field` specifiers."))])),
+        ], ["fields"]),
+        tool("commit_tuners", "Write live tuner changes back to their .ron or .blood sources.", [], []),
+        tool("query_entities", "Find entities by components, name, lineage or proximity.", [
+            ("components", many(schema("string"))),
+            ("without", many(schema("string"))),
+            ("name", schema("string")),
+            ("lineage", schema("string")),
+            ("near", object([("type", .Str("object")), ("description", .Str("Optional `{ \"pin\": \"@1\", \"radius\": 10.0 }` or `{ \"chunk\": [0,0,0], \"local\": [x,y,z], \"radius\": 10.0 }`."))])),
+            ("limit", object([("type", .Str("integer")), ("minimum", std.json.Value.from_u64(1)), ("default", std.json.Value.from_u64(100))])),
+        ], []),
+        tool("inspect_entity", "Inspect an entity or pin, including component values, hierarchy, transform and lineage.", [
+            ("entity", object([("type", .Str("integer")), ("description", .Str("Raw EntityId u64."))])),
+            ("pin", object([("type", .Str("string")), ("description", .Str("Alternative @pin name such as `@1`."))])),
+        ], []),
+        tool("read_trace", "Read recent entity, event, system and component changes.", [
+            ("entity", schema("integer")),
+            ("component", schema("string")),
+            ("event", schema("string")),
+            ("system", schema("string")),
+            ("kind", schema("string")),
+            ("since_tick", schema("integer")),
+            ("limit", object([("type", .Str("integer")), ("minimum", std.json.Value.from_u64(1)), ("default", std.json.Value.from_u64(50))])),
+        ], []),
+        tool("spatial_query", "Run one spatial query or a batch against the selected world.", [
+            ("kind", choices(["raycast3d", "cast_sphere3d", "sweep_capsule", "ground_under", "overlap_sphere", "nav_path", "line_of_sight", "raycast"])),
+            ("params", schema("object")),
+            ("queries", object([("type", .Str("array")), ("items", schema("object")), ("description", .Str("Optional batch list of `{ \"kind\": ..., \"params\": ... }` queries."))])),
+        ], []),
+        tool("patch_world", "Apply an ephemeral world change without modifying files.", [
+            ("op", choices(["spawn", "despawn", "set_component", "teleport", "set_tuner", "set_time_scale", "pause", "resume", "spawn_prefab"])),
+            ("entity", schema("integer")),
+            ("component", schema("string")),
+            ("tuner", schema("string")),
+            ("fields", schema("object")),
+            ("prefab", schema("string")),
+            ("time_scale", schema("number")),
+        ], ["op"]),
+        tool("observe_view", "Capture offscreen AgentView channels without moving the player camera.", [
+            ("pose", schema("object")),
+            ("orbit", schema("object")),
+            ("eye", many(schema("number"))),
+            ("eye_chunk", many(schema("integer"))),
+            ("eye_local", many(schema("number"))),
+            ("look_at", many(schema("number"))),
+            ("look_at_chunk", many(schema("integer"))),
+            ("look_at_local", many(schema("number"))),
+            ("fov_y", schema("number")),
+            ("pin", schema("string")),
+            ("zone", schema("string")),
+            ("width", bounded(64, 2048, 384)),
+            ("height", bounded(64, 2048, 384)),
+            ("preset", choices(["single", "turntable_4", "ortho_top_map", "before_after"])),
+            ("annotated", object([("type", .Str("boolean")), ("default", .Bool(false))])),
+            ("include_hud", object([("type", .Str("boolean")), ("default", .Bool(false))])),
+            ("channels", many(choices(["rgb", "annotated", "depth", "normal", "segmentation"]))),
+        ], []),
+        tool("pick_pixel", "Resolve entity, position, normal, material and lineage at a pixel.", [
+            ("x", object([("type", .Str("integer")), ("minimum", std.json.Value.from_u64(0))])),
+            ("y", object([("type", .Str("integer")), ("minimum", std.json.Value.from_u64(0))])),
+            ("width", object([("type", .Str("integer")), ("default", std.json.Value.from_u64(384))])),
+            ("height", object([("type", .Str("integer")), ("default", std.json.Value.from_u64(384))])),
+            ("view", object([("type", .Str("string")), ("enum", strings(["agent", "director"])), ("default", .Str("agent"))])),
+        ], ["x", "y"]),
+        tool("audit_region", "Audit geometry, navigation, lighting and GPU performance in the selected bounds.", [
+            ("bounds", object([("description", .Str("`\"@zone_1\"`, `{ \"center\": [x,y,z], \"radius\": r }`, or `{ \"chunks\": [[x0,y0,z0],[x1,y1,z1]] }`."))])),
+            ("zone", schema("string")),
+            ("center_chunk", many(schema("integer"))),
+            ("radius_chunks", object([("type", .Str("integer")), ("default", std.json.Value.from_u64(1))])),
+        ], []),
+        tool("capture_clip", "Record a fixed-step clip and optional audio telemetry.", [
+            ("camera", schema("object")),
+            ("width", bounded(64, 1920, 384)),
+            ("height", bounded(64, 1080, 216)),
+            ("duration_ticks", object([("type", .Str("integer")), ("minimum", std.json.Value.from_u64(1)), ("maximum", std.json.Value.from_u64(3600))])),
+            ("fps", object([("type", .Str("integer")), ("default", std.json.Value.from_u64(30))])),
+            ("include_audio", object([("type", .Str("boolean")), ("default", .Bool(true))])),
+            ("probe", schema("string")),
+            ("sequence", many(schema("object"))),
+        ], ["duration_ticks"]),
+        tool("fork_world", "Create an isolated simulation. Use its ID as target and dispose of it when finished.", [
+            ("from", object([("type", .Str("string")), ("default", .Str("live")), ("description", .Str("`live`, `director` (current inspected view), `tick:<tick>`, `rewind:<ticks_ago>`, `clip:<name>`, or `fresh_seed:<u64>`."))])),
+            ("name", schema("string")),
+        ], []),
+        tool("dispose_fork", "Discard a fork without changing the live world.", [], ["target"]),
+        tool("step_sim", "Step the selected world until the tick limit, a watchpoint or a trap.", [
+            ("ticks", bounded(1, 100000, 1)),
+            ("watchpoints", many(schema("object"))),
+        ], []),
+        tool("run_sequence", "Run a tactical sequence with optional watchpoints and clip capture.", [
+            ("steps", many(schema("object"))),
+            ("watchpoints", many(schema("object"))),
+            ("capture_clip", object([("type", .Str("boolean")), ("default", .Bool(false))])),
+        ], ["steps"]),
+        tool("run_probe", "Run a compiled game_logic probe for up to max_ticks.", [
+            ("probe", schema("string")),
+            ("max_ticks", bounded(1, 100000, 600)),
+        ], ["probe"]),
+        tool("sim_batch", "Run a probe across seeds in isolated headless forks.", [
+            ("probe", schema("string")),
+            ("seeds", many(schema("integer"))),
+            ("max_ticks", bounded(1, 100000, 1200)),
+        ], ["probe", "seeds"]),
+        tool("save_tape", "Save deterministic input and checkpoint digests to a .tape.ron file.", [
+            ("path", schema("string")),
+            ("from", object([("type", .Str("string")), ("default", .Str("live"))])),
+        ], ["path"]),
+        tool("replay_tape", "Replay a tape in an isolated fork and optionally verify checkpoint digests.", [
+            ("path", schema("string")),
+            ("verify_digests", object([("type", .Str("boolean")), ("default", .Bool(true))])),
+        ], ["path"]),
+        tool("list_annotations", "List saved world notes, rules and instructions with their current revisions.", [
+            ("kind", choices(["note", "rule", "instruction"])),
+            ("status", choices(["saved", "queued", "working", "needs_input", "ready", "resolved"])),
+        ], []),
+        tool("add_annotation", "Save a world annotation with a unique ID and optional spatial anchors.", [
+            ("id", schema("string")),
+            ("text", schema("string")),
+            ("kind", choices(["note", "rule", "instruction"])),
+            ("author", schema("string")),
+            ("pins", many(schema("object"))),
+            ("zone", schema("object")),
+            ("clip", schema("object")),
+        ], ["id", "text"]),
+        tool("update_annotation", "Edit an annotation at its current revision.", [
+            ("id", schema("string")),
+            ("text", schema("string")),
+            ("kind", choices(["note", "rule", "instruction"])),
+            ("author", schema("string")),
+            ("pins", many(schema("object"))),
+            ("zone", schema("object")),
+            ("clip", schema("object")),
+            ("revision", object([("type", .Str("integer")), ("minimum", std.json.Value.from_u64(0))])),
+        ], ["id", "revision", "text"]),
+        tool("delete_annotation", "Remove an annotation at its current revision.", [
+            ("id", schema("string")),
+            ("revision", object([("type", .Str("integer")), ("minimum", std.json.Value.from_u64(0))])),
+        ], ["id", "revision"]),
+    ]
+}

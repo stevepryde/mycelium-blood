@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.protocol
+
+test "engine defaults fill omitted fields, named roles and input overrides survive pretty printing" {
+    let partial = EngineConfig.from_ron_str(r#"(title: "Updated")"#)?
+    assert partial.title == "Updated" && partial.mcp_port == 7801 && partial.tick_hz == 60
+    assert partial.actions.contains("jump") && partial.roles.contains("standalone")
+    let cfg = EngineConfig.from_ron_str(r#"(
+        title:"A \"quoted\" game", chunk_size:128, canvas:(640,360), world_seed:18446744073709551615,
+        sim_radius:0, render_radius:0, clear_color:(0.125, 0.25, 1),
+        input:(invert_y:true, trigger_threshold:2.0),
+        roles:{"web":(package:"web_test", browser:true,args:["--fast"])},
+        actions:{"jump":["Gamepad:North","Space"]},
+    )"#)?
+    let saved = cfg.to_ron_pretty()?
+    let c = EngineConfig.from_ron_str(saved)?
+    assert c.canvas_width == 640 && c.canvas_height == 360 && c.chunk_size == 128
+    assert c.input.invert_y && c.input.trigger_threshold == 1.0
+    assert c.world_seed == std.u64.MAX && c.title == "A \"quoted\" game"
+    assert c.clear_color[1] == 0.25 && c.render_radius == 0
+    assert c.actions.get_view("jump") is .Some(tokens) && tokens[0] == "Gamepad:North"
+    assert c.roles.get_view("web") is .Some(role) && role.browser && role.package == "web_test" && role.args[0] == "--fast"
+}
+
+test "engine rejects invalid sizes, bindings, numbers, unknown fields and malformed RON" {
+    let bad: Vec<str> = [
+        "(chunk_size:0)", "(chunk_size:15)", "(chunk_size:24)", "(chunk_size:256)",
+        "(tick_hz:0)", "(tick_hz:4294967296)", "(render_radius:2)", "(sim_radius:-1)",
+        "(canvas:(0,1))", "(canvas:(1,))", "(mcp_port:65536)", "(mcp_port:true)",
+        "(clear_color:[1,NaN,0])", "(clear_color:(0,0,1e40))", "(input:(stick_deadzone:inf))",
+        r#"(actions:{"jump":["Gamepad:InvalidButton"]})"#, "(unknown:1)", "(title:3)", "(title:",
+    ]
+    for text in bad { assert (try EngineConfig.from_ron_str(text)) is .Err(_) }
+    let cfg = EngineConfig {}
+    cfg.clear_color[1] = std.f32.from_bits(0x7fc00000)
+    assert (try cfg.to_ron_pretty()) is .Err(_)
+}
+
+test "legacy tapes and recorded presentation use the original tuple layout" {
+    let legacy = r#"(name:"dash",world_seed:73,tick_hz:60,start_tick:32,total_ticks:5,inputs:[],checkpoints:[])"#
+    let old = ReplayTape.from_ron_str(legacy)?
+    assert old.aims.is_empty() && old.presentation.is_empty() && old.start_tick == 32
+    assert (try ReplayTape.from_ron_str(legacy.replace("tick_hz:60","tick_hz:0"))) is .Err(_)
+    let text = r#"(
+        name:"jump",world_seed:99,tick_hz:120,start_tick:0,total_ticks:10,
+        inputs:[(tick:1,player:2,action:"jump",held:true,value:0.75)],
+        aims:[(tick:3,player:2,yaw:-1.5,pitch:0.5)],
+        presentation:[(4,(viewport_size:(900,600),cursor_position:(23,75),frame_time_ms:8.25))],
+        checkpoints:[(tick:10,blake3_hex:"abcd")],
+    )"#
+    let tape = ReplayTape.from_ron_str(text)?
+    let decoded = ReplayTape.from_ron_str(tape.to_ron_pretty()?)?
+    assert decoded.inputs[0].value == 0.75 && decoded.aims[0].yaw == -1.5
+    assert decoded.presentation[0].tick == 4 && decoded.presentation[0].input.cursor_position.y == 75.0
+    assert decoded.checkpoints[0].blake3_hex == "abcd"
+    assert (try ReplayTape.from_ron_str(text.replace("-1.5", "NaN"))) is .Err(_)
+    assert (try ReplayTape.from_ron_str(text.replace("0.75", "-inf"))) is .Err(_)
+    tape.presentation[0].input.frame_time_ms = std.f32.from_bits(0x7f800000)
+    assert (try tape.to_ron_pretty()) is .Err(_)
+}
+
+test "host control fixtures preserve tags, nested payloads and exact integer IDs" {
+    let cases: Vec<str> = [
+        r#"{"type":"welcome"}"#,
+        r#"{"type":"agent_status","status":{"connection":"needs_input","active":"abc","queued":3}}"#,
+        r#"{"type":"browser_annotations","submitted":false,"result":{"Err":"conflict"}}"#,
+        r#"{"type":"browser_annotations","submitted":true,"result":{"Ok":[]}}"#,
+        r#"{"type":"director_delivery","id":"n","error":"expired"}"#,
+        r#"{"type":"refused","reason":"version"}"#,
+        r#"{"type":"request","id":18446744073709551615,"tool":"step_sim","args":{"ticks":50}}"#,
+        r#"{"type":"swap_logic","generation":42,"dylib_path":"generation.dylib"}"#,
+        r#"{"type":"files_changed","paths":["a.ron","b.wgsl"]}"#,
+        r#"{"type":"content","files":[{"path":"img","bytes_base64":"QQ=="}]}"#,
+        r#"{"type":"build_diagnostics","error_count":6}"#,
+        r#"{"type":"heartbeat_ping","seq":73}"#,
+        r#"{"type":"restart"}"#, r#"{"type":"shutdown"}"#,
+    ]
+    for text in cases {
+        let m = HostMessage.from_json(text)?
+        assert std.json.Value.parse(m.to_json()?)? == std.json.Value.parse(text)?
+    }
+}
+
+test "game fixtures flatten hello, diagnostics and focus, preserving nested tool outcomes" {
+    let cases: Vec<str> = [
+        r#"{"type":"hello","protocol_version":5,"engine_version":"0.1.0","process_id":"client-2","role":"client","pid":15,"title":"Demo"}"#,
+        r#"{"type":"browser_hello","hello":{"protocol_version":5,"engine_version":"0.1.0","process_id":null,"role":"web","pid":null,"title":"Demo"},"proof":"fixture"}"#,
+        r#"{"type":"response","id":3,"outcome":{"status":"ok","content":[{"kind":"text","text":"hi"},{"kind":"image_png","base64":"AA=="}]}}"#,
+        r#"{"type":"log","level":"warn","message":"reload"}"#,
+        r#"{"type":"diagnostic","severity":"error","message":"invalid","file":"x","line":4,"column":2}"#,
+        r#"{"type":"logic_swapped","generation":6,"tick":55,"migrated_components":["hp"],"notices":[]}"#,
+        r#"{"type":"system_panicked","tick":9,"system_slug":"physics","message":"trap","rolled_back":true}"#,
+        r#"{"type":"browser_annotations","request":{"action":"update","id":"a","revision":3,"kind":"rule","text":"keep"}}"#,
+        r#"{"type":"director_instruction","revision":2,"ticket":"job","id":"n"}"#,
+        r#"{"type":"heartbeat_pong","seq":99,"tick":7}"#,
+    ]
+    for text in cases {
+        let m = GameMessage.from_json(text)?
+        assert std.json.Value.parse(m.to_json()?)? == std.json.Value.parse(text)?
+    }
+    let focus = GameMessage.from_json(r#"{"type":"director_focus","director_active":true,"paused":true,"tick":7,"camera_chunk":{"x":-2,"y":0,"z":1},"camera_local":[1,2,3],"camera_forward":[0,0,-1],"fov_y_degrees":60,"pins":[],"zones":[],"clips":[],"dirty_tuners":[]}"#)?
+    let v = std.json.Value.parse(focus.to_json()?)?
+    assert v.get("tick")?.as_u64() == .Some(7)
+    assert v.get("camera_chunk")?.get("x")?.as_i64() == .Some(-2)
+    assert v.get("annotations")?.is_array()
+}
+
+test "handshake and malformed wire inputs" {
+    let hello = Hello.from_json(r#"{"role":"web","title":"Demo","engine_version":"0.1.0","protocol_version":5}"#)?
+    assert hello.incompatibility() is .None
+    hello.protocol_version = 4
+    assert hello.incompatibility() is .Some(_)
+    hello.protocol_version = 5
+    hello.engine_version = "0.1.1"
+    assert hello.incompatibility() is .Some(_)
+    let bad: Vec<str> = [
+        "[]", "{", "null", r#"{"type":"unknown"}"#, r#"{"type":"restart","type":"shutdown"}"#,
+        r#"{"type":"heartbeat_ping","seq":-1}"#, r#"{"type":"files_changed","paths":[1]}"#,
+        r#"{"type":"request","id":55,"tool":"x","args":{"v":[1e999]}}"#,
+    ]
+    for text in bad { assert (try HostMessage.from_json(text)) is .Err(_) }
+    assert (try GameMessage.from_json(r#"{"type":"response","id":1,"outcome":{"status":"unknown"}}"#)) is .Err(_)
+    let msg = HostMessage.Request { id: 1, tool: "test", args: .Number(std.json.Number { text: "NaN" }) }
+    assert (try msg.to_json()) is .Err(_)
+}
+
+test "revision checks protect newer edits and labels are unique across records and anchors" {
+    let store = AnnotationStore {}
+    let a = store.insert_annotation(DirectorAnnotation {
+        id: "a", text: "  keep  ", pins: [DirectorPin {}, DirectorPin { name: "1" }], zone: .Some(DirectorZone {}),
+    })?
+    assert a.revision == 1 && a.text == "keep"
+    assert a.pins[0].name == "@1" && a.pins[1].name == "@2"
+    assert a.zone is .Some(z) && z.name == "@zone_1"
+    let b = store.insert_annotation(DirectorAnnotation {
+        id: "b", text: "move", pins: [DirectorPin { name: "@1" }], zone: .Some(DirectorZone {}),
+    })?
+    assert b.pins[0].name == "@3" && b.zone is .Some(z) && z.name == "@zone_2"
+    let updated = store.replace_annotation("a", 1, DirectorAnnotation { text: "revised", id: "b" })?
+    assert updated.revision == 2 && updated.id == "a"
+    assert (try store.replace_annotation("a", 1, DirectorAnnotation { text: "stale" })) is .Err(_)
+    assert (try store.remove_annotation("a", 1)) is .Err(_)
+    assert store.records()[0].text == "revised"
+    store.remove_annotation("a", 2)?
+    assert store.records().len == 1 && store.records()[0].id == "b"
+}
+
+test "invalid persisted annotations and failed edits leave no partial changes" {
+    let bad: Vec<str> = [
+        r#"[{"id":"","text":"missing"}]"#, r#"[{"id":"n","text":"x"},{"id":"n","text":"y"}]"#,
+        r#"[{"id":"n","text":"x","camera_forward":[0,1e100,2]}]"#, r#"[{"id":"n","text":"  "}]"#,
+    ]
+    for text in bad { assert (try parse_annotations_json(text)) is .Err(_) }
+    let store = AnnotationStore.from_json(r#"[{"id":"n","text":"old","revision":18446744073709551615}]"#)?
+    assert (try store.insert_annotation(DirectorAnnotation { id: "n", text: "dup" })) is .Err(_)
+    assert (try store.insert_annotation(DirectorAnnotation { id: "x", text: "  " })) is .Err(_)
+    assert (try store.replace_annotation("n", std.u64.MAX, DirectorAnnotation { text: "wrap" })) is .Err(_)
+    let bad_pin = DirectorPin { normal: math.Vec3.new(0.0, std.f32.from_bits(0xff800000), 1.0) }
+    assert (try store.insert_annotation(DirectorAnnotation { id: "y", text: "bad", pins: [bad_pin] })) is .Err(_)
+    assert store.records().len == 1 && store.records()[0].text == "old"
+}
+
+test "Director notes retain procedural anchors, clips and replies through a file edit" {
+    let text = r#"[{
+        "id":"n","revision":3,"kind":"instruction","text":"fix","status":"working","author":"player",
+        "pins":[{"name":"@1","chunk":{"x":-8,"y":0,"z":3},"local_pos":[1,2,3],"normal":[0,1,0],
+            "material":"oak","walkable":true,"nav_island":4,"entity":99,"asset_path":"oak.glb",
+            "global_pos":[-255,2,99],"world_aabb":[[0,1,2],[2,3,4]],"components":{"health":9},
+            "lineage":{"origin":"proc_gen","stage_slug":"trees","chunk":{"x":-8,"y":0,"z":3},"rule_tag":"oak","instance_seed":100}}],
+        "zone":{"name":"@zone_1","center_chunk":{"x":1,"y":2,"z":3},"center_local":[4,5,6],"half_extents":[2,3,4],"cylinder":true},
+        "clip":{"name":"@clip","start_tick":30,"end_tick":40},"tick":36,"camera_forward":[0,0,-1],
+        "camera_local":[3,4,5],"camera_chunk":{"x":-8,"y":0,"z":3},"fov_y_degrees":70,
+        "replies":[{"author":"bot","text":"on it"}],"screenshot_path":"a.png","tape_path":"a.tape.ron"
+    }]"#
+    let store = AnnotationStore.from_json(text)?
+    let next = store.records()[0].clone()
+    next.status = .Resolved
+    let _ = store.replace_annotation("n", 3, move next)?
+    let notes = parse_annotations_json(encode_annotations_json(store.records())?)?
+    let note = notes[0]
+    assert note.status == .Resolved && note.revision == 4 && note.replies[0].text == "on it"
+    assert note.clip is .Some(c) && c.start_tick == 30 && note.tick == 36
+    assert note.zone is .Some(z) && z.cylinder && z.center_local.z == 6.0
+    assert note.pins[0].lineage is .ProcGen { instance_seed, chunk, .. } && instance_seed == 100 && chunk.x == -8
+    assert note.pins[0].world_aabb is .Some(boxes) && boxes[1].z == 4.0
+    assert note.pins[0].global_pos is .Some(p) && p[0] == -255.0
+    assert note.camera_forward.z == -1.0 && note.camera_local.y == 4.0 && note.fov_y_degrees == 70.0
+    assert note.tape_path == .Some("a.tape.ron") && note.screenshot_path == .Some("a.png")
+}
+
+test "tactical wire uses step and kind tags and fills optional controller parameters" {
+    let step = TacticalStep.from_json(r#"{"step":"move_to","to":{"kind":"world_pos","chunk":{"x":-4,"y":0,"z":2},"local":[1,2,3]}}"#)?
+    let encoded = std.json.Value.parse(step.to_json()?)?
+    assert encoded.get("arrival_radius")?.as_f64() == .Some(0.75)
+    assert encoded.get("timeout_ticks")?.as_u64() == .Some(600)
+    assert encoded.get("to")?.get("local")?.at(2)?.as_f64() == .Some(3.0)
+    let cases: Vec<str> = [
+        r#"{"step":"teleport","entity":8,"to":{"kind":"pin","name":"@7"}}"#,
+        r#"{"step":"look_at","target":{"kind":"entity","id":9}}"#,
+        r#"{"step":"hold_action","action":"jump","ticks":3,"value":0.5}"#,
+        r#"{"step":"tap_action","action":"jump"}"#,
+        r#"{"step":"interact","target":{"kind":"pin","name":"@2"}}"#,
+        r#"{"step":"wait_ticks","ticks":7}"#,
+        r#"{"step":"wait_until","predicate":{"entity":5,"component":"hp","field":"value","op":"lt","value":4},"timeout_ticks":12}"#,
+        r#"{"step":"assert","predicate":{"entity":null,"component":"pose","field":"x","op":"changed","value":null}}"#,
+    ]
+    for text in cases {
+        let m = TacticalStep.from_json(text)?
+        assert std.json.Value.parse(m.to_json()?)? == std.json.Value.parse(text)?
+    }
+    let watch = WatchpointPredicate.from_json(r#"{"component":"hp","field":"n","op":"changed"}"#)?
+    assert watch.op == .Changed && watch.value.is_null()
+    assert (try TacticalStep.from_json(r#"{"step":"move_to","to":{"kind":"world_pos","chunk":{"x":0,"y":0,"z":0},"local":[0,1e50,0]}}"#)) is .Err(_)
+    let hold = TacticalStep.HoldAction { action: "go", ticks: 1, value: std.f32.from_bits(0x7fc00000) }
+    assert (try hold.to_json()) is .Err(_)
+}
+
+test "MCP tools have unique names, usable object schemas and required parameters" {
+    let names = std.BTreeSet.new<str>()
+    let tools = game_tools()
+    for tool in tools {
+        assert names.insert(tool.name.clone()) && !tool.description.trim().is_empty()
+        let schema = tool.input_schema
+        assert schema.get("type")?.as_str() == .Some("object")
+        let props = schema.get("properties")?
+        assert props.is_object()
+        let keys = schema.get("required")?
+        for key in list(keys)? { assert props.get_view(string(key)?) is .Some(_) }
+        if tool.name == "step_sim" {
+            let ticks = props.get("ticks")?
+            assert ticks.get("minimum")?.as_u64() == .Some(1)
+            assert ticks.get("maximum")?.as_u64() == .Some(100000)
+        }
+    }
+    assert names.len() == 25 && names.contains("update_annotation") && names.contains("step_sim")
+}
+
+test "unicode whitespace annotations, deep wire payloads, CompareOp, and snapshot tapes obey contracts" {
+    let store = AnnotationStore {}
+    assert (try store.insert_annotation(DirectorAnnotation { id: "a1", text: "\u{00a0}\u{2003}" })) is .Err(_)
+    assert (try parse_annotations_json(r#"[{"id":"a1","text":"\u00a0"}]"#)) is .Err(_)
+    let ok = store.insert_annotation(DirectorAnnotation { id: "a1", text: "\u{2003}keep\u{00a0}" })?
+    assert ok.text == "keep"
+
+    // 113-level nested array payload exceeds MAX_PAYLOAD_JSON_DEPTH so envelopes never break Value.parse's 128 cap.
+    let deep = std.json.Value.Null
+    for _ in 0..113 {
+        let items = std.buf.new<std.json.Value>()
+        items.push(move deep)
+        deep = .List(items)
+    }
+    let req = HostMessage.Request { id: 1, tool: "step_sim", args: deep }
+    assert (try req.to_json()) is .Err(_)
+
+    assert CompareOp.from_json(CompareOp.Le.to_json())? == .Le
+    assert CompareOp.from_json(CompareOp.Changed.to_json())? == .Changed
+    assert (try CompareOp.from_json(r#""approx""#)) is .Err(_)
+
+    let snap_tape = ReplayTape.from_ron_str(r#"(
+        name: "from_snap",
+        base_snapshot: Some("snapshots/boss.snap"),
+        tick_hz: 60,
+        start_tick: 120,
+        total_ticks: 30,
+        inputs: [],
+        checkpoints: [],
+    )"#)?
+    assert snap_tape.base_snapshot == .Some("snapshots/boss.snap") && snap_tape.world_seed == 0
+    assert ReplayTape.from_ron_str(snap_tape.to_ron_pretty()?)? == snap_tape
+    assert (try ReplayTape.from_ron_str(r#"(name: "missing", tick_hz: 60, start_tick: 0, total_ticks: 1, inputs: [], checkpoints: [])"#)) is .Err(_)
+}

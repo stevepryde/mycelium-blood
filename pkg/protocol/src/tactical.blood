@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.protocol
+
+@derive(Eq)
+pub enum TargetRef {
+    Pin { name: str },
+    Entity { id: u64 },
+    WorldPos { chunk: mycelium.schema.ChunkCoord, local: math.Vec3 },
+}
+
+fn TargetRef.read(v: std.json.Value) -> TargetRef fails { Error } {
+    match string(required(v, "kind")?)? {
+        "pin" => .Pin(string(required(v, "name")?)?),
+        "entity" => .Entity(uint(required(v, "id")?)?),
+        "world_pos" => .WorldPos {
+            chunk: chunk(required(v, "chunk")?)?,
+            local: vector(required(v, "local")?)?,
+        },
+        _ => fail invalid("unknown TargetRef"),
+    }
+}
+
+fn TargetRef.value_json(a: TargetRef) -> std.json.Value fails { Error } {
+    let o = std.json.object()
+    match a {
+        .Pin(name) => {
+            o.push("kind", .Str("pin"))
+            o.push("name", std.json.Value.Str(name.clone()))
+        },
+        .Entity(id) => {
+            o.push("kind", .Str("entity"))
+            o.push("id", std.json.Value.from_u64(id))
+        },
+        .WorldPos { chunk, local } => {
+            o.push("kind", .Str("world_pos"))
+            o.push("chunk", chunk_json(chunk))
+            o.push("local", vector_json(local)?)
+        },
+    }
+    o.finish()
+}
+
+pub fn TargetRef.from_json(text: str) -> TargetRef fails { Error } {
+    TargetRef.read(parse_json(text)?)?
+}
+
+pub fn TargetRef.to_json(x: TargetRef) -> str fails { Error } {
+    x.value_json()?.encode()
+}
+
+@derive(Copy, Eq)
+pub enum CompareOp { Eq, Ne, Lt, Le, Gt, Ge, Changed }
+
+fn CompareOp.label(x: CompareOp) -> str {
+    match x {
+        .Eq => "eq",
+        .Ne => "ne",
+        .Lt => "lt",
+        .Le => "le",
+        .Gt => "gt",
+        .Ge => "ge",
+        .Changed => "changed",
+    }
+}
+
+fn CompareOp.read(v: std.json.Value) -> CompareOp fails { Error } {
+    match string(v)? {
+        "eq" => .Eq,
+        "ne" => .Ne,
+        "lt" => .Lt,
+        "le" => .Le,
+        "gt" => .Gt,
+        "ge" => .Ge,
+        "changed" => .Changed,
+        _ => fail invalid("unknown CompareOp"),
+    }
+}
+
+pub fn CompareOp.from_json(text: str) -> CompareOp fails { Error } {
+    CompareOp.read(parse_json(text)?)?
+}
+
+pub fn CompareOp.to_json(x: CompareOp) -> str {
+    std.json.Value.Str(x.label()).encode()
+}
+
+@derive(Eq)
+pub struct WatchpointPredicate {
+    pub entity: Option<u64> = .None,
+    pub component: str,
+    pub field: str,
+    pub op: CompareOp,
+    pub value: std.json.Value = .Null,
+}
+
+fn WatchpointPredicate.read(v: std.json.Value) -> WatchpointPredicate fails { Error } {
+    if !v.is_object() { fail invalid("expected WatchpointPredicate object") }
+    WatchpointPredicate {
+        entity: match v.get_view("entity") { .Some(x) if !x.is_null() => .Some(uint(x)?), _ => .None },
+        component: string(required(v, "component")?)?,
+        field: string(required(v, "field")?)?,
+        op: CompareOp.read(required(v, "op")?)?,
+        value: if v.get_view("value") is .Some(x) { copy_value(x) } else { .Null },
+    }
+}
+
+fn WatchpointPredicate.value_json(a: WatchpointPredicate) -> std.json.Value fails { Error } {
+    let o = std.json.object()
+    o.push("entity", match a.entity { .Some(x) => std.json.Value.from_u64(x), .None => .Null })
+    o.push("component", std.json.Value.Str(a.component.clone()))
+    o.push("field", std.json.Value.Str(a.field.clone()))
+    o.push("op", .Str(a.op.label()))
+    o.push("value", payload(a.value)?)
+    o.finish()
+}
+
+pub fn WatchpointPredicate.from_json(text: str) -> WatchpointPredicate fails { Error } {
+    WatchpointPredicate.read(parse_json(text)?)?
+}
+
+pub fn WatchpointPredicate.to_json(x: WatchpointPredicate) -> str fails { Error } {
+    x.value_json()?.encode()
+}
+
+@derive(Eq)
+pub enum TacticalStep {
+    Teleport { entity: Option<u64>, to: TargetRef },
+    MoveTo { to: TargetRef, arrival_radius: f32, sprint: bool, timeout_ticks: u64 },
+    LookAt { target: TargetRef },
+    HoldAction { action: str, ticks: u64, value: f32 },
+    TapAction { action: str },
+    Interact { target: TargetRef },
+    WaitTicks { ticks: u64 },
+    WaitUntil { predicate: WatchpointPredicate, timeout_ticks: u64 },
+    Assert { predicate: WatchpointPredicate },
+}
+
+fn TacticalStep.read(v: std.json.Value) -> TacticalStep fails { Error } {
+    match string(required(v, "step")?)? {
+        "teleport" => .Teleport {
+            entity: match v.get_view("entity") { .Some(x) if !x.is_null() => .Some(uint(x)?), _ => .None },
+            to: TargetRef.read(required(v, "to")?)?,
+        },
+        "move_to" => .MoveTo {
+            to: TargetRef.read(required(v, "to")?)?,
+            arrival_radius: if v.get_view("arrival_radius") is .Some(x) { float32(x)? } else { 0.75 },
+            sprint: if v.get_view("sprint") is .Some(x) { boolean(x)? } else { false },
+            timeout_ticks: if v.get_view("timeout_ticks") is .Some(x) { uint(x)? } else { 600 },
+        },
+        "look_at" => .LookAt(TargetRef.read(required(v, "target")?)?),
+        "hold_action" => .HoldAction {
+            action: string(required(v, "action")?)?,
+            ticks: uint(required(v, "ticks")?)?,
+            value: if v.get_view("value") is .Some(x) { float32(x)? } else { 1.0 },
+        },
+        "tap_action" => .TapAction(string(required(v, "action")?)?),
+        "interact" => .Interact(TargetRef.read(required(v, "target")?)?),
+        "wait_ticks" => .WaitTicks(uint(required(v, "ticks")?)?),
+        "wait_until" => .WaitUntil {
+            predicate: WatchpointPredicate.read(required(v, "predicate")?)?,
+            timeout_ticks: if v.get_view("timeout_ticks") is .Some(x) { uint(x)? } else { 600 },
+        },
+        "assert" => .Assert(WatchpointPredicate.read(required(v, "predicate")?)?),
+        _ => fail invalid("unknown TacticalStep"),
+    }
+}
+
+fn TacticalStep.value_json(a: TacticalStep) -> std.json.Value fails { Error } {
+    let o = std.json.object()
+    match a {
+        .Teleport { entity, to } => {
+            o.push("step", .Str("teleport"))
+            o.push("entity", match entity { .Some(x) => std.json.Value.from_u64(x), .None => .Null })
+            o.push("to", to.value_json()?)
+        },
+        .MoveTo { to, arrival_radius, sprint, timeout_ticks } => {
+            o.push("step", .Str("move_to"))
+            o.push("to", to.value_json()?)
+            o.push("arrival_radius", float_json(arrival_radius)?)
+            o.push("sprint", .Bool(sprint))
+            o.push("timeout_ticks", std.json.Value.from_u64(timeout_ticks))
+        },
+        .LookAt(target) => {
+            o.push("step", .Str("look_at"))
+            o.push("target", target.value_json()?)
+        },
+        .HoldAction { action, ticks, value } => {
+            o.push("step", .Str("hold_action"))
+            o.push("action", std.json.Value.Str(action.clone()))
+            o.push("ticks", std.json.Value.from_u64(ticks))
+            o.push("value", float_json(value)?)
+        },
+        .TapAction(action) => {
+            o.push("step", .Str("tap_action"))
+            o.push("action", std.json.Value.Str(action.clone()))
+        },
+        .Interact(target) => {
+            o.push("step", .Str("interact"))
+            o.push("target", target.value_json()?)
+        },
+        .WaitTicks(ticks) => {
+            o.push("step", .Str("wait_ticks"))
+            o.push("ticks", std.json.Value.from_u64(ticks))
+        },
+        .WaitUntil { predicate, timeout_ticks } => {
+            o.push("step", .Str("wait_until"))
+            o.push("predicate", predicate.value_json()?)
+            o.push("timeout_ticks", std.json.Value.from_u64(timeout_ticks))
+        },
+        .Assert(predicate) => {
+            o.push("step", .Str("assert"))
+            o.push("predicate", predicate.value_json()?)
+        },
+    }
+    o.finish()
+}
+
+pub fn TacticalStep.from_json(text: str) -> TacticalStep fails { Error } {
+    TacticalStep.read(parse_json(text)?)?
+}
+
+pub fn TacticalStep.to_json(x: TacticalStep) -> str fails { Error } {
+    x.value_json()?.encode()
+}
