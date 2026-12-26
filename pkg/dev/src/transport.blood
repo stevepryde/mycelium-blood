@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let at = 0u64
+    let start = now_ms()
+    while at < tx.len() {
+        if now_ms() - start > 5000 { fail std.sys.io(.TimedOut, "send") }
+        let n = try { std.sys.Net.send_from(fd, tx, at)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            _ => ?,
+        }
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+        at += n
+    }
+}
+
+fn receive_bytes(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    try { std.sys.Net.recv_upto(fd, mut rx, 65536)? > 0 } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); true },
+        _ => ?,
+    }
+}
+
+fn span(rx: [u8], range: std.bytes.Span) -> str {
+    let start = range.off.to_u64()
+    std.text.from_utf8_slice(rx[start..start + range.len.to_u64()]) ?? ""
+}
+
+fn header(rx: [u8], head: http.RequestHead, name: str) -> str {
+    if (try http.header(rx, head, name)) is .Ok(range) { span(rx, range) } else { "" }
+}
+
+fn reply(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
+    tx.push_str(body)
+    send_bytes(fd, tx)?
+}
+
+fn local_authority(name: str) -> bool {
+    let host = name.split(":")
+    if host.len() == 0 || (host[0] != "127.0.0.1" && host[0] != "localhost") { return false }
+    if host.len() == 1 { return true }
+    if host.len() != 2 { return false }
+    let port = std.num.parse_u64(host[1]) ?? 0
+    port > 0 && port <= 65535 && "$port" == host[1]
+}
+
+fn permitted(rx: [u8], head: http.RequestHead, web_origin: str) -> bool {
+    if !local_authority(header(rx, head, "Host")) { return false }
+    let headers = span(rx, head.headers)
+    if headers.is_empty() { return false }
+    let seen = false
+    for line in headers.lines() {
+        let colon = line.find(":") ?? 0
+        if !line[..colon].eq_ignore_ascii_case("Origin") { continue }
+        if seen { return false }
+        seen = true
+        let origin = line[colon + 1..].trim()
+        if origin != web_origin { return false }
+    }
+    true
+}

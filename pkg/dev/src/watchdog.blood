@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn append_lines(mut partial: str, bytes: std.bytes.Bytes, level: mycelium.protocol.LogLevel, mut lines: Vec<LogLine>) {
+    if bytes.is_empty() { return }
+    partial.push(bytes.to_str() ?? "[invalid UTF-8 in child output]")
+    let parts = partial.split("\n")
+    partial = ""
+    for i in 0..parts.len() {
+        if i + 1 == parts.len() && parts[i].len() < 65536 { partial = parts[i].clone() }
+        else { lines.push(LogLine { level, message: parts[i].clone() }) }
+    }
+}
+
+fn Child.drain(mut child: Child, mut lines: Vec<LogLine>) {
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    for _ in 0..16 {
+        let a = child.handle.read_stdout_within(mut out, 0) ?? 0
+        let b = child.handle.read_stderr_within(mut err, 0) ?? 0
+        if a == 0 && b == 0 { break }
+    }
+    append_lines(mut child.stdout, out, .Info, mut lines)
+    append_lines(mut child.stderr, err, .Error, mut lines)
+}
+
+fn Host.poll_children(h: Host) -> std.BTreeMap<str, std.sys.Exit> {
+    h.children.with { mut children =>
+        let exited = std.BTreeMap.new<str, std.sys.Exit>()
+        for child in mut children {
+            let lines = Vec.new<LogLine>()
+            child.drain(mut lines)
+            if (child.handle.try_wait() ?? .Some(.Unknown)) is .Some(status) {
+                exited.insert(child.id.clone(), status)
+                child.drain(mut lines)
+                if !child.stdout.is_empty() { lines.push(LogLine { level: .Info, message: child.stdout.clone() }) }
+                if !child.stderr.is_empty() { lines.push(LogLine { level: .Error, message: child.stderr.clone() }) }
+            }
+            if !lines.is_empty() {
+                h.state.with { mut s =>
+                    if (try s.index(child.id)) is .Ok(i) {
+                        for line in lines { s.processes[i].log(line.level, line.message) }
+                    }
+                }
+            }
+        }
+        exited
+    }
+}
+
+fn Host.fault(h: Host, id: str, message: str) {
+    h.compiler.record_runtime_diagnostic(mycelium.protocol.WireDiagnostic { severity: .Error, message: "$id: $message" })
+    h.state.with { mut s =>
+        if (try s.index(id)) is .Ok(i) { s.processes[i].log(.Error, message) }
+    }
+}
+
+fn exit_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code(n) => "exit $n",
+        .Signal(n) => "signal $n",
+        .Unknown => "unknown exit",
+    }
+}
+
+fn stack_sample(pid: u32) -> str needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() == .MacOs {
+        let cmd = std.sys.command("/usr/bin/sample")
+        cmd.args = ["$pid", "1", "-file", "/dev/stdout"]
+        std.sys.timeout(mut cmd, 2000000000)
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status == .Code(0) { return out.stdout.clone() }
+    }
+    read_text("/proc/$pid/stack") ?? ""
+}
+
+struct Fault {
+    id: str,
+    reason: str,
+    sample_pid: Option<u32> = .None,
+    restart: bool = false,
+    cooldown: bool = false,
+    clean: bool = false,
+}
+
+fn Process.failure(mut p: Process, status: Option<std.sys.Exit>, now: u64, timeout: u64) -> Option<Fault> {
+    let fault = Fault { id: p.info.id.clone(), reason: "" }
+    if status is .Some(exit) {
+        let text = exit_text(exit)
+        p.info.exit_status = .Some(text.clone())
+        fault.reason = "child exited ($text)"
+        fault.clean = exit == .Code(0)
+        if fault.clean || (p.last_pong_at.is_none() && p.recovered_at.is_none()) { return .Some(fault) }
+    } else {
+        let live = p.last_pong_at ?? p.started_at
+        if now <= live || now - live <= timeout { return .None }
+        fault.reason = "heartbeat timed out at tick ${p.info.last_tick}"
+        if !p.external { fault.sample_pid = p.info.pid }
+    }
+    if p.recovered_at is .Some(last) {
+        let pong = p.last_pong_at ?? last
+        fault.cooldown = pong <= last || pong - last < 30000
+    }
+    fault.restart = !fault.cooldown
+    .Some(fault)
+}
+
+fn Host.watchdog_step(h: Host, ping: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    h.lifecycle.with { mut guard =>
+        let _ = guard
+        if h.stopped() { return }
+        let exited = h.poll_children()
+        let faults = h.state.with { mut s =>
+            let now = now_ms()
+            let out = Vec.new<Fault>()
+            s.sequence += 1
+            for p in mut s.processes {
+                if p.info.state != "running" { continue }
+                if ping && p.info.connected {
+                    p.queue.push(.HeartbeatPing(s.sequence))
+                }
+                if p.browser { continue }
+                if p.failure(exited.get_cloned(p.info.id), now, s.watchdog_ms) is .Some(fault) {
+                    out.push(fault.clone())
+                }
+            }
+            out
+        }
+        for item in faults {
+            let id = item.id
+            if !item.clean {
+                let message = "Watchdog: ${item.reason}"
+                if item.sample_pid is .Some(pid) {
+                    let sample = stack_sample(pid)
+                    if !sample.is_empty() { message.push("\n$sample") }
+                }
+                h.fault(id, message)
+            }
+            match (try h.stop(id)) {
+                .Ok(prior) => {
+                    if item.cooldown { h.fault(id, "Repeated failure. Automatic restart paused.") }
+                    if !item.restart { continue }
+                    match (try h.launch(id, prior.0.role, if prior.1 { .External } else { .Recover })) {
+                        .Ok(_) => h.state.with { mut s =>
+                            if (try s.index(id)) is .Ok(i) {
+                                s.processes[i].info.exit_status = prior.0.exit_status.clone()
+                                s.processes[i].recovered_at = .Some(now_ms())
+                                s.processes[i].info.watchdog_restarts += 1
+                            }
+                        },
+                        .Err(e) => h.fault(id, e.message),
+                    }
+                },
+                .Err(e) => h.fault(id, e.message),
+            }
+        }
+    }
+}
+
+fn Host.watchdog(h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let next = 0u64
+    while !h.stopped() {
+        let now = now_ms()
+        h.watchdog_step(now >= next)
+        if now >= next {
+            next = now + h.state.with { mut s => std.num.clamp(s.watchdog_ms / 4, 20u64, 500u64) }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}

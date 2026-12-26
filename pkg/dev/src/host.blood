@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+pub struct ProcessInfo {
+    pub id: str,
+    pub role: str,
+    pub data_dir: str,
+    pub state: str = "running",
+    pub pid: Option<u32> = .None,
+    pub exit_status: Option<str> = .None,
+    pub connected: bool = false,
+    pub url: Option<str> = .None,
+    pub watchdog_restarts: u64 = 0,
+    pub last_tick: u64 = 0,
+    pub generation: u64 = 0,
+}
+
+fn ProcessInfo.value(p: ProcessInfo) -> std.json.Value {
+    obj([
+        ("id", .Str(p.id.clone())), ("role", .Str(p.role.clone())), ("data_dir", .Str(p.data_dir.clone())),
+        ("state", .Str(p.state.clone())), ("connected", .Bool(p.connected)),
+        ("pid", match p.pid { .Some(pid) => num(pid.to_u64()), _ => .Null }),
+        ("exit_status", match p.exit_status { .Some(status) => std.json.Value.Str(status.clone()), _ => .Null }),
+        ("url", match p.url { .Some(url) => std.json.Value.Str(url.clone()), _ => .Null }),
+        ("watchdog_restarts", num(p.watchdog_restarts)), ("last_tick", num(p.last_tick)),
+        ("generation", num(p.generation)),
+    ])
+}
+
+pub struct LogLine { pub level: mycelium.protocol.LogLevel, pub message: str }
+
+struct Process {
+    info: ProcessInfo,
+    external: bool,
+    browser: bool,
+    proof: str = "",
+    undo: Option<Undo> = .None,
+    epoch: u64 = 0,
+    started_at: u64,
+    last_pong_at: Option<u64> = .None,
+    last_ping: u64 = 0,
+    last_pong: u64 = 0,
+    recovered_at: Option<u64> = .None,
+    logs: Vec<LogLine> = [],
+    focus: Option<mycelium.protocol.DirectorFocusState> = .None,
+    queue: Vec<mycelium.protocol.HostMessage> = [],
+    pending: Map<u64, Option<mycelium.protocol.ToolOutcome>> = Map.new<u64, Option<mycelium.protocol.ToolOutcome>>(),
+}
+
+fn Process.log(mut p: Process, level: mycelium.protocol.LogLevel, message: str) {
+    for line in message.lines() {
+        bounded(mut p.logs, LogLine { level, message: line.clone() }, 2000)
+    }
+}
+
+fn Process.disconnect(mut p: Process) {
+    p.info.connected = false
+    p.epoch += 1
+    p.last_ping = 0
+    p.last_pong = 0
+    p.focus = .None
+    p.pending.clear()
+    p.queue.clear()
+}
+
+struct State {
+    processes: Vec<Process> = [],
+    deliveries: Vec<Delivery> = [],
+    sequence: u64 = 0,
+    watchdog_ms: u64,
+    request_ms: u64 = 30000,
+}
+
+fn State.index(s: State, id: str) -> u64 fails { Error } {
+    let selected: Option<u64> = .None
+    for i in 0..s.processes.len() {
+        let info = s.processes[i].info
+        if id == info.id { return i }
+        if id.is_empty() && info.state == "running" {
+            if selected.is_some() { fail problem("specify a process") }
+            selected = .Some(i)
+        }
+    }
+    if selected is .Some(i) { return i }
+    fail problem("no such running process: $id")
+}
+
+struct Child {
+    id: str,
+    handle: std.sys.IoChild,
+    stdout: str = "",
+    stderr: str = "",
+}
+
+@derive(Copy, Eq)
+enum Launch { External, Build, Recover }
+
+pub struct Host {
+    pub root: str,
+    pub config: mycelium.protocol.EngineConfig,
+    pub compiler: Compiler,
+    pub control_url: str,
+    pub web_origin: str,
+    priv environment: Vec<str>,
+    priv checkpoint: Option<str>,
+    priv state: std.sync.Mutex<State>,
+    priv children: std.sync.Mutex<Vec<Child>>,
+    priv launch_lock: std.sync.Mutex<bool>,
+    priv lifecycle: std.sync.Mutex<bool>,
+    priv sync_lock: std.sync.Mutex<bool>,
+    priv stopping: std.sync.Atomic<bool>,
+}
+
+pub fn Host.new(root: str, config: mycelium.protocol.EngineConfig, control_url: str, web_origin: str, package: str = "game_logic_hot") -> Host needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let dir = try { std.sys.Fs.resolve(root)? } catch { e => fail io(e) }
+    try { std.sys.Fs.make_dir_all("$dir/.mycelium")? } catch { e => fail io(e) }
+    let timeout = std.num.max(2000u64, std.num.min(config.watchdog_ms, std.u64.MAX / 4) * 4)
+    let env = Vec.new<str>()
+    for entry in std.sys.Env.vars() {
+        if entry.0 != "MYCELIUM_RECOVER_CHECKPOINT" && entry.0 != mycelium.protocol.ENV_PROCESS_ID && entry.0 != mycelium.protocol.ENV_CONTROL_URL && entry.0 != mycelium.protocol.ENV_DATA_DIR {
+            env.push("${entry.0}=${entry.1}")
+        }
+    }
+    let compiler = Compiler.new(dir, package)?
+    Host {
+        root: dir, environment: env, checkpoint: std.sys.Env.var("MYCELIUM_RECOVER_CHECKPOINT"), config: config.clone(), compiler,
+        control_url: control_url.clone(), web_origin: web_origin.clone(),
+        state: std.sync.Mutex.new(State { watchdog_ms: timeout }),
+        children: std.sync.Mutex.new(Vec.new<Child>()),
+        launch_lock: std.sync.Mutex.new(false), lifecycle: std.sync.Mutex.new(false), sync_lock: std.sync.Mutex.new(false),
+        stopping: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn Host.shutdown(h: Host) needs { std.sys.Clock, std.sys.Process } {
+    h.stopping.store(true, .Release)
+    h.stop_all()
+}
+fn Host.stopped(h: Host) -> bool { h.stopping.load(.Acquire) }
+
+pub fn Host.release(move h: Host) needs { std.sys.Clock, std.sys.Process } {
+    h.stop_all()
+    let _ = std.sync.Mutex.into_inner(move h.state)
+    let _ = std.sync.Mutex.into_inner(move h.launch_lock)
+    let _ = std.sync.Mutex.into_inner(move h.lifecycle)
+    let _ = std.sync.Mutex.into_inner(move h.sync_lock)
+    let children = std.sync.Mutex.into_inner(move h.children)
+    for child in move children { std.sys.IoChild.abort(move child.handle) }
+    Compiler.release(move h.compiler)
+}
+
+pub fn Host.set_watchdog_timeout(h: Host, ms: u64) { h.state.with { mut s => s.watchdog_ms = ms } }
+pub fn Host.set_request_timeout(h: Host, ms: u64) { h.state.with { mut s => s.request_ms = ms } }
+
+pub fn Host.list_processes(h: Host) -> Vec<ProcessInfo> {
+    h.state.with { mut s =>
+        let out = Vec.new<ProcessInfo>()
+        for p in s.processes { out.push(p.info.clone()) }
+        out
+    }
+}
+
+pub fn Host.read_logs(h: Host, process: str, tail: u64, errors_only: bool) -> Vec<LogLine> fails { Error } {
+    h.state.with { mut s =>
+        let i = s.index(process)?
+        let out = Vec.new<LogLine>()
+        for line in s.processes[i].logs {
+            if !errors_only || line.level == .Error { out.push(line.clone()) }
+        }
+        out.slice(out.len() - std.num.min(tail, out.len()), out.len())
+    }
+}
+
+pub fn Host.director_focus(h: Host, process: str) -> Option<mycelium.protocol.DirectorFocusState> {
+    h.state.with { mut s =>
+        if (try s.index(process)) is .Ok(i) { s.processes[i].focus.clone() } else { .None }
+    }
+}
+
+fn check_id(id: str) fails { Error } {
+    if id.len() > 64 || id.is_empty() { fail problem("invalid process id") }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+            fail problem("invalid process id")
+        }
+    }
+}
+
+priv fn Host.install(h: Host, info: ProcessInfo, external: bool, browser: bool, proof: str) -> ProcessInfo needs { std.sys.Clock } {
+    h.state.with { mut s =>
+        let p = Process { info: info.clone(), external, browser, proof: proof.clone(), started_at: now_ms() }
+        if (try s.index(info.id)) is .Ok(i) {
+            let prior = s.processes[i]
+            p.info.watchdog_restarts = prior.info.watchdog_restarts
+            p.logs = prior.logs.clone()
+            p.epoch = prior.epoch + 1
+            s.processes[i] = p.clone()
+        } else { s.processes.push(p.clone()) }
+        p.info.clone()
+    }
+}
+
+pub fn Host.register_external_process(h: Host, id: str, role: str) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+    h.lifecycle.with { mut guard =>
+        let _ = guard
+        h.launch(id, role, .External)?
+    }
+}
+
+fn Host.launch(h: Host, id: str, role: str, mode: Launch) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+    if h.stopped() { fail problem("host shutting down") }
+    let external = mode == .External
+    check_id(id)?
+    let .Some(cfg) = h.config.roles.get_view(role) else { fail problem("unknown role $role") }
+    for p in h.list_processes() {
+        if p.id == id && p.state == "running" {
+            if p.role != role { fail problem("process id already used") }
+            return p.clone()
+        }
+    }
+    let data_dir = "${h.root}/.mycelium/data/$id"
+    let info = ProcessInfo { id: id.clone(), role: role.clone(), data_dir: data_dir.clone() }
+    if cfg.browser {
+        let proof = token()?
+        check_id(role)?
+        let base = if role == "web" { "" } else { "/$role" }
+        info.url = .Some("${h.web_origin}$base/?control=${h.control_url}&process=$id#proof=$proof")
+        return h.install(info, external, true, proof)
+    }
+    try { std.sys.Fs.make_dir_all(data_dir)? } catch { e => fail io(e) }
+    if !external {
+        let path = "${h.root}/.mycelium/cache/bin/$id"
+        let cmd = std.sys.command(path)
+        cmd.cwd = h.root.clone()
+        cmd.args = cfg.args.clone()
+        let env = h.environment.clone()
+        env.push("${mycelium.protocol.ENV_PROCESS_ID}=$id")
+        env.push("${mycelium.protocol.ENV_CONTROL_URL}=${h.control_url}")
+        env.push("${mycelium.protocol.ENV_DATA_DIR}=$data_dir")
+        if mode == .Recover {
+            let local = "$data_dir/recovery.snap"
+            let shared = "${h.root}/.mycelium/recovery.snap"
+            if std.sys.Fs.exists(local) ?? false { env.push("MYCELIUM_RECOVER_CHECKPOINT=$local") }
+            else if h.checkpoint is .Some(path) && !path.is_empty() { env.push("MYCELIUM_RECOVER_CHECKPOINT=$path") }
+            else if std.sys.Fs.exists(shared) ?? false { env.push("MYCELIUM_RECOVER_CHECKPOINT=$shared") }
+        }
+        cmd.env = .Some(env)
+        let child = try {
+            std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        } catch { e => fail io(e) }
+        info.pid = .Some(child.pid())
+        h.children.with { mut children => children.push(Child { id: id.clone(), handle: move child }) }
+    }
+    h.install(info, external, false, "")
+}
+
+// Serialize name selection and builds, but leave the lifecycle lock free for
+// watchdog, child reaping and control handshakes throughout compilation.
+fn Host.build_and_launch(h: Host, id: str, role: str) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+    check_id(id)?
+    let .Some(cfg) = h.config.roles.get_view(role) else { fail problem("unknown role $role") }
+    for info in h.list_processes() {
+        if info.id == id && info.state == "running" {
+            if info.role != role { fail problem("process id already used") }
+            return info.clone()
+        }
+    }
+    if !cfg.browser {
+        let dir = "${h.root}/.mycelium/cache/bin"
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io(e) }
+        let cmd = std.sys.command("blood")
+        cmd.cwd = h.root.clone()
+        cmd.args = ["build", cfg.package.clone(), "--dev", "-o", "$dir/$id"]
+        let output = try { std.sys.Process.run_status(cmd)? } catch { e => fail io(e) }
+        if output.status != .Code(0) { fail problem("${output.stdout}${output.stderr}") }
+    }
+    h.lifecycle.with { mut guard => let _ = guard; h.launch(id, role, .Build)? }
+}
+
+pub fn Host.start_process(h: Host, role: str, name: str = "") -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+    h.launch_lock.with { mut guard =>
+        let _ = guard
+        let id = if name.is_empty() { role.clone() } else { name.clone() }
+        if name.is_empty() && role == "client" {
+            let used = std.BTreeSet.new<str>()
+            for p in h.list_processes() { if p.state == "running" { let _ = used.insert(p.id.clone()) } }
+            let n = 1u64
+            while used.contains("client-$n") { n += 1 }
+            id = "client-$n"
+        }
+        h.build_and_launch(id, role)?
+    }
+}
+
+// Caller holds lifecycle. Give every live game the same grace window,
+// including when a different game is unresponsive.
+fn Host.grace(h: Host, targets: [str]) needs { std.sys.Clock } {
+    let live = h.children.with { children =>
+        let ids = std.BTreeSet.new<str>()
+        for c in children { let _ = ids.insert(c.id.clone()) }
+        ids
+    }
+    let waiting = h.state.with { mut s =>
+        let indices = Vec.new<u64>()
+        for id in targets {
+            let .Ok(i) = (try s.index(id)) else { continue }
+            let has_child = live.contains(s.processes[i].info.id)
+            if !s.processes[i].info.connected && !has_child { continue }
+            s.processes[i].info.state = "stopping"
+            if s.processes[i].info.connected { s.processes[i].queue.push(.Shutdown) }
+            indices.push(i)
+        }
+        indices
+    }
+    if waiting.is_empty() { return }
+    let start = now_ms()
+    while now_ms() - start < 1000 {
+        let exited = h.poll_children()
+        let still_alive = h.children.with { children =>
+            let ids = std.BTreeSet.new<str>()
+            for c in children { let _ = ids.insert(c.id.clone()) }
+            ids
+        }
+        let busy = h.state.with { mut s =>
+            let pending = false
+            for i in waiting {
+                let key = s.processes[i].info.id
+                if exited.get_cloned(key) is .Some(exit) {
+                    s.processes[i].info.exit_status = .Some(exit_text(exit))
+                } else if s.processes[i].info.connected || still_alive.contains(key) { pending = true }
+            }
+            pending
+        }
+        if !busy { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+fn Host.graceful_stop(h: Host, process: str) -> (ProcessInfo, bool) needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    h.lifecycle.with { mut guard =>
+        let _ = guard
+        let id = h.state.with { mut s => s.processes[s.index(process)?].info.id.clone() }
+        h.grace([id.clone()])
+        h.stop(id)?
+    }
+}
+
+fn Host.stop(h: Host, process: str) -> (ProcessInfo, bool) needs { std.sys.Process } fails { Error } {
+    let result = h.state.with { mut s =>
+        let i = s.index(process)?
+        s.processes[i].disconnect()
+        s.processes[i].info.state = "stopped"
+        s.processes[i].info.pid = .None
+        (s.processes[i].info.clone(), s.processes[i].external)
+    }
+    h.children.with { mut children =>
+        for i in 0..children.len() {
+            if children[i].id == result.0.id {
+                let removed = children.try_remove(i)
+                abort_child(move removed)
+                break
+            }
+        }
+    }
+    result
+}
+
+pub fn Host.stop_process(h: Host, process: str) -> ProcessInfo needs { std.sys.Clock, std.sys.Process } fails { Error } {
+    h.graceful_stop(process)?.0
+}
+
+pub fn Host.restart_process(h: Host, process: str) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+    h.launch_lock.with { mut guard =>
+        let _ = guard
+        let prior = h.graceful_stop(process)?
+        if prior.1 { h.register_external_process(prior.0.id, prior.0.role)? }
+        else { h.build_and_launch(prior.0.id, prior.0.role)? }
+    }
+}
+
+pub fn Host.stop_all(h: Host) needs { std.sys.Clock, std.sys.Process } {
+    h.lifecycle.with { mut guard =>
+        let _ = guard
+        let ids = Vec.new<str>()
+        for p in h.list_processes() { if p.state == "running" { ids.push(p.id.clone()) } }
+        h.grace(ids)
+        for id in ids { if (try h.stop(id)) is .Err(e) { h.fault(id, e.message) } }
+    }
+}
+
+fn abort_child(move child: Option<Child>) needs { std.sys.Process } {
+    if move child is .Some(c) { terminate(move c) }
+}
+fn terminate(move child: Child) needs { std.sys.Process } { std.sys.IoChild.abort(move child.handle) }

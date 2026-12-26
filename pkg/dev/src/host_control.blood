@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn Process.send_build(mut p: Process, status: BuildStatus) {
+    if !p.browser && status.last_dylib_path is .Some(path) {
+        p.queue.push(.SwapLogic { generation: status.generation, dylib_path: path.clone() })
+    }
+    if !status.last_build_ok { p.queue.push(.BuildDiagnostics(status.diagnostics.len())) }
+}
+
+pub fn Host.sync_before_tool(h: Host) -> BuildStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    // Serialize publication as well as compilation. A second tool must not
+    // observe new stamps before the corresponding control messages are queued.
+    h.sync_lock.with { mut guard =>
+        let _ = guard
+        let result = h.compiler.sync_changes_detailed()?
+        let status = h.compiler.build_status()
+        h.state.with { mut s =>
+            for p in mut s.processes {
+                if !p.info.connected || p.info.state != "running" { continue }
+                if !result.content.paths.is_empty() {
+                    if p.browser { p.queue.push(.Content(result.content.files.clone())) }
+                    else { p.queue.push(.FilesChanged(result.content.paths.clone())) }
+                }
+                if result.code == .Built {
+                    if p.browser { p.queue.push(.Restart) } else { p.send_build(status) }
+                } else if result.code == .Failed {
+                    p.queue.push(.BuildDiagnostics(status.diagnostics.len()))
+                }
+            }
+        }
+        status
+    }
+}
+
+pub fn Host.sync_from_watcher(h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if (try h.sync_before_tool()) is .Err(e) { h.fault("watch", e.message) }
+}
+
+fn Host.attach(h: Host, hello: mycelium.protocol.Hello, browser: bool, proof: str) -> (str, u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    if hello.incompatibility() is .Some(reason) { fail problem(reason) }
+    let .Some(id) = hello.process_id else { fail problem("missing process id") }
+    h.sync_lock.with { mut guard =>
+        let _ = guard
+        let status = h.compiler.build_status()
+        h.state.with { mut s =>
+            if id.is_empty() { fail problem("missing process id") }
+            let i = s.index(id)?
+            let p = s.processes[i]
+            if p.info.state != "running" || p.browser != browser || (browser && p.proof != proof) {
+                fail problem("invalid launch credentials")
+            }
+            if !p.external && p.info.pid.is_some() && hello.pid != p.info.pid {
+                fail problem("child PID mismatch")
+            }
+            let role = p.info.role
+            let client = browser || role == "standalone" || role == "client"
+            if role != hello.role && !(client && (hello.role == "standalone" || hello.role == "client")) {
+                fail problem("expected role $role")
+            }
+            let files = Vec.new<mycelium.protocol.ContentFile>()
+            if browser {
+                let fresh = snapshot(h.root)?
+                files = payloads(h.root, fresh.content.keys_cloned(), fresh)?
+            }
+            s.processes[i].disconnect()
+            s.processes[i].info.connected = true
+            if s.processes[i].external { s.processes[i].info.pid = hello.pid }
+            s.processes[i].started_at = now_ms()
+            s.processes[i].last_pong = s.sequence
+            s.processes[i].queue.push(.Welcome)
+            if browser { s.processes[i].queue.push(.Content(move files)) }
+            s.processes[i].send_build(status)
+            (id.clone(), s.processes[i].epoch)
+        }
+    }
+}
+
+fn Host.detach(h: Host, id: str, epoch: u64) {
+    h.state.with { mut s =>
+        if (try s.index(id)) is .Ok(i) {
+            if s.processes[i].epoch == epoch { s.processes[i].disconnect() }
+        }
+    }
+}
+
+fn Host.take_outgoing(h: Host, id: str, epoch: u64) -> Vec<mycelium.protocol.HostMessage> fails { Error } {
+    h.state.with { mut s =>
+        let i = s.index(id)?
+        if s.processes[i].epoch != epoch { fail problem("superseded connection") }
+        s.processes[i].drain_queue()
+    }
+}
+
+fn Host.receive(h: Host, id: str, epoch: u64, msg: mycelium.protocol.GameMessage) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error } {
+    h.state.with { mut s =>
+        let i = s.index(id)?
+        if s.processes[i].epoch != epoch { fail problem("superseded connection") }
+        if msg is .DirectorInstruction { id: note, revision, ticket } {
+            let result = try queue_instruction(h.root, s.processes[i].focus, note, revision)
+            match result {
+                .Err(e) => s.processes[i].queue.push(.DirectorDelivery { id: note.clone(), error: .Some(e.message.clone()) }),
+                .Ok(_) => {
+                    s.processes[i].queue.push(.DirectorDelivery { id: note.clone(), error: .None })
+                    s.enqueue(i, note, ticket)
+                },
+            }
+        } else if msg is .BrowserAnnotations(request) && s.processes[i].browser {
+            let reply = browser_notes(h.root, mut s.processes[i].undo, request)
+            let accepted = reply is .BrowserAnnotations { result: .Ok(_), .. }
+            s.processes[i].queue.push(move reply)
+            if accepted {
+                if (try load_notes(h.root)) is .Ok(store) { s.sync_deliveries(store) }
+            }
+        } else { h.apply_message(mut s.processes[i], msg)? }
+    }
+}
+
+fn Host.apply_message(h: Host, mut p: Process, msg: mycelium.protocol.GameMessage) needs { std.sys.Clock } fails { Error } {
+    match msg {
+        .Response { id, outcome } => {
+            if p.pending.contains(id) { p.pending.insert(id, .Some(outcome.clone())) }
+        },
+        .Log { level, message } => p.log(level, message),
+        .Diagnostic(d) => {
+            p.log(if d.severity == .Error { .Error } else { .Warn }, d.message)
+            h.compiler.record_runtime_diagnostic(d)
+        },
+        .LogicSwapped { generation, tick, .. } => {
+            p.info.generation = generation
+            p.info.last_tick = tick
+            p.log(.Info, "Logic generation $generation at tick $tick")
+        },
+        .SystemPanicked { tick, system_slug, message, rolled_back } => {
+            h.compiler.trap(RuntimeTrapRecord { process: p.info.id.clone(), tick, system_slug: system_slug.clone(), message: message.clone(), rolled_back })
+            p.log(.Error, "$system_slug at tick $tick: $message")
+        },
+        .DirectorFocus(focus) => p.focus = .Some(focus.clone()),
+        .HeartbeatPong { tick, seq } => {
+            if seq > p.last_pong && seq <= p.last_ping {
+                p.last_pong = seq
+                p.last_pong_at = .Some(now_ms())
+                p.info.last_tick = tick
+            }
+        },
+        _ => fail problem("unexpected control message"),
+    }
+}
+
+pub fn Host.forward_tool(h: Host, process: str, tool: str, args: std.json.Value) -> mycelium.protocol.ToolOutcome needs { std.sys.Clock } fails { Error } {
+    let request = h.state.with { mut s =>
+        let i = s.index(process)?
+        if !s.processes[i].info.connected || s.processes[i].info.state != "running" { fail problem("process is disconnected") }
+        s.sequence += 1
+        let id = s.sequence
+        s.processes[i].pending.insert(id, .None)
+        s.processes[i].queue.push(.Request { id, tool: tool.clone(), args: args.clone() })
+        (i, id, s.request_ms)
+    }
+    let start = now_ms()
+    loop {
+        let expired = now_ms() - start >= request.2 || h.stopped()
+        let answer = h.state.with { mut s =>
+            let pending = s.processes[request.0].pending.get_view(request.1)
+            let .Some(value) = pending else { fail problem("process disconnected") }
+            if value.is_some() || expired { s.processes[request.0].pending.remove(request.1) ?? .None }
+            else { Option<mycelium.protocol.ToolOutcome>.None }
+        }
+        if answer is .Some(result) { return result.clone() }
+        if expired { fail problem("tool $tool timed out") }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+fn Process.drain_queue(mut p: Process) -> Vec<mycelium.protocol.HostMessage> {
+    for message in p.queue {
+        if message is .HeartbeatPing(seq) { p.last_ping = seq }
+    }
+    let batch = move p.queue
+    p.queue = []
+    batch
+}

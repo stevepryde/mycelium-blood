@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn property(kind: str) -> std.json.Value { obj([("type", .Str(kind.clone()))]) }
+
+fn definition(name: str, description: str, schema: std.json.Value) -> std.json.Value {
+    obj([("name", .Str(name.clone())), ("description", .Str(description.clone())), ("inputSchema", schema.clone())])
+}
+
+fn host_tool(name: str, description: str, fields: [str], required: [str]) -> std.json.Value {
+    let props = std.json.object()
+    for key in fields {
+        let spec = match key {
+            "tail" | "entity" | "revision" => property("integer"),
+            "errors_only" => property("boolean"),
+            "pos" => obj([("type", .Str("array")), ("items", property("number")), ("minItems", num(3)), ("maxItems", num(3))]),
+            "near" => obj([("type", .Str("object")), ("properties", obj([("pos", property("array")), ("radius", property("number"))])), ("required", strings(["pos", "radius"]))]),
+            "target" => obj([("type", .Str("string")), ("enum", strings(["native", "macos-app", "web", "server"]))]),
+            _ => property("string"),
+        }
+        props.push(key, spec)
+    }
+    definition(name, description, obj([("type", .Str("object")), ("properties", props.finish()), ("required", strings(required))]))
+}
+
+fn properties(v: std.json.Value, inject: bool) -> std.json.Value {
+    let o = std.json.object()
+    if inject { o.push("process", property("string")) }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.view_of()[i] != "process" { o.push(keys.view_of()[i].clone(), values.view_of()[i].clone()) }
+        }
+    }
+    o.finish()
+}
+
+fn project_tool(name: str) -> bool {
+    match name {
+        "list_annotations" | "add_annotation" | "update_annotation" | "delete_annotation" => true,
+        _ => false,
+    }
+}
+
+pub fn tools() -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    list.push(host_tool("list_processes", "List roles and supervised games.", [], []))
+    list.push(host_tool("start_process", "Launch a configured role.", ["role", "name"], ["role"]))
+    list.push(host_tool("stop_process", "Stop a game and keep its logs.", ["process"], []))
+    list.push(host_tool("restart_process", "Restart a game using its save slot.", ["process"], []))
+    list.push(host_tool("build_status", "Report compiler diagnostics, reloads and runtime traps.", [], []))
+    list.push(host_tool("read_logs", "Read recent game output.", ["process", "tail", "errors_only"], []))
+    list.push(host_tool("export_game", "Export a release build.", ["target"], ["target"]))
+    list.push(host_tool("list_annotations", "Read project notes, rules and instructions.", ["id", "kind", "status", "entity", "pin", "lineage", "near"], []))
+    list.push(host_tool("add_annotation", "Save a note or rule.", ["text", "kind", "from", "pos", "entity", "pin", "zone", "clip", "process"], ["text"]))
+    list.push(host_tool("update_annotation", "Edit a note or report progress at its current revision.", ["id", "revision", "text", "reply", "status"], ["id", "revision"]))
+    list.push(host_tool("delete_annotation", "Remove an agent note or rule.", ["id", "revision"], ["id", "revision"]))
+    for tool in mycelium.protocol.game_tools() {
+        if project_tool(tool.name) { continue }
+        let schema = obj([
+            ("type", .Str("object")),
+            ("properties", properties(field(tool.input_schema, "properties"), true)),
+            ("required", field(tool.input_schema, "required")),
+        ])
+        list.push(definition(tool.name, tool.description, schema))
+    }
+    obj([("tools", .List(list))])
+}
+
+fn text_block(text: str) -> std.json.Value { obj([("type", .Str("text")), ("text", .Str(text.clone()))]) }
+
+fn response(value: std.json.Value, failed: bool) -> std.json.Value {
+    let blocks = std.buf.new<std.json.Value>()
+    blocks.push(text_block(value.encode()))
+    obj([("isError", .Bool(failed)), ("content", .List(blocks)), ("structuredContent", value.clone())])
+}
+
+fn failure(message: str) -> std.json.Value { response(obj([("error", .Str(message.clone()))]), true) }
+
+fn outcome(value: mycelium.protocol.ToolOutcome) -> std.json.Value {
+    match value {
+        .Error(message) => failure(message),
+        .NotImplemented => failure("tool not implemented for this game"),
+        .Ok(content) => {
+            let items = std.buf.new<std.json.Value>()
+            for block in content {
+                match block {
+                    .Text(text) => items.push(text_block(text)),
+                    .ImagePng(data) => items.push(obj([("type", .Str("image")), ("mimeType", .Str("image/png")), ("data", .Str(data.clone()))])),
+                }
+            }
+            obj([("isError", .Bool(false)), ("content", .List(items))])
+        },
+    }
+}
+
+fn Host.dispatch(h: Host, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Error } {
+    let status = h.sync_before_tool()?
+    let process = string(args, "process")
+    if args.get_view("process").is_some() { check_id(process)? }
+    let value = match name {
+        "build_status" => status.value(),
+        "list_processes" => {
+            let items = std.buf.new<std.json.Value>()
+            for p in h.list_processes() { items.push(p.value()) }
+            obj([("roles", strings(h.config.roles.keys_cloned())), ("processes", .List(items))])
+        },
+        "start_process" => h.start_process(string(args, "role"), string(args, "name"))?.value(),
+        "stop_process" => h.stop_process(process)?.value(),
+        "restart_process" => h.restart_process(process)?.value(),
+        "read_logs" => {
+            let lines = std.buf.new<std.json.Value>()
+            for line in h.read_logs(process, field(args, "tail").as_u64() ?? 200, field(args, "errors_only").as_bool() ?? false)? {
+                let level = match line.level { .Error => "error", .Warn => "warn", .Info => "info" }
+                lines.push(obj([("level", .Str(level)), ("message", .Str(line.message.clone()))]))
+            }
+            obj([("lines", .List(lines))])
+        },
+        "export_game" => {
+            match string(args, "target") {
+                "native" | "macos-app" | "server" | "web" => fail problem("export pipeline wired in Phase 4"),
+                _ => fail problem("expected native, macos-app, server or web"),
+            }
+        },
+        "list_annotations" | "add_annotation" | "update_annotation" | "delete_annotation" => {
+            if name == "add_annotation" && args.get_view("entity").is_some() && !status.last_build_ok {
+                return response(obj([("error", .Str("game logic build failed")), ("diagnostics", diagnostics_json(status.diagnostics))]), true)
+            }
+            let result = h.notes_tool(name, args)?
+            if name == "list_annotations" { obj([("annotations", result)]) } else { result }
+        },
+        _ => {
+            for tool in mycelium.protocol.game_tools() {
+                if name != tool.name || project_tool(name) { continue }
+                if !status.last_build_ok {
+                    return response(obj([("error", .Str("game logic build failed")), ("diagnostics", diagnostics_json(status.diagnostics))]), true)
+                }
+                return outcome(h.forward_tool(process, tool.name, properties(args, false))?)
+            }
+            fail problem("unknown tool $name")
+        },
+    }
+    response(value, false)
+}
+
+fn rpc_error(id: std.json.Value, code: i64, message: str) -> str {
+    let err = obj([("code", std.json.Value.from_i64(code)), ("message", .Str(message.clone()))])
+    obj([("jsonrpc", .Str("2.0")), ("id", id.clone()), ("error", err)]).encode()
+}
+
+pub fn Host.rpc(h: Host, body: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let .Ok(req) = (try json(body)) else { return rpc_error(.Null, -32700, "Parse error") }
+    let id = field(req, "id")
+    let params = field(req, "params")
+    if !req.is_object() || string(req, "jsonrpc") != "2.0" || !field(req, "method").is_str() ||
+        !(id.is_str() || id.is_number() || id.is_null()) ||
+        !(params.is_object() || params.is_array() || params.is_null()) {
+        return rpc_error(.Null, -32600, "Invalid request")
+    }
+    if req.get_view("id").is_none() { return "" }
+    let result = match string(req, "method") {
+        "initialize" => {
+            let version = match string(params, "protocolVersion") {
+                "2025-03-26" => "2025-03-26", "2025-06-18" => "2025-06-18", _ => "2025-11-25",
+            }
+            obj([
+                ("protocolVersion", .Str(version)), ("capabilities", obj([("tools", obj([]))])),
+                ("serverInfo", obj([("name", .Str("mycelium.dev")), ("version", .Str(mycelium.protocol.ENGINE_VERSION))])),
+                ("instructions", .Str("Read project annotations before editing. Use list_processes to select a game and build_status for diagnostics.")),
+            ])
+        },
+        "ping" => obj([]),
+        "tools/list" => tools(),
+        "tools/call" => {
+            let args = params.get("arguments") ?? obj([])
+            if !args.is_object() || !field(params, "name").is_str() { return rpc_error(id, -32602, "Invalid tool parameters") }
+            try { h.dispatch(string(params, "name"), args)? } catch { e => failure(e.message) }
+        },
+        _ => return rpc_error(id, -32601, "Method not found"),
+    }
+    obj([("jsonrpc", .Str("2.0")), ("id", id), ("result", result)]).encode()
+}

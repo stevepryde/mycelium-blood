@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+pub struct RuntimeTrapRecord {
+    pub process: str,
+    pub tick: u64,
+    pub system_slug: str,
+    pub message: str,
+    pub rolled_back: bool,
+}
+
+pub struct BuildStatus {
+    pub generation: u64 = 0,
+    pub last_dylib_path: Option<str> = .None,
+    pub last_compile_ms: u64 = 0,
+    pub last_build_ok: bool = true,
+    pub diagnostics: Vec<mycelium.protocol.WireDiagnostic> = [],
+    pub last_content_reload_paths: Vec<str> = [],
+    pub runtime_traps: Vec<RuntimeTrapRecord> = [],
+    pub runtime_diagnostics: Vec<mycelium.protocol.WireDiagnostic> = [],
+}
+
+pub fn BuildStatus.value(s: BuildStatus) -> std.json.Value {
+    let traps = std.buf.new<std.json.Value>()
+    for t in s.runtime_traps {
+        traps.push(obj([
+            ("process", .Str(t.process.clone())), ("tick", num(t.tick)),
+            ("system_slug", .Str(t.system_slug.clone())), ("message", .Str(t.message.clone())),
+            ("rolled_back", .Bool(t.rolled_back)),
+        ]))
+    }
+    obj([
+        ("generation", num(s.generation)),
+        ("last_dylib_path", match s.last_dylib_path { .Some(p) => std.json.Value.Str(p.clone()), _ => .Null }),
+        ("last_compile_ms", num(s.last_compile_ms)), ("last_build_ok", .Bool(s.last_build_ok)),
+        ("last_content_reload_paths", strings(s.last_content_reload_paths)),
+        ("diagnostics", diagnostics_json(s.diagnostics)), ("runtime_traps", .List(traps)),
+        ("runtime_diagnostics", diagnostics_json(s.runtime_diagnostics)),
+    ])
+}
+
+pub struct ContentSyncResult {
+    pub paths: Vec<str> = [],
+    pub files: Vec<mycelium.protocol.ContentFile> = [],
+}
+
+@derive(Copy, Eq)
+pub enum CodeSyncResult { Unchanged, Built, Failed }
+
+pub struct SyncResult {
+    pub content: ContentSyncResult,
+    pub code: CodeSyncResult,
+}
+
+struct Inputs {
+    root: str,
+    package: str,
+    previous: Snapshot,
+}
+
+pub struct Compiler {
+    priv inputs: std.sync.Mutex<Inputs>,
+    priv status: std.sync.Mutex<BuildStatus>,
+}
+
+pub fn Compiler.new(root: str, package: str = "game_logic_hot") -> Compiler needs { std.sys.Fs } fails { Error } {
+    let previous = snapshot(root)?
+    // The first sync must compile even if the checkout hasn't changed since startup.
+    previous.code.clear()
+    Compiler {
+        inputs: std.sync.Mutex.new(Inputs { root: root.clone(), package: package.clone(), previous }),
+        status: std.sync.Mutex.new(BuildStatus {}),
+    }
+}
+
+pub fn Compiler.release(move c: Compiler) {
+    let _ = std.sync.Mutex.into_inner(move c.inputs)
+    let _ = std.sync.Mutex.into_inner(move c.status)
+}
+
+pub fn Compiler.build_status(c: Compiler) -> BuildStatus { c.status.with { mut s => s.clone() } }
+
+fn bounded<T>(mut items: Vec<T>, move item: T, limit: u64) {
+    if items.len() == limit { let _ = items.try_remove(0) }
+    items.push(move item)
+}
+
+pub fn Compiler.record_runtime_diagnostic(c: Compiler, d: mycelium.protocol.WireDiagnostic) {
+    c.status.with { mut s => bounded(mut s.runtime_diagnostics, d.clone(), 32) }
+}
+
+fn Compiler.trap(c: Compiler, record: RuntimeTrapRecord) {
+    c.status.with { mut s => bounded(mut s.runtime_traps, record.clone(), 32) }
+}
+
+fn build(root: str, package: str, generation: u64) -> (u64, str, std.sys.Output) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "$root/.mycelium/cache/hot"
+    std.sys.Fs.make_dir_all(dir)?
+    let ext = if std.os.target() == .MacOs { "dylib" } else { "so" }
+    let next = generation + 1
+    while std.sys.Fs.exists("$dir/gen_${next}.$ext")? { next += 1 }
+    let path = "$dir/gen_${next}.$ext"
+    let cmd = std.sys.command("blood")
+    cmd.cwd = root.clone()
+    cmd.args = ["build", package.clone(), "--dev", "--emit", "cdylib", "--format=json", "-o", path.clone()]
+    let output = std.sys.Process.run_status(cmd)?
+    (next, path, output)
+}
+
+fn Compiler.compile(c: Compiler, inputs: Inputs) -> CodeSyncResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let start = now_ms()
+    let generation = c.status.with { mut s => s.generation }
+    let result = try build(inputs.root, inputs.package, generation)
+    c.status.with { mut s =>
+        s.last_compile_ms = now_ms() - start
+        s.last_build_ok = false
+        match result {
+            .Err(e) => s.diagnostics = [mycelium.protocol.WireDiagnostic { severity: .Error, message: io(e).message }],
+            .Ok(out) => {
+                let output = "${out.2.stdout}\n${out.2.stderr}"
+                s.diagnostics = parse_diagnostics(output)
+                if out.2.status == .Code(0) && (std.sys.Fs.exists(out.1) ?? false) {
+                    s.generation = out.0
+                    s.last_dylib_path = .Some(out.1.clone())
+                    s.last_build_ok = true
+                } else if s.diagnostics.is_empty() {
+                    s.diagnostics.push(mycelium.protocol.WireDiagnostic { severity: .Error, message: "blood build failed: $output" })
+                }
+            },
+        }
+        if s.last_build_ok { CodeSyncResult.Built } else { .Failed }
+    }
+}
+
+pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    c.inputs.with { mut inputs =>
+        let fresh = snapshot(inputs.root)?
+        let paths = changes(inputs.previous.content, fresh.content)
+        let files = payloads(inputs.root, paths, fresh)?
+        if !paths.is_empty() { c.status.with { mut s => s.last_content_reload_paths = paths.clone() } }
+        let changed = !changes(inputs.previous.code, fresh.code).is_empty()
+        let code = if changed { c.compile(inputs) } else { CodeSyncResult.Unchanged }
+        inputs.previous = move fresh
+        SyncResult { content: ContentSyncResult { paths, files }, code }
+    }
+}
+
+pub fn Compiler.sync_changes(c: Compiler) -> CodeSyncResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    c.sync_changes_detailed()?.code
+}

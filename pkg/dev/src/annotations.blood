@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn load_notes(root: str) -> mycelium.protocol.AnnotationStore needs { std.sys.Fs } fails { Error } {
+    let path = "$root/world.annotations.json"
+    let data = if try { std.sys.Fs.exists(path)? } catch { e => fail io(e) } { read_text(path)? } else { "[]" }
+    try { mycelium.protocol.AnnotationStore.from_json(data)? } catch { e => fail problem(e.message) }
+}
+
+fn save_notes(root: str, store: mycelium.protocol.AnnotationStore) needs { std.sys.Fs } fails { Error } {
+    let text = try { mycelium.protocol.encode_annotations_json(store.records())? } catch { e => fail problem(e.message) }
+    try { std.sys.Fs.write_atomic("$root/world.annotations.json", text)? } catch { e => fail io(e) }
+}
+
+fn annotation(store: mycelium.protocol.AnnotationStore, id: str) -> mycelium.protocol.DirectorAnnotation fails { Error } {
+    for n in store.records() {
+        if n.id == id { return n.clone() }
+    }
+    fail problem("unknown annotation $id")
+}
+
+fn note_value(note: mycelium.protocol.DirectorAnnotation) -> std.json.Value fails { Error } {
+    let text = try { note.to_json()? } catch { e => fail problem(e.message) }
+    json(text)?
+}
+
+fn position(value: std.json.Value) -> [f64; 3] fails { Error } {
+    if !value.is_array() || value.len() != 3 { fail problem("expected [x, y, z]") }
+    let point = [0.0f64, 0.0f64, 0.0f64]
+    for i in 0..3 {
+        let .Some(x) = (value.at(i) ?? std.json.Value.Null).as_f64() else { fail problem("invalid coordinate") }
+        if !std.f64.is_finite(x) { fail problem("invalid coordinate") }
+        point[i] = x
+    }
+    point
+}
+
+fn global(chunk: mycelium.schema.ChunkCoord, local: math.Vec3, size: f64) -> [f64; 3] {
+    [chunk.x.to_f64() * size + local.x.to_f64(), chunk.y.to_f64() * size + local.y.to_f64(),
+     chunk.z.to_f64() * size + local.z.to_f64()]
+}
+
+fn point_pin(pos: [f64; 3], size: f64) -> mycelium.protocol.DirectorPin fails { Error } {
+    let c = [0i32, 0i32, 0i32]
+    let local = [0.0f32, 0.0f32, 0.0f32]
+    for i in 0..3 {
+        let x = std.f64.floor(pos[i] / size)
+        if x < -2147483648.0 || x > 2147483647.0 { fail problem("position outside world") }
+        c[i] = x.to_i32()
+        local[i] = (pos[i] - x * size).to_f32()
+    }
+    mycelium.protocol.DirectorPin {
+        chunk: mycelium.schema.ChunkCoord.new(c[0], c[1], c[2]),
+        local_pos: math.Vec3.new(local[0], local[1], local[2]), global_pos: .Some(pos),
+    }
+}
+
+@derive(Copy)
+struct Near { pos: [f64; 3], radius: f64 }
+
+fn Near.contains(n: Near, point: [f64; 3], half: math.Vec3, cylinder: bool) -> bool {
+    let x = std.f64.abs(point[0] - n.pos[0])
+    let y = std.num.max(0.0, std.f64.abs(point[1] - n.pos[1]) - half.y.to_f64())
+    let z = std.f64.abs(point[2] - n.pos[2])
+    if cylinder {
+        x = std.num.max(0.0, std.f64.sqrt(x*x + z*z) - std.num.max(half.x, half.z).to_f64())
+        z = 0.0
+    } else {
+        x = std.num.max(0.0, x - half.x.to_f64())
+        z = std.num.max(0.0, z - half.z.to_f64())
+    }
+    x*x + y*y + z*z <= n.radius*n.radius
+}
+
+fn named(actual: str, key: str) -> bool {
+    actual == key || actual == "@$key" || "@$actual" == key
+}
+
+fn matches_note(n: mycelium.protocol.DirectorAnnotation, args: std.json.Value, value: std.json.Value, near: Option<Near>, size: f64) -> bool {
+    for key in ["id", "kind", "status"] {
+        if args.get_view(key).is_some() && field(args, key) != field(value, key) { return false }
+    }
+    let pin = string(args, "pin")
+    let lineage = string(args, "lineage")
+    let entity = field(args, "entity").as_u64()
+    if pin.is_empty() && lineage.is_empty() && entity.is_none() {
+        let .Some(area) = near else { return true }
+        if n.zone is .Some(zone) {
+            if area.contains(global(zone.center_chunk, zone.center_local, size), zone.half_extents, zone.cylinder) { return true }
+        }
+    }
+    for p in n.pins {
+        if !pin.is_empty() && !named(p.name, pin) { continue }
+        if entity.is_some() && entity != p.entity { continue }
+        if !lineage.is_empty() && !p.lineage.to_json().contains(lineage) { continue }
+        if near is .Some(area) {
+            if !area.contains(p.global_pos ?? global(p.chunk, p.local_pos, size), math.Vec3.ZERO, false) { continue }
+        }
+        return true
+    }
+    false
+}
+
+fn list_notes(store: mycelium.protocol.AnnotationStore, args: std.json.Value, size: f64) -> std.json.Value fails { Error } {
+    let near: Option<Near> = .None
+    if args.get_view("near") is .Some(q) {
+        let radius = field(q, "radius").as_f64() ?? -1.0
+        if radius < 0.0 || !std.f64.is_finite(radius) { fail problem("invalid radius") }
+        near = .Some(Near { pos: position(field(q, "pos"))?, radius })
+    }
+    let out = std.buf.new<std.json.Value>()
+    for n in store.records() {
+        let v = note_value(n)?
+        if matches_note(n, args, v, near, size) { out.push(move v) }
+    }
+    .List(out)
+}
+
+fn Host.entity_pin(h: Host, process: str, id: u64) -> mycelium.protocol.DirectorPin needs { std.sys.Clock } fails { Error } {
+    if !h.compiler.build_status().last_build_ok { fail problem("game logic build failed") }
+    let result = h.forward_tool(process, "inspect_entity", obj([("entity", num(id))]))?
+    let data = match result {
+        .Ok(items) => {
+            if items.is_empty() { fail problem("empty entity description") }
+            let .Text(text) = items[0] else { fail problem("expected entity description") }
+            json(text)?
+        },
+        .Error(message) => fail problem(message),
+        .NotImplemented => fail problem("inspect_entity unavailable"),
+    }
+    let pos = position(field(field(data, "world_pose"), "global_pos")) ?? fail problem("entity $id has no 3D position")
+    let pin = point_pin(pos, h.config.chunk_size.to_f64())?
+    pin.entity = .Some(id)
+    pin.name = field(data, "name").as_str() ?? "@$id"
+    pin.asset_path = field(data, "asset_path").as_str()
+    if data.get_view("components") is .Some(value) { pin.components = .Some(value.to_owned()) }
+    pin.lineage = try { mycelium.protocol.LineageInfo.from_json(field(data, "lineage_info").encode())? } catch { e => fail problem(e.message) }
+    pin
+}
+
+fn Host.new_note(h: Host, args: std.json.Value) -> mycelium.protocol.DirectorAnnotation needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let process = string(args, "process")
+    let focused = args.get_view("pin").is_some() || args.get_view("zone").is_some() || args.get_view("clip").is_some()
+    let selected = focused
+    for key in ["from", "pos", "entity"] {
+        if args.get_view(key).is_none() { continue }
+        if selected { fail problem("choose one of from, entity, pos or Director bookmarks") }
+        selected = true
+    }
+    let note = mycelium.protocol.DirectorAnnotation { id: token()?, text: string(args, "text"), author: "agent" }
+    match string(args, "kind") {
+        "rule" => note.kind = .Rule,
+        "note" | "" => (),
+        _ => fail problem("expected note or rule"),
+    }
+    if args.get_view("from").is_some() {
+        let source = annotation(load_notes(h.root)?, string(args, "from"))?
+        note.tick = source.tick
+        note.camera_chunk = source.camera_chunk
+        note.camera_local = source.camera_local
+        note.camera_forward = source.camera_forward
+        note.fov_y_degrees = source.fov_y_degrees
+        note.screenshot_path = source.screenshot_path.clone()
+        note.tape_path = source.tape_path.clone()
+        note.pins = source.pins.clone()
+        note.zone = source.zone.clone()
+        note.clip = source.clip.clone()
+    }
+    if args.get_view("pos") is .Some(v) { note.pins.push(point_pin(position(v)?, h.config.chunk_size.to_f64())?) }
+    if args.get_view("entity") is .Some(v) {
+        let .Some(id) = v.as_u64() else { fail problem("invalid entity") }
+        note.pins.push(h.entity_pin(process, id)?)
+    }
+    if !focused { return note }
+    let .Some(focus) = h.director_focus(process) else { fail problem("no Director focus for process") }
+    note.tick = focus.tick
+    note.camera_chunk = focus.camera_chunk
+    note.camera_local = focus.camera_local
+    note.camera_forward = focus.camera_forward
+    note.fov_y_degrees = focus.fov_y_degrees
+    for key in ["pin", "zone", "clip"] {
+        if args.get_view(key).is_none() { continue }
+        let name = string(args, key)
+        let found = false
+        if key == "pin" {
+            for p in focus.pins { if named(p.name, name) { note.pins.push(p.clone()); found = true } }
+        } else if key == "zone" {
+            for z in focus.zones { if named(z.name, name) { note.zone = .Some(z.clone()); found = true } }
+        } else {
+            for c in focus.clips { if named(c.name, name) { note.clip = .Some(c.clone()); found = true } }
+        }
+        if !found { fail problem("unknown $key $name") }
+    }
+    note
+}
+
+fn edit_notes(mut store: mycelium.protocol.AnnotationStore, tool: str, args: std.json.Value) -> std.json.Value fails { Error } {
+    let id = string(args, "id")
+    let .Some(revision) = field(args, "revision").as_u64() else { fail problem("missing revision") }
+    let note = annotation(store, id)?
+    if tool == "delete_annotation" {
+        if note.author != "agent" || note.kind == .Instruction { fail problem("cannot delete human annotation") }
+        try { store.remove_annotation(id, revision)? } catch { e => fail problem(e.message) }
+        return obj([("deleted", .Str(id))])
+    }
+    if tool != "update_annotation" { fail problem("unknown annotation tool") }
+    if args.get_view("text").is_some() {
+        if note.author != "agent" || note.kind == .Instruction { fail problem("cannot edit human annotation") }
+        note.text = string(args, "text")
+    }
+    if args.get_view("reply").is_some() {
+        let text = string(args, "reply").trim()
+        if text.is_empty() { fail problem("empty reply") }
+        note.replies.push(mycelium.protocol.AnnotationReply { author: "agent", text })
+    }
+    if args.get_view("status").is_some() {
+        if note.kind != .Instruction || note.status == .Ready || note.status == .Resolved {
+            fail problem("status requires an active instruction")
+        }
+        note.status = match string(args, "status") {
+            "working" => .Working, "needs_input" => .NeedsInput, "ready" => .Ready,
+            _ => fail problem("invalid status"),
+        }
+    }
+    let updated = try { store.replace_annotation(id, revision, move note)? } catch { e => fail problem(e.message) }
+    note_value(updated)?
+}
+
+fn Host.notes_tool(h: Host, tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+    if tool == "update_annotation" && args.get_view("status").is_some() {
+        return h.state.with { mut s =>
+            let id = string(args, "id")
+            if s.waiting(id) { fail problem("another instruction is active on this thread") }
+            let result = h.write_notes(tool, args, .None)?
+            s.progress(id, string(args, "status"))
+            result
+        }
+    }
+    // Waiting for inspect_entity under the file lock could block the control
+    // channel that must deliver the response.
+    let pending: Option<mycelium.protocol.DirectorAnnotation> = if tool == "add_annotation" { .Some(h.new_note(args)?) } else { .None }
+    h.write_notes(tool, args, pending)?
+}
+
+fn Host.write_notes(h: Host, tool: str, args: std.json.Value, pending: Option<mycelium.protocol.DirectorAnnotation>) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let root = h.root
+    try {
+        std.sys.Fs.with_lock("$root/.mycelium/annotations.lock", .Exclusive) {
+            let store = load_notes(root)?
+            if tool == "list_annotations" { list_notes(store, args, h.config.chunk_size.to_f64())? } else {
+                let result = if pending is .Some(n) {
+                    let added = store.insert_annotation(n.clone())?
+                    note_value(added)?
+                } else { edit_notes(mut store, tool, args)? }
+                save_notes(root, store)?
+                result
+            }
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail problem("$path: $kind"),
+        mycelium.protocol.Error { message } => fail problem(message),
+        _ => ?,
+    }
+}

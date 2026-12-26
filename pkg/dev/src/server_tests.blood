@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn post(addr: str, host: str, origin: str, body: str) -> http.Reply needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let extra = if origin.is_empty() { "" } else { "Origin: $origin\r\n" }
+    exchange(addr, "POST /mcp HTTP/1.1\r\nHost: $host\r\n${extra}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+}
+
+fn call(addr: str, method: str, params: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let body = obj([("jsonrpc", .Str("2.0")), ("method", .Str(method.clone())), ("id", num(9)), ("params", params.clone())])
+    let reply = post(addr, addr, "", body.encode())?
+    if reply.status != 200 { fail problem("HTTP ${reply.status}") }
+    let rpc = try { std.json.Value.parse_bytes(reply.body)? } catch { e => fail problem(e.format()) }
+    if field(rpc, "id") != num(9) { fail problem("incorrect response id") }
+    field(rpc, "result")
+}
+
+fn invoke(addr: str, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    call(addr, "tools/call", obj([("name", .Str(name.clone())), ("arguments", args.clone())]))?
+}
+
+fn data(addr: str, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let result = invoke(addr, name, args)?
+    if field(result, "isError").as_bool() ?? true { fail problem(result.encode()) }
+    field(result, "structuredContent")
+}
+
+test "loopback MCP, offline annotations and checkout shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron", "(mcp_port: 0)")?
+        std.sys.Fs.make_dir_all("$root/world/sub")?
+        {
+            let server = start_host(find_project_root("$root/world/sub")?, load_engine_config(root)?)?
+            defer RunningHost.close(move server)?
+            scope {
+                let task = fork { server.run() }
+                defer std.tasks.Task.join_ok(move task)
+                defer server.host.shutdown()
+                let session = read_session(root)?
+                let addr = session.mcp_addr
+                assert string(session_status(root)?, "project_root") == std.sys.Fs.resolve(root)?
+                assert post(addr, "foreign.example", "", "{}")?.status == 403
+                assert post(addr, addr, "https://foreign.example", "{}")?.status == 403
+                let init = call(addr, "initialize", obj([]))?
+                assert string(field(init, "serverInfo"), "name") == "mycelium.dev"
+                let names = std.BTreeSet.new<str>()
+                let catalog = field(call(addr, "tools/list", obj([]))?, "tools")
+                assert catalog.len() == 32
+                for i in 0..catalog.len() { assert names.insert(string(catalog.at(i)?, "name")) }
+                for name in ["list_annotations", "add_annotation", "update_annotation", "delete_annotation"] {
+                    assert names.contains(name) && !names.contains("game_$name")
+                }
+                for method in ["ping", "unknown", "notifications/initialized"] {
+                    let req = obj([("jsonrpc", .Str("2.0")), ("method", .Str(method.clone()))])
+                    let accepted = post(addr, addr, "", req.encode())?
+                    assert accepted.status == 202 && accepted.body.is_empty()
+                }
+                for invalid in ["true", "[]", "{}", "false"] {
+                    let reply = post(addr, addr, "", "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":$invalid}")?
+                    assert field(field(std.json.Value.parse_bytes(reply.body)?, "error"), "code").as_i64() == .Some(-32600)
+                }
+                for invalid in ["[]", r#"{"jsonrpc":"1.0","method":"ping"}"#, r#"{"jsonrpc":"2.0","method":1}"#, r#"{"jsonrpc":"2.0","method":"ping","params":false}"#] {
+                    let reply = post(addr, addr, "", invalid)?
+                    assert field(field(std.json.Value.parse_bytes(reply.body)?, "error"), "code").as_i64() == .Some(-32600)
+                }
+                let explicit = post(addr, addr, "", r#"{"jsonrpc":"2.0","method":"ping","id":null}"#)?
+                assert explicit.status == 200 && std.json.Value.parse_bytes(explicit.body)?.get_view("result").is_some()
+                assert field(data(addr, "list_processes", obj([]))?, "processes").len() == 0
+                assert field(data(addr, "build_status", obj([]))?, "last_build_ok") == .Bool(true)
+                let note = data(addr, "add_annotation", json(r#"{"text":"Bridge","pos":[-35,0,11]}"#)?)?
+                let id = string(note, "id")
+                let filter = json(r#"{"pin":"1","near":{"pos":[-34,0,11],"radius":2}}"#)?
+                assert field(data(addr, "list_annotations", filter)?, "annotations").len() == 1
+                let update = obj([("id", .Str(id.clone())), ("revision", field(note, "revision")), ("text", .Str("New bridge"))])
+                let changed = data(addr, "update_annotation", update)?
+                assert field(invoke(addr, "update_annotation", update)?, "isError") == .Bool(true)
+                let stored = mycelium.protocol.AnnotationStore.from_json(read_text("$root/world.annotations.json")?)?
+                assert stored.records()[0].text == "New bridge"
+                assert field(invoke(addr, "delete_annotation", update)?, "isError") == .Bool(true)
+                let _ = data(addr, "delete_annotation", obj([("id", .Str(id)), ("revision", field(changed, "revision"))]))?
+                assert read_text("$root/world.annotations.json")?.trim() == "[]"
+                let stale = session.clone()
+                stale.pid += 1
+                std.sys.Fs.write_atomic(session.path(), stale.value(true).encode())?
+                assert (try read_session(root)) is .Err(_)
+                std.sys.Fs.write_atomic(session.path(), session.value(true).encode())?
+                shutdown_session(root)?
+            }
+        }
+        assert !std.sys.Fs.exists("$root/.mycelium/session.json")?
+    }
+}

@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+@derive(Show)
+pub struct Error { pub message: str }
+
+fn problem(message: str) -> Error { Error { message: message.clone() } }
+
+fn io(e: std.sys.IoError) -> Error { problem("${e.path}: ${e.kind}") }
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail problem("$path: $kind"),
+        std.Malformed { .. } => fail problem("invalid UTF-8 in $path"),
+    }
+}
+
+pub fn find_project_root(start: str) -> str needs { std.sys.Fs } fails { Error } {
+    let dir = try { std.sys.Fs.resolve(start)? } catch { e => fail io(e) }
+    loop {
+        if try { std.sys.Fs.exists("$dir/engine.ron")? } catch { e => fail io(e) } { return dir }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { break }
+        dir = move parent
+    }
+    fail problem("no engine.ron above $start")
+}
+
+pub fn load_engine_config(project_root: str) -> mycelium.protocol.EngineConfig needs { std.sys.Fs } fails { Error } {
+    let path = "$project_root/engine.ron"
+    if !try { std.sys.Fs.exists(path)? } catch { e => fail io(e) } { return mycelium.protocol.EngineConfig {} }
+    let text = read_text(path)?
+    try { mycelium.protocol.EngineConfig.from_ron_str(text)? } catch { e => fail problem(e.message) }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+fn token() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = try { std.sys.Random.bytes(24)? } catch { _ => fail problem("random source unavailable") }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+fn obj(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for f in fields { o.push(f.0, f.1) }
+    o.finish()
+}
+
+fn num(x: u64) -> std.json.Value { std.json.Value.from_u64(x) }
+fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+fn string(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+
+fn strings(values: [str]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for s in values { b.push(.Str(s.clone())) }
+    .List(b)
+}
+
+fn json(text: str) -> std.json.Value fails { Error } {
+    try { std.json.Value.parse(text)? } catch { e => fail problem(e.format()) }
+}

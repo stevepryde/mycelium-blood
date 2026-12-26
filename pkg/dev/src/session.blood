@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+pub struct SessionInfo {
+    pub pid: u32,
+    pub mcp_addr: str,
+    pub control_addr: str,
+    pub web_addr: str,
+    pub project_root: str,
+    pub started_unix_ms: u64,
+    priv key: str,
+}
+
+fn SessionInfo.value(s: SessionInfo, private: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("pid", num(s.pid.to_u64()))
+    o.push("mcp_addr", .Str(s.mcp_addr.clone()))
+    o.push("control_addr", .Str(s.control_addr.clone()))
+    o.push("web_addr", .Str(s.web_addr.clone()))
+    o.push("project_root", .Str(s.project_root.clone()))
+    o.push("started_unix_ms", num(s.started_unix_ms))
+    if private { o.push("key", .Str(s.key.clone())) }
+    o.finish()
+}
+
+fn SessionInfo.path(s: SessionInfo) -> str { "${s.project_root}/.mycelium/session.json" }
+
+fn session_record(project_root: str) -> SessionInfo needs { std.sys.Fs } fails { Error } {
+    let root = try { std.sys.Fs.resolve(project_root)? } catch { e => fail io(e) }
+    let v = json(read_text("$root/.mycelium/session.json")?)?
+    let key = string(v, "key")
+    let pid = field(v, "pid").as_u64() ?? 0
+    let addr = string(v, "mcp_addr")
+    let .Ok(socket) = (try std.sys.SocketAddr.parse(addr)) else { fail problem("invalid session address") }
+    if socket != std.sys.SocketAddr.localhost(socket.port()) || string(v, "project_root") != root ||
+        pid == 0 || pid > 4294967295 || key.is_empty() || key.contains("\r") || key.contains("\n") {
+        fail problem("invalid checkout session")
+    }
+    SessionInfo {
+        project_root: root, mcp_addr: socket.text(), control_addr: string(v, "control_addr"),
+        web_addr: string(v, "web_addr"), pid: pid.to_u32(), key,
+        started_unix_ms: field(v, "started_unix_ms").as_u64() ?? 0,
+    }
+}
+
+pub fn read_session(project_root: str) -> SessionInfo needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error } {
+    let session = session_record(project_root)?
+    let _ = health(session)?
+    session
+}
+
+fn health(session: SessionInfo) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let addr = session.mcp_addr
+    let reply = exchange(addr, "GET /health HTTP/1.1\r\nHost: $addr\r\nConnection: close\r\n\r\n", 1500)?
+    if reply.status != 200 { fail problem("stale session") }
+    let status = try { std.json.Value.parse_bytes(reply.body)? } catch { e => fail problem(e.format()) }
+    if status != session.value(false) { fail problem("stale session") }
+    status
+}
+
+fn exchange(addr: str, request: str, timeout_ms: u64 = 35000) -> http.Reply needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let .Ok(socket) = (try std.sys.SocketAddr.parse(addr)) else { fail problem("bad address") }
+    let fd = try { std.sys.Net.connect(socket, std.sys.poll_timespec(.Some(timeout_ms * 1000000)))? } catch { e => fail io(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let tx = std.bytes.Bytes.new()
+        tx.push_str(request)
+        send_bytes(fd, tx)?
+        let rx = std.bytes.Bytes.new()
+        let start = now_ms()
+        while now_ms() - start < timeout_ms && rx.len() < 67108864 {
+            if !receive_bytes(fd, mut rx)? { break }
+        }
+        http.parse_reply(rx, false) ?? fail problem("invalid HTTP reply")
+    } catch { std.sys.IoError { path, kind } => fail problem("$path: $kind"), _ => ? }
+}
+
+pub fn session_status(project_root: str) -> std.json.Value needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error } {
+    health(session_record(project_root)?)?
+}
+
+pub fn shutdown_session(project_root: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error } {
+    let session = read_session(project_root)?
+    let reply = exchange(session.mcp_addr, "POST /shutdown HTTP/1.1\r\nHost: ${session.mcp_addr}\r\nX-Mycelium-Key: ${session.key}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+    if reply.status != 200 { fail problem("session rejected request") }
+}

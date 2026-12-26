@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+// The wire carries the launch ticket for a bound thread. Keep that opaque
+// routing key only in memory, never in annotation text or diagnostics.
+struct Delivery { ticket: str, id: str, process: u64, needs_input: bool = false }
+
+fn queue_instruction(root: str, focus: Option<mycelium.protocol.DirectorFocusState>, id: str, revision: u64) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.with_lock("$root/.mycelium/annotations.lock", .Exclusive) {
+            let store = load_notes(root)?
+            let existing = try annotation(store, id)
+            let note = mycelium.protocol.DirectorAnnotation { id: id.clone(), text: "", author: "human" }
+            if existing is .Ok(saved) {
+                if saved.revision != revision || saved.status == .Resolved { fail problem("instruction changed or resolved") }
+                if saved.kind == .Instruction && saved.status == .Queued { return }
+                note = saved.clone()
+            } else {
+                let found = false
+                if focus is .Some(f) {
+                    for n in f.annotations {
+                        if n.id == id {
+                            if n.revision != revision { fail problem("instruction changed") }
+                            note = n.clone()
+                            found = true
+                            break
+                        }
+                    }
+                }
+                if !found { fail problem("unknown instruction $id") }
+                note.revision = if revision > 0 { revision - 1 } else { 0 }
+            }
+            note.kind = .Instruction
+            note.status = .Queued
+            note.author = "human"
+            if existing.is_ok() { let _ = store.replace_annotation(id, revision, move note)? }
+            else { let _ = store.insert_annotation(move note)? }
+            save_notes(root, store)?
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail problem("$path: $kind"),
+        mycelium.protocol.Error { message } => fail problem(message),
+        _ => ?,
+    }
+}
+
+fn State.waiting(s: State, id: str) -> bool {
+    for item in s.deliveries {
+        if item.id != id { continue }
+        for other in s.deliveries {
+            if other.ticket == item.ticket { return other.id != id }
+        }
+    }
+    false
+}
+
+fn State.enqueue(mut s: State, process: u64, id: str, ticket: str) {
+    for item in s.deliveries { if item.id == id { return } }
+    s.deliveries.push(Delivery { ticket: ticket.clone(), id: id.clone(), process })
+    s.report_queue(ticket, process)
+}
+
+fn State.progress(mut s: State, id: str, status: str) {
+    for i in 0..s.deliveries.len() {
+        if s.deliveries[i].id != id { continue }
+        let item = s.deliveries[i].clone()
+        if status == "ready" { let _ = s.deliveries.try_remove(i) }
+        else { s.deliveries[i].needs_input = status == "needs_input" }
+        s.report_queue(item.ticket, item.process)
+        break
+    }
+}
+
+fn State.sync_deliveries(mut s: State, store: mycelium.protocol.AnnotationStore) {
+    let removed = Vec.new<Delivery>()
+    let i = s.deliveries.len()
+    while i > 0 {
+        i -= 1
+        let active = match try annotation(store, s.deliveries[i].id) {
+            .Ok(note) => note.kind == .Instruction && note.status != .Ready && note.status != .Resolved,
+            .Err(_) => false,
+        }
+        if !active {
+            if s.deliveries.try_remove(i) is .Some(item) { removed.push(move item) }
+        }
+    }
+    for item in removed { s.report_queue(item.ticket, item.process) }
+}
+
+fn State.report_queue(mut s: State, ticket: str, process: u64) {
+    let status = mycelium.protocol.AgentStatus { connection: .Connected }
+    let targets = std.BTreeSet.new<u64>()
+    let _ = targets.insert(process)
+    for item in s.deliveries {
+        if item.ticket != ticket { continue }
+        let _ = targets.insert(item.process)
+        if status.active.is_none() {
+            status.active = .Some(item.id.clone())
+            status.connection = if item.needs_input { .NeedsInput } else { .Busy }
+        } else { status.queued += 1 }
+    }
+    for i in 0..s.processes.len() {
+        if targets.contains(i) && s.processes[i].info.connected { s.processes[i].queue.push(.AgentStatus(status.clone())) }
+    }
+}

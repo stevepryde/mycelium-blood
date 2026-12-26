@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+@derive(Copy, Eq)
+struct Stamp {
+    modified_ns: i64,
+    size: u64,
+    hash: Option<[u8; 32]>,
+}
+
+struct Snapshot {
+    code: std.BTreeMap<str, Stamp> = std.BTreeMap.new<str, Stamp>(),
+    content: std.BTreeMap<str, Stamp> = std.BTreeMap.new<str, Stamp>(),
+}
+
+fn scan(root: str, rel: str, suffix: str, mut stamps: std.BTreeMap<str, Stamp>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$rel"
+    if !std.sys.Fs.exists(path)? { return }
+    let meta = std.sys.Fs.stat(path)?
+    if meta.kind == .Dir {
+        for entry in std.sys.Fs.list(path)? {
+            if entry.kind == .Dir || entry.name.ends_with(suffix) {
+                scan(root, "$rel/${entry.name}", suffix, mut stamps)?
+            }
+        }
+    } else if meta.kind == .File && rel.ends_with(suffix) {
+        stamps.insert(rel.clone(), Stamp {
+            modified_ns: meta.modified.ns,
+            size: meta.len,
+            hash: if meta.len <= 262144 { .Some(std.hash.blake3(std.sys.Fs.read(path)?)) } else { .None },
+        })
+    }
+}
+
+fn snapshot(root: str) -> Snapshot needs { std.sys.Fs } fails { Error } {
+    let s = Snapshot {}
+    try {
+        scan(root, "workspace.blood", ".blood", mut s.code)?
+        scan(root, "package.lock", ".lock", mut s.code)?
+        scan(root, "pkg", ".blood", mut s.code)?
+        scan(root, "shells", ".blood", mut s.code)?
+        scan(root, "engine.ron", ".ron", mut s.content)?
+        scan(root, "world", ".ron", mut s.content)?
+        scan(root, "shaders", ".wgsl", mut s.content)?
+        scan(root, "assets", "", mut s.content)?
+    } catch { e => fail io(e) }
+    s
+}
+
+fn changes(old: std.BTreeMap<str, Stamp>, fresh: std.BTreeMap<str, Stamp>) -> Vec<str> {
+    let paths = Vec.new<str>()
+    for path in fresh.keys_cloned() {
+        if old.get_cloned(path) != fresh.get_cloned(path) { paths.push(path.clone()) }
+    }
+    for path in old.keys_cloned() {
+        if !fresh.contains(path) { paths.push(path.clone()) }
+    }
+    paths
+}
+
+fn payloads(root: str, paths: [str], fresh: Snapshot) -> Vec<mycelium.protocol.ContentFile> needs { std.sys.Fs } fails { Error } {
+    let files = Vec.new<mycelium.protocol.ContentFile>()
+    for path in paths {
+        let file = mycelium.protocol.ContentFile { path: path.clone() }
+        if fresh.content.contains(path) {
+            let bytes = try { std.sys.Fs.read("$root/$path")? } catch { e => fail io(e) }
+            file.bytes_base64 = .Some(std.enc.base64_str(bytes, .Standard))
+        }
+        files.push(move file)
+    }
+    files
+}
+
+
+// Blood 0.0.22's Watch.next_batch requires an extern Libc service even
+// though we only need dirty paths. Use the same Fs-backed event source
+// with watch.Coalescer, then diff stamps to handle replacements and drops.
+fn Host.watch_darwin(h: Host) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let root = std.sys.pal_watch_darwin_canonical(h.root) ?? h.root.clone()
+    let handles = std.sys.pal_watch_darwin_open()?
+    defer std.sys.pal_watch_darwin_close(move handles)
+    let stream = std.sys.pal_watch_darwin_stream_open(handles, root)
+    let .Some(ctx) = move stream else { fail std.sys.io(.Other(-1), root) }
+    defer std.sys.pal_watch_darwin_ctx_free(move ctx)
+    defer std.sys.pal_watch_darwin_queue_barrier(handles)
+    defer std.sys.pal_watch_darwin_stream_stop(handles, ctx)
+    let path = std.bytes.Bytes.new()
+    let pending = watch.Coalescer.new()
+    let events = Vec.new<watch.Event>()
+    let since = now_ms()
+    h.sync_from_watcher()
+    while !h.stopped() {
+        let _ = std.sys.pal_watch_darwin_wait(handles, 60)?
+        if pending.len() == 0 { since = now_ms() }
+        if std.sys.pal_watch_darwin_take_overrun(ctx) > 0 {
+            pending.record(std.sys.Clock.now(), 60000000, root, .Update)
+        }
+        while std.sys.pal_watch_darwin_next(ctx, mut path).is_some() {
+            let name = path.to_str() ?? ""
+            if !name.starts_with("$root/.") {
+                pending.record(std.sys.Clock.now(), 60000000, path, .Update)
+            }
+        }
+        if pending.len() > 0 && now_ms() - since >= 60 {
+            events.clear()
+            if pending.flush(mut events) > 0 { h.sync_from_watcher() }
+        }
+    }
+}
+
+fn Host.watch_files(h: Host) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if std.os.target() == .MacOs {
+        match (try h.watch_darwin()) {
+            .Ok(_) => return,
+            .Err(e) => h.fault("watch", io(e).message),
+        }
+    }
+    // Portable fallback when native events are unavailable.
+    while !h.stopped() {
+        h.sync_from_watcher()
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+}

@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn upgrade(addr: str, origin: str) -> str {
+    let extra = if origin.is_empty() { "" } else { "Origin: $origin\r\n" }
+    "GET / HTTP/1.1\r\nHost: $addr\r\n${extra}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+}
+
+fn connect_game(addr: str, origin: str, hello: mycelium.protocol.GameMessage) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let to = std.sys.SocketAddr.parse(addr) ?? fail problem("bad address")
+    let fd = try { std.sys.Net.connect(to, .None)? } catch { e => fail io(e) }
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.send(fd, upgrade(addr, origin))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let head = std.bytes.Bytes.new()
+        let start = now_ms()
+        while now_ms() - start < 3000 {
+            if !receive_bytes(fd, mut head)? { break }
+            if (head.to_str() ?? "").contains("\r\n\r\n") { break }
+        }
+        if !(head.to_str() ?? "").starts_with("HTTP/1.1 101") { fail problem(head.to_str() ?? "WebSocket upgrade failed") }
+    } catch { std.sys.IoError { path, kind } => fail problem("$path: $kind"), _ => ? }
+    game_send(fd, hello)?
+    fd
+}
+
+fn game_send(fd: std.os.Fd, msg: mycelium.protocol.GameMessage) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let text = try { msg.to_json()? } catch { e => fail problem(e.message) }
+    let frame = http.ws_encode_frame(true, 1, text, .Some([1,2,3,4]))
+    try { send_bytes(fd, frame)? } catch { e => fail io(e) }
+}
+
+fn game_read(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> mycelium.protocol.HostMessage needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let start = now_ms()
+    while now_ms() - start < 4000 {
+        match http.ws_decode_frame(rx, 1048576) {
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                let text = std.text.from_utf8(frame.payload) ?? fail problem("bad frame")
+                let msg = try { mycelium.protocol.HostMessage.from_json(text)? } catch { e => fail problem(e.message) }
+                if msg is .HeartbeatPing(seq) { game_send(fd, .HeartbeatPong { seq, tick: 33 })? }
+                else { return msg }
+            },
+            .Incomplete => {
+                if !(receive_bytes(fd, mut rx) ?? false) { fail problem("peer closed") }
+            },
+            _ => fail problem("invalid frame"),
+        }
+    }
+    fail problem("timed out reading control channel")
+}
+
+fn game_hello() -> mycelium.protocol.Hello {
+    mycelium.protocol.Hello { role: "standalone", process_id: .Some("demo"), title: "test" }
+}
+
+test "WebSocket rejects foreign origins and incompatible games, forwards after edits and survives build failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        fixture(root, "12")?
+        std.sys.Fs.make_dir_all("$root/world")?
+        std.sys.Fs.write_atomic("$root/world/sample.ron", "(x:1)")?
+        let server = start_host(root, mycelium.protocol.EngineConfig { mcp_port: 0, watchdog_ms: 5000 })?
+        defer RunningHost.close(move server)?
+        let _ = server.host.register_external_process("demo", "standalone")?
+        server.host.set_request_timeout(3000)
+        let good = server.host.sync_before_tool()?
+        assert good.last_build_ok && good.generation > 0
+        scope {
+            let task = fork { server.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let addr = server.session.control_addr
+            let mcp = server.session.mcp_addr
+            assert exchange(addr, upgrade(addr, "https://attacker.example"))?.status == 403
+            {
+                let bad = game_hello()
+                bad.engine_version = "incompatible"
+                let denied = connect_game(addr, "", .Hello(bad))?
+                defer std.sys.Net.close_quiet(move denied)
+                let rx = std.bytes.Bytes.new()
+                assert game_read(denied, mut rx)? is .Refused(_)
+            }
+            let fd = connect_game(addr, "", .Hello(game_hello()))?
+            defer std.sys.Net.close_quiet(move fd)
+            let rx = std.bytes.Bytes.new()
+            assert game_read(fd, mut rx)? is .Welcome
+            assert game_read(fd, mut rx)? is .SwapLogic { generation, .. } && generation == good.generation
+            game_send(fd, .Log { level: .Info, message: "ready" })?
+            game_send(fd, .Diagnostic(mycelium.protocol.WireDiagnostic { severity: .Error, message: "runtime error" }))?
+            game_send(fd, .SystemPanicked { tick: 22, system_slug: "gravity", message: "trap", rolled_back: true })?
+            game_send(fd, .DirectorFocus(mycelium.protocol.DirectorFocusState { tick: 123 }))?
+            std.sys.Fs.write_atomic("$root/world/sample.ron", "(x:2)")?
+            let request = fork { try invoke(mcp, "step_sim", obj([("process", .Str("demo")), ("ticks", num(6))])) }
+            let received = try {
+                let changed = game_read(fd, mut rx)?
+                let message = game_read(fd, mut rx)?
+                if message is .Request { id, .. } {
+                    game_send(fd, .Response { id, outcome: .Ok([.Text("stepped")]) })?
+                }
+                (changed, message)
+            }
+            let result = std.tasks.Task.join_ok(move request)
+            assert received is .Ok(pair) && pair.0 is .FilesChanged(paths) && paths.contains("world/sample.ron")
+            assert received is .Ok(pair) && pair.1 is .Request { tool, args, .. } && tool == "step_sim" && field(args, "ticks") == num(6) && args.get_view("process").is_none()
+            assert result is .Ok(v) && string(field(v, "content").at(0)?, "text") == "stepped"
+            assert server.host.director_focus("demo") is .Some(f) && f.tick == 123
+            assert server.host.read_logs("demo", 10, false)?.len() == 3
+            assert server.host.read_logs("demo", 10, true)?.len() == 2
+            let runtime = server.host.compiler.build_status()
+            assert runtime.runtime_traps[0].tick == 22 && runtime.runtime_diagnostics[0].message == "runtime error"
+            fixture(root, "missing")?
+            let refused = invoke(mcp, "step_sim", obj([]))?
+            assert field(refused, "isError") == .Bool(true)
+            let diagnostics = field(field(refused, "structuredContent"), "diagnostics")
+            assert field(diagnostics.at(0)?, "column") == num(44)
+            assert field(data(mcp, "build_status", obj([]))?, "generation") == num(good.generation)
+            assert field(data(mcp, "list_annotations", obj([]))?, "annotations").len() == 0
+        }
+    }
+}
+
+test "silent game restarts once and cooldown suppresses a second failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let server = start_host(t.path(), mycelium.protocol.EngineConfig { mcp_port: 0 })?
+        defer RunningHost.close(move server)?
+        server.host.set_watchdog_timeout(100)
+        let _ = server.host.register_external_process("silent", "server")?
+        scope {
+            let task = fork { server.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let start = now_ms()
+            while now_ms() - start < 3000 {
+                if server.host.compiler.build_status().runtime_diagnostics.len() >= 3 { break }
+                let _ = data(server.session.mcp_addr, "build_status", obj([]))?
+            }
+            let info = server.host.list_processes()
+            assert info[0].watchdog_restarts == 1
+            assert info[0].state == "stopped"
+            let faults = server.host.compiler.build_status().runtime_diagnostics
+            assert faults.len() == 3 && faults[2].message.contains("Repeated failure. Automatic restart paused.")
+        }
+    }
+}
+
+
+test "browser proof gates annotation edits and the watcher delivers asset bytes without a tool call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/assets")?
+        std.sys.Fs.write_atomic("$root/assets/pixel", "abc")?
+        let server = start_host(root, mycelium.protocol.EngineConfig { mcp_port: 0 })?
+        defer RunningHost.close(move server)?
+        let web = server.host.start_process("web")?
+        let url = web.url ?? ""
+        let proof = url.split("#proof=")[1].clone()
+        let hello = mycelium.protocol.Hello { role: "client", process_id: .Some("web"), title: "browser" }
+        scope {
+            let task = fork { server.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let addr = server.session.control_addr
+            let origin = server.host.web_origin
+            let web_addr = server.session.web_addr
+            let target = url[origin.len()..].clone().split("#")[0].clone()
+            let page = exchange(web_addr, "GET $target HTTP/1.1\r\nHost: $web_addr\r\n\r\n")?
+            assert page.status == 200 && !page.body.is_empty()
+            std.sys.Fs.make_dir_all("$root/.mycelium/web/web")?
+            std.sys.Fs.write_atomic("$root/.mycelium/web/web/index.html", "built")?
+            std.sys.Fs.write_atomic("$root/.mycelium/web/web/game.js", "start()")?
+            assert exchange(web_addr, "GET / HTTP/1.1\r\nHost: $web_addr\r\n\r\n")?.body.to_str()? == "built"
+            assert exchange(web_addr, "GET /game.js HTTP/1.1\r\nHost: $web_addr\r\n\r\n")?.body.to_str()? == "start()"
+            for path in ["/missing", "/../../session.json", "/%2e%2e/session.json"] {
+                assert exchange(web_addr, "GET $path HTTP/1.1\r\nHost: $web_addr\r\n\r\n")?.status == 404
+            }
+            assert exchange(addr, upgrade(addr, "http://127.0.0.1:1"))?.status == 403
+            {
+                let invalid = connect_game(addr, origin, .BrowserHello { hello: hello.clone(), proof: "bad" })?
+                defer std.sys.Net.close_quiet(move invalid)
+                let rx = std.bytes.Bytes.new()
+                assert game_read(invalid, mut rx)? is .Refused(_)
+            }
+            let fd = connect_game(addr, origin, .BrowserHello { hello, proof })?
+            defer std.sys.Net.close_quiet(move fd)
+            let rx = std.bytes.Bytes.new()
+            assert game_read(fd, mut rx)? is .Welcome
+            assert game_read(fd, mut rx)? is .Content(files) && files[0].bytes_base64 == .Some("YWJj")
+            std.sys.Fs.write_atomic("$root/assets/pixel", "def")?
+            assert game_read(fd, mut rx)? is .Content(files) && files[0].bytes_base64 == .Some("ZGVm")
+            game_send(fd, .BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation { text: "verify" })))?
+            assert game_read(fd, mut rx)? is .BrowserAnnotations { result: .Ok(notes), .. } && notes[0].text == "verify"
+            game_send(fd, .BrowserAnnotations(.Undo))?
+            assert game_read(fd, mut rx)? is .BrowserAnnotations { result: .Ok(notes), .. } && notes.is_empty()
+            assert load_notes(root)?.records().len == 0
+        }
+    }
+}
+
+test "twelve live control sockets exchange messages while MCP remains available" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let server = start_host(t.path(), mycelium.protocol.EngineConfig { mcp_port: 0, watchdog_ms: 5000 })?
+        defer RunningHost.close(move server)?
+        scope {
+            let task = fork { server.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let games = Vec.new<std.os.Fd>()
+            defer { for fd in move games { std.sys.Net.close_quiet(move fd) } }
+            for i in 0..12 {
+                let _ = server.host.register_external_process("demo$i", "standalone")?
+                let hello = game_hello()
+                hello.process_id = .Some("demo$i")
+                games.push(connect_game(server.session.control_addr, "", .Hello(hello))?)
+            }
+            for i in 0..12 {
+                let rx = std.bytes.Bytes.new()
+                assert game_read(games[i], mut rx)? is .Welcome
+                game_send(games[i], .Log { level: .Info, message: "alive $i" })?
+            }
+            let start = now_ms()
+            for i in 0..12 {
+                while server.host.read_logs("demo$i", 1, false)?.is_empty() && now_ms() - start < 3000 {
+                    let _ = call(server.session.mcp_addr, "ping", obj([]))?
+                }
+                assert server.host.read_logs("demo$i", 1, false)?[0].message == "alive $i"
+            }
+            assert field(data(server.session.mcp_addr, "list_processes", obj([]))?, "processes").len() == 12
+        }
+    }
+}

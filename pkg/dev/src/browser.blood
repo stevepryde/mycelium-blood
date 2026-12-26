@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+enum Undo {
+    Remove { id: str, revision: u64 },
+    Restore { note: mycelium.protocol.DirectorAnnotation },
+    Replace { note: mycelium.protocol.DirectorAnnotation, revision: u64 },
+}
+
+fn browser_edit(mut undo: Option<Undo>, mut store: mycelium.protocol.AnnotationStore, req: mycelium.protocol.BrowserAnnotationRequest) needs { std.sys.Random } fails { Error } {
+    try {
+        match req {
+            .Refresh => (),
+            .Create(note) => {
+                let n = note.clone()
+                if n.id.is_empty() { n.id = token()? }
+                n.author = "human"
+                n.revision = 0
+                let added = store.insert_annotation(move n)?
+                undo = .Some(.Remove { id: added.id.clone(), revision: added.revision })
+            },
+            .Delete { id, revision } => {
+                undo = .Some(.Restore(annotation(store, id)?))
+                store.remove_annotation(id, revision)?
+            },
+            .Update { id, revision, kind, text } => {
+                let n = annotation(store, id)?
+                let previous = n.clone()
+                n.kind = kind
+                n.text = text.clone()
+                let updated = store.replace_annotation(id, revision, move n)?
+                undo = .Some(.Replace { note: previous, revision: updated.revision })
+            },
+            .Reply { id, revision, text } => {
+                let n = annotation(store, id)?
+                let previous = n.clone()
+                n.replies.push(mycelium.protocol.AnnotationReply { author: "human", text: text.clone() })
+                let updated = store.replace_annotation(id, revision, move n)?
+                undo = .Some(.Replace { note: previous, revision: updated.revision })
+            },
+            .Resolve { id, revision } => {
+                let n = annotation(store, id)?
+                let previous = n.clone()
+                n.status = .Resolved
+                let updated = store.replace_annotation(id, revision, move n)?
+                undo = .Some(.Replace { note: previous, revision: updated.revision })
+            },
+            .Retry { id, revision } => {
+                let n = annotation(store, id)?
+                let previous = n.clone()
+                n.status = .Queued
+                let updated = store.replace_annotation(id, revision, move n)?
+                undo = .Some(.Replace { note: previous, revision: updated.revision })
+            },
+            .Undo => {
+                match undo {
+                    .Some(.Remove { id, revision }) => store.remove_annotation(id, revision)?,
+                    .Some(.Restore(n)) => { let _ = store.insert_annotation(n.clone())? },
+                    .Some(.Replace { note, revision }) => { let _ = store.replace_annotation(note.id, revision, note.clone())? },
+                    .None => fail problem("no undo available"),
+                }
+                undo = .None
+            },
+        }
+    } catch { mycelium.protocol.Error { message } => fail problem(message), _ => ? }
+}
+
+fn browser_notes(root: str, mut undo: Option<Undo>, request: mycelium.protocol.BrowserAnnotationRequest) -> mycelium.protocol.HostMessage needs { std.sys.Fs, std.sys.Random } {
+    let result = try {
+        std.sys.Fs.with_lock("$root/.mycelium/annotations.lock", .Exclusive) {
+            let store = load_notes(root)?
+            let next = undo.clone()
+            browser_edit(mut next, mut store, request)?
+            if !(request is .Refresh) { save_notes(root, store)?; undo = move next }
+            Result<Vec<mycelium.protocol.DirectorAnnotation>, str>.Ok(store.records().to_vec())
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => .Err("$path: $kind"),
+        Error { message } => .Err(message.clone()),
+    }
+    .BrowserAnnotations { submitted: !(request is .Refresh) && result.is_ok(), result }
+}

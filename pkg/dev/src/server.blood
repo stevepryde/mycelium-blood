@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+pub struct RunningHost {
+    pub host: Host,
+    pub session: SessionInfo,
+    priv mcp: std.os.Fd,
+    priv control: std.os.Fd,
+    priv lock: std.os.Fd,
+}
+
+fn listener(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+pub fn start_host(project_root: str, config: mycelium.protocol.EngineConfig, package: str = "game_logic_hot") -> RunningHost needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Error } {
+    try {
+        let root = std.sys.Fs.resolve(project_root)?
+        std.sys.Fs.make_dir_all("$root/.mycelium")?
+        let lock = std.sys.Fs.open("$root/.mycelium/session.lock", .ReadWriteCreateNoFollow)?
+        errdefer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let mcp = listener(config.mcp_port)?
+        errdefer std.sys.Net.close_quiet(move mcp)
+        let next = if config.mcp_port == 0 || config.mcp_port == 65535 { 0u16 } else { config.mcp_port + 1 }
+        let control = listener(next) ?? listener(0)?
+        errdefer std.sys.Net.close_quiet(move control)
+        let session = SessionInfo {
+            pid: std.sys.Process.pid(), project_root: root.clone(), key: token()?,
+            mcp_addr: "127.0.0.1:${std.sys.Net.local_port(mcp)?}",
+            web_addr: "127.0.0.1:${std.sys.Net.local_port(mcp)?}",
+            control_addr: "127.0.0.1:${std.sys.Net.local_port(control)?}",
+            started_unix_ms: (std.sys.Clock.wall().ns / 1000000).to_u64(),
+        }
+        let host = Host.new(root, config, "ws://${session.control_addr}", "http://${session.web_addr}", package)?
+        errdefer Host.release(move host)
+        std.sys.Fs.write_atomic(session.path(), session.value(true).encode())?
+        RunningHost { host, session, mcp, control, lock }
+    } catch { std.sys.IoError { path, kind } => fail problem("$path: $kind"), _ => ? }
+}
+
+pub fn RunningHost.close(move server: RunningHost) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    defer std.sys.Fs.close_quiet(move server.lock)
+    defer std.sys.Net.close_quiet(move server.control)
+    defer std.sys.Net.close_quiet(move server.mcp)
+    defer Host.release(move server.host)
+    try { std.sys.Fs.remove(server.session.path())? } catch { e => fail io(e) }
+}
+
+fn RunningHost.handle(server: RunningHost, fd: std.os.Fd, control: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let scan_at = 0u64
+    let start = now_ms()
+    while !server.host.stopped() && now_ms() - start < 5000 {
+        match http.next_request(rx, mut scan_at, 16777216) {
+            .More => { if !receive_bytes(fd, mut rx)? { return } },
+            .Refused { status, .. } => { reply(fd, "$status Invalid Request", "")?; return },
+            .Whole(req) => {
+                let head = req.head
+                if !permitted(rx, head, server.host.web_origin) {
+                    reply(fd, "403 Forbidden", "")?
+                    return
+                }
+                if control {
+                    let tx = std.bytes.Bytes.new()
+                    let key = header(rx, head, "Sec-WebSocket-Key")
+                    if head.method != .Get || !head.is_upgrade() || !header(rx, head, "Upgrade").eq_ignore_ascii_case("websocket") ||
+                        header(rx, head, "Sec-WebSocket-Version") != "13" || !http.write_websocket_upgrade(mut tx, key, "", []) {
+                        reply(fd, "400 Bad Request", "")?
+                        return
+                    }
+                    send_bytes(fd, tx)?
+                    let browser = !header(rx, head, "Origin").is_empty()
+                    rx.consume(req.body.off.to_u64() + req.body.len.to_u64())
+                    server.host.control(fd, mut rx, browser)?
+                    return
+                }
+                let path = http.path(rx, head)
+                if path == "/health" && head.method == .Get {
+                    reply(fd, "200 OK", server.session.value(false).encode())?
+                } else if path == "/shutdown" && head.method == .Post {
+                    if header(rx, head, "X-Mycelium-Key") != server.session.key {
+                        reply(fd, "403 Forbidden", "")?
+                    } else {
+                        reply(fd, "200 OK", server.session.value(false).encode())?
+                        server.host.shutdown()
+                    }
+                } else if path == "/mcp" && head.method == .Post {
+                    let answer = server.host.rpc(span(rx, req.body))
+                    reply(fd, if answer.is_empty() { "202 Accepted" } else { "200 OK" }, answer)?
+                } else if head.method == .Get {
+                    server.host.web_file(fd, path)?
+                } else { reply(fd, "405 Method Not Allowed", "")? }
+                return
+            },
+        }
+    }
+}
+
+fn RunningHost.serve(server: RunningHost, move fd: std.os.Fd, control: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    defer std.sys.Net.close_quiet(move fd)
+    if (try server.handle(fd, control)) is .Err(e) {
+        if e.kind != .BrokenPipe { server.host.fault("connection", io(e).message) }
+    }
+}
+
+fn RunningHost.accept_loop(server: RunningHost, listener_fd: std.os.Fd, control: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let sockets = std.sync.Channel.new<std.os.Fd>(0)
+    defer std.sync.Channel.close_drain(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+    let done = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.release(move done)
+    scope {
+        // Task.id is a handle address, while job_id identifies the executor.
+        // Use our own sequence to join completed sockets as they finish.
+        let jobs = Vec.new<(u64, std.tasks.Task<(), std.tasks.NoError>)>()
+        let next = 0u64
+        while !server.host.stopped() {
+            while done.try_recv() is .Ok(id) {
+                for i in 0..jobs.len() {
+                    if jobs[i].0 == id {
+                        if move jobs.try_remove(i) is .Some((_, job)) { std.tasks.Task.join_ok(move job) }
+                        break
+                    }
+                }
+            }
+            let accepted = try std.sys.Net.accept_nonblocking(listener_fd)
+            match move accepted {
+                .Ok(fd) => {
+                    if move sockets.try_send(move fd) is .Err(err) {
+                        match move err {
+                            .Full(item) | .Closed(item) => std.sys.Net.close_quiet(move item),
+                        }
+                        continue
+                    }
+                    next += 1
+                    let id = next
+                    let job = fork {
+                        if move sockets.try_recv() is .Ok(client) { server.serve(move client, control) }
+                        let _ = done.try_send(id)
+                    }
+                    jobs.push((id, move job))
+                },
+                .Err(e) => {
+                    if e.kind != .WouldBlock && !e.is_interrupted() { server.host.fault("listener", io(e).message) }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                },
+            }
+        }
+        for (_, job) in move jobs { std.tasks.Task.join_ok(move job) }
+    }
+}
+
+/// Borrow the bound host in a scoped fork. Shutdown wakes the loops and
+/// returning joins all connection owners before the caller closes the host.
+pub fn RunningHost.run(server: RunningHost) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let watcher = fork {
+            server.host.watch_files()
+        }
+        let watchdog = fork { server.host.watchdog() }
+        let control = fork { server.accept_loop(server.control, true) }
+        server.accept_loop(server.mcp, false)
+        std.tasks.Task.join_ok(move control)
+        std.tasks.Task.join_ok(move watcher)
+        std.tasks.Task.join_ok(move watchdog)
+    }
+}

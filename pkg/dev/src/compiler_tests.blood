@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn fixture(root: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$root/pkg/game_logic_hot"
+    std.sys.Fs.make_dir_all("$dir/src")?
+    std.sys.Fs.write_atomic("$root/workspace.blood", "Workspace { members: [\"pkg/*\"] }")?
+    std.sys.Fs.write_atomic("$dir/package.blood", "Package { name: \"game_logic_hot\", caps: [], ffi: Ffi { symbols: [\"sample\"] } }")?
+    std.sys.Fs.write_atomic("$dir/src/main.blood", "namespace game_logic_hot\n@export(\"sample\") pub fn sample() -> u32 { $body }\n")?
+}
+
+test "a broken hot library retains the most recent loadable generation" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        fixture(t.path(), "42")?
+        let c = Compiler.new(t.path())?
+        defer Compiler.release(move c)
+        assert c.sync_changes()? == .Built
+        let good = c.build_status()
+        assert std.sys.Fs.stat(good.last_dylib_path ?? "")?.len > 0
+        fixture(t.path(), "warning_bad")?
+        assert c.sync_changes()? == .Failed
+        let bad = c.build_status()
+        assert bad.generation == good.generation
+        assert bad.last_dylib_path == good.last_dylib_path
+        assert bad.diagnostics.len() > 0
+        assert bad.diagnostics[0].severity == .Error
+        assert bad.diagnostics[0].file == .Some("pkg/game_logic_hot/src/main.blood")
+        assert bad.diagnostics[0].line == .Some(2)
+        assert bad.diagnostics[0].column == .Some(44)
+        fixture(t.path(), "43")?
+        assert c.sync_changes()? == .Built
+        assert c.build_status().last_dylib_path != good.last_dylib_path
+    }
+}
+
+test "stderr diagnostics preserve warning locations and omit unrelated output" {
+    let diagnostics = parse_diagnostics("building game\nlogic.blood:7:12: warning: unused local\nother.blood:9:1: error: unknown name")
+    assert diagnostics.len() == 2
+    assert diagnostics[0].severity == .Warning && diagnostics[0].file == .Some("logic.blood")
+    assert diagnostics[0].line == .Some(7) && diagnostics[0].column == .Some(12)
+    assert diagnostics[1].severity == .Error && diagnostics[1].file == .Some("other.blood")
+}
+
+test "diagnostic severity ignores paths and identifiers and respects explicit levels" {
+    let errors = parse_diagnostics(r#"{"diagnostics":[{"message":"warning_bad","level":"error"},{"message":"unused","kind":"warning"}]}
+warning.blood:1:4: error: missing warning_bad
+Warning: unused name"#)
+    assert errors.len() == 4
+    assert errors[0].severity == .Error && errors[1].severity == .Warning
+    assert errors[2].severity == .Error && errors[3].severity == .Warning
+}
+
+test "manifest and lockfile changes invalidate an otherwise unchanged hot build" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        fixture(root, "42")?
+        let compiler = Compiler.new(root)?
+        defer Compiler.release(move compiler)
+        assert compiler.sync_changes()? == .Built
+        assert compiler.sync_changes()? == .Unchanged
+        std.sys.Fs.write_atomic("$root/package.lock", "invalid lockfile")?
+        assert compiler.sync_changes()? != .Unchanged
+        std.sys.Fs.write_atomic("$root/workspace.blood", "invalid manifest")?
+        assert compiler.sync_changes()? == .Failed
+    }
+}

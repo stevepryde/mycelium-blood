@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+test "native client slots pass distinct paths and preserve saves through restart" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/shells/client_dev/src")?
+        std.sys.Fs.write_atomic("$root/workspace.blood", "Workspace { members: [\"shells/*\"] }")?
+        std.sys.Fs.write_atomic("$root/shells/client_dev/package.blood", r#"Package { name: "client_dev", entry: "client_dev.main", caps: [.Env, .Fs, .Clock, .Stdio] }"#)?
+        std.sys.Fs.write_atomic("$root/shells/client_dev/src/main.blood", r#"namespace client_dev
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("MYCELIUM_DATA_DIR") ?? ""
+    let id = std.sys.Env.var("MYCELIUM_PROCESS_ID") ?? ""
+    let url = std.sys.Env.var("MYCELIUM_CONTROL_URL") ?? ""
+    std.sys.Stdio.eprintln("starting $id")
+    std.sys.Fs.write_atomic("$dir/seen", "$id $url")?
+    std.sys.Clock.sleep(std.time.millis(10000))
+}
+"#)?
+        let server = start_host(root, mycelium.protocol.EngineConfig { mcp_port: 0 })?
+        defer RunningHost.close(move server)?
+        let a = server.host.start_process("client")?
+        let b = server.host.start_process("client")?
+        assert a.id == "client-1" && b.id == "client-2"
+        std.sys.Fs.write_atomic("${a.data_dir}/save", "level 3")?
+        let restarted = server.host.restart_process(a.id)?
+        assert restarted.pid != a.pid
+        assert read_text("${restarted.data_dir}/save")? == "level 3"
+        let start = now_ms()
+        while now_ms() - start < 3000 {
+            let _ = server.host.poll_children()
+            if std.sys.Fs.exists("${b.data_dir}/seen")? && server.host.read_logs(b.id, 1, true)?.len() > 0 { break }
+        }
+        assert read_text("${b.data_dir}/seen")? == "client-2 ws://${server.session.control_addr}"
+        assert !std.sys.Fs.exists("${b.data_dir}/save")?
+        assert server.host.read_logs(b.id, 1, true)?[0].message == "starting client-2"
+        let _ = server.host.stop_process(b.id)?
+        assert server.host.list_processes()[1].state == "stopped"
+    }
+}
+
+
+test "long watchdog intervals do not count hung time toward healthy recovery" {
+    let p = Process {
+        info: ProcessInfo { id: "demo", data_dir: "", role: "client" },
+        external: true, browser: false, started_at: 1, last_pong_at: .Some(300),
+    }
+    assert p.failure(.None, 30701, 30400) is .Some(fault) && fault.restart
+    p.recovered_at = .Some(30701)
+    p.started_at = 30701
+    p.last_pong_at = .None
+    assert p.failure(.None, 61102, 30400) is .Some(fault) && !fault.restart && fault.cooldown
+    p.last_pong_at = .Some(30800)
+    assert p.failure(.None, 61201, 30400) is .Some(fault) && !fault.restart && fault.cooldown
+    p.last_pong_at = .Some(60701)
+    assert p.failure(.None, 91102, 30400) is .Some(fault) && fault.restart
+}
+
+fn child_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/shells/client_dev/src")?
+    std.sys.Fs.write_atomic("$root/workspace.blood", "Workspace { members: [\"shells/*\"] }")?
+    std.sys.Fs.write_atomic("$root/shells/client_dev/package.blood", r#"Package { name: "client_dev", entry: "client_dev.main", caps: [.Env, .Fs, .Clock] }"#)?
+    std.sys.Fs.write_atomic("$root/shells/client_dev/src/main.blood", r#"namespace client_dev
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("MYCELIUM_DATA_DIR") ?? ""
+    if std.sys.Env.var("MYCELIUM_RECOVER_CHECKPOINT") is .Some(path) {
+        std.sys.Fs.write_atomic("$dir/restored", std.sys.Fs.read(path)?)?
+    }
+    let start = std.sys.Clock.now()
+    while !std.sys.Fs.exists("$dir/stop")? && std.sys.Clock.now() - start < 15000000000 {
+        if std.sys.Fs.exists("$dir/crash")? {
+            std.sys.Fs.remove("$dir/crash")?
+            fail std.sys.io(.Invalid, "crash")
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    std.sys.Fs.write_atomic("$dir/saved", "done")?
+}
+"#)?
+}
+
+fn wait_file(path: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let start = now_ms()
+    while !std.sys.Fs.exists(path)? {
+        if now_ms() - start > 3000 { fail std.sys.io(.TimedOut, path) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+test "a heartbeat followed by a crash restores the slot checkpoint and exit zero stays stopped" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        child_fixture(t.path())?
+        let h = Host.new(t.path(), mycelium.protocol.EngineConfig { watchdog_ms: 7600 }, "", "")?
+        defer Host.release(move h)
+        let child = h.start_process("client", "demo")?
+        let hello = game_hello()
+        hello.pid = child.pid
+        let session = h.attach(hello, false, "")?
+        h.watchdog_step(true)
+        let batch = h.take_outgoing("demo", session.1)?
+        let .HeartbeatPing(seq) = batch[1] else { fail problem("missing heartbeat") }
+        h.receive("demo", session.1, .HeartbeatPong { seq, tick: 42 })?
+        h.receive("demo", session.1, .HeartbeatPong { seq, tick: 71 })?
+        h.receive("demo", session.1, .HeartbeatPong { seq: seq + 1, tick: 80 })?
+        assert h.list_processes()[0].last_tick == 42
+        let dir = child.data_dir
+        std.sys.Fs.write_atomic("$dir/recovery.snap", "level 6")?
+        std.sys.Fs.write_atomic("$dir/crash", "")?
+        let start = now_ms()
+        while h.list_processes()[0].pid == child.pid && now_ms() - start < 3000 { h.watchdog_step(false) }
+        wait_file("$dir/restored")?
+        assert read_text("$dir/restored")? == "level 6"
+        let recovered = h.list_processes()[0]
+        assert recovered.watchdog_restarts == 1 && recovered.exit_status is .Some(code) && code != "exit 0"
+        hello.pid = recovered.pid
+        let second = h.attach(hello, false, "")?
+        h.watchdog_step(true)
+        let next = h.take_outgoing("demo", second.1)?
+        let .HeartbeatPing(ping) = next[1] else { fail problem("missing recovery heartbeat") }
+        h.receive("demo", second.1, .HeartbeatPong { seq: ping, tick: 43 })?
+        std.sys.Fs.write_atomic("$dir/stop", "")?
+        let before = now_ms()
+        while h.list_processes()[0].state == "running" && now_ms() - before < 3000 { h.watchdog_step(false) }
+        let exited = h.list_processes()[0]
+        assert exited.state == "stopped" && exited.exit_status == .Some("exit 0")
+        assert exited.watchdog_restarts == 1 && h.compiler.build_status().runtime_diagnostics.len() == 1
+    }
+}
+
+test "supervised sockets reject missing and wrong PIDs without replacing the game and flush saves before shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        child_fixture(t.path())?
+        let server = start_host(t.path(), mycelium.protocol.EngineConfig { mcp_port: 0, watchdog_ms: 7600 })?
+        defer RunningHost.close(move server)?
+        scope {
+            let task = fork { server.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            for host_stop in [false, true] {
+                let child = server.host.start_process("client", "demo")?
+                let addr = server.session.control_addr
+                let hello = game_hello()
+                hello.pid = child.pid
+                let fd = connect_game(addr, "", .Hello(hello.clone()))?
+                defer std.sys.Net.close_quiet(move fd)
+                let rx = std.bytes.Bytes.new()
+                assert game_read(fd, mut rx)? is .Welcome
+                for missing in [true, false] {
+                    hello.pid = if missing { .None } else { .Some(0) }
+                    let refused = connect_game(addr, "", .Hello(hello.clone()))?
+                    defer std.sys.Net.close_quiet(move refused)
+                    let denied = std.bytes.Bytes.new()
+                    assert game_read(refused, mut denied)? is .Refused(reason) && reason.contains("PID")
+                }
+                let stop = fork {
+                    if host_stop { server.host.shutdown() }
+                    else { let _ = try server.host.stop_process("demo") }
+                }
+                defer std.tasks.Task.join_ok(move stop)
+                let message = game_read(fd, mut rx)?
+                while message is .BuildDiagnostics(_) { message = game_read(fd, mut rx)? }
+                assert message is .Shutdown
+                let dir = child.data_dir
+                std.sys.Fs.write_atomic("$dir/stop", "")?
+                wait_file("$dir/saved")?
+                std.sys.Fs.remove("$dir/saved")?
+                std.sys.Fs.remove("$dir/stop")?
+            }
+        }
+    }
+}
+
+test "a wedged native process reports its stack when sampling is available" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        child_fixture(t.path())?
+        let h = Host.new(t.path(), mycelium.protocol.EngineConfig {}, "", "")?
+        defer Host.release(move h)
+        h.set_watchdog_timeout(20)
+        let child = h.start_process("client", "demo")?
+        let start = now_ms()
+        while h.list_processes()[0].pid == child.pid && now_ms() - start < 3000 { h.watchdog_step(false) }
+        let diagnostics = h.compiler.build_status().runtime_diagnostics
+        assert diagnostics.len() == 1 && diagnostics[0].message.contains("heartbeat timed out")
+        if std.os.target() == .MacOs && std.sys.Fs.exists("/usr/bin/sample")? {
+            assert diagnostics[0].message.contains("Call graph:")
+            let logged = false
+            for line in h.read_logs("demo", 2000, true)? { if line.message.contains("Call graph:") { logged = true } }
+            assert logged
+        }
+    }
+}
