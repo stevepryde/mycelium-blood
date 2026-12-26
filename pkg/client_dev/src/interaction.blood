@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+fn DevSession.publish_focus(mut s:DevSession) {
+    let tick = s.tick()
+    let inner = if s.preview is .Some(p) { s.director.focus_state(p.world(),tick) }
+        else { s.director.focus_state(s.session.sim.world,tick) }
+    s.outgoing.push(.DirectorFocus { inner })
+    s.focus_clips = s.director.clips.len()
+    s.focus_dirty = false
+    s.camera_changed = false
+}
+pub fn DevSession.text(mut s:DevSession,text:str) {
+    if s.director.composer { s.draft.push(text) }
+}
+fn DevSession.compose(mut s:DevSession,token:mycelium.schema.KeyToken,repeat:bool) -> bool needs { std.sys.Fs } fails { mycelium.director.Error } {
+    if token == .KeyS && s.control_down {
+        if repeat { return true }
+        let tick = s.tick()
+        let id = "director-$tick-${s.director.annotations.len()+1}"
+        if s.director.flight.boost { s.director.save_rule(s.tools.root,id,0,s.draft,tick)? }
+        else { s.director.save_note(s.tools.root,id,0,s.draft,tick)? }
+        s.draft.clear()
+        s.focus_dirty = true
+        return true
+    }
+    if token == .Backspace {
+        let n = s.draft.len()
+        if n > 0 {
+            n -= 1
+            let bytes:[u8] = s.draft
+            while n > 0 && bytes[n] & 192 == 128 { n -= 1 }
+            s.draft = s.draft[..n].clone()
+        }
+        return true
+    }
+    let symbol = match token {
+        .KeyA => if s.director.flight.boost { "A" } else { "a" },
+        .KeyB => if s.director.flight.boost { "B" } else { "b" },
+        .KeyC => if s.director.flight.boost { "C" } else { "c" },
+        .KeyD => if s.director.flight.boost { "D" } else { "d" },
+        .KeyE => if s.director.flight.boost { "E" } else { "e" },
+        .KeyF => if s.director.flight.boost { "F" } else { "f" },
+        .KeyG => if s.director.flight.boost { "G" } else { "g" },
+        .KeyH => if s.director.flight.boost { "H" } else { "h" },
+        .KeyI => if s.director.flight.boost { "I" } else { "i" },
+        .KeyJ => if s.director.flight.boost { "J" } else { "j" },
+        .KeyK => if s.director.flight.boost { "K" } else { "k" },
+        .KeyL => if s.director.flight.boost { "L" } else { "l" },
+        .KeyM => if s.director.flight.boost { "M" } else { "m" },
+        .KeyN => if s.director.flight.boost { "N" } else { "n" },
+        .KeyO => if s.director.flight.boost { "O" } else { "o" },
+        .KeyP => if s.director.flight.boost { "P" } else { "p" },
+        .KeyQ => if s.director.flight.boost { "Q" } else { "q" },
+        .KeyR => if s.director.flight.boost { "R" } else { "r" },
+        .KeyS => if s.director.flight.boost { "S" } else { "s" },
+        .KeyT => if s.director.flight.boost { "T" } else { "t" },
+        .KeyU => if s.director.flight.boost { "U" } else { "u" },
+        .KeyV => if s.director.flight.boost { "V" } else { "v" },
+        .KeyW => if s.director.flight.boost { "W" } else { "w" },
+        .KeyX => if s.director.flight.boost { "X" } else { "x" },
+        .KeyY => if s.director.flight.boost { "Y" } else { "y" },
+        .KeyZ => if s.director.flight.boost { "Z" } else { "z" },
+        .Digit0 => "0",
+        .Digit1 => "1",
+        .Digit2 => "2",
+        .Digit3 => "3",
+        .Digit4 => "4",
+        .Digit5 => "5",
+        .Digit6 => "6",
+        .Digit7 => "7",
+        .Digit8 => "8",
+        .Digit9 => "9",
+        .Space => " ", .Comma => ",", .Period => ".", .Minus => "-", .Slash => "/", .Semicolon => ";", .Equal => "=",
+        _ => return false,
+    }
+    s.text(symbol)
+    true
+}
+fn DevSession.teleport_selected(mut s:DevSession) fails { mycelium.director.Error } {
+    if s.director.pins.is_empty() { return }
+    let pin = s.director.pins[s.director.pins.len()-1]
+    let .Some(raw) = pin.entity else { return }
+    let .Some(id) = mycelium.schema.EntityId.from_raw(raw) else { return }
+    let target = mycelium.api.WorldPos3d { chunk:s.director.camera.pose.chunk,local:s.director.camera.pose.local.position }
+    let dest = if s.director.hover is .Some(h) && h.entity != .Some(id) { h.world_pos } else { target }
+    mycelium.director.teleport(mut s.session.sim.world,s.director.mode,id,dest)?
+    s.session.sim.prewarm(0,0,0)
+    s.session.sim.checkpoint()
+}
+fn DevSession.timeline(mut s:DevSession,x:f32,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    needs { mycelium.loader.Native } fails { mycelium.director.Error } {
+    if !x.is_finite() || s.session.size[0] <= 24 { return }
+    let .Some(r) = s.session.sim.recording else { return }
+    let last = s.session.sim.world.tick()
+    let first = std.num.max(r.oldest_tick() ?? last,std.u64.saturating_sub(last,r.window_ticks))
+    let frac = std.num.clamp((x-12.0)/(s.session.size[0].to_f32()-24.0),0.0,1.0)
+    let tick = first+((last-first).to_f32()*frac).round().to_u64()
+    let loader = std.mem.replace(mut s.loader,mycelium.loader.LogicLoader.new(mycelium.api.LogicModuleHeader.current()))
+    defer mycelium.loader.LogicLoader.release(std.mem.replace(mut s.loader,move loader))
+    s.scrub_history(tick,{ i,f,ids,mut v,mut q =>
+        if loader.is_loaded() {
+            if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
+        } else { run(i,f,ids,mut v,mut q) }
+    })?
+}
+fn ray(sim:mycelium.sim.Simulation,c:mycelium.render.gpu.Camera3d,size:[u32;2],x:f32,y:f32) -> Option<mycelium.render.gpu.PickHit> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= size[0].to_f32() || y >= size[1].to_f32() { return .None }
+    let eye = mycelium.api.WorldPos3d { chunk:c.pose.chunk,local:c.pose.local.position }
+    let scale = std.f32.tan(c.lens.fov_y_degrees*std.f32.PI/360.0)/size[1].to_f32()
+    let dir = c.pose.local.rotation.mul_vec3(math.Vec3.new((2.0*x-size[0].to_f32())*scale,(size[1].to_f32()-2.0*y)*scale,-1.0)).normalize_or_zero()
+    let .Ok(.Some(h)) = try sim.physics.pick_ray(eye,dir,c.lens.far,std.u32.MAX) else { return .None }
+    .Some(mycelium.render.gpu.PickHit { entity:h.entity,lineage:h.lineage,world_pos:h.point,normal:h.normal,depth:h.t })
+}

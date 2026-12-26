@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+@derive(Copy)
+struct BlockingHost { entered:view std.sync.Channel<u64>, resume:view std.sync.Channel<u64> }
+
+impl ExperimentHost for BlockingHost {
+    fn system(host:BlockingHost,i:u64,frame:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+        if frame.tick == 1 {
+            let _ = host.entered.try_send(std.perf.thread_id())
+            let _ = host.resume.recv_timeout(5000000000)
+        }
+    }
+    fn probe(host:BlockingHost,mut sim:mycelium.sim.Simulation,i:u64,tick:u64) -> Option<mycelium.api.ProbeOutcome> {
+        .Some(mycelium.api.ProbeOutcome { passed:sim.seed != 4,ticks_run:tick })
+    }
+    fn capture(host:BlockingHost,lane:u64,sim:mycelium.sim.Simulation,r:mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error> {
+        .Err(error("no capture"))
+    }
+}
+fn host_message(mut s:DevSession,m:mycelium.protocol.HostMessage)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,sgl.gpu.Driver,mycelium.loader.Native } {
+    s.handle_host(m,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+}
+test "two seed workers progress concurrently while the host renders and responds to heartbeats" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        let _ = s.session.sim.apply_module_manifest(mycelium.api.ModuleManifest {
+            systems:[mycelium.api.SystemDescriptor { slug:"blocked" }],probes:[mycelium.api.ProbeDescriptor { slug:"check" }] })?
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        let entered = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move entered)
+        let resume = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move resume)
+        let host = BlockingHost { entered,resume }
+        let args = std.json.Value.parse("{\"probe\":\"check\",\"seeds\":[7,4,9]}")?
+        s.with_workers(host,{ mut dev =>
+            host_message(mut dev,.Request { id:1,tool:"sim_batch",args:args.clone() })
+            let .Ok(first) = host.entered.recv_timeout(3000000000) else { assert false; return }
+            let .Ok(second) = host.entered.recv_timeout(3000000000) else { assert false; return }
+            assert first != second && first != std.perf.thread_id()
+            cycle(mut dev,[])?
+            host_message(mut dev,.HeartbeatPing(42))
+            assert dev.outgoing[0] is .HeartbeatPong { seq:42,tick:1 }
+            host.resume.close()
+            host_message(mut dev,.Request { id:2,tool:"fork_world",args:std.json.Value.parse("{}")? })
+            host_message(mut dev,.Request { id:3,tool:"step_sim",args:std.json.Value.parse("{\"target\":\"fork-1\",\"ticks\":1000}")? })
+        })
+        assert s.tick() == 1 && s.pool.len() == 1
+        let batch = false
+        let step = false
+        for m in s.outgoing {
+            if m is .Response { id,outcome:.Ok(items) } && items[0] is .Text(text) {
+                let report = std.json.Value.parse(text)?
+                if id == 1 {
+                    let .Some(.List(rows)) = report.get_view("results") else { assert false; return }
+                    assert rows.len() == 3 && report.get_view("passed") is .Some(v) && v.as_u64() == .Some(2)
+                    assert rows[0].get_view("seed") is .Some(a) && a.as_u64() == .Some(7)
+                    assert rows[1].get_view("seed") is .Some(b) && b.as_u64() == .Some(4)
+                    batch = true
+                }
+                if id == 3 { step = report.get_view("final_tick") is .Some(v) && v.as_u64() == .Some(1001) }
+            }
+        }
+        assert batch && step
+    }
+}
+
+test "fork probe leaves rendering and heartbeat delivery active until worker completion" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        let _ = s.session.sim.apply_module_manifest(mycelium.api.ModuleManifest {
+            systems:[mycelium.api.SystemDescriptor { slug:"blocked" }],probes:[mycelium.api.ProbeDescriptor { slug:"check" }] })?
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        host_message(mut s,.Request { id:10,tool:"fork_world",args:std.json.Value.parse("{\"from\":\"fresh_seed:11\"}")? })
+        assert s.outgoing[0] is .Response { id:10,outcome:.Ok(_) }
+        s.outgoing.clear()
+        let entered = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move entered)
+        let resume = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move resume)
+        let host = BlockingHost { entered,resume }
+        let args = std.json.Value.parse("{\"target\":\"fork-1\",\"probe\":\"check\",\"max_ticks\":100000}")?
+        s.with_workers(host,{ mut dev =>
+            host_message(mut dev,.Request { id:11,tool:"run_probe",args:args.clone() })
+            let .Ok(worker) = host.entered.recv_timeout(3000000000) else { assert false; return }
+            assert worker != std.perf.thread_id()
+            cycle(mut dev,[])?
+            cycle(mut dev,[])?
+            host_message(mut dev,.HeartbeatPing(43))
+            dev.collect_workers()
+            assert dev.outgoing.len() == 1 && dev.outgoing[0] is .HeartbeatPong { seq:43,tick:2 }
+            host.resume.close()
+        })
+        let .Response { id:11,outcome:.Ok(items) } = s.outgoing[1] else { assert false; return }
+        let .Text(text) = items[0] else { assert false; return }
+        let report = std.json.Value.parse(text)?
+        assert report.get_view("seed") is .Some(seed) && seed.as_u64() == .Some(11)
+        assert report.get_view("passed") is .Some(.Bool(true))
+    }
+}

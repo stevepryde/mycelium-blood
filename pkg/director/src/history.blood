@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+pub linear struct HistoryPreview {
+    pub snapshot: mycelium.sim.Simulation,
+}
+pub fn HistoryPreview.world(p: HistoryPreview) -> view mycelium.ecs.World { p.snapshot.world }
+pub fn HistoryPreview.release(move p: HistoryPreview) {
+    let HistoryPreview { snapshot } = move p
+    mycelium.sim.Simulation.release(move snapshot)
+}
+pub fn reconstruct(live: mycelium.sim.Simulation, ring: mycelium.ecs.RewindRing, tick: u64,
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    -> HistoryPreview fails { Error } {
+    if tick > live.world.tick() || live.world.tick()-tick > ring.window_ticks { fail invalid("outside history") }
+    let s = live.fork()
+    errdefer mycelium.sim.Simulation.release(move s)
+    if tick != live.world.tick() {
+        let .Some(w) = ring.reconstruct_tick(tick, { mut w =>
+            std.mem.swap(mut s.world, mut w)
+            s.step_tick(run)
+            std.mem.swap(mut s.world, mut w)
+        }) else { fail invalid("unavailable tick") }
+        defer mycelium.ecs.World.release(move w)
+        mycelium.ecs.World.release(std.mem.replace(mut s.world,w.fork_isolated()))
+        s.hierarchy.clear()
+        s.prewarm(0,0,0)
+    }
+    s.world.trace.enabled = true
+    for e in live.world.trace.query(mycelium.ecs.TraceFilter {}) {
+        if e.tick <= tick { s.world.trace.record(e.tick,e.phase,e.system_slug,e.kind,e.entity,e.component_slug,e.old_bytes,e.new_bytes) }
+    }
+    HistoryPreview { snapshot: move s }
+}
+pub fn HistoryPreview.extract(mut p: HistoryPreview, mut presentation: mycelium.render.gpu.Presentation) {
+    presentation.extract(mut p.snapshot, true)
+}
+
+pub fn HistoryPreview.simulation(p: HistoryPreview) -> view mycelium.sim.Simulation { p.snapshot }

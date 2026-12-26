@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+pub linear struct Experiment {
+    id:u64, tool:str, sim:mycelium.sim.Simulation, generation:u64, path:str, root:str,
+    target:str, exclusive:bool, part:u64, d:mycelium.director.Director, assets:mycelium.render.AssetSource, args:std.json.Value,
+    replies:std.sync.Sink<Completion>,
+}
+pub linear struct Completion {
+    id:u64,part:u64,target:str,branch:Option<mycelium.sim.Simulation>,
+    outcome:mycelium.protocol.ToolOutcome,faults:Vec<mycelium.protocol.GameMessage>,
+}
+struct Batch { id:u64, parts:Vec<Option<mycelium.protocol.ToolOutcome>> }
+fn Completion.release(move c:Completion) {
+    let Completion { branch,.. } = move c
+    if move branch is .Some(sim) { mycelium.sim.Simulation.release(move sim) }
+}
+fn Experiment.release(move j:Experiment) {
+    let Experiment { sim,replies,.. } = move j
+    std.sync.Sink.release(move replies)
+    mycelium.sim.Simulation.release(move sim)
+}
+
+/// The game loop owns the scope. Stop the producer before joining the pool.
+pub fn DevSession.open_workers(mut s:DevSession) -> std.sync.Channel<Experiment> {
+    let jobs = std.sync.Channel.new<Experiment>(8)
+    let old = std.mem.replace(mut s.jobs,.Some(jobs.sink()))
+    if move old is .Some(sink) { std.sync.Sink.release(move sink) }
+    move jobs
+}
+pub trait ExperimentHost {
+    fn system(host:Self,i:u64,frame:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer)
+    fn probe(host:Self,mut sim:mycelium.sim.Simulation,i:u64,tick:u64) -> Option<mycelium.api.ProbeOutcome>
+    fn capture(host:Self,lane:u64,sim:mycelium.sim.Simulation,r:mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>
+}
+pub fn serve_pool<H:std.Shareable + ExperimentHost>(host:H,jobs:std.sync.Channel<Experiment>)
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
+    std.tasks.parallel_for(2,{ lane =>
+        serve_experiments(jobs,{ i,f,ids,mut v,mut q => host.system(i,f,ids,mut v,mut q) },
+            { mut sim,i,t => host.probe(mut sim,i,t) },{ sim,r => host.capture(lane,sim,r) })
+    })
+}
+fn DevSession.queue(mut s:DevSession,id:u64,tool:str,target:str,args:std.json.Value,part:u64) needs { std.sys.Clock } {
+    let .Some(jobs) = s.jobs else { s.outgoing.push(.Response { id,outcome:.Error("experiment workers unavailable") }); return }
+    let now = std.sys.Clock.now()/1000000000
+    let exclusive = tool == "step_sim" || tool == "run_sequence"
+    let result = if exclusive { try s.pool.checkout(target,now) } else { try s.pool.capture_target(s.session.sim,target,s.tools.process_id,now) }
+    let .Ok(sim) = move result else {
+        s.complete(id,part,.Error("experiment target unavailable"))
+        return
+    }
+    let d = s.director.clone()
+    d.mode = .Director
+    let media = tool == "capture_clip" || args.get_view("capture_clip").is_some()
+    let job = Experiment { id,part,tool:tool.clone(),sim:move sim,generation:s.loader.generation(),path:s.logic_path.clone(),root:s.tools.root.clone(),
+        target:target.clone(),exclusive,d,assets:if media { s.session.assets.clone() } else { mycelium.render.AssetSource.new() },
+        args:args.clone(),replies:s.results.share() }
+    if move jobs.try_send(move job) is .Err(e) {
+        let rejected = match move e { .Closed(j) | .Full(j) => move j }
+        let Experiment { sim:returned,replies,.. } = move rejected
+        std.sync.Sink.release(move replies)
+        if exclusive { s.pool.checkin(target,now,move returned) } else { mycelium.sim.Simulation.release(move returned) }
+        s.complete(id,part,.Error("experiment queue full"))
+    }
+}
+pub fn DevSession.collect_workers(mut s:DevSession) needs { std.sys.Clock } {
+    while s.completed.try_recv() is .Ok(c) {
+        let Completion { id,part,target,branch,outcome,faults } = move c
+        if move branch is .Some(sim) { s.pool.checkin(target,std.sys.Clock.now()/1000000000,move sim) }
+        for f in faults { s.outgoing.push(f.clone()) }
+        s.complete(id,part,move outcome)
+    }
+}
+pub fn serve_experiments(jobs:std.sync.Channel<Experiment>,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe:(mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture:(mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
+    while (try jobs.recv()) is .Ok(job) {
+        let Experiment { id,part,target,tool,sim,generation,path,root,d,assets,args,replies,exclusive } = move job
+        defer std.sync.Sink.release(move replies)
+        let faults = Vec.new<mycelium.protocol.GameMessage>()
+        let q = mycelium.director.Request { tool,args,now_seconds:0 }
+        let outcome = execute(mut sim,generation,path,root,target,mut d,assets,q,mut faults,run,probe,capture)
+        let branch:Option<mycelium.sim.Simulation> = if exclusive { .Some(move sim) } else { mycelium.sim.Simulation.release(move sim); .None }
+        let c = Completion { id,part,target,branch,outcome,faults }
+        if move replies.try_send(move c) is .Err(e) {
+            match move e { .Full(x) | .Closed(x) => Completion.release(move x) }
+        }
+    }
+}
+priv fn execute(mut sim:mycelium.sim.Simulation,generation:u64,path:str,root:str,target:str,mut d:mycelium.director.Director,
+    assets:mycelium.render.AssetSource,q:mycelium.director.Request,mut faults:Vec<mycelium.protocol.GameMessage>,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe:(mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture:(mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
+    let loader = mycelium.loader.LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+    defer mycelium.loader.LogicLoader.release(move loader)
+    if generation > 0 {
+        let scratch = sim.world.fork_isolated()
+        defer mycelium.ecs.World.release(move scratch)
+        if (try loader.swap_and_migrate(mut scratch,generation,path)).is_err() { return .Error("capture logic unavailable") }
+    }
+    let tools = mycelium.director.ToolDispatcher { root:root.clone(),process_id:target.clone() }
+    let pool = mycelium.director.ForkPool.new()
+    defer mycelium.director.ForkPool.release(move pool)
+    let drawer = mycelium.director.TunerDrawer {}
+    dispatch(mut tools,mut sim,assets,mut pool,mut d,mut drawer,mut loader,mut faults,q,run,probe,capture)
+}
+
+fn DevSession.submit(mut s:DevSession,id:u64,tool:str,target:str,args:std.json.Value) needs { std.sys.Clock } {
+    if s.jobs.is_none() { s.outgoing.push(.Response { id,outcome:.Error("experiment workers unavailable") }); return }
+    if tool == "sim_batch" && args.get_view("seeds") is .Some(.List(seeds)) && seeds.len() > 1 {
+        s.batches.push(Batch { id,parts:[.None,.None] })
+        let half = seeds.len()/2
+        for part in 0..2 {
+            let a = std.json.object()
+            for key in ["probe","max_ticks","target"] { if args.get_view(key) is .Some(v) { a.push(key,v.to_owned()) } }
+            let subset = std.buf.new<std.json.Value>()
+            let first = if part == 0 { 0u64 } else { half }
+            let end = if part == 0 { half } else { seeds.len() }
+            for i in first..end { subset.push(seeds[i].clone()) }
+            a.push("seeds",.List(subset))
+            s.queue(id,tool,target,a.finish(),part)
+        }
+        return
+    }
+    s.queue(id,tool,target,args,0)
+}
+fn DevSession.complete(mut s:DevSession,id:u64,part:u64,move outcome:mycelium.protocol.ToolOutcome) {
+    for i in 0..s.batches.len() {
+        if s.batches[i].id != id { continue }
+        s.batches[i].parts[part] = .Some(move outcome)
+        if s.batches[i].parts.any({ p => p.is_none() }) { return }
+        if (try s.batches.remove(i)) is .Ok(batch) { s.outgoing.push(.Response { id,outcome:merge(batch) }) }
+        return
+    }
+    s.outgoing.push(.Response { id,outcome })
+}
+priv fn merge(batch:Batch) -> mycelium.protocol.ToolOutcome {
+    let rows = std.buf.new<std.json.Value>()
+    let passed = 0u64
+    for p in batch.parts {
+        if p is .Some(.Error(msg)) { return .Error(msg.clone()) }
+        let .Some(.Ok(items)) = p else { return .Error("invalid batch result") }
+        let .Text(text) = items[0] else { return .Error("invalid batch result") }
+        let .Ok(report) = try std.json.Value.parse(text) else { return .Error("invalid batch result") }
+        let .Some(.List(values)) = report.get_view("results") else { return .Error("invalid batch result") }
+        for row in values.view_of() {
+            if row.get_view("passed") is .Some(.Bool(true)) { passed += 1 }
+            rows.push(row.clone())
+        }
+    }
+    let out = std.json.object()
+    out.push("passed",std.json.Value.from_u64(passed))
+    out.push("failed",std.json.Value.from_u64(rows.len()-passed))
+    out.push("results",.List(rows))
+    .Ok([.Text(out.finish().encode())])
+}
+
+pub fn DevSession.stop_workers(mut s:DevSession) {
+    let jobs = std.mem.replace(mut s.jobs,.None)
+    if move jobs is .Some(sink) { std.sync.Sink.release(move sink) }
+}
+
+pub fn drain(move jobs:std.sync.Channel<Experiment>) {
+    std.sync.Channel.close_drain(move jobs) { move item => Experiment.release(move item) }
+}
+
+/// Worker lifetimes cannot escape the owner of the live session.
+@inline
+pub fn DevSession.with_workers<H:std.Shareable + ExperimentHost>(mut s:DevSession,host:H,drive:(mut DevSession) -> () fails E)
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Process,std.sys.Clock,mycelium.loader.Native } fails { E } {
+    let jobs = s.open_workers()
+    defer drain(move jobs)
+    scope {
+        let worker = fork { serve_pool(host,jobs) }
+        defer {
+            jobs.close()
+            s.stop_workers()
+            std.tasks.Task.join_ok(move worker)
+            s.collect_workers()
+        }
+        drive(mut s)?
+    }
+}

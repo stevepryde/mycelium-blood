@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+pub struct ToolDispatcher {
+    pub root: str = ".", pub process_id: str = "", pub scale: f64 = 1.0,
+    pub actions: Vec<str> = [], pub previous: Option<Observation> = .None,
+}
+pub struct Request {
+    pub tool: str, pub args: std.json.Value, pub now_seconds: u64,
+    pub preview_bound:bool = false, pub inspected: Option<u64> = .None, pub status: mycelium.render.gpu.RenderStatus = mycelium.render.gpu.RenderStatus {},
+}
+pub fn ToolDispatcher.dispatch(mut t: ToolDispatcher,mut live: mycelium.sim.Simulation,mut pool: ForkPool,
+    mut d: Director,mut drawer: TunerDrawer,assets: mycelium.render.AssetSource,q: Request,
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,ViewRequest) -> Result<Readback,Error>)
+    -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } {
+    try { t.route(mut live,mut pool,mut d,mut drawer,assets,q,run,probe,capture)? } catch { e => .Error(e.message.clone()) }
+}
+priv fn ToolDispatcher.route(mut t: ToolDispatcher,mut live: mycelium.sim.Simulation,mut pool: ForkPool,
+    mut d: Director,mut drawer: TunerDrawer,assets: mycelium.render.AssetSource,q: Request,
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,ViewRequest) -> Result<Readback,Error>)
+    -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    if !q.args.is_object() { fail invalid("expected object") }
+    for key in ["from","name","lineage","filter","view","preset","target","op","kind","probe","path"] {
+        if q.tool == "read_trace" && key == "kind" { continue }
+        if q.args.get_view(key) is .Some(v) && v.as_str().is_none() { fail invalid("expected string $key") }
+    }
+    for key in ["include_hud","annotated","capture_clip","verify_digests","include_audio"] {
+        if q.args.get_view(key) is .Some(v) && v.as_bool().is_none() { fail invalid("expected boolean $key") }
+    }
+    pool.expire(q.now_seconds)
+    let target = if q.args.get_view("target") is .Some(v) { v.as_str() ?? fail invalid("invalid target") } else { "live" }
+    if target.is_empty() { fail invalid("empty target") }
+    if q.tool == "dispose_fork" {
+        if !pool.dispose_fork(target) { fail invalid("unknown fork") }
+        return result(obj([("disposed",.Str(target))]))
+    }
+    if target != "live" && target != t.process_id {
+        for i in 0..pool.rows.len() {
+            if pool.rows[i].id != target { continue }
+            if q.tool == "commit_tuners" || q.tool == "present_tuners" { fail invalid("live only") }
+            let .Ok(b) = try pool.rows.remove(i) else { fail invalid("lost fork") }
+            b.touched = q.now_seconds
+            std.mem.swap(mut b.scale,mut t.scale)
+            std.mem.swap(mut b.previous,mut t.previous)
+            defer {
+                std.mem.swap(mut b.previous,mut t.previous)
+                std.mem.swap(mut b.scale,mut t.scale)
+                pool.rows.push_linear(move b)
+            }
+            let local = Director { paused:b.paused,camera:d.camera.clone(),pins:d.pins.clone(),zones:d.zones.clone() }
+            let response = t.execute(mut b.sim,mut local,mut drawer,assets,q,run,probe,capture)?
+            b.paused = local.paused
+            return move response
+        }
+        fail invalid("unknown target $target")
+    }
+    if q.tool == "fork_world" {
+        let source = field(q.args,"from").as_str() ?? "live"
+        if source.starts_with("clip:") {
+            let tick = for c in d.clips { if c.name == source[5..] { break c.start_tick } } else { fail invalid("unknown clip") }
+            source = "tick:$tick"
+        }
+        if live.recording.is_none() { record_history(mut live) }
+        let .Some(ring) = live.recording else { fail invalid("history disabled") }
+        let id = pool.fork_world(live,ring,q.inspected ?? live.world.tick(),source,q.now_seconds,run)?
+        return result(obj([("fork_id",.Str(id))]))
+    }
+    if d.mode == .HistoryPreview {
+        match q.tool {
+            "step_sim" | "run_sequence" | "patch_world" | "run_probe" | "commit_tuners" | "set_tuner" | "teleport" => fail invalid("live edits disabled during history preview"),
+            _ if q.inspection() => {
+                if q.preview_bound { return t.execute(mut live,mut d,mut drawer,assets,q,run,probe,capture)? }
+                let .Some(ring) = live.recording else { fail invalid("history disabled") }
+                let HistoryPreview { snapshot } = reconstruct(live,ring,q.inspected ?? live.world.tick(),run)?
+                defer mycelium.sim.Simulation.release(move snapshot)
+                return t.execute(mut snapshot,mut d,mut drawer,assets,q,run,probe,capture)?
+            },
+            _ => (),
+        }
+    }
+    t.execute(mut live,mut d,mut drawer,assets,q,run,probe,capture)?
+}
+priv fn ToolDispatcher.execute(mut t: ToolDispatcher,mut s: mycelium.sim.Simulation,mut d: Director,
+    mut drawer: TunerDrawer,assets: mycelium.render.AssetSource,q: Request,
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,ViewRequest) -> Result<Readback,Error>)
+    -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    let a = q.args
+    let tool = q.tool
+    if s.recording.is_none() { record_history(mut s) }
+    if tool == "query_entities" || tool == "inspect_entity" || tool == "spatial_query" || tool == "audit_region" || tool == "observe_view" { s.prewarm(0,0,0) }
+    match tool {
+        "get_director_focus" => {
+            let focus = d.focus_state(s.world,if d.mode == .HistoryPreview { q.inspected ?? s.world.tick() } else { s.world.tick() })
+            .Ok([.Text(focus.to_json() ?? fail invalid("invalid focus"))])
+        },
+        "describe_schemas" => result(schemas(s,string(a,"filter"))?),
+        "present_tuners" => {
+            if a.get_view("fields").is_none() { fail invalid("missing fields") }
+            drawer.present_tuners(s.world,names(field(a,"fields"))?)?
+            result(obj([("ephemeral",.Bool(true)),("fields",uint(drawer.fields.len()))]))
+        },
+        "commit_tuners" => {
+            drawer.root = t.root.clone()
+            drawer.commit_tuners(mut s.world,d.mode)?
+            if s.world.edited { s.checkpoint() }
+            result(obj([("committed",.Bool(true))]))
+        },
+        "query_entities" => result(query(s,d,a)?),
+        "inspect_entity" => {
+            let id = if a.get_view("pin").is_some() { entity(optional(d.pin(string(a,"pin"))?.entity))? }
+                else { entity(field(a,"entity"))? }
+            result(inspect(s,id)?)
+        },
+        "read_trace" => result(trace(s.world,a)?),
+        "spatial_query" => result(spatial(s,a)?),
+        "patch_world" => result(patch(mut s,d.mode,mut d.paused,mut t.scale,a)?),
+        "observe_view" => observe(s,d,a,mut t.previous,capture)?,
+        "pick_pixel" => result(pick(s,d,a,t.previous,capture)?),
+        "audit_region" => result(audit(s,d,a,q.status,string(a,"target") != "" && string(a,"target") != "live" && string(a,"target") != t.process_id)?),
+        "capture_clip" => result(clip(s,s,d,a,t.root,assets,run,probe,capture)?),
+        "step_sim" => {
+            let ticks = count(a,"ticks",1,1,100000)?
+            let checks = watches(s.world,a)?
+            let r = s.step_until(ticks,checks,run) ?? fail invalid("invalid step")
+            result(obj([("ticks_run",uint(r.ticks_run)),("final_tick",uint(r.final_tick)),("digest",.Str(r.digest.to_hex())),
+                ("faulted",.Bool(r.faulted)),("matched_watchpoint",optional(r.matched_watchpoint))]))
+        },
+        "run_sequence" => {
+            let save_clip = field(a,"capture_clip").as_bool() ?? false
+            let before: Option<mycelium.sim.Simulation> = if save_clip { .Some(s.fork()) } else { .None }
+            defer { if move before is .Some(sim) { mycelium.sim.Simulation.release(move sim) } }
+            let report = sequence(mut s,d,a,run)?
+            let out = std.json.object()
+            out.push("ticks_run",uint(report.ticks_run))
+            out.push("final_tick",uint(report.final_tick))
+            out.push("passed",.Bool(report.passed))
+            out.push("message",.Str(report.message.clone()))
+            out.push("matched_watchpoint",optional(report.matched_watchpoint))
+            out.push("digest",.Str(report.digest.to_hex()))
+            if before is .Some(start) && report.ticks_run > 0 {
+                out.push("clip",clip(start,s,d,obj([("duration_ticks",uint(report.ticks_run))]),t.root,assets,run,probe,capture)?)
+            }
+            result(out.finish())
+        },
+        "run_probe" | "sim_batch" => result(probe_report(s,a,tool == "sim_batch",run,probe)?),
+        "save_tape" => result(save_tape(s,t.root,location(t.root,a)?,t.actions,d,q,run)?),
+        "replay_tape" => result(replay(s,t.root,location(t.root,a)?,field(a,"verify_digests").as_bool() ?? true,run)?),
+        _ => fail invalid("unknown game tool $tool"),
+    }
+}
+
+pub fn ToolDispatcher.new(move actions: Vec<str> = []) -> ToolDispatcher { ToolDispatcher { actions } }
+
+pub fn Request.inspection(q:Request) -> bool {
+    match q.tool {
+        "query_entities" | "inspect_entity" | "read_trace" | "spatial_query" | "observe_view" | "pick_pixel" | "audit_region" | "get_director_focus" => true,
+        "fork_world" => string(q.args,"from") == "director",
+        _ => false,
+    }
+}

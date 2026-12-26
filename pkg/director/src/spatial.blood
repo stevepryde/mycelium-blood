@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+priv fn hit(p: mycelium.api.WorldPos3d,normal: math.Vec3,id: Option<mycelium.schema.EntityId>,
+    lineage: mycelium.schema.LineageId,t: f32) -> std.json.Value {
+    obj([("position",pos_json(p)),("normal",vec_json(normal)),("entity",entity_json(id)),("lineage",uint(lineage.value.to_u64())),("distance",number(t))])
+}
+priv fn spatial_one(s: mycelium.sim.Simulation,a: std.json.Value) -> std.json.Value fails { Error } {
+    let p = a.get("params") ?? a.clone()
+    let kind = string(a,"kind")
+    let start = point(p.get("origin") ?? p.get("from") ?? p.get("center") ?? p.get("position") ?? p.get("start") ?? p.clone())?
+    let dist = scalar(p.get("max_dist") ?? number(1000.0))?
+    let mask = count(p,"layer_mask",4294967295,0,4294967295)?.to_u32()
+    if dist < 0.0 { fail invalid("negative distance") }
+    let physics = s.physics
+    match kind {
+        "raycast" | "raycast3d" => {
+            let dir = vector(p.get("dir") ?? field(p,"direction"))?.try_normalize() ?? fail invalid("zero ray")
+            let .Some(h) = physics.pick_ray(start,dir,dist,mask) ?? fail invalid("ray unanswered") else { return .Null }
+            hit(h.point,h.normal,h.entity,h.lineage,h.t)
+        },
+        "ground_under" => {
+            let .Some(h) = physics.ground_under_3d(start,dist,mask,.None) ?? fail invalid("ground unanswered") else { return .Null }
+            hit(h.point,h.normal,h.entity,h.lineage,h.distance)
+        },
+        "line_of_sight" => .Bool(physics.line_of_sight_3d(start,point(field(p,"to"))?,mask,.None,.None) ?? fail invalid("visibility unanswered")),
+        "nav_path" => {
+            let scratch = mycelium.world.NavSearchScratch.new(s.nav)
+            let path = Vec.filled(4096,mycelium.api.WorldPos3d {})
+            let n = s.nav.find_path(start,point(p.get("goal") ?? field(p,"to"))?,mut scratch,mut path)
+            let out = std.buf.new<std.json.Value>()
+            for v in path[..n] { out.push(pos_json(v)) }
+            .List(out)
+        },
+        "overlap_sphere" | "cast_sphere3d" | "sweep_capsule" => {
+            let radius = scalar(field(p,"radius"))?
+            let half = scalar(p.get("half_height") ?? number(0.0))?
+            if radius <= 0.0 || half < 0.0 { fail invalid("bad shape") }
+            if kind == "overlap_sphere" {
+                let hits = Vec.filled(4096,mycelium.world.OverlapHit {})
+                let n = physics.overlap_sphere_3d(start,radius,mask,.None,mut hits) ?? fail invalid("overlap unanswered")
+                let out = std.buf.new<std.json.Value>()
+                for h in hits[..n] { out.push(obj([("entity",entity_json(h.entity)),("collider",uint(h.collider_id)),("lineage",uint(h.lineage.value.to_u64()))])) }
+                return .List(out)
+            }
+            let delta = vector(field(p,"delta"))?
+            let swept = if kind == "cast_sphere3d" { physics.cast_sphere_3d(start,radius,delta,mask,.None) ?? fail invalid("cast unanswered") }
+                else { physics.sweep_capsule_3d(start,radius,half,delta,mask,.None) ?? fail invalid("sweep unanswered") }
+            let .Some(h) = swept else { return .Null }
+            hit(h.point,h.normal,h.entity,h.lineage,h.t)
+        },
+        _ => fail invalid("unknown spatial query"),
+    }
+}
+fn spatial(s: mycelium.sim.Simulation,a: std.json.Value) -> std.json.Value fails { Error } {
+    let .Some(batch) = a.get_view("queries") else { return spatial_one(s,a)? }
+    let out = std.buf.new<std.json.Value>()
+    for q in values(batch)? { out.push(spatial_one(s,q)?) }
+    .List(out)
+}
+fn audit(s: mycelium.sim.Simulation,d: Director,a: std.json.Value,status: mycelium.render.gpu.RenderStatus,headless:bool) -> std.json.Value fails { Error } {
+    let center = coords(field(a,"center_chunk"))?
+    let radius = count(a,"radius_chunks",1,0,1024)?.to_f32()*s.world.chunk_size()
+    let p = mycelium.api.WorldPos3d { chunk: center }
+    let half = math.Vec3.ONE.scale(radius)
+    let bounds = field(a,"bounds")
+    let zone = bounds.as_str() ?? string(a,"zone")
+    if !zone.is_empty() {
+        let found = false
+        for z in d.zones {
+            if z.name == zone { p.chunk = z.center_chunk; p.local = z.center_local; half = z.half_extents; found = true }
+        }
+        if !found { fail invalid("unknown zone") }
+    } else if bounds.get_view("center") is .Some(c) {
+        p = point(c)?
+        half = math.Vec3.ONE.scale(scalar(field(bounds,"radius"))?)
+    }
+    let range = mycelium.world.ChunkRange { min: p.add_offset(half.scale(-1.0),s.world.chunk_size()).chunk,
+        max: p.add_offset(half,s.world.chunk_size()).chunk }
+    if bounds.get_view("chunks") is .Some(pair) {
+        let cs = values(pair)?
+        if cs.len() != 2 { fail invalid("invalid chunk range") }
+        range.min = coords(cs[0])?
+        range.max = coords(cs[1])?
+    }
+    let findings = mycelium.world.audit_region_cpu(s.world,s.hierarchy,s.physics,s.nav,s.lineage,range) ?? fail invalid("audit unanswered")
+    let out = std.buf.new<std.json.Value>()
+    for f in findings {
+        let kind = match f.kind {
+            .FloatingProp => "FloatingProp", .SolidPenetration => "SolidPenetration", .ZFighting => "ZFighting",
+            .NavIsland => "NavIsland", .ChokePoint => "ChokePoint",
+        }
+        let source = match f.lineage {
+            .Prefab { file,.. } | .RegionStamp { file,.. } => file.clone(),
+            .ProcGen { stage_slug,.. } => stage_slug.clone(), .Dynamic => "",
+        }
+        out.push(obj([("kind",.Str(kind)),("source",.Str(source)),("entity",entity_json(f.entity)),("metric",number(f.metric)),
+            ("position",pos_json(f.position)),("message",.Str(f.message.clone()))]))
+    }
+    if headless { return obj([("findings",.List(out)),("gpu_telemetry",.Null)]) }
+    obj([("findings",.List(out)),("frame",uint(status.frame)),("instances",uint(status.instances)),("chunks",uint(status.chunks)),
+        ("pending",uint(status.pending)),("failed_uploads",uint(status.failed_uploads)),
+        ("gpu_ms",if status.gpu_ms is .Some(ms) { std.json.Value.from_f64(ms) } else { .Null })])
+}

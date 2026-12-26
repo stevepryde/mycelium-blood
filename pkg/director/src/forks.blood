@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+linear struct Branch {
+    id: str, touched: u64, sim: mycelium.sim.Simulation,
+    previous: Option<Observation> = .None, paused: bool = false, scale: f64 = 1.0,
+}
+pub linear struct ForkPool {
+    pub max_forks: u64 = 8, priv next: u64 = 1, priv pending:Vec<Pending> = [], priv rows: Vec<Branch> = Vec.new_linear<Branch>(),
+}
+pub fn ForkPool.len(pool: ForkPool) -> u64 { pool.rows.len() }
+pub fn ForkPool.release(move pool: ForkPool) {
+    let ForkPool { rows,.. } = move pool
+    Vec.drain_with(move rows) { move branch =>
+        let Branch { sim,.. } = move branch
+        mycelium.sim.Simulation.release(move sim)
+    }
+}
+priv fn ForkPool.drop_at(mut pool: ForkPool, i: u64) {
+    if (try pool.rows.remove(i)) is .Ok(branch) {
+        let Branch { sim,.. } = move branch
+        mycelium.sim.Simulation.release(move sim)
+    }
+}
+pub fn ForkPool.expire(mut pool: ForkPool, now_seconds: u64) {
+    let i = pool.rows.len()
+    while i > 0 {
+        i -= 1
+        if std.u64.saturating_sub(now_seconds,pool.rows[i].touched) >= 300 { pool.drop_at(i) }
+    }
+}
+pub fn ForkPool.dispose_fork(mut pool: ForkPool, id: str) -> bool {
+    for i in 0..pool.rows.len() {
+        if pool.rows[i].id == id { pool.drop_at(i); return true }
+    }
+    false
+}
+fn fresh(live: mycelium.sim.Simulation, seed: u64) -> mycelium.sim.Simulation fails { Error } {
+    let s = mycelium.sim.Simulation.new(seed,live.world.tick_hz(),live.world.role(),live.world.chunk_size())
+    errdefer mycelium.sim.Simulation.release(move s)
+    if (try s.world.apply_module_manifest(live.world.manifest())).is_err() { fail invalid("cannot initialize simulation") }
+    s.refresh_bindings()
+    move s
+}
+pub fn ForkPool.fork_world(mut pool: ForkPool, live: mycelium.sim.Simulation, ring: mycelium.ecs.RewindRing,
+    inspected: u64, source: str, now_seconds: u64, run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> str fails { Error } {
+    pool.expire(now_seconds)
+    if pool.rows.len()+pool.pending.len() >= pool.max_forks { fail invalid("fork limit reached") }
+    let parts = source.split(":")
+    let n = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? fail invalid("invalid source") }
+        else if source == "live" || source == "director" { 0u64 } else { fail invalid("invalid source") }
+    let sim = if parts[0] == "fresh_seed" { fresh(live,n)? } else {
+        let tick = match parts[0] {
+            "director" if parts.len() == 1 => inspected,
+            "live" if parts.len() == 1 => live.world.tick(),
+            "tick" => n, "rewind" if n <= live.world.tick() => live.world.tick()-n,
+            _ => fail invalid("unknown source"),
+        }
+        let HistoryPreview { snapshot } = reconstruct(live,ring,tick,run)?
+        move snapshot
+    }
+    sim.world.enable_trace()
+    record_history(mut sim)
+    let id = "fork-${pool.next}"
+    pool.next += 1
+    pool.rows.push_linear(Branch { id: id.clone(), touched: now_seconds, sim: move sim })
+    move id
+}
+
+pub fn ForkPool.new(limit: u64 = 8) -> ForkPool { ForkPool { max_forks: limit } }
+
+/// No fork may invoke a later ABI generation with stale component bindings.
+pub fn ForkPool.clear(mut pool: ForkPool) {
+    pool.pending.clear()
+    while !pool.rows.is_empty() { pool.drop_at(pool.rows.len()-1) }
+}
+
+/// Copy the target before giving it to the offline capture worker. A queued
+/// recording owns its pages even if the original fork expires during encoding.
+pub fn ForkPool.capture_target(mut pool:ForkPool,live:mycelium.sim.Simulation,target:str,process:str,now:u64)
+    -> mycelium.sim.Simulation fails { Error } {
+    pool.expire(now)
+    if target == "live" || (!process.is_empty() && target == process) { return live.fork() }
+    for i in 0..pool.rows.len() {
+        if pool.rows[i].id == target { pool.rows[i].touched = now; return pool.rows[i].sim.fork() }
+    }
+    fail invalid("unknown capture target")
+}
+
+/// Lend an entire branch, including its recording, to exactly one worker.
+pub fn ForkPool.checkout(mut p:ForkPool,target:str,now:u64) -> mycelium.sim.Simulation fails { Error } {
+    p.expire(now)
+    for i in 0..p.rows.len() {
+        if p.rows[i].id != target { continue }
+        let .Ok(b) = try p.rows.remove(i) else { fail invalid("lost fork") }
+        let Branch { sim,previous,paused,scale,id,.. } = move b
+        p.pending.push(Pending { id,previous,paused,scale })
+        return move sim
+    }
+    fail invalid("fork unavailable")
+}
+struct Pending { id:str,previous:Option<Observation>,paused:bool,scale:f64 }
+pub fn ForkPool.checkin(mut p:ForkPool,target:str,now:u64,move sim:mycelium.sim.Simulation) {
+    for i in 0..p.pending.len() {
+        if p.pending[i].id != target { continue }
+        if (try p.pending.remove(i)) is .Ok(b) {
+            p.rows.push_linear(Branch { id:b.id,touched:now,previous:b.previous,paused:b.paused,scale:b.scale,sim:move sim })
+            return
+        }
+    }
+    mycelium.sim.Simulation.release(move sim)
+}

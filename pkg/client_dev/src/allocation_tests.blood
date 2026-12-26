@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+fn session(role: mycelium.api.SimRole) -> DevSession needs { sgl.gpu.Driver,std.sys.Fs } fails { mycelium.director.Error } {
+    DevSession.new(sgl.r3d.UploadContext { device:1,queue:2 },mycelium.client.Config {
+        seed:7,size:[320,180],headless:true,graphics:mycelium.api.GraphicsSettings3d {
+            preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:0,
+        },
+    },role)?
+}
+fn frame() -> mycelium.client.Frame {
+    mycelium.client.Frame { encoder:1,target:sgl.r3d.ViewTarget { view_id:51,size:[320,180],format:.Bgra8Unorm },
+        dt_seconds:1.0/60.0,elapsed_seconds:0.0 }
+}
+fn cycle(mut s: DevSession,events: [mycelium.client.Event]) needs { std.sys.Fs,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native }
+    fails { mycelium.director.Error } {
+    let outcome = s.step_frame(events,.None,[],frame(),{ _,_,_,_,_ => })?
+    assert outcome == .Rendered && s.settle_frame(true)
+}
+@budget(max_heap_allocs: 0)
+priv fn warmed(mut s: DevSession) needs { std.sys.Fs,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.director.Error } {
+    for _ in 0..20 { cycle(mut s,[])? }
+}
+test "playing and moving director frames reuse allocations and release every GPU resource" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        errdefer DevSession.release(move s)
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        // Warm the entire 60-second history, including at least one eviction.
+        s.session.input.apply(mut s.session.sim.world,0)
+        for _ in 0..3720 { s.session.sim.step_tick({ _,_,_,_,_ => }) }
+        for mode in [mycelium.director.Mode.Playing,mycelium.director.Mode.Director] {
+            if mode == .Director { s.toggle(); s.director.flight.forward = true }
+            for _ in 0..8 { cycle(mut s,[])? }
+            let heap = std.perf.heap_allocs()
+            let gpu = sgl.gpu_mock.Record.resources()
+            warmed(mut s)?
+            assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        }
+        DevSession.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+
+test "loaded causal tracing allocates nothing across steady frames after history eviction" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        let library = mycelium.loader.fixture(dir,"STEADY")?
+        s.handle_host(.SwapLogic { generation:1,dylib_path:library },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let .Some(cid) = s.session.sim.world.resolve_id("player_current_health_points") else { assert false; return }
+        assert s.session.sim.world.insert_raw(actor,cid,[44u8,0,0,0])
+        s.session.input.apply(mut s.session.sim.world,0)
+        for _ in 0..3720 {
+            steady_tick(mut s.session.sim,mut s.loader)
+        }
+        for _ in 0..8 { cycle(mut s,[])? }
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        warmed(mut s)?
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        assert s.tick() == 3748 && s.session.sim.world.trace.query(mycelium.ecs.TraceFilter { kind:.Some(.ComponentMutated) }).len() >= 3748
+    }
+}
+
+priv fn steady_tick(mut sim:mycelium.sim.Simulation,mut loader:mycelium.loader.LogicLoader) needs { mycelium.loader.Native } {
+    sim.step_tick({ i,f,_,mut v,mut q => if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() } })
+}

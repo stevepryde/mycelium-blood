@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+priv fn read_game(fd:std.os.Fd,mut rx:std.bytes.Bytes) -> mycelium.protocol.GameMessage
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        match http.ws_decode_frame(rx,65536) {
+            .Incomplete => { if std.sys.Net.recv_upto(fd,mut rx,65536)? == 0 { fail std.sys.io(.Invalid,"disconnected") } },
+            .Frame { frame,consumed } => {
+                assert frame.masked && frame.fin && frame.opcode == 1
+                rx.consume(consumed)
+                return mycelium.protocol.GameMessage.from_json(std.text.from_utf8(frame.payload) ?? "") ?? fail std.sys.io(.Invalid,"bad game message")
+            },
+            _ => fail std.sys.io(.Invalid,"bad WS frame"),
+        }
+    }
+}
+priv fn serve(listener:std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    while !(rx.to_str() ?? "").contains("\r\n\r\n") {
+        if std.sys.Net.recv_upto(fd,mut rx,4096)? == 0 { fail std.sys.io(.Invalid,"upgrade failed") }
+    }
+    let head = rx.to_str() ?? ""
+    assert head.starts_with("GET /control?process=test HTTP/1.1")
+    let key = ""
+    for line in head.lines() {
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..].trim().clone() }
+    }
+    let tx = std.bytes.Bytes.new()
+    assert http.write_websocket_upgrade(mut tx,key,"",[])
+    std.sys.Net.send(fd,tx)?
+    rx.clear()
+    let first = read_game(fd,mut rx)?
+    assert first is .Hello(h) && h.incompatibility().is_none() && h.process_id == .Some("test")
+    let messages = [mycelium.protocol.HostMessage.Welcome,
+        mycelium.protocol.HostMessage.Request { id:9,tool:"step_sim",args:obj([("ticks",uint(2))]) },
+        mycelium.protocol.HostMessage.HeartbeatPing(21)]
+    for msg in messages {
+        let text = msg.to_json() ?? fail std.sys.io(.Invalid,"wire")
+        std.sys.Net.send(fd,http.ws_encode_frame(true,1,text,.None))?
+    }
+    assert read_game(fd,mut rx)? is .Response { id:9,outcome:.Ok(_) }
+    assert read_game(fd,mut rx)? is .HeartbeatPong { seq:21,tick:2 }
+    std.sys.Net.send(fd,http.ws_encode_frame(true,1,"{\"type\":\"shutdown\"}",.None))?
+}
+test "native loopback host upgrades, receives masked requests and heartbeat replies, and shuts down" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move fd)
+        let port = std.sys.Net.local_port(fd)?
+        scope {
+            let task = fork { (try serve(fd)).is_ok() }
+            defer { assert std.tasks.Task.join_ok(move task) }
+            let client = ControlClient.connect("ws://127.0.0.1:$port/control?process=test",
+                mycelium.protocol.Hello { process_id:.Some("test"),title:"loopback",role:"standalone" })?
+            defer ControlClient.close(move client)
+            let start = std.sys.Clock.now()
+            let stopped = false
+            while !stopped && std.sys.Clock.now()-start < 3000000000 {
+                if client.poll_host_message()? is .Some(m) {
+                    match m {
+                        .Request { id,tool,args } => {
+                            assert tool == "step_sim" && field(args,"ticks").as_u64() == .Some(2)
+                            client.send_game_message(.Response { id,outcome:result(obj([("ticks_run",uint(2))])) })?
+                        },
+                        .HeartbeatPing(seq) => client.send_heartbeat(seq,2)?,
+                        .Shutdown => stopped = true,
+                        _ => { assert false },
+                    }
+                }
+            }
+            assert stopped
+        }
+    }
+}

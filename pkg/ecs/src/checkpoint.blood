@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+// Logical rows only. Page handles and allocator addresses never leave the host.
+@derive(std.Json)
+struct SavedRow { slug:str, layout:str, bytes:str }
+@derive(std.Json)
+struct SavedEntity { id:u64,flags:u16,name:u32,lineage:u32,parent:u64,rows:Vec<SavedRow> = [] }
+@derive(std.Json)
+struct SavedHandles { symbols:Vec<str> = [],blobs:Vec<str> = [],free:Vec<u64> = [] }
+@derive(std.Json)
+struct Checkpoint {
+    tick:u64,rng:u64,presentation_rng:u64,digest:str,
+    entities:Vec<SavedEntity> = [],tuners:Vec<SavedRow> = [],authority:SavedHandles,local:SavedHandles,
+}
+
+fn handles(a:Arena,p:PageStore,table:HandleTable,ids:IdSource,bit:u64) -> SavedHandles {
+    let h = SavedHandles { symbols:table.symbols.clone() }
+    for id in ids.free { h.free.push(id.raw()) }
+    for i in 0..table.blobs.len() {
+        if a.read_blob(p,mycelium.schema.BlobId { value:bit | (i+1) }) is .Some(data) {
+            h.blobs.push(std.enc.base64_str(data,.Standard))
+        }
+    }
+    move h
+}
+pub fn World.checkpoint_json(w:World) -> str {
+    let digest = w.state_digest().to_hex()
+    let s = w.state
+    lease(w.host,{ mut p =>
+        let a = p.arenas.entries[s.arena].data
+        let ids = p.reservations.entries[s.reservations].data
+        let c = Checkpoint { tick:s.tick,rng:s.rng.cursor(),presentation_rng:s.presentation_rng.cursor(),digest:digest.clone(),
+            authority:handles(a,p.blobs,a.authority,ids.authority,0),local:handles(a,p.blobs,a.local,ids.local,LOCAL_BLOB_BIT) }
+        let registry = p.generations.entries[s.generation].data.registry
+        for table in s.storage.tables {
+            for page in table.pages {
+                for id in p.pages.pages[page.value.to_u64()].entities {
+                    let .Some(h) = s.directory.lookup(p.slots,id) else { continue }
+                    let e = SavedEntity { id:id.raw(),flags:h.flags.value,name:h.name.value,lineage:h.lineage.value,parent:h.parent.value }
+                    for col in table.layout.columns {
+                        let d = registry.rows[col.id.value.to_u64()].descriptor
+                        e.rows.push(SavedRow { slug:d.slug.clone(),layout:d.layout_hash().to_hex(),bytes:std.enc.base64_str(table.read(p.pages,h.location,col),.Standard) })
+                    }
+                    c.entities.push(move e)
+                }
+            }
+        }
+        for t in p.tuners.entries[s.tuners].data.rows {
+            c.tuners.push(SavedRow { slug:t.schema.slug.clone(),layout:t.schema.layout_hash().to_hex(),bytes:std.enc.base64_str(t.live,.Standard) })
+        }
+        std.json.encode(c)
+    })
+}
+fn restore_handles(mut a:Arena,mut blobs:PageStore,h:SavedHandles,local:bool) -> bool {
+    for name in h.symbols {
+        if local { let _ = a.local.intern_symbol(name,LOCAL_SYMBOL_BIT) }
+        else { let _ = a.authority.intern_symbol(name,0) }
+    }
+    for value in h.blobs {
+        let .Ok(data) = try std.enc.base64_decode_vec(value,.Standard) else { return false }
+        let _ = a.alloc_blob(mut blobs,data,local)
+    }
+    true
+}
+fn seek(mut rng:sgl.core.SplitMix64,cursor:u64) -> bool {
+    for _ in 0..10000000 {
+        if rng.cursor() == cursor { return true }
+        let _ = rng.next_u64()
+    }
+    false
+}
+fn restore_ids(mut ids:IdSource,h:SavedHandles,rows:[SavedEntity],local:bool) -> bool {
+    let seen = Map.new<u32,bool>()
+    for e in rows {
+        let .Some(id) = mycelium.schema.EntityId.from_raw(e.id) else { return false }
+        if id.is_local() != local { continue }
+        if seen.lookup(id.slot()).is_some() { return false }
+        seen.insert(id.slot(),true)
+        ids.next += 1
+    }
+    for raw in h.free {
+        let .Some(id) = mycelium.schema.EntityId.from_raw(raw) else { return false }
+        if id.is_local() != local || seen.lookup(id.slot()).is_some() { return false }
+        seen.insert(id.slot(),true)
+        ids.free.push(id)
+        ids.next += 1
+    }
+    for i in 0..ids.next.to_u64() {
+        let slot = if local { i.to_u32() | mycelium.schema.EntityId.LOCAL_SLOT_BIT } else { i.to_u32() }
+        if seen.lookup(slot).is_none() { return false }
+    }
+    true
+}
+/// Restore only into a fresh isolated world, with its bound generation.
+pub fn World.restore_checkpoint(mut w:World,text:str,tick:u64) -> bool {
+    let .Ok(c) = try std.json.decode<Checkpoint>(text) else { return false }
+    if c.tick != tick || w.tick() != 0 || !w.entities().is_empty() { return false }
+    let ok = w.edit({ mut p,mut s,mut trace =>
+        if !seek(mut s.rng,c.rng) || !seek(mut s.presentation_rng,c.presentation_rng) { return false }
+        s.tick = tick
+        let ids = Reservations {}
+        if !restore_ids(mut ids.authority,c.authority,c.entities,false) || !restore_ids(mut ids.local,c.local,c.entities,true) { return false }
+        s.reservations = detach_ids(mut p.reservations,s.reservations)
+        p.reservations.entries[s.reservations].data = move ids
+        s.detach_arena(mut p)
+        if !restore_handles(mut p.arenas.entries[s.arena].data,mut p.blobs,c.authority,false) ||
+            !restore_handles(mut p.arenas.entries[s.arena].data,mut p.blobs,c.local,true) { return false }
+        for e in c.entities {
+            let .Some(id) = mycelium.schema.EntityId.from_raw(e.id) else { return false }
+            s.spawn_reserved(mut p,id,mycelium.schema.EntityFlags { value:e.flags })
+            let _ = s.directory.edit(mut p.slots,id,{ mut h => h.name.value = e.name; h.lineage.value = e.lineage })
+            for row in e.rows {
+                let .Some(cid) = p.generations.entries[s.generation].data.registry.resolve_id(row.slug) else { return false }
+                if p.generations.entries[s.generation].data.registry.rows[cid.value.to_u64()].descriptor.layout_hash().to_hex() != row.layout { return false }
+                let .Ok(data) = try std.enc.base64_decode_vec(row.bytes,.Standard) else { return false }
+                if !s.change(mut p,id,cid,.Some(data.view_of()),mut trace,.PreSim,"") { return false }
+            }
+        }
+        for e in c.entities {
+            if e.parent == 0 { continue }
+            let .Some(id) = mycelium.schema.EntityId.from_raw(e.id) else { return false }
+            let .Some(parent) = mycelium.schema.EntityId.from_raw(e.parent) else { return false }
+            if !s.directory.set_parent(mut p.slots,id,.Some(parent)) { return false }
+        }
+        true
+    })
+    if !ok { return false }
+    for row in c.tuners {
+        let .Ok(data) = try std.enc.base64_decode_vec(row.bytes,.Standard) else { return false }
+        if !w.write_tuner_raw(mycelium.schema.fnv1a_64(row.slug),data) { return false }
+    }
+    w.state_digest().to_hex() == c.digest
+}

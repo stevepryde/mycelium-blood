@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director.gpu
+
+pub linear struct DirectorHud {
+    priv renderer: sgl.r2d.Renderer, priv draws: sgl.r2d.DrawList = sgl.r2d.DrawList.new(),
+    priv inset: sgl.r2d.Handle<sgl.r2d.Texture>, priv ready: bool = false,
+    priv white: sgl.r2d.Handle<sgl.r2d.Texture>, priv queue: u64,
+}
+pub fn DirectorHud.new(gpu: sgl.r3d.UploadContext, size: [u32;2], format: sgl.gpu.TextureFormat)
+    -> DirectorHud needs { sgl.gpu.Driver } fails { mycelium.director.Error } {
+    let .Ok(r) = try sgl.r2d.Renderer.try_new(gpu.device,gpu.queue,size[0],size[1],format)
+        else { fail mycelium.director.invalid("HUD allocation") }
+    errdefer sgl.r2d.Renderer.release(move r)
+    let assets = sgl.r2d.Assets.new<sgl.r2d.Texture>()
+    let .Ok(white) = try r.white_texture(mut assets) else { fail mycelium.director.invalid("HUD texture") }
+    let inset = assets.insert("agent",sgl.r2d.Texture { width:240,height:135,rgba:Vec.zeroed_u8(240*135*4) })
+    let .Some(tex) = assets.get(inset) else { fail mycelium.director.invalid("PiP texture") }
+    if (try r.upload_texture(inset,tex)).is_err() { fail mycelium.director.invalid("PiP upload") }
+    DirectorHud { renderer: move r, white, inset, queue: gpu.queue }
+}
+pub fn DirectorHud.release(move h: DirectorHud) needs { sgl.gpu.Driver } {
+    let DirectorHud { renderer, .. } = move h
+    sgl.r2d.Renderer.release(move renderer)
+}
+/// The primary renders into this attachment first. encode_screen loads its contents.
+pub fn DirectorHud.target(mut h: DirectorHud, size: [u32;2]) -> sgl.r3d.ViewTarget needs { sgl.gpu.Driver } fails { mycelium.director.Error } {
+    if (try h.renderer.try_set_target_size(size[0],size[1])).is_err() { fail mycelium.director.invalid("HUD resize") }
+    sgl.r3d.ViewTarget { view_id: h.renderer.scene_view(), texture: h.renderer.scene_texture(), size, format: sgl.r2d.SCENE_FORMAT }
+}
+const PANEL: [f32;4] = [0.035,0.06,0.09,0.93]
+const ACCENT: [f32;4] = [0.32,0.94,0.79,1.0]
+priv fn DirectorHud.rect(mut h: DirectorHud, x: f32,y: f32,w: f32,height: f32,color: [f32;4]) {
+    let draw = sgl.r2d.SpriteInstance.new(h.white,math.Vec2.new(x+w*0.5,y+height*0.5))
+    draw.scale = math.Vec2.new(w,height)
+    draw.color = color
+    h.draws.push_screen(draw)
+}
+priv fn DirectorHud.border(mut h: DirectorHud,x:f32,y:f32,w:f32,height:f32) {
+    h.rect(x,y,w,2.0,ACCENT)
+    h.rect(x,y+height-2.0,w,2.0,ACCENT)
+    h.rect(x,y,2.0,height,ACCENT)
+    h.rect(x+w-2.0,y,2.0,height,ACCENT)
+}
+pub fn DirectorHud.draw(mut h: DirectorHud,d: mycelium.director.Director,drawer: mycelium.director.TunerDrawer,size: f32,draft:str,encoder: u64)
+    needs { sgl.gpu.Driver } {
+    let ui = h.renderer.ui_size()
+    h.draws.clear()
+    if d.pill() {
+        h.rect(ui.x*0.5-42.0,ui.y-28.0,84.0,18.0,PANEL)
+        let status = if !d.error.is_empty() { "ERROR" } else if d.mode == .HistoryPreview { "HISTORY" }
+            else if d.locked { "AGENT" } else { "PAUSED" }
+        h.text(ui.x*0.5-34.0,ui.y-23.0,status,10)
+    }
+    if d.mode != .Playing && !d.hidden {
+        if d.hover.is_some() { h.border(d.cursor.x-8.0,d.cursor.y-8.0,16.0,16.0) }
+        for pin in d.pins {
+            let p = mycelium.api.WorldPos3d { chunk: pin.chunk, local: pin.local_pos }
+            let v = d.camera.pose.local.rotation.conjugate().mul_vec3(p.relative_to(d.camera.pose.chunk,size).sub(d.camera.pose.local.position))
+            if -v.z < d.camera.lens.near { continue }
+            let scale = ui.y / (-2.0*v.z*std.f32.tan(d.camera.lens.fov_y_degrees*std.f32.PI/360.0))
+            h.border(ui.x*0.5+v.x*scale-5.0,ui.y*0.5-v.y*scale-5.0,10.0,10.0)
+        }
+        if d.help {
+            h.rect(12.0,12.0,200.0,140.0,PANEL)
+            h.text(24.0,24.0,"WASD QE   FLY",28)
+            h.text(24.0,44.0,"RMB   LOOK    F   FOCUS",28)
+            h.text(24.0,64.0,"SHIFT   BOOST / ADD",28)
+            h.text(24.0,84.0,"P   AGENT    F2   TUNE",28)
+            h.text(24.0,104.0,"H   HIDE    ESC   BACK",28)
+            h.text(24.0,124.0,"Z AREA   T TELEPORT   TAB PLAY",28)
+        }
+        if d.composer {
+            h.rect(ui.x*0.5-160.0,ui.y-108.0,320.0,56.0,PANEL)
+            h.text(ui.x*0.5-148.0,ui.y-96.0,draft,48)
+            h.text(ui.x*0.5-148.0,ui.y-72.0,"ENTER SUBMIT  CTRL S NOTE  CTRL SHIFT S RULE",48)
+        }
+        if drawer.open {
+            let count = drawer.visible(ui.y)
+            h.rect(ui.x-236.0,12.0,224.0,52.0+24.0*count.to_f32(),PANEL)
+            h.text(ui.x-220.0,28.0+24.0*count.to_f32(),"COMMIT TO SOURCE      REVERT",32)
+            for i in 0..count {
+                let y = 20.0+i.to_f32()*24.0
+                if y+10.0 > ui.y { break }
+                h.text(ui.x-220.0,y,drawer.fields[drawer.first+i],32)
+                h.rect(ui.x-220.0,y+10.0,192.0,3.0,ACCENT)
+            }
+        }
+        h.rect(12.0,ui.y-42.0,ui.x-24.0,4.0,if d.mode == .HistoryPreview { ACCENT } else { PANEL })
+        if d.pip_rect([ui.x.to_u32(),ui.y.to_u32()]) is .Some(r) {
+            if h.ready { h.draws.push_screen(sgl.r2d.SpriteInstance.new(h.inset,math.Vec2.new(r[0].to_f32()+120.0,75.5))) }
+            h.border(r[0].to_f32(),8.0,240.0,135.0)
+        }
+    }
+    h.renderer.encode_screen(h.queue,encoder,mut h.draws)
+}
+pub fn DirectorHud.present(h: DirectorHud,encoder:u64,target:sgl.r3d.ViewTarget) needs { sgl.gpu.Driver } {
+    h.renderer.encode_blit_scene(encoder,target.view_id,target.size[0],target.size[1])
+}
+
+
+priv fn DirectorHud.text(mut h:DirectorHud,x:f32,y:f32,label:str,limit:u64) {
+    let i = 0u64
+    for c in label.chars() {
+        if i >= limit { break }
+        let columns = mycelium.render.gpu.glyph(c)
+        for col in 0..5 {
+            for row in 0..7 {
+                if columns[col] & (1u8 << row.to_u8()) != 0 {
+                    h.rect(x+(6*i+col).to_f32(),y+row.to_f32(),1.0,1.0,ACCENT)
+                }
+            }
+        }
+        i += 1
+    }
+}
+/// A clean observation changes infrequently. Upload once per capture and reuse on every HUD frame.
+pub fn DirectorHud.update_inset(mut h:DirectorHud,last:mycelium.director.Observation) needs { sgl.gpu.Driver } {
+    let pixels = Vec.zeroed_u8(240*135*4)
+    let w = last.request.width.to_u64()
+    let height = last.request.height.to_u64()
+    if w == 0 || height == 0 || last.frame.rgba.len() != w*height*4 { return }
+    for y in 0..135 {
+        for x in 0..240 {
+            let src = ((height*y/135)*w+(w*x/240))*4
+            pixels.copy_from_slice(4*(y*240+x),last.frame.rgba,src,4)
+        }
+    }
+    h.ready = h.renderer.replace_texture(h.inset,sgl.r2d.Texture { width:240,height:135,rgba:move pixels }) ?? false
+}

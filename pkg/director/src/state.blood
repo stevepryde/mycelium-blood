@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+@derive(Show)
+pub struct Error { pub message: str }
+fn invalid(move message: str) -> Error { Error { message } }
+
+@derive(Copy, Eq)
+pub enum Mode { Playing, Director, HistoryPreview }
+@derive(Copy)
+pub struct Flight {
+    pub forward: bool = false, pub back: bool = false, pub left: bool = false, pub right: bool = false,
+    pub up: bool = false, pub down: bool = false, pub boost: bool = false, pub look: bool = false,
+}
+pub struct Director {
+    pub mode: Mode = .Playing, pub paused: bool = false, priv prior: bool = false,
+    pub camera: mycelium.render.gpu.Camera3d = mycelium.render.gpu.Camera3d {},
+    pub flight: Flight = Flight {}, pub speed: f32 = 6.0, priv yaw: f32 = 0.0, priv pitch: f32 = 0.0,
+    pub help: bool = false, pub hidden: bool = false, pub pip: bool = false,
+    pub locked: bool = false, pub error: str = "", pub area: bool = false, pub composer: bool = false,
+    pub hover: Option<mycelium.render.gpu.PickHit> = .None,
+    pub cursor: math.Vec2 = math.Vec2.ZERO, priv press: Option<math.Vec2> = .None,
+    priv start: Option<mycelium.api.WorldPos3d> = .None,
+    pub pins: Vec<mycelium.protocol.DirectorPin> = [], pub zones: Vec<mycelium.protocol.DirectorZone> = [],
+    pub clips: Vec<mycelium.protocol.DirectorClip> = [], pub annotations: Vec<mycelium.protocol.DirectorAnnotation> = [],
+}
+pub fn Director.pill(d: Director) -> bool { d.paused || d.mode == .HistoryPreview || d.locked || !d.error.is_empty() }
+pub fn Director.pip_rect(d: Director, size: [u32;2]) -> Option<[u32;4]> {
+    if d.mode == .Playing || !d.pip { return .None }
+    .Some([std.u32.saturating_sub(size[0], 248), 8, 240, 135])
+}
+pub fn Director.cancel(mut d: Director) { d.press = .None; d.start = .None }
+pub fn Director.toggle(mut d: Director, role: mycelium.api.SimRole, camera: mycelium.render.gpu.Camera3d) {
+    d.cancel()
+    d.flight = Flight {}
+    d.hover = .None
+    if d.mode == .Playing {
+        d.prior = d.paused
+        if role == .Standalone { d.paused = true }
+        d.mode = .Director
+        d.camera = camera.clone()
+        d.angles(d.forward())
+    } else {
+        d.mode = .Playing
+        d.paused = d.prior
+        d.composer = false
+        d.help = false
+    }
+}
+fn Director.forward(d: Director) -> math.Vec3 { d.camera.pose.local.rotation.mul_vec3(math.Vec3.new(0.0,0.0,-1.0)) }
+fn Director.angles(mut d: Director, v: math.Vec3) {
+    d.yaw = std.f32.atan2(-v.x,-v.z)
+    d.pitch = std.f32.atan2(v.y, std.f32.sqrt(v.x*v.x + v.z*v.z))
+}
+pub fn Director.wheel(mut d: Director, delta: f32) {
+    if delta.is_finite() { d.speed = std.num.clamp(d.speed * (1.0 + std.num.clamp(delta,-4.0,4.0)*0.2),0.1,512.0) }
+}
+pub fn Director.look(mut d: Director, dx: f32, dy: f32) {
+    d.cancel()
+    if !dx.is_finite() || !dy.is_finite() { return }
+    d.yaw -= dx*0.003
+    d.pitch = std.num.clamp(d.pitch-dy*0.003,-1.569,1.569)
+    d.camera.pose.local.rotation = math.Quat.from_rotation_y(d.yaw).mul(math.Quat.from_rotation_x(d.pitch))
+}
+priv fn axis(a: bool, b: bool) -> f32 { if a == b { 0.0 } else if a { 1.0 } else { -1.0 } }
+pub fn Director.fly(mut d: Director, dt: f32, size: f32) {
+    let f = d.flight
+    let v = math.Vec3.new(axis(f.right,f.left),axis(f.up,f.down),axis(f.back,f.forward))
+    if v == math.Vec3.ZERO || !dt.is_finite() || dt <= 0.0 { return }
+    d.cancel()
+    let step = d.camera.pose.local.rotation.mul_vec3(v.normalize_or_zero()).scale(dt*d.speed*(if f.boost { 4.0 } else { 1.0 }))
+    d.camera.pose.local.position = d.camera.pose.local.position.add(step)
+    d.camera.pose.normalize(size)
+}
+pub fn Director.focus(mut d: Director, size: f32) {
+    if d.pins.is_empty() { return }
+    let p = d.pins[d.pins.len()-1]
+    let target = mycelium.api.WorldPos3d { chunk: p.chunk, local: p.local_pos }
+    let v = target.relative_to(d.camera.pose.chunk,size).sub(d.camera.pose.local.position)
+    if v != math.Vec3.ZERO { d.angles(v); d.look(0.0,0.0) }
+}
+pub fn Director.pointer(mut d: Director, at: math.Vec2) {
+    d.cursor = at
+    if d.press is .Some(p) && !d.area && at.sub(p).length() > 3.0 { d.cancel() }
+}
+priv fn Flight.moving(f:Flight) -> bool {
+    f.forward != f.back || f.left != f.right || f.up != f.down || f.look
+}
+pub fn Director.begin(mut d: Director) {
+    d.cancel()
+    if d.mode == .Playing || d.flight.moving() { return }
+    if d.hover is .Some(hit) { d.press = .Some(d.cursor); d.start = .Some(hit.world_pos) }
+}
+pub fn Director.select(mut d: Director, s: mycelium.sim.Simulation) {
+    let .Some(a) = d.start else { return }
+    d.cancel()
+    if d.flight.moving() { return }
+    let .Some(hit) = d.hover else { return }
+    let b = hit.world_pos
+    let size = s.world.chunk_size()
+    if d.area {
+        let half = a.delta_to(b,size).scale(0.5)
+        if half == math.Vec3.ZERO { return }
+        let center = a.add_offset(half,size)
+        d.zones.push(mycelium.protocol.DirectorZone { name: "@zone_${d.zones.len()+1}", center_chunk: center.chunk,
+            center_local: center.local, half_extents: math.Vec3.new(half.x.abs(),std.num.max(0.5,half.y.abs()),half.z.abs()) })
+    } else {
+        if !d.flight.boost { d.pins.clear() }
+        let pin = pin_at(s,hit)
+        pin.name = "@${d.pins.len()+1}"
+        d.pins.push(move pin)
+    }
+    d.composer = true
+}
+pub fn Director.bookmark_clip(mut d: Director, start: u64, end: u64) fails { Error } {
+    if start >= end { fail invalid("empty clip") }
+    d.clips.push(mycelium.protocol.DirectorClip { name: "@clip_${d.clips.len()+1}", start_tick: start, end_tick: end })
+}
+pub fn Director.focus_state(d: Director, world: mycelium.ecs.World, tick: u64) -> mycelium.protocol.DirectorFocusState {
+    mycelium.protocol.DirectorFocusState {
+        director_active: d.mode != .Playing, paused: d.paused, tick, camera_chunk: d.camera.pose.chunk,
+        camera_local: d.camera.pose.local.position, camera_forward: d.forward(), fov_y_degrees: d.camera.lens.fov_y_degrees,
+        pins: d.pins.clone(), zones: d.zones.clone(), clips: d.clips.clone(), annotations: d.annotations.clone(),
+        dirty_tuners: dirty(world),
+    }
+}
+
+pub fn Director.new() -> Director { Director {} }

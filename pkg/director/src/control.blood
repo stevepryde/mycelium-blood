@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+pub linear struct ControlClient {
+    priv fd: std.os.Fd, priv rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new(), priv fragments: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv partial: bool = false,
+}
+pub fn ControlClient.close(move c: ControlClient) needs { std.sys.Net } {
+    let ControlClient { fd,.. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+priv fn ControlClient.flush(mut c: ControlClient) needs { std.sys.Net } fails { std.sys.IoError } {
+    while c.tx.len() > 0 {
+        let n = try { std.sys.Net.send_from(c.fd,c.tx,0)? } catch {
+            std.sys.IoError { kind: .WouldBlock,.. } => return, _ => ?,
+        }
+        if n == 0 { return }
+        c.tx.consume(n)
+    }
+}
+priv fn ControlClient.send(mut c: ControlClient, code: u8, data: [u8])
+    needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
+    if c.tx.len()+data.len() > 67108864 { fail std.sys.io(.Invalid,"control backlog") }
+    let m = std.sys.Random.bytes(4) ?? fail std.sys.io(.Invalid,"random source")
+    c.tx.push_bytes(http.ws_encode_frame(true,code,data,.Some([m[0],m[1],m[2],m[3]])))
+    c.flush()?
+}
+pub fn ControlClient.send_game_message(mut c: ControlClient, msg: mycelium.protocol.GameMessage)
+    needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
+    let text = try { msg.to_json()? } catch { e => fail std.sys.io(.Invalid,e.message) }
+    c.send(1,text)?
+}
+pub fn ControlClient.send_heartbeat(mut c: ControlClient, seq: u64, tick: u64)
+    needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
+    c.send_game_message(.HeartbeatPong { seq,tick })?
+}
+priv fn ControlClient.receive(mut c: ControlClient) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = try { std.sys.Net.recv_upto(c.fd,mut c.rx,65536)? } catch {
+        std.sys.IoError { kind: .WouldBlock,.. } => return false, _ => ?,
+    }
+    if n == 0 { fail std.sys.io(.Invalid,"closed control connection") }
+    true
+}
+pub fn ControlClient.poll_host_message(mut c: ControlClient) -> Option<mycelium.protocol.HostMessage>
+    needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
+    c.flush()?
+    for _ in 0..16 {
+        match http.ws_decode_frame(c.rx,67108864) {
+            .Incomplete => { if !c.receive()? { return .None } },
+            .Frame { frame,consumed } => {
+                c.rx.consume(consumed)
+                if frame.masked { fail std.sys.io(.Invalid,"masked server message") }
+                match frame.opcode {
+                    9 => { c.send(10,frame.payload)?; continue },
+                    10 => continue,
+                    1 if !c.partial => (),
+                    0 if c.partial => (),
+                    _ => fail std.sys.io(.Invalid,"unexpected control frame"),
+                }
+                if c.fragments.len()+frame.payload.len() > 67108864 { fail std.sys.io(.Invalid,"message too large") }
+                c.fragments.push_bytes(frame.payload)
+                c.partial = !frame.fin
+                if c.partial { continue }
+                let text = c.fragments.to_str() ?? fail std.sys.io(.Invalid,"invalid UTF-8")
+                c.fragments.clear()
+                return .Some(try { mycelium.protocol.HostMessage.from_json(text)? } catch { e => fail std.sys.io(.Invalid,e.message) })
+            },
+            _ => fail std.sys.io(.Invalid,"invalid control frame"),
+        }
+    }
+    .None
+}
+pub fn ControlClient.connect(url: str, hello: mycelium.protocol.Hello) -> ControlClient
+    needs { std.sys.Net,std.sys.Clock,std.sys.Random } fails { std.sys.IoError } {
+    if !url.starts_with("ws://127.0.0.1:") || url.contains("\r") || url.contains("\n") { fail std.sys.io(.Invalid,"loopback only") }
+    let host = url[5..].clone().split("/")[0].clone()
+    let target = if host.len()+5 == url.len() { "/" } else { url[host.len()+5..].clone() }
+    let addr = std.sys.SocketAddr.parse(host) ?? fail std.sys.io(.Invalid,"control address")
+    let key = std.enc.base64_str(std.sys.Random.bytes(16) ?? fail std.sys.io(.Invalid,"random source"),.Standard)
+    let c = ControlClient { fd: std.sys.Net.connect(addr,.None)? }
+    errdefer ControlClient.close(move c)
+    std.sys.Net.send(c.fd,"GET $target HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+    std.sys.Net.set_nonblocking(c.fd,true)?
+    let start = std.sys.Clock.now()
+    loop {
+        if std.sys.Clock.now()-start > 5000000000 || c.rx.len() > 65536 { fail std.sys.io(.TimedOut,"upgrade") }
+        if !c.receive()? { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        let bytes: [u8] = c.rx
+        let end = 0u64
+        while end+4 <= bytes.len() && !std.bytes.eq(bytes[end..end+4],"\r\n\r\n") { end += 1 }
+        if end+4 > bytes.len() { continue }
+        let head = std.text.from_utf8_slice(bytes[..end]) ?? ""
+        let valid = false
+        for line in head.lines() {
+            let i = line.find(":") ?? 0
+            if line[..i].eq_ignore_ascii_case("Sec-WebSocket-Accept") && line[i+1..].trim() == http.websocket_accept_key(key) { valid = true }
+        }
+        if !valid || !head.starts_with("HTTP/1.1 101 ") { fail std.sys.io(.Invalid,"upgrade refused") }
+        c.rx.consume(end+4)
+        break
+    }
+    c.send_game_message(.Hello(hello.clone()))?
+    while std.sys.Clock.now()-start < 5000000000 {
+        if c.poll_host_message()? is .Some(m) {
+            if m is .Welcome { return move c }
+            if m is .Refused(reason) { fail std.sys.io(.Invalid,reason) }
+            fail std.sys.io(.Invalid,"expected Welcome")
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail std.sys.io(.TimedOut,"Welcome")
+}
+pub fn ControlClient.from_env(role: str,title: str) -> Option<ControlClient>
+    needs { std.sys.Net,std.sys.Clock,std.sys.Random,std.sys.Env,std.sys.Process } fails { std.sys.IoError } {
+    let .Some(url) = std.sys.Env.var(mycelium.protocol.ENV_CONTROL_URL) else { return .None }
+    .Some(ControlClient.connect(url,mycelium.protocol.Hello { role: role.clone(), title: title.clone(),
+        process_id: std.sys.Env.var(mycelium.protocol.ENV_PROCESS_ID), pid: .Some(std.sys.Process.pid()) })?)
+}

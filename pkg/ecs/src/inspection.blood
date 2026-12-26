@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+pub fn World.manifest(w: World) -> mycelium.api.ModuleManifest {
+    lease(w.host, { mut p => p.generations.entries[w.state.generation].data.manifest.clone() })
+}
+pub fn World.entities(w: World) -> Vec<mycelium.schema.EntityId> {
+    lease(w.host, { mut p =>
+        let ids = Vec.new<mycelium.schema.EntityId>()
+        for t in w.state.storage.tables {
+            for h in t.pages { ids.append_copy(p.pages.pages[h.value.to_u64()].entities) }
+        }
+        ids.sort_unstable()
+        move ids
+    })
+}
+pub fn World.symbols(w: World) -> mycelium.schema.SymbolTable {
+    lease(w.host, { mut p =>
+        let table = mycelium.schema.SymbolTable.new()
+        for name in p.arenas.entries[w.state.arena].data.authority.symbols {
+            if (try table.intern_symbol(name)).is_err() { break }
+        }
+        move table
+    })
+}
+pub fn World.write_tuner_raw(mut w: World, hash: u64, row: [u8]) -> bool {
+    w.edited = true
+    w.edit({ mut p, mut s, mut _trace =>
+        s.tuners = detach_tuners(mut p.tuners, s.tuners)
+        p.tuners.entries[s.tuners].data.write(hash, row)
+    })
+}
+pub fn TunerRegistry.baseline(r: TunerRegistry, hash: u64) -> Option<[u8]> from { r } {
+    for t in r.rows { if t.schema.slug_hash == hash { return .Some(t.disk.view_of()) } }
+    .None
+}
+/// A trapped external callback must abort the same transaction as an invalid write.
+pub fn SystemView.abort_system(mut v: SystemView) { v.write_faulted = true }
+pub fn PlayerInputState.visit(p: PlayerInputState, visit: (u32, PlayerActionFrame) -> ()) {
+    for i in 0..p.ids.len() { visit(p.ids[i], p.frames[i]) }
+}
+
+pub fn RewindRing.input_at(r: RewindRing, tick: u64) -> Option<view PlayerInputState> from { r } {
+    if tick < r.start || tick-r.start >= r.count { return .None }
+    r.inputs.get_view((r.first+tick-r.start)%r.inputs.len())
+}
+
+pub fn RewindRing.oldest_tick(r: RewindRing) -> Option<u64> {
+    if r.frames.is_empty() { .None } else { .Some(r.frames[0].tick()) }
+}

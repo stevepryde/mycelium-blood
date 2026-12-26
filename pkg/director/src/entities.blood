@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+fn schemas(s: mycelium.sim.Simulation, filter: str) -> std.json.Value fails { Error } {
+    let m = s.world.manifest()
+    for c in mycelium.api.builtin_component_descriptors() { if !m.components.any({ x => x.slug == c.slug }) { m.components.push(c.clone()) } }
+    for c in mycelium.api.builtin_event_descriptors() { if !m.events.any({ x => x.slug == c.slug }) { m.events.push(c.clone()) } }
+    m.tuners = descriptors(s.world)
+    let raw = m.to_json()
+    let out = std.json.object()
+    for key in ["components","events","tuners","systems","probes","procgen_stages","intents"] {
+        let rows = std.buf.new<std.json.Value>()
+        let group = field(raw,key)
+        for row in values(group)? {
+            if string(row,"slug").contains(filter) || string(field(row,"descriptor"),"slug").contains(filter) { rows.push(row.clone()) }
+        }
+        out.push(key,.List(rows))
+    }
+    for key in ["prefabs","regions"] {
+        let rows = std.buf.new<std.json.Value>()
+        let slugs = if key == "prefabs" { s.prefabs.slugs() } else { s.regions.slugs() }
+        for slug in slugs { if slug.contains(filter) { rows.push(.Str(slug.clone())) } }
+        out.push(key,.List(rows))
+    }
+    out.finish()
+}
+fn inspect(s: mycelium.sim.Simulation,id: mycelium.schema.EntityId) -> std.json.Value fails { Error } {
+    let .Some(h) = s.world.header(id) else { fail invalid("unknown entity") }
+    let pos = s.hierarchy.world_pos(id)
+    let pin = pin_at(s,mycelium.render.gpu.PickHit { entity: .Some(id), lineage: h.lineage, world_pos: pos ?? mycelium.api.WorldPos3d {},
+        normal: math.Vec3.ZERO, depth: 0.0 })
+    let out = std.json.object()
+    out.push("entity",uint(id.raw()))
+    let syms = s.world.symbols()
+    if syms.resolve_symbol(h.name) is .Some(name) { out.push("name",.Str(name.to_owned())) }
+    out.push("lineage",uint(h.lineage.value.to_u64()))
+    out.push("lineage_info",json(pin.lineage.to_json())?)
+    out.push("components",pin.components ?? .Null)
+    out.push("parent",uint(h.parent.value))
+    out.push("first_child",uint(h.first_child.value))
+    out.push("next_sibling",uint(h.next_sibling.value))
+    if pos is .Some(p) && pin.global_pos is .Some(g) {
+        out.push("world_pose",obj([("position",pos_json(p)),("global_pos",list([std.json.Value.from_f64(g[0]),
+            std.json.Value.from_f64(g[1]),std.json.Value.from_f64(g[2])]))]))
+    }
+    out.finish()
+}
+fn query(s: mycelium.sim.Simulation,d: Director,a: std.json.Value) -> std.json.Value fails { Error } {
+    let limit = count(a,"limit",100,1,std.u64.MAX)?
+    let required = names(field(a,"components"))?
+    let excluded = names(field(a,"without"))?
+    let near = field(a,"near")
+    let center = if near.is_null() { mycelium.api.WorldPos3d {} } else { d.position(near)? }
+    let radius = if near.is_null() { 0.0f32 } else { scalar(field(near,"radius"))? }
+    if radius < 0.0 { fail invalid("negative radius") }
+    let rows = std.buf.new<std.json.Value>()
+    for id in s.world.entities() {
+        if !near.is_null() {
+            let .Some(p) = s.hierarchy.world_pos(id) else { continue }
+            if p.distance_squared_to(center,s.world.chunk_size()) > radius*radius { continue }
+        }
+        let row = inspect(s,id)?
+        let c = field(row,"components")
+        if !string(row,"name").contains(string(a,"name")) || required.any({ key => c.get_view(key).is_none() }) ||
+           excluded.any({ key => c.get_view(key).is_some() }) { continue }
+        let lineage = string(a,"lineage")
+        if !field(row,"lineage_info").encode().contains(lineage) && field(row,"lineage").encode() != lineage { continue }
+        rows.push(move row)
+        if rows.len() == limit { break }
+    }
+    .List(rows)
+}
+priv fn trace_filter(a:std.json.Value,key:str) -> Option<str> fails { Error } {
+    if a.get_view(key) is .Some(v) && !v.is_null() {
+        return .Some(v.as_str() ?? fail invalid("expected string $key"))
+    }
+    .None
+}
+fn trace(w: mycelium.ecs.World, a: std.json.Value) -> std.json.Value fails { Error } {
+    let filter = mycelium.ecs.TraceFilter { since: count(a,"since_tick",0,0,std.u64.MAX)? }
+    if a.get_view("entity") is .Some(x) { filter.entity = .Some(entity(x)?) }
+    let requested = trace_filter(a,"kind")?
+    if trace_filter(a,"system")? is .Some(name) { filter.system_hash = .Some(mycelium.schema.fnv1a_64(name)) }
+    if trace_filter(a,"component")? is .Some(name) { filter.component_hash = .Some(mycelium.schema.fnv1a_64(name)) }
+    if trace_filter(a,"event")? is .Some(name) {
+        filter.kind = .Some(.EventEmitted)
+        filter.component_hash = .Some(mycelium.schema.fnv1a_64(name))
+    }
+    let limit = count(a,"limit",50,1,std.u64.MAX)?
+    let entries = w.trace.query(filter)
+    let rows = std.buf.new<std.json.Value>()
+    let i = entries.len()
+    while i > 0 && rows.len() < limit {
+        i -= 1
+        let e = entries[i]
+        let kind = match e.kind {
+            .Spawned => "spawned", .Despawned => "despawned", .ComponentMutated => "component_mutated",
+            .EventEmitted => "event_emitted", .LogicSwapped => "logic_swapped", .SystemPanicked => "system_panicked", .InvalidWrite => "invalid_write",
+        }
+        if requested is .Some(name) && name != kind { continue }
+        rows.push(obj([("tick",uint(e.tick)),("entity",entity_json(e.entity)),("kind",.Str(kind)),
+            ("component",.Str(e.component_slug.clone())),("system",.Str(e.system_slug.clone())),
+            ("old",.Str(std.enc.hex_str(e.old_bytes))),("new",.Str(std.enc.hex_str(e.new_bytes)))]))
+    }
+    .List(rows)
+}
+pub fn teleport(mut w: mycelium.ecs.World,mode: Mode,id: mycelium.schema.EntityId,p: mycelium.api.WorldPos3d) fails { Error } {
+    if mode == .HistoryPreview { fail invalid("read-only preview") }
+    let cid = w.resolve_id("world_transform3d") ?? fail invalid("no transform schema")
+    let bytes = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    let t = if w.read_raw(id,cid,mut bytes) { mycelium.api.WorldTransform3d.read_bytes(bytes) } else { mycelium.api.WorldTransform3d {} }
+    t.chunk = p.chunk
+    t.local.position = p.local
+    t.normalize(w.chunk_size())
+    t.write_bytes(mut bytes)
+    if !w.insert_raw(id,cid,bytes) { fail invalid("cannot teleport") }
+}
+priv fn set_component(mut w: mycelium.ecs.World,id: mycelium.schema.EntityId,key: str,fields: std.json.Value) fails { Error } {
+    let cid = w.resolve_id(key) ?? fail invalid("unknown component $key")
+    let rows = w.manifest().components
+    for d in mycelium.api.builtin_component_descriptors() { rows.push(d.clone()) }
+    for d in rows {
+        if d.slug != key { continue }
+        let bytes = d.default_bytes.clone()
+        let _ = w.read_raw(id,cid,mut bytes)
+        let syms = w.symbols()
+        if (try mycelium.schema.decode_component_json_patch(d,fields,mut bytes,mut syms)).is_err() ||
+            !w.insert_raw(id,cid,bytes) { fail invalid("invalid component patch") }
+        let i = 1u32
+        while syms.resolve_symbol(mycelium.schema.SymbolId { value: i }) is .Some(name) {
+            let _ = w.intern_symbol(name.to_owned())
+            i += 1
+        }
+        return
+    }
+    fail invalid("missing descriptor")
+}
+fn patch(mut s: mycelium.sim.Simulation,mode: Mode,mut paused: bool,mut scale: f64,a: std.json.Value) -> std.json.Value fails { Error } {
+    if mode == .HistoryPreview { fail invalid("read-only preview") }
+    for name in ["op","component","tuner","prefab","name"] {
+        if a.get_view(name) is .Some(v) && v.as_str().is_none() { fail invalid("expected string $name") }
+    }
+    if a.get_view("entity") is .Some(v) { let _ = entity(v)? }
+    if a.get_view("time_scale") is .Some(v) { let _ = scalar(v)? }
+    let fields = field(a,"fields")
+    let key = string(a,"component")
+    let raw = field(a,"entity")
+    if a.get_view("fields").is_some() && !fields.is_object() && !(string(a,"op") == "teleport" && fields.is_array()) { fail invalid("invalid fields") }
+    let edited = s.world.edited
+    let snapshot = s.world.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move snapshot)
+    let enabled = s.world.trace.enabled
+    let previous = std.mem.replace(mut s.world.trace,mycelium.ecs.CausalTraceRing.new(enabled))
+    errdefer {
+        s.world.restore(snapshot)
+        s.world.edited = edited
+        s.world.trace = move previous
+    }
+    let out = std.json.object()
+    out.push("ephemeral",.Bool(true))
+    match string(a,"op") {
+        "spawn" => {
+            if !fields.is_null() && !fields.is_object() { fail invalid("expected spawn fields") }
+            let id = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            if !key.is_empty() { set_component(mut s.world,id,key,fields)? }
+            else if !fields.is_null() { teleport(mut s.world,mode,id,point(fields)?)? }
+            if !string(a,"name").is_empty() {
+                let name = s.world.intern_symbol(string(a,"name"))
+                let _ = s.world.set_name(id,name)
+            }
+            out.push("entity",uint(id.raw()))
+        },
+        "spawn_prefab" => {
+            let pos: Option<mycelium.api.WorldPos3d> = if fields.is_null() { .None } else { .Some(point(fields)?) }
+            let .Ok(inst) = try s.prefabs.instantiate(string(a,"prefab"),mut s.world,mut s.lineage,.None,pos)
+                else { fail invalid("cannot spawn prefab") }
+            out.push("entity",uint(inst.root.raw()))
+        },
+        "despawn" => { if !s.world.despawn(entity(raw)?) { fail invalid("unknown entity") } },
+        "teleport" => teleport(mut s.world,mode,entity(raw)?,point(fields)?)?,
+        "set_component" => set_component(mut s.world,entity(raw)?,key,fields)?,
+        "set_tuner" => {
+            let slug = string(a,"tuner")
+            if slug.contains(".") { scrub(mut s.world,mode,slug,field(fields,"value"))? }
+            else {
+                let .Object { keys,values } = fields else { fail invalid("expected tuner fields") }
+                if keys.len() == 0 { fail invalid("no tuner fields") }
+                for i in 0..keys.len() { scrub(mut s.world,mode,"$slug.${keys[i]}",values[i])? }
+            }
+        },
+        "pause" | "resume" => {
+            if s.world.role() != .Standalone { fail invalid("cannot pause multiplayer") }
+            paused = string(a,"op") == "pause"
+        },
+        "set_time_scale" => {
+            let x = scalar(field(a,"time_scale"))?
+            if x < 0.0 || x > 100.0 { fail invalid("invalid time scale") }
+            scale = x.to_f64()
+        },
+        _ => fail invalid("unknown operation"),
+    }
+    previous.append(s.world.trace)
+    s.world.trace = move previous
+    s.prewarm(0,0,0)
+    if s.world.edited { s.checkpoint() }
+    out.finish()
+}

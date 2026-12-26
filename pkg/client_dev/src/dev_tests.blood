@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+priv fn key(token:mycelium.schema.KeyToken) -> mycelium.client.Event { .Key { token,down:true,repeat:false } }
+priv fn button(down:bool,x:f32) -> mycelium.client.Event { .MouseButton { button:0,down,x,y:10.0 } }
+priv fn hover(x:f32) -> mycelium.render.gpu.PickHit {
+    mycelium.render.gpu.PickHit { entity:.None,lineage:mycelium.schema.LineageId.DYNAMIC,
+        world_pos:mycelium.api.WorldPos3d { chunk:mycelium.schema.ChunkCoord.new(7,0,0),local:math.Vec3.new(x,1.0,x) },
+        normal:math.Vec3.Y,depth:5.0 }
+}
+test "Tab detaches input, drags and cancelled clicks never select, flight and zones preserve live state" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut s,[])?
+        s.session.input.capture(true)
+        let live = s.tick()
+        let pose = s.session.presentation.primary.pose
+        cycle(mut s,[key(.Tab),key(.KeyW)])?
+        assert !s.session.input.locked && s.director.paused && s.tick() == live
+        assert s.director.camera.pose != pose && s.session.presentation.primary.pose == pose
+        s.director.flight.forward = false
+        s.director.hover = .Some(hover(1.0))
+        cycle(mut s,[button(true,4.0),button(false,12.0)])?
+        cycle(mut s,[button(true,4.0),key(.KeyW)])?
+        s.director.flight.forward = false
+        cycle(mut s,[button(false,4.0)])?
+        assert s.director.pins.is_empty()
+        s.director.hover = .Some(hover(1.0))
+        s.director.begin()
+        s.director.select(s.session.sim)
+        cycle(mut s,[key(.ShiftLeft)])?
+        assert s.director.pins.len() == 1
+        assert s.director.flight.boost
+        assert s.director.hover.is_some()
+        s.director.begin()
+        s.director.select(s.session.sim)
+        assert s.director.composer && s.director.pins.len() == 2
+        s.director.area = true
+        s.director.begin()
+        s.director.hover = .Some(hover(7.0))
+        s.director.select(s.session.sim)
+        let focus = s.director.focus_state(s.session.sim.world,s.tick())
+        assert focus.zones[0].half_extents.x == 3.0 && focus.pins[0].global_pos == .Some([225.0,1.0,1.0])
+        cycle(mut s,[key(.Escape),key(.Tab)])?
+        assert s.director.mode == .Playing && !s.director.paused && s.tick() > live
+        s.director.paused = true
+        s.toggle()
+        s.toggle()
+        assert s.director.paused
+    }
+}
+test "client keeps ticking while the director is detached" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Client)?
+        defer DevSession.release(move s)
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut s,[key(.Tab)])?
+        assert !s.director.paused && s.tick() == 1
+    }
+}
+test "history scrubs to the sixty-second boundary without editing the live world" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        for _ in 0..20 { s.session.sim.step_tick({ _,_,_,_,_ => }) }
+        let then = s.session.sim.world.state_digest()
+        for _ in 0..3600 { s.session.sim.step_tick({ _,_,_,_,_ => }) }
+        assert s.session.sim.world.despawn(id)
+        let live = s.session.sim.world.state_digest()
+        s.toggle()
+        assert (try s.scrub_history(19,{ _,_,_,_,_ => })).is_err()
+        s.scrub_history(20,{ _,_,_,_,_ => })?
+        assert s.preview is .Some(preview) && preview.world().state_digest() == then && preview.world().header(id).is_some()
+        assert (try mycelium.director.teleport(mut s.session.sim.world,s.director.mode,id,mycelium.api.WorldPos3d {})).is_err()
+        assert (try mycelium.director.scrub(mut s.session.sim.world,s.director.mode,"environment3d_tuner.exposure_stops",std.json.Value.from_u64(2))).is_err()
+        s.toggle()
+        assert s.preview.is_none() && s.session.sim.world.state_digest() == live
+    }
+}
+test "F2 stages RON and Blood atomically, rejects stale baselines and reverts to last commit" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let a = dir.join("sky.ron")?
+        let b = dir.join("sky.blood")?
+        std.sys.Fs.write_atomic(a,"(exposure_stops: 0.0, fog_density: 0.0)")?
+        std.sys.Fs.write_atomic(b,"let fog = 0.0")?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut s,[key(.F2)])?
+        let exposure = "environment3d_tuner.exposure_stops"
+        let fog = "environment3d_tuner.fog_density"
+        assert s.drawer.open && s.drawer.fields.contains(exposure)
+        s.drawer.root = dir.path().clone()
+        s.drawer.sources = [mycelium.director.TunerSource { key:exposure.clone(),path:a.clone() },
+            mycelium.director.TunerSource { key:fog.clone(),path:b.clone(),literal:.Some((10,13)) }]
+        mycelium.director.scrub(mut s.session.sim.world,s.director.mode,exposure,std.json.Value.from_f64(2.0))?
+        mycelium.director.scrub(mut s.session.sim.world,s.director.mode,fog,std.json.Value.from_f64(0.5))?
+        assert s.director.focus_state(s.session.sim.world,0).dirty_tuners.len() == 2
+        std.sys.Fs.write_atomic(b,"let fog = 0.9")?
+        assert (try s.drawer.commit_tuners(mut s.session.sim.world,s.director.mode)).is_err()
+        assert std.sys.Fs.read_text(a)? == "(exposure_stops: 0.0, fog_density: 0.0)"
+        std.sys.Fs.write_atomic(b,"let fog = 0.0")?
+        s.drawer.commit_tuners(mut s.session.sim.world,s.director.mode)?
+        assert std.sys.Fs.read_text(b)? == "let fog = 0.5"
+        assert std.sys.Fs.read_text(a)?.contains("exposure_stops: 2")
+        mycelium.director.scrub(mut s.session.sim.world,s.director.mode,fog,std.json.Value.from_f64(0.75))?
+        s.drawer.revert_tuners(mut s.session.sim.world,s.director.mode)?
+        let reg = s.session.sim.world.tuners()
+        let .Some(row) = reg.read(mycelium.schema.fnv1a_64("environment3d_tuner")) else { assert false; return }
+        assert mycelium.api.Environment3d.read_bytes(row).fog_density == 0.5
+    }
+}
+test "host handles failed swap, asset refresh, request, heartbeat and shutdown without closing the session" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.write_atomic(dir.join("scene.ron")?,"(time:42)")?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        s.tools.root = dir.path().clone()
+        let messages = [mycelium.protocol.HostMessage.SwapLogic { generation:1,dylib_path:dir.join("missing.dylib")? },
+            mycelium.protocol.HostMessage.FilesChanged(["scene.ron"]),
+            mycelium.protocol.HostMessage.Request { id:8,tool:"step_sim",args:std.json.Value.parse("{\"ticks\":2}")? },
+            mycelium.protocol.HostMessage.HeartbeatPing(9),mycelium.protocol.HostMessage.Shutdown]
+        for m in messages {
+            s.handle_host(m,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+        }
+        assert s.outgoing[0] is .Diagnostic(_) && s.loader.generation() == 0 && s.director.pill()
+        assert s.session.assets.resolve_bytes(mycelium.schema.AssetId.from_path("scene.ron")).is_some()
+        assert s.outgoing[1] is .Response { id:8,outcome:.Ok(_) } && s.outgoing[2] is .HeartbeatPong { seq:9,tick:2 }
+        assert s.shutdown
+    }
+}
+
+
+test "native trap rolls back the tick, skips the faulting system and resumes after a swap" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        let first = mycelium.loader.fixture(dir,"SYSTEM_TRAP")?
+        let second = mycelium.loader.fixture(dir,"VALID")?
+        s.handle_host(.SwapLogic { generation:1,dylib_path:first },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+        assert s.loader.generation() == 1
+        let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let .Some(cid) = s.session.sim.world.resolve_id("health") else { assert false; return }
+        assert s.session.sim.world.insert_raw(actor,cid,[44u8,0,0,0])
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        let before = s.session.sim.world.state_digest()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .SkippedOccluded
+        assert before == s.session.sim.world.state_digest() && s.tick() == 0
+        assert s.outgoing[1] is .SystemPanicked { rolled_back:true,system_slug:"damage",.. } && s.director.pill()
+        cycle(mut s,[])?
+        let row = [0u8;4]
+        assert s.tick() == 1 && s.session.sim.world.read_raw(actor,cid,mut row) && row[0] == 44
+        let resources = sgl.gpu_mock.Record.resources()
+        s.handle_host(.SwapLogic { generation:2,dylib_path:second },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+        assert s.loader.generation() == 2 && sgl.gpu_mock.Record.resources() == resources
+        cycle(mut s,[])?
+        assert s.session.sim.world.read_raw(actor,cid,mut row) && row[0] == 37
+    }
+}
+
+test "a blocked offscreen worker leaves the control loop and live tick responsive" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        s.tools.root = dir.path().clone()
+        let library = mycelium.loader.fixture(dir,"STEADY")?
+        s.handle_host(.SwapLogic { generation:1,dylib_path:library },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+        assert s.loader.is_loaded()
+        s.outgoing.clear()
+        let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let .Some(cid) = s.session.sim.world.resolve_id("player_current_health_points") else { assert false; return }
+        assert s.session.sim.world.insert_raw(actor,cid,[44u8,0,0,0])
+        let jobs = std.sync.Channel.new<Experiment>(1)
+        defer drain(move jobs)
+        let prior = std.mem.replace(mut s.jobs,.Some(jobs.sink()))
+        if move prior is .Some(old) { std.sync.Sink.release(move old) }
+        let entered = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move entered)
+        let proceed = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move proceed)
+        scope {
+            let task = fork {
+                blocked_capture(jobs,entered,proceed,actor,cid)
+            }
+            defer {
+                proceed.close()
+                jobs.close()
+                std.tasks.Task.join_ok(move task)
+            }
+            s.submit(42,"capture_clip","live",std.json.Value.parse("{\"duration_ticks\":2,\"width\":64,\"height\":64}")?)
+            assert entered.recv_timeout(3000000000) is .Ok(45)
+            let row = [0u8;4]
+            assert s.session.sim.world.read_raw(actor,cid,mut row) && row[0] == 44
+            s.handle_host(.HeartbeatPing(7),{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+            assert s.outgoing[0] is .HeartbeatPong { seq:7,tick:0 }
+            proceed.close()
+            let .Ok(done) = s.completed.recv_timeout(3000000000) else { assert false; return }
+            defer Completion.release(move done)
+            assert done.id == 42 && done.outcome is .Ok(_)
+        }
+    }
+}
+
+priv fn blocked_capture(jobs:std.sync.Channel<Experiment>,
+    entered:std.sync.Channel<u64>,proceed:std.sync.Channel<u64>,actor:mycelium.schema.EntityId,cid:mycelium.schema.ComponentId)
+    needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
+    serve_experiments(jobs,{ _,_,_,_,_ => },{ _,_,_ => .None },{ sim,r =>
+        let row = [0u8;4]
+        if sim.world.read_raw(actor,cid,mut row) { let _ = entered.try_send(row[0].to_u64()) }
+        let _ = try proceed.recv()
+        .Ok(mycelium.director.Readback { rgba:Vec.filled(r.width.to_u64()*r.height.to_u64()*4,9u8) })
+    })
+}

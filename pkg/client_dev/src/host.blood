@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+pub fn DevSession.connect(mut s: DevSession, title: str)
+    needs { std.sys.Net,std.sys.Random,std.sys.Env,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    let role = match s.session.sim.world.role() { .Client => "client",.Server => "server",.Standalone => "standalone" }
+    let client = mycelium.director.ControlClient.from_env(role,title)?
+    let previous = std.mem.replace(mut s.control,move client)
+    if move previous is .Some(old) { mycelium.director.ControlClient.close(move old) }
+    s.tools.process_id = std.sys.Env.var(mycelium.protocol.ENV_PROCESS_ID) ?? ""
+}
+priv fn DevSession.reload(mut s: DevSession,path: str) needs { std.sys.Fs,sgl.gpu.Driver } fails { mycelium.director.Error } {
+    if path.starts_with("/") || path.contains("..") { fail error("invalid content path") }
+    let bytes = std.sys.Fs.read(mycelium.director.project_path(s.tools.root,path)?) ?? fail error("cannot read $path")
+    let id = mycelium.schema.AssetId.from_path(path)
+    if path.ends_with(".ron") {
+        let text = std.text.from_utf8_slice(bytes) ?? fail error("invalid UTF-8 in $path")
+        if (try mycelium.ron.parse(text)).is_err() { fail error("invalid RON in $path") }
+        if path.ends_with(".region.ron") {
+            let size = s.session.sim.world.chunk_size()
+            let _ = s.session.sim.regions.reload_region_ron(path,text,size,mut s.session.sim.prefabs,mut s.session.sim.world,
+                mut s.session.sim.lineage) ?? fail error("region reload failed for $path")
+        } else if path.ends_with(".prefab.ron") {
+            let syms = s.session.sim.world.symbols()
+            let _ = s.session.sim.prefabs.reload_prefab_ron(path,text,mut s.session.sim.world,mut s.session.sim.lineage,
+                mut syms) ?? fail error("prefab reload failed for $path")
+        }
+    }
+    if path.ends_with(".wgsl") {
+        let candidate = mycelium.render.AssetSource.new()
+        candidate.put(id,bytes.clone())
+        if path.ends_with(".sky.wgsl") {
+            if (try s.session.bridge.load_sky(candidate,id)).is_err() { fail error("sky reload failed for $path") }
+        } else if (try s.session.bridge.load_effect(candidate,id)).is_err() { fail error("shader reload failed for $path") }
+    }
+    s.session.assets.put(id,move bytes)
+}
+priv fn DevSession.diagnostic(mut s: DevSession,message: str,file: Option<str>) {
+    s.director.error = message.clone()
+    s.outgoing.push(.Diagnostic(mycelium.protocol.WireDiagnostic { severity:.Error,message:message.clone(),file:file.clone() }))
+}
+pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessage,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native } {
+    match msg {
+        .Request { id,tool,args } => {
+            let target = if args.get_view("target") is .Some(v) { v.as_str() ?? "" } else { "live" }
+            let forked = target != "live" && target != s.tools.process_id
+            if !target.is_empty() && (tool == "capture_clip" || tool == "sim_batch" || tool == "replay_tape" ||
+                (tool == "run_probe" && (forked || s.director.mode != .HistoryPreview)) ||
+                ((tool == "step_sim" || tool == "run_sequence") && forked)) {
+                s.submit(id,tool,target,args)
+                return
+            }
+            let request = mycelium.director.Request { tool:tool.clone(),args:args.clone(),now_seconds:std.sys.Clock.now()/1000000000,
+                inspected:.Some(s.tick()),status:s.session.bridge.render_status().to_owned() }
+            let outcome = if request.inspection() && (target == "live" || target == s.tools.process_id) && s.preview.take() is .Some(p) {
+                request.preview_bound = true
+                let response = dispatch(mut s.tools,mut p.snapshot,s.session.assets,mut s.pool,mut s.director,mut s.drawer,mut s.loader,mut s.outgoing,request,run,probe,capture)
+                let previous = std.mem.replace(mut s.preview,.Some(move p))
+                if move previous is .Some(old) { mycelium.director.HistoryPreview.release(move old) }
+                move response
+            } else {
+                dispatch(mut s.tools,mut s.session.sim,s.session.assets,mut s.pool,mut s.director,mut s.drawer,mut s.loader,mut s.outgoing,request,run,probe,capture)
+            }
+            if s.session.sim.faulted { s.session.sim.faulted = false }
+            if outcome is .Ok(_) && (tool == "patch_world" || tool == "commit_tuners") { s.publish_focus() }
+            if tool == "present_tuners" && outcome is .Ok(_) && s.director.mode == .Playing {
+                s.toggle()
+                s.drawer.open = true
+            }
+            if tool == "observe_view" && outcome is .Ok(_) && s.tools.previous is .Some(last) { s.hud.update_inset(last) }
+            s.outgoing.push(.Response { id,outcome })
+        },
+        .SwapLogic { generation,dylib_path } => {
+            match try s.loader.swap_and_migrate(mut s.session.sim.world,generation,dylib_path) {
+                .Ok(report) => {
+                    s.logic_path = dylib_path.clone()
+                    s.leave_preview()
+                    s.pool.clear()
+                    s.director.error.clear()
+                    s.session.sim.refresh_bindings()
+                    if (try s.drawer.discover(s.tools.root,mut s.session.sim.world)) is .Err(e) { s.diagnostic(e.message,.None) }
+                    mycelium.director.record_history(mut s.session.sim)
+                    let slugs = Vec.new<str>()
+                    for c in s.session.sim.world.manifest().components { slugs.push(c.slug.clone()) }
+                    s.outgoing.push(.LogicSwapped { generation,tick:s.session.sim.world.tick(),migrated_components:slugs,notices:report.notices.clone() })
+                },
+                .Err(e) => s.diagnostic("logic generation $generation failed: $e",.Some(dylib_path.clone())),
+            }
+        },
+        .FilesChanged(paths) => {
+            for path in paths {
+                if path.starts_with("world/tuning/") || s.drawer.sources.any({ src => src.path == path || src.path == "${s.tools.root}/$path" }) {
+                    s.discover_tuners()
+                    continue
+                }
+                if (try s.reload(path)) is .Err(e) { s.diagnostic(e.message,.Some(path.clone())) }
+            }
+        },
+        .BuildDiagnostics(n) => s.director.error = if n == 0 { "" } else { "$n build errors" },
+        .AgentStatus(status) => s.agent = status.clone(),
+        .HeartbeatPing(seq) => s.outgoing.push(.HeartbeatPong { seq,tick:s.session.sim.world.tick() }),
+        .Restart | .Shutdown => { s.shutdown = true; if s.jobs is .Some(jobs) { jobs.close() } },
+        .Refused(reason) | .DirectorDelivery { error:.Some(reason),.. } => s.director.error = reason.clone(),
+        _ => (),
+    }
+}
+priv fn dispatch(mut tools: mycelium.director.ToolDispatcher,mut sim: mycelium.sim.Simulation,assets:mycelium.render.AssetSource,mut pool: mycelium.director.ForkPool,
+    mut d: mycelium.director.Director,mut drawer: mycelium.director.TunerDrawer,mut loader: mycelium.loader.LogicLoader,
+    mut outgoing:Vec<mycelium.protocol.GameMessage>,request: mycelium.director.Request,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
+    if !loader.is_loaded() { return tools.dispatch(mut sim,mut pool,mut d,mut drawer,assets,request,run,probe,capture) }
+    let faults = std.sync.Mutex.new(Vec.new<mycelium.protocol.GameMessage>())
+    defer {
+        for msg in std.sync.Mutex.into_inner(move faults) { outgoing.push(msg.clone()) }
+    }
+    let shared = std.sync.Mutex.new(std.mem.replace(mut loader,mycelium.loader.LogicLoader.new(mycelium.api.LogicModuleHeader.current())))
+    defer {
+        let restored = std.sync.Mutex.into_inner(move shared)
+        mycelium.loader.LogicLoader.release(std.mem.replace(mut loader,move restored))
+    }
+    tools.dispatch(mut sim,mut pool,mut d,mut drawer,assets,request,{ i,f,_,mut v,mut q =>
+        hot_system(shared,faults,i,f,mut v,mut q)
+    },{ mut sim,index,tick =>
+
+        hot_probe(shared,faults,mut sim,index,tick)
+    },capture)
+}
+pub fn DevSession.pump(mut s: DevSession,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    needs { std.sys.Net,std.sys.Random,std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native }
+    fails { std.sys.IoError } {
+    s.collect_workers()
+    if s.camera_changed || s.focus_dirty || s.focus_clips != s.director.clips.len() { s.publish_focus() }
+    let .Some(c) = s.control.take() else { return }
+    errdefer mycelium.director.ControlClient.close(move c)
+    for _ in 0..32 {
+        let .Some(msg) = c.poll_host_message()? else { break }
+        s.handle_host(msg,run,probe,capture)
+        if s.shutdown { break }
+    }
+    for m in s.outgoing { c.send_game_message(m)? }
+    s.outgoing.clear()
+    let previous = std.mem.replace(mut s.control,.Some(move c))
+    if move previous is .Some(old) { mycelium.director.ControlClient.close(move old) }
+}
+
+
+priv fn hot_system(shared:std.sync.Mutex<mycelium.loader.LogicLoader>,faults:std.sync.Mutex<Vec<mycelium.protocol.GameMessage>>,i:u64,f:mycelium.api.SystemFrame,
+    mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) needs { mycelium.loader.Native } {
+        shared.with { mut active =>
+            if active.run_system(i,f,mut v,mut q) != .Ok {
+                v.abort_system()
+                if active.last_fault() is .Some(fault) {
+                    faults.with { mut out => out.push(.SystemPanicked { tick:std.u64.saturating_sub(f.tick,1),system_slug:fault.slug.clone(),message:fault.message.clone(),rolled_back:true }) }
+                }
+            }
+        }
+}
+priv fn hot_probe(shared:std.sync.Mutex<mycelium.loader.LogicLoader>,faults:std.sync.Mutex<Vec<mycelium.protocol.GameMessage>>,mut sim:mycelium.sim.Simulation,index:u64,tick:u64)
+    -> Option<mycelium.api.ProbeOutcome> needs { mycelium.loader.Native } {
+        let frame = mycelium.api.SystemFrame { tick:sim.world.tick(),fixed_dt:1.0/sim.world.tick_hz().to_f32(),
+            chunk_size:sim.world.chunk_size(),role:sim.world.role(),phase:.Gameplay,system_index:index.to_u32(),lane:0 }
+        shared.with { mut active =>
+            match try active.step_probe(mut sim.world,index,tick-1,frame) {
+                .Ok(value) => move value,
+                .Err(e) => {
+                    if e is .Trapped { message,.. } {
+                        faults.with { mut out => out.push(.SystemPanicked { tick:frame.tick,system_slug:"probe-$index",message:message.clone(),rolled_back:true }) }
+                    }
+                    .Some(mycelium.api.ProbeOutcome { passed:false,ticks_run:tick,message:"probe failed" })
+                },
+            }
+        }
+}
+
+fn DevSession.discover_tuners(mut s:DevSession) needs { std.sys.Fs } {
+    if (try s.drawer.discover(s.tools.root,mut s.session.sim.world)) is .Err(e) { s.diagnostic(e.message,.None) }
+    else { s.session.sim.checkpoint(); s.publish_focus() }
+}

@@ -4,12 +4,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
 typedef uint64_t U;
 typedef uint32_t Status;
 typedef struct SystemFrame {
-    U tick;
-    float fixed_dt, chunk_size;
+    U tick; float fixed_dt, chunk_size;
     uint32_t role, phase, system_index, lane;
     _Bool is_prediction_step;
 } SystemFrame;
@@ -30,9 +28,11 @@ typedef struct {
     Status (*generate_chunk)(U, U, int32_t, int32_t, int32_t, float, uint8_t *, U, U *);
     U (*code)(void);
     const char *(*message)(void);
-    U trap;
-    char text[257];
 } Module;
+/* The loader reads these immediately after a failed export. Shared read-only
+ * calls (including chunk generation) must not race on module scratch space. */
+static _Thread_local U last_trap;
+static _Thread_local char last_text[257];
 enum { MAX_HOST_IO_BYTES = 64 * 1024 * 1024 };
 static Result host(void *ctx, Call c, const uint8_t *in, uint8_t *out) {
     Bridge *b = ctx;
@@ -45,16 +45,14 @@ static Result host(void *ctx, Call c, const uint8_t *in, uint8_t *out) {
     return b->call(b->ctx, c.op, c.a, c.b, in, c.len, out, c.cap);
 }
 static Status checked(Module *m, Status status) {
-    m->trap = m->code();
-    return m->trap ? 5 : status;
+    return (last_trap = m->code()) ? 5 : status;
 }
-U mycelium_loader_code(Module *m) { return m->trap; }
+U mycelium_loader_code(Module *m) { (void)m; return last_trap; }
 const char *mycelium_loader_message(Module *m) {
-    const char *msg = m->trap && m->message ? m->message() : NULL;
+    const char *msg = last_trap && m->message ? m->message() : NULL;
     size_t n = 0;
-    while (msg && n < sizeof m->text - 1 && msg[n]) { m->text[n] = msg[n]; ++n; }
-    m->text[n] = 0;
-    return m->text;
+    while (msg && n < sizeof last_text - 1 && msg[n]) { last_text[n] = msg[n]; ++n; }
+    last_text[n] = 0; return last_text;
 }
 void mycelium_loader_close(Module *m) { dlclose(m->lib); free(m); }
 Module *mycelium_loader_open(const char *path, size_t n) {
@@ -90,14 +88,12 @@ Status mycelium_loader_entry(Module *m, Table *out) {
 Status mycelium_loader_manifest(Module *m, uint8_t *out, size_t cap) {
     return checked(m, m->manifest(out, cap));
 }
-Status mycelium_loader_dispatch(Module *m, uint32_t kind, U index, U step, const SystemFrame *frame,
-                                uint16_t *ids, size_t count, void *ctx, Callback cb) {
+Status mycelium_loader_dispatch(Module *m, uint32_t kind, U index, U step, const SystemFrame *frame, uint16_t *ids, size_t count, void *ctx, Callback cb) {
     Bridge b = {ctx, cb};
     if (!kind) return checked(m, m->bind_ids(&b, host, ids, count));
     if (kind == 1) return checked(m, m->run_system(index, frame, ids, count, &b, host));
     return checked(m, m->step_probe(index, step, frame, ids, count, &b, host));
 }
-Status mycelium_loader_generate(Module *m, U index, U seed, int32_t x, int32_t y, int32_t z,
-                                float size, uint8_t *out, size_t cap, U *len) {
+Status mycelium_loader_generate(Module *m, U index, U seed, int32_t x, int32_t y, int32_t z, float size, uint8_t *out, size_t cap, U *len) {
     return checked(m, m->generate_chunk(index, seed, x, y, z, size, out, cap, len));
 }

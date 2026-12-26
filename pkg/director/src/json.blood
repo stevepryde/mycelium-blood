@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+fn obj(fields: [(str,std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for pair in fields { o.push(pair.0,pair.1) }
+    o.finish()
+}
+fn json(text: str) -> std.json.Value fails { Error } { std.json.Value.parse(text) ?? fail invalid("invalid JSON") }
+fn field(v: std.json.Value,key: str) -> std.json.Value { v.get(key) ?? .Null }
+fn string(v: std.json.Value,key: str) -> str { field(v,key).as_str() ?? "" }
+fn uint(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+fn number(n: f32) -> std.json.Value { std.json.Value.from_f64(n.to_f64()) }
+fn count(v: std.json.Value,key: str,default_value: u64,lo: u64,hi: u64) -> u64 fails { Error } {
+    let n = if v.get_view(key) is .Some(x) { x.as_u64() ?? fail invalid("expected integer $key") } else { default_value }
+    if n < lo || n > hi { fail invalid("invalid $key") }
+    n
+}
+fn scalar(v: std.json.Value) -> f32 fails { Error } {
+    let n = (v.as_f64() ?? fail invalid("expected number")).to_f32()
+    if !n.is_finite() { fail invalid("invalid number") }
+    n
+}
+fn values(v: std.json.Value) -> [std.json.Value] fails { Error } {
+    let .List(items) = v else { fail invalid("expected array") }
+    items.view_of()
+}
+fn names(v: std.json.Value) -> Vec<str> fails { Error } {
+    let out = Vec.new<str>()
+    if !v.is_null() { for x in values(v)? { out.push(x.as_str() ?? fail invalid("expected name")) } }
+    move out
+}
+fn vector(v: std.json.Value) -> math.Vec3 fails { Error } {
+    let a = values(v)?
+    if a.len() != 3 { fail invalid("expected 3 coordinates") }
+    math.Vec3.new(scalar(a[0])?,scalar(a[1])?,scalar(a[2])?)
+}
+fn coords(v: std.json.Value) -> mycelium.schema.ChunkCoord fails { Error } {
+    if v.is_null() { return mycelium.schema.ChunkCoord.ZERO }
+    let a = values(v)?
+    if a.len() != 3 { fail invalid("invalid chunk") }
+    let c = [0i32;3]
+    for i in 0..3 {
+        let n = a[i].as_i64() ?? fail invalid("invalid chunk")
+        if n < -2147483648 || n > 2147483647 { fail invalid("invalid chunk") }
+        c[i] = n.to_i32()
+    }
+    mycelium.schema.ChunkCoord.new(c[0],c[1],c[2])
+}
+fn point(v: std.json.Value) -> mycelium.api.WorldPos3d fails { Error } {
+    if v.is_array() { return mycelium.api.WorldPos3d { local: vector(v)? } }
+    mycelium.api.WorldPos3d { chunk: coords(field(v,"chunk"))?, local: vector(field(v,"local"))? }
+}
+fn vec_json(v: math.Vec3) -> std.json.Value { list([number(v.x),number(v.y),number(v.z)]) }
+fn pos_json(p: mycelium.api.WorldPos3d) -> std.json.Value {
+    obj([("local",vec_json(p.local)),("chunk",list([std.json.Value.from_i64(p.chunk.x.to_i64()),
+        std.json.Value.from_i64(p.chunk.y.to_i64()),std.json.Value.from_i64(p.chunk.z.to_i64())]))])
+}
+fn entity_json(id: Option<mycelium.schema.EntityId>) -> std.json.Value {
+    if id is .Some(e) { uint(e.raw()) } else { .Null }
+}
+fn optional(n: Option<u64>) -> std.json.Value { if n is .Some(x) { uint(x) } else { .Null } }
+fn result(v: std.json.Value) -> mycelium.protocol.ToolOutcome { .Ok([.Text(v.encode())]) }
+fn Director.pin(d: Director,key: str) -> view mycelium.protocol.DirectorPin from { d } fails { Error } {
+    for p in d.pins { if p.name == key { return p } }
+    fail invalid("unknown pin")
+}
+fn Director.position(d: Director,v: std.json.Value) -> mycelium.api.WorldPos3d fails { Error } {
+    if !field(v,"pin").is_null() {
+        let p = d.pin(string(v,"pin"))?
+        return mycelium.api.WorldPos3d { chunk: p.chunk,local: p.local_pos }
+    }
+    point(v)?
+}
+fn entity(v: std.json.Value) -> mycelium.schema.EntityId fails { Error } {
+    mycelium.schema.EntityId.from_raw(v.as_u64() ?? 0) ?? fail invalid("invalid entity")
+}
+
+fn list(items: [std.json.Value]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for x in items { out.push(x.clone()) }
+    .List(out)
+}

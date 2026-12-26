@@ -10,6 +10,8 @@ pub linear struct Simulation {
     pub prefabs: mycelium.world.PrefabRegistry = mycelium.world.PrefabRegistry.new(),
     pub regions: mycelium.world.RegionRegistry = mycelium.world.RegionRegistry.new(),
     pub teleport_clamp_distance: f32 = 16.0,
+    pub recording: Option<mycelium.ecs.RewindRing> = .None,
+    pub last_edit_tick: Option<u64> = .None,
     pub faulted: bool = false,
     priv fraction_ns: f64 = 0.0,
     priv descriptors: Vec<mycelium.schema.Descriptor>,
@@ -53,13 +55,19 @@ pub fn Simulation.apply_module_manifest(mut s: Simulation, manifest: mycelium.ap
         }
     }
     let report = s.world.apply_module_manifest(m)?
+    s.refresh_bindings()
+    move report
+}
+/// Native loaders install their exact ABI manifest directly on the world.
+pub fn Simulation.refresh_bindings(mut s: Simulation) {
+    let m = s.world.manifest()
     s.streamer.deltas.set_game_components(m.components)
     s.descriptors = mycelium.api.builtin_component_descriptors()
     for d in m.components { s.descriptors.push(d.clone()) }
-    move report
 }
 pub fn Simulation.release(move s: Simulation) {
-    let Simulation { world, .. } = move s
+    let Simulation { world, recording, .. } = move s
+    if move recording is .Some(ring) { mycelium.ecs.RewindRing.release(move ring) }
     mycelium.ecs.World.release(move world)
 }
 pub fn Simulation.fork(s: Simulation) -> Simulation {
@@ -105,6 +113,15 @@ fn Simulation.sync(mut s: Simulation) {
 }
 pub fn Simulation.step_tick(mut s: Simulation, run_game_system: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) {
     s.hierarchy.update(mut s.world, s.physics.chunk_size)
+    if s.recording.take() is .Some(ring) {
+        if s.world.edited {
+            s.last_edit_tick = .Some(s.world.tick())
+            ring.record_keyframe(s.world)
+        }
+        ring.record(s.world)
+        let old = std.mem.replace(mut s.recording, .Some(move ring))
+        if move old is .Some(r) { mycelium.ecs.RewindRing.release(move r) }
+    }
     s.snapshot_platforms()
     snapshot_planar(mut s.world, mut s.scratch)
     let tick = s.world.tick()
@@ -118,6 +135,7 @@ pub fn Simulation.step_tick(mut s: Simulation, run_game_system: (u64, mycelium.a
         }
     }
     s.sync()
+    s.world.edited = false
 }
 pub fn Simulation.advance(mut s: Simulation, dt_s: f64, run_game_system: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> u64 {
     if !dt_s.is_finite() || dt_s <= 0.0 { return 0 }
@@ -181,4 +199,14 @@ fn dispatch(mut world: mycelium.ecs.World, mut hierarchy: mycelium.world.Hierarc
         step_movers_3d(mut w, mut physics, hierarchy, mut scratch, dt) && step_movers_2d(mut w, mut scratch, dt)
     }, { mut w => valid_movers(mut w) }, true)
     ran
+}
+
+pub fn Simulation.checkpoint(mut s:Simulation) {
+    if s.world.edited { s.last_edit_tick = .Some(s.world.tick()) }
+    if s.recording.take() is .Some(ring) {
+        ring.record_keyframe(s.world)
+        let old = std.mem.replace(mut s.recording,.Some(move ring))
+        if move old is .Some(r) { mycelium.ecs.RewindRing.release(move r) }
+    }
+    s.world.edited = false
 }

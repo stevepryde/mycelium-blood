@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+pub struct Observation { pub frame: Readback, pub request: ViewRequest }
+pub struct ViewRequest {
+    pub camera: mycelium.render.gpu.Camera3d, pub width: u32, pub height: u32,
+    pub director: bool = false, pub include_hud: bool = false,
+}
+/// Returned by the shell after settling the offscreen submission. Source IDs
+/// refer to this exact frame's instance map, never the current primary map.
+pub struct Readback {
+    pub rgba: Vec<u8>, pub ids: Vec<u32> = [], pub depth: Vec<f32> = [], pub normals: Vec<f32> = [],
+    pub boxes: Vec<mycelium.render.gpu.AnnotationBox> = [],
+    pub sources: Vec<Option<mycelium.render.gpu.Pick>> = [],
+    pub origin: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+    pub telemetry: Option<mycelium.render.GpuTelemetry> = .None,
+}
+pub fn Readback.pick(frame: Readback,r: ViewRequest,x: u32,y: u32,size: f32) -> Option<mycelium.render.gpu.PickHit> {
+    mycelium.render.gpu.pick_pixel(x,y,r.width,r.height,frame.ids,frame.depth,
+        if frame.normals.is_empty() { .None } else { .Some(frame.normals.view_of()) },r.camera,frame.origin,size,frame.sources)
+}
+priv fn request(d: Director,a: std.json.Value,size: f32) -> ViewRequest fails { Error } {
+    let camera = d.camera.clone()
+    let pose = a.get("pose") ?? a.clone()
+    if pose.get_view("eye").is_some() || pose.get_view("eye_local").is_some() {
+        camera.pose.chunk = coords(field(pose,"eye_chunk"))?
+        camera.pose.local.position = vector(pose.get("eye_local") ?? field(pose,"eye"))?
+        camera.pose.normalize(size)
+    }
+    if pose.get_view("look_at").is_some() || pose.get_view("look_at_local").is_some() {
+        let target = mycelium.api.WorldPos3d { chunk: coords(field(pose,"look_at_chunk"))?,
+            local: vector(pose.get("look_at_local") ?? field(pose,"look_at"))? }
+        let delta = target.relative_to(camera.pose.chunk,size).sub(camera.pose.local.position)
+        camera.pose.local.rotation = math.Quat.from_rotation_arc(math.Vec3.Z.scale(-1.0),delta.try_normalize() ?? fail invalid("invalid look_at"))
+    }
+    if pose.get_view("fov_y") is .Some(x) {
+        camera.lens.fov_y_degrees = scalar(x)?
+        if camera.lens.fov_y_degrees <= 0.0 || camera.lens.fov_y_degrees >= 180.0 { fail invalid("invalid field of view") }
+    }
+    ViewRequest { camera,width: count(a,"width",384,64,2048)?.to_u32(),height: count(a,"height",384,64,2048)?.to_u32(),
+        include_hud: field(a,"include_hud").as_bool() ?? false }
+}
+fn pick(s: mycelium.sim.Simulation,d: Director,a: std.json.Value,previous:Option<Observation>,capture: (mycelium.sim.Simulation,ViewRequest) -> Result<Readback,Error>) -> std.json.Value fails { Error } {
+    let r = request(d,a,s.world.chunk_size())?
+    let view_name = field(a,"view").as_str() ?? "agent"
+    if view_name != "agent" && view_name != "director" { fail invalid("invalid view") }
+    r.director = view_name == "director"
+    if !r.director && previous is .Some(last) {
+        r.camera = last.request.camera.clone()
+        if a.get_view("width").is_none() { r.width = last.request.width }
+        if a.get_view("height").is_none() { r.height = last.request.height }
+    }
+    let x = count(a,"x",std.u64.MAX,0,r.width.to_u64()-1)?.to_u32()
+    let y = count(a,"y",std.u64.MAX,0,r.height.to_u64()-1)?.to_u32()
+    let selected = if !r.director && previous is .Some(last) && last.request.width == r.width && last.request.height == r.height && !last.frame.ids.is_empty() {
+        last.frame.pick(r,x,y,s.world.chunk_size())
+    } else { image_data(capture(s,r))?.pick(r,x,y,s.world.chunk_size()) }
+    let .Some(h) = selected else { return .Null }
+    obj([("entity",entity_json(h.entity)),("lineage",uint(h.lineage.value.to_u64())),("lineage_info",json(origin(s,h.lineage).to_json())?),
+        ("world_pos",pos_json(h.world_pos)),("normal",vec_json(h.normal)),("depth",number(h.depth))])
+}
+priv fn channel(frame: Readback,r: ViewRequest,key: str,d: Director,size: f32) -> Vec<u8> fails { Error } {
+    let n = r.width.to_u64()*r.height.to_u64()
+    if frame.rgba.len() != n*4 { fail invalid("invalid RGB readback") }
+    if key == "rgb" { return frame.rgba.clone() }
+    if key == "annotated" {
+        let overlay = mycelium.render.gpu.AnnotationOverlay { draw_compass: true, draw_grid: true }
+        for p in d.pins {
+            overlay.pins.push(mycelium.render.gpu.PinMarker { position: mycelium.api.WorldPos3d { chunk:p.chunk,local:p.local_pos }, label:p.name.clone() })
+        }
+        for z in d.zones {
+            overlay.pins.push(mycelium.render.gpu.PinMarker { position:mycelium.api.WorldPos3d { chunk:z.center_chunk,local:z.center_local },
+                label:z.name.clone(),zone_half_extent:.Some(z.half_extents) })
+        }
+        overlay.boxes = frame.boxes.clone()
+        if !overlay.boxes.is_empty() && (frame.ids.len() != n || frame.depth.len() != n) { fail invalid("missing ID/depth layers") }
+        return mycelium.render.gpu.annotate_rgba(frame.rgba,r.width,r.height,r.camera,frame.origin,size,
+            if frame.ids.is_empty() { .None } else { .Some(frame.ids.view_of()) },
+            if frame.depth.is_empty() { .None } else { .Some(frame.depth.view_of()) },overlay) ?? fail invalid("annotation failed")
+    }
+    let out = Vec.filled(n*4,255u8)
+    for i in 0..n {
+        match key {
+            "depth" if frame.depth.len() == n => {
+                let value = std.num.clamp(frame.depth[i]/r.camera.lens.far*255.0,0.0,255.0).to_u8()
+                for j in 0..3 { out[i*4+j] = value }
+            },
+            "normal" if frame.normals.len() == n*3 => {
+                for j in 0..3 { out[i*4+j] = std.num.clamp(127.5*(1.0+frame.normals[3*i+j]),0.0,255.0).to_u8() }
+            },
+            "segmentation" if frame.ids.len() == n => {
+                for j in 0..3 { out[i*4+j] = (frame.ids[i] >> (8*j).to_u32()).to_u8() }
+            },
+            _ => fail invalid("unknown or missing channel $key"),
+        }
+    }
+    move out
+}
+fn observe(s: mycelium.sim.Simulation,d: Director,a: std.json.Value,mut previous: Option<Observation>,
+    capture: (mycelium.sim.Simulation,ViewRequest) -> Result<Readback,Error>) -> mycelium.protocol.ToolOutcome fails { Error } {
+    let size = s.world.chunk_size()
+    let r = request(d,a,size)?
+    let center = if a.get_view("pin").is_some() { d.position(a)? } else { mycelium.api.WorldPos3d { chunk:r.camera.pose.chunk,
+        local:r.camera.pose.local.position.add(r.camera.pose.local.rotation.mul_vec3(math.Vec3.new(0.0,0.0,-5.0))) } }
+    if a.get_view("zone").is_some() {
+        let found = false
+        for z in d.zones {
+            if z.name == string(a,"zone") { center.chunk = z.center_chunk; center.local = z.center_local; found = true }
+        }
+        if !found { fail invalid("unknown zone") }
+    }
+    let orbit = field(a,"orbit")
+    if !orbit.is_null() && !orbit.is_object() { fail invalid("invalid orbit") }
+    if orbit.get_view("target") is .Some(target) { center = d.position(target)? }
+    let radius = scalar(orbit.get("radius") ?? number(5.0))?
+    let elevation = scalar(orbit.get("elevation_deg") ?? number(20.0))?
+    let yaw = scalar(orbit.get("azimuth_deg") ?? number(0.0))?
+    if radius <= 0.0 || elevation.abs() > 90.0 { fail invalid("invalid orbit") }
+    if !orbit.is_null() {
+        let rotation = math.Quat.from_rotation_y(yaw*std.f32.PI/180.0).mul(math.Quat.from_rotation_x(-elevation*std.f32.PI/180.0))
+        r.camera.pose.chunk = center.chunk
+        r.camera.pose.local.position = center.local.add(rotation.mul_vec3(math.Vec3.Z).scale(radius))
+        r.camera.pose.local.rotation = rotation
+        r.camera.pose.normalize(size)
+    } else if a.get_view("pin").is_some() || a.get_view("zone").is_some() {
+        let dir = center.relative_to(r.camera.pose.chunk,size).sub(r.camera.pose.local.position)
+        if dir.try_normalize() is .Some(unit) { r.camera.pose.local.rotation = math.Quat.from_rotation_arc(math.Vec3.Z.scale(-1.0),unit) }
+    }
+    let channels = names(field(a,"channels"))?
+    if channels.is_empty() { channels.push("rgb") }
+    if field(a,"annotated").as_bool() == .Some(true) && !channels.contains("annotated") { channels.push("annotated") }
+    let preset = field(a,"preset").as_str() ?? "single"
+    let cameras = Vec.new<mycelium.render.gpu.Camera3d>()
+    match preset {
+        "single" | "before_after" => cameras.push(r.camera.clone()),
+        "turntable_4" => {
+            for cam in mycelium.render.gpu.turntable_4_cameras(center,radius,elevation,r.camera.lens.fov_y_degrees) { cameras.push(cam.clone()) }
+        },
+        "ortho_top_map" => cameras.push(mycelium.render.gpu.ortho_top_map_camera(center,32.0,40.0)),
+        _ => fail invalid("invalid preset"),
+    }
+    let frames = Vec.new<Readback>()
+    if preset == "before_after" {
+        if previous is .Some(old) && old.request.width == r.width && old.request.height == r.height { frames.push(old.frame.clone()) }
+        else { fail invalid("no previous observation at this size") }
+    }
+    for cam in cameras {
+        r.camera = cam.clone()
+        let frame = image_data(capture(s,r))?
+        frame.collect_boxes(s)
+        frames.push(move frame)
+    }
+    let content = Vec.new<mycelium.protocol.ToolContent>()
+    for key in channels {
+        let tiles = Vec.new<Vec<u8>>()
+        for i in 0..frames.len() {
+            if preset == "before_after" && i == 0 && previous is .Some(old) { r.camera = old.request.camera.clone() }
+            else { r.camera = cameras[if preset == "before_after" { 0 } else { i }].clone() }
+            tiles.push(channel(frames[i],r,key,d,size)?)
+        }
+        let sheet = mycelium.render.gpu.composite_grid(tiles,r.width,r.height,if tiles.len() > 1 { 2 } else { 1 },[]) ?? fail invalid("composite failed")
+        let png = sheet.png() ?? fail invalid("encoding failed")
+        content.push(.ImagePng(std.enc.base64_str(png,.Standard)))
+    }
+    if !r.include_hud && frames.try_pop() is .Some(last) { previous = .Some(Observation { frame:last,request:r }) }
+    .Ok(move content)
+}
+fn clip(s: mycelium.sim.Simulation,recorded: mycelium.sim.Simulation,d: Director,a: std.json.Value,root: str,assets: mycelium.render.AssetSource,
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,ViewRequest) -> Result<Readback,Error>) -> std.json.Value needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    let branch = s.fork()
+    defer mycelium.sim.Simulation.release(move branch)
+    let audio = mycelium.render.AudioBridge.offline()
+    let r = request(d,field(a,"camera"),s.world.chunk_size())?
+    r.width = count(a,"width",384,64,1920)?.to_u32()
+    r.height = count(a,"height",216,64,1080)?.to_u32()
+    let (pid,nonce) = std.sys.Fs.temp_seed(root)
+    let path = project_path(root,".mycelium/captures/${s.seed}-${s.world.tick()}-$pid-$nonce",true)?
+    let config = mycelium.render.ClipConfig { width:r.width,height:r.height,tick_hz:s.world.tick_hz(),
+        fps:count(a,"fps",30,1,120)?.to_u32(),total_ticks:count(a,"duration_ticks",0,1,3600)?,
+        output_mp4:"$path.mp4",filmstrip_png:.Some("$path.png"),include_audio:field(a,"include_audio").as_bool() ?? true }
+    if a.get_view("probe") is .Some(name) {
+        if a.get_view("sequence").is_some() { fail invalid("choose a probe or sequence") }
+        let index = probe_index(s,name.as_str() ?? fail invalid("invalid probe"))?
+        let script = s.fork()
+        defer mycelium.sim.Simulation.release(move script)
+        record_history(mut script)
+        for tick in 1..=config.total_ticks {
+            script.step_tick(run)
+            if script.faulted { fail invalid("clip probe trapped") }
+            if probe(mut script,index,tick).is_some() { break }
+        }
+        replay_inputs(mut config,script,s.world.tick())?
+    } else if a.get_view("sequence") is .Some(steps) {
+        let script = s.fork()
+        defer mycelium.sim.Simulation.release(move script)
+        record_history(mut script)
+        let report = sequence(mut script,d,obj([("steps",steps.to_owned())]),run)?
+        if !report.passed { fail invalid("clip sequence failed") }
+        replay_inputs(mut config,script,s.world.tick())?
+    } else if recorded.world.tick() > s.world.tick() {
+        replay_inputs(mut config,recorded,s.world.tick())?
+    }
+    let manifest = mycelium.render.capture_clip(mut branch,mut audio,assets,config,run,{ _,sim,mut pixels =>
+        let frame = image_data(capture(sim,r))?
+        if frame.rgba.len() != pixels.len() { fail invalid("wrong clip dimensions") }
+        let _ = std.slice.copy_bytes(mut pixels,frame.rgba)
+        frame.telemetry
+    }) ?? fail invalid("clip capture failed")
+    json(manifest.to_json())?
+}
+
+priv fn image_data(move image: Result<Readback,Error>) -> Readback fails { Error } {
+    match move image { .Ok(data) => move data, .Err(e) => fail move e }
+}
+
+priv fn replay_inputs(mut config:mycelium.render.ClipConfig,recorded:mycelium.sim.Simulation,start:u64) fails { Error } {
+    let .Some(ring) = recorded.recording else { fail invalid("missing sequence recording") }
+    for tick in start+1..=std.num.min(recorded.world.tick(),start+config.total_ticks) {
+        let .Some(input) = ring.input_at(tick) else { fail invalid("sequence outside recording window") }
+        config.inputs.push(input.to_owned())
+    }
+}
+
+priv fn Readback.collect_boxes(mut frame:Readback,s:mycelium.sim.Simulation) {
+    let size = s.world.chunk_size()
+    let .Some(cid) = s.world.resolve_id("collider3d") else { return }
+    let bytes = Vec.zeroed_u8(mycelium.api.Collider3d.ROW_SIZE)
+    for i in 0..frame.sources.len() {
+        let .Some(source) = frame.sources[i] else { continue }
+        let .Some(id) = source.entity else { continue }
+        let .Some(pose) = s.hierarchy.pose(id) else { continue }
+        let c = if s.world.read_raw(id,cid,mut bytes) { mycelium.api.Collider3d.read_bytes(bytes) } else { mycelium.api.Collider3d {} }
+        let center = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(pose.chunk,pose.local_matrix.transform_point3(c.offset),size)
+        let radius = c.radius*std.num.max(pose.scale.x.abs(),pose.scale.z.abs())
+        let half = match c.shape_kind {
+            1 => math.Vec3.ONE.scale(std.num.max(radius,c.radius*pose.scale.y.abs())),
+            2 => pose.local_matrix.mul_vec4(math.Vec3.Y.scale(c.half_height).extend(0.0)).truncate().abs().add(math.Vec3.ONE.scale(radius)),
+            _ => {
+                let h = c.half_extents
+                let extent = math.Vec3.ZERO
+                for v in [math.Vec3.X.scale(h.x),math.Vec3.Y.scale(h.y),math.Vec3.Z.scale(h.z)] {
+                    extent = extent.add(pose.local_matrix.mul_vec4(v.extend(0.0)).truncate().abs())
+                }
+                extent
+            },
+        }
+        frame.boxes.push(mycelium.render.gpu.AnnotationBox { entity:id,source_index:(i+1).to_u32(),
+            min:center.add_offset(half.scale(-1.0),size),max:center.add_offset(half,size) })
+    }
+}

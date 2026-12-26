@@ -2,6 +2,7 @@
 namespace mycelium.ecs
 
 struct Generation {
+    manifest: mycelium.api.ModuleManifest = mycelium.api.ModuleManifest {},
     registry: ComponentRegistry, schedule: SystemSchedule = SystemSchedule {},
     ids: Vec<mycelium.schema.ComponentId> = [], header: mycelium.api.LogicModuleHeader,
     digest: sgl.core.Digest,
@@ -36,6 +37,7 @@ pub linear struct World {
     priv host: std.sync.Shared<std.sync.Mutex<Pools>>, priv state: State,
     priv committed: Vec<u64> = [], priv visit_phase: mycelium.api.SystemPhase = .PreSim,
     priv rollback: Option<State> = .None,
+    pub edited: bool = false,
     pub trace: CausalTraceRing = CausalTraceRing {},
 }
 pub fn World.new(seed: u64, tick_hz: u32, role: mycelium.api.SimRole) -> World {
@@ -106,16 +108,20 @@ pub fn World.header(w: World, id: mycelium.schema.EntityId) -> Option<Header> {
     lease(w.host, { mut p => w.state.directory.lookup(p.slots, id) })
 }
 pub fn World.set_parent(mut w: World, id: mycelium.schema.EntityId, parent: Option<mycelium.schema.EntityId>) -> bool {
+    w.edited = true
     w.edit({ mut p, mut s, mut _trace => s.directory.set_parent(mut p.slots, id, parent) })
 }
 pub fn World.set_flags(mut w: World, id: mycelium.schema.EntityId, flags: mycelium.schema.EntityFlags) -> bool {
+    w.edited = true
     if flags.contains(mycelium.schema.EntityFlags.LOCAL_ONLY) != id.is_local() { return false }
     w.edit({ mut p, mut s, mut _trace => s.directory.edit(mut p.slots, id, { mut h => h.flags = flags }) })
 }
 pub fn World.set_lineage(mut w: World, id: mycelium.schema.EntityId, lineage: mycelium.schema.LineageId) -> bool {
+    w.edited = true
     w.edit({ mut p, mut s, mut _trace => s.directory.edit(mut p.slots, id, { mut h => h.lineage = lineage }) })
 }
 pub fn World.set_name(mut w: World, id: mycelium.schema.EntityId, name: mycelium.schema.SymbolId) -> bool {
+    w.edited = true
     w.edit({ mut p, mut s, mut _trace => s.directory.edit(mut p.slots, id, { mut h => h.name = name }) })
 }
 
@@ -124,6 +130,7 @@ fn State.spawn_reserved(mut s: State, mut p: Pools, id: mycelium.schema.EntityId
     s.directory.set(mut p.slots, id, Header { location, flags })
 }
 pub fn World.spawn(mut w: World, flags: mycelium.schema.EntityFlags) -> mycelium.schema.EntityId {
+    w.edited = true
     let id = w.edit({ mut p, mut s, mut _trace =>
         s.reservations = detach_ids(mut p.reservations, s.reservations)
         let id = p.reservations.entries[s.reservations].data.reserve(flags)
@@ -168,6 +175,7 @@ fn State.despawn(mut s: State, mut p: Pools, root: mycelium.schema.EntityId, mut
     }
 }
 pub fn World.despawn(mut w: World, id: mycelium.schema.EntityId) -> bool {
+    w.edited = true
     w.edit({ mut p, mut s, mut trace => s.despawn(mut p, id, mut trace, .PreSim, "") })
 }
 fn State.change(mut s: State, mut p: Pools, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId,
@@ -195,10 +203,12 @@ fn State.change(mut s: State, mut p: Pools, entity: mycelium.schema.EntityId, id
     s.directory.edit(mut p.slots, entity, { mut v => v.location = dest })
 }
 pub fn World.insert_raw(mut w: World, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) -> bool {
+    w.edited = true
     let phase = w.visit_phase
     w.edit({ mut p, mut s, mut trace => s.change(mut p, entity, id, .Some(row), mut trace, phase, "") })
 }
 pub fn World.remove(mut w: World, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> bool {
+    w.edited = true
     w.edit({ mut p, mut s, mut trace => s.change(mut p, entity, id, .None, mut trace, .PreSim, "") })
 }
 fn State.read(s: State, slots: Pool<Vec<Slot>>, pages: PageStore,
@@ -293,6 +303,7 @@ pub fn World.commit_tuner(mut w: World, hash: u64) {
     })
 }
 pub fn World.revert_tuner(mut w: World, hash: u64) {
+    w.edited = true
     w.edit({ mut p, mut s, mut _trace =>
         s.tuners = detach_tuners(mut p.tuners, s.tuners)
         p.tuners.entries[s.tuners].data.revert(hash)

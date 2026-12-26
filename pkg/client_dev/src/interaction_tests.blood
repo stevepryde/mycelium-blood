@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+priv fn press(k:mycelium.schema.KeyToken) -> mycelium.client.Event { .Key { token:k,down:true,repeat:false } }
+priv fn up(k:mycelium.schema.KeyToken) -> mycelium.client.Event { .Key { token:k,down:false,repeat:false } }
+priv fn click(down:bool,y:f32) -> mycelium.client.Event { .MouseButton { button:0,down,x:160.0,y } }
+
+test "Tab releases gameplay in both simulation roles" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        for role in [mycelium.api.SimRole.Standalone,mycelium.api.SimRole.Client] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let s = session(role)?
+            defer DevSession.release(move s)
+            assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+            cycle(mut s,[press(.KeyW)])?
+            let hash = mycelium.schema.fnv1a_64("move_forward")
+            assert s.session.sim.world.input().action(0,hash).held
+            cycle(mut s,[press(.Tab)])?
+            let released = s.session.sim.world.input().action(0,hash)
+            assert !released.held && released.value == 0.0
+        }
+    }
+}
+test "MCP reports the failed transaction before the next successful frame" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        host_message(mut s,.SwapLogic { generation:1,dylib_path:mycelium.loader.fixture(tmp,"SYSTEM_TRAP")? })
+        let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let .Some(cid) = s.session.sim.world.resolve_id("health") else { assert false; return }
+        assert s.session.sim.world.insert_raw(id,cid,[44u8,0,0,0])
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        s.outgoing.clear()
+        host_message(mut s,.Request { id:4,tool:"step_sim",args:std.json.Value.parse("{}")? })
+        assert s.outgoing[0] is .SystemPanicked { system_slug:"damage",rolled_back:true,.. }
+        assert s.tick() == 0 && s.outgoing[1] is .Response { id:4,.. }
+        cycle(mut s,[])?
+        assert s.tick() == 1 && s.outgoing.len() == 2
+    }
+}
+test "FilesChanged refuses escaped assets and discovers tuner sources" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("game")?
+        std.sys.Fs.make_dir_all("$root/world/tuning")?
+        std.sys.Fs.write_atomic("$root/world/tuning/sky.ron","(exposure_stops:1.0)")?
+        std.sys.Fs.write_atomic(tmp.join("a.ron")?,"(a:1)")?
+        std.sys.Fs.symlink(tmp.path(),"$root/link")?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        s.tools.root = root.clone()
+        host_message(mut s,.FilesChanged(["link/a.ron","world/tuning/sky.ron"]))
+        assert s.outgoing[0] is .Diagnostic(_) && s.session.assets.resolve_bytes(mycelium.schema.AssetId.from_path("link/a.ron")).is_none()
+        let reg = s.session.sim.world.tuners()
+        let .Some(row) = reg.read(mycelium.schema.fnv1a_64("environment3d_tuner")) else { assert false; return }
+        assert mycelium.api.Environment3d.read_bytes(row).exposure_stops == 1.0
+        mycelium.director.scrub(mut s.session.sim.world,.Director,"environment3d_tuner.exposure_stops",std.json.Value.from_u64(2))?
+        s.drawer.commit_tuners(mut s.session.sim.world,.Director)?
+        assert std.sys.Fs.read_text("$root/world/tuning/sky.ron")?.contains("stops:2")
+    }
+}
+test "timeline, real picks, focus, composer, tuning and teleport use client events" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        s.tools.root = tmp.path().clone()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        for _ in 0..4 { cycle(mut s,[])? }
+        cycle(mut s,[press(.Tab),click(true,140.0),click(false,140.0)])?
+        assert s.director.mode == .HistoryPreview && s.tick() == 2 && s.session.sim.world.tick() == 4
+        let late = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        host_message(mut s,.Request { id:41,tool:"inspect_entity",args:std.json.Value.parse("{\"entity\":${late.raw()}}")? })
+        assert s.outgoing.any({ m => m is .Response { id:41,outcome:.Error(_) } })
+        s.director.bookmark_clip(1,2)?
+        cycle(mut s,[press(.Escape)])?
+        assert s.outgoing.any({ m => m is .DirectorFocus { inner } && inner.clips.len() == 1 })
+        let pose = s.director.camera.pose
+        let eye = mycelium.api.WorldPos3d { chunk:pose.chunk,local:pose.local.position }
+        let center = eye.add_offset(pose.local.rotation.mul_vec3(math.Vec3.new(0.0,0.0,-3.0)),32.0)
+        s.session.sim.physics.admit_chunk(center.chunk,mycelium.world.ChunkPhysicsData.new(center.chunk))
+        let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.director.teleport(mut s.session.sim.world,.Director,id,center)?
+        let .Some(cid) = s.session.sim.world.resolve_id("collider3d") else { assert false; return }
+        let bytes = Vec.zeroed_u8(mycelium.api.Collider3d.ROW_SIZE)
+        mycelium.api.Collider3d {}.write_bytes(mut bytes)
+        assert s.session.sim.world.insert_raw(id,cid,bytes)
+        s.session.sim.prewarm(1,0,1)
+        s.outgoing.clear()
+        cycle(mut s,[click(true,90.0),click(false,90.0),press(.KeyH),press(.KeyI)])?
+        assert s.director.composer && s.draft == "hi"
+        assert s.outgoing[0] is .DirectorFocus { inner } && inner.pins[0].entity == .Some(id.raw())
+        cycle(mut s,[press(.ControlLeft),press(.KeyS),up(.ControlLeft)])?
+        cycle(mut s,[click(true,90.0),click(false,90.0),press(.KeyR),press(.ShiftLeft),press(.ControlLeft),press(.KeyS),up(.ControlLeft),up(.ShiftLeft)])?
+        cycle(mut s,[click(true,90.0),click(false,90.0),press(.KeyG),press(.KeyO),press(.Enter)])?
+        assert s.outgoing.any({ m => m is .DirectorInstruction {..} })
+        let records = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(tmp.join("world.annotations.json")?)?)?
+        assert records.len() == 3 && records[0].kind == .Note && records[1].kind == .Rule && records[2].text == "go"
+        cycle(mut s,[press(.KeyT)])?
+        assert s.session.sim.hierarchy.world_pos(id) == .Some(eye)
+        cycle(mut s,[press(.F2)])?
+        assert s.drawer.open
+        let index = s.drawer.fields.index_of("environment3d_tuner.exposure_stops")?
+        for _ in 0..index { cycle(mut s,[.Scroll { dx:0.0,dy:-1.0 }])? }
+        let y = 20.0+(index-s.drawer.first).to_f32()*24.0
+        cycle(mut s,[click(true,y),.PointerMove { x:260.0,y,dx:100.0,dy:0.0 },click(false,y)])?
+        assert s.session.sim.world.tuners().is_dirty(mycelium.schema.fnv1a_64("environment3d_tuner"))
+    }
+}
+
+test "stationary RMB look and keyboard focus publish the changed camera direction" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer DevSession.release(move s)
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut s,[])?
+        cycle(mut s,[press(.Tab)])?
+        let pose = s.director.camera.pose
+        let forward = pose.local.rotation.mul_vec3(math.Vec3.new(0.0,0.0,-1.0))
+        s.director.pins.push(mycelium.protocol.DirectorPin { chunk:pose.chunk,local_pos:pose.local.position.add(math.Vec3.X) })
+        s.outgoing.clear()
+        cycle(mut s,[.MouseButton { button:1,down:true,x:80.0,y:40.0 },
+            .PointerMove { x:120.0,y:60.0,dx:40.0,dy:20.0 },.MouseButton { button:1,down:false,x:120.0,y:60.0 }])?
+        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })?
+        let turned = s.director.camera.pose.local.rotation.mul_vec3(math.Vec3.new(0.0,0.0,-1.0))
+        assert turned != forward && s.director.camera.pose.local.position == pose.local.position
+        assert s.outgoing.any({ m => m is .DirectorFocus { inner } && inner.camera_local == pose.local.position && inner.camera_forward == turned })
+        s.outgoing.clear()
+        cycle(mut s,[press(.KeyF)])?
+        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })?
+        assert s.outgoing.any({ m => m is .DirectorFocus { inner } && inner.camera_forward.sub(math.Vec3.X).length() < 0.0001 })
+    }
+}

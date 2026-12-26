@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+pub struct TunerSource {
+    pub key: str, pub path: str, pub literal: Option<(u64,u64)> = .None,
+}
+pub struct TunerDrawer {
+    pub root:str = ".",
+    pub first: u64 = 0, pub dragging: Option<u64> = .None,
+    pub open: bool = false, pub fields: Vec<str> = [], pub sources: Vec<TunerSource> = [],
+}
+fn descriptors(w: mycelium.ecs.World) -> Vec<mycelium.schema.Descriptor> {
+    let rows = mycelium.api.builtin_tuner_descriptors()
+    for t in w.manifest().tuners { if !rows.any({ x => x.slug == t.slug }) { rows.push(t.clone()) } }
+    move rows
+}
+fn dirty(w: mycelium.ecs.World) -> Vec<mycelium.protocol.DirtyTunerValue> {
+    let reg = w.tuners()
+    let result = Vec.new<mycelium.protocol.DirtyTunerValue>()
+    let symbols = w.symbols()
+    for t in descriptors(w) {
+        if !reg.is_dirty(t.slug_hash) { continue }
+        let .Some(row) = reg.read(t.slug_hash) else { continue }
+        let .Some(base) = reg.baseline(t.slug_hash) else { continue }
+        for f in t.fields {
+            let data = row[f.offset..f.offset+f.size]
+            if std.bytes.eq(data,base[f.offset..f.offset+f.size]) { continue }
+            let value = mycelium.schema.encode_field_json(f.kind,data,symbols) ?? std.json.Value.Null
+            result.push(mycelium.protocol.DirtyTunerValue { target: t.slug.clone(), field: f.name.clone(), value })
+        }
+    }
+    move result
+}
+pub fn TunerDrawer.present_tuners(mut drawer: TunerDrawer, w: mycelium.ecs.World, fields: [str]) fails { Error } {
+    let available = Vec.new<str>()
+    for t in descriptors(w) { for f in t.fields { available.push("${t.slug}.${f.name}") } }
+    for key in fields { if !available.contains(key) { fail invalid("unknown tuner $key") } }
+    drawer.fields.clear()
+    if fields.is_empty() { drawer.fields = move available } else { for key in fields { drawer.fields.push(key.clone()) } }
+    drawer.first = 0
+    drawer.dragging = .None
+    drawer.open = true
+}
+pub fn scrub(mut w: mycelium.ecs.World, mode: Mode, key: str, value: std.json.Value) fails { Error } {
+    if mode == .HistoryPreview { fail invalid("read-only preview") }
+    let reg = w.tuners()
+    for t in descriptors(w) {
+        for f in t.fields {
+            if "${t.slug}.${f.name}" != key { continue }
+            let .Some(current) = reg.read(t.slug_hash) else { fail invalid("missing tuner") }
+            if f.tune is .Some(range) && value.as_f64() is .Some(n) && (n < range.min || n > range.max) { fail invalid("out of range") }
+            let row = Vec.new<u8>()
+            row.push_bytes(current)
+            let symbols = w.symbols()
+            if (try mycelium.schema.decode_field_json(f.kind,value,mut row[f.offset..f.offset+f.size],mut symbols)) is .Err(_) ||
+                !w.write_tuner_raw(t.slug_hash,row) { fail invalid("invalid tuner value") }
+            return
+        }
+    }
+    fail invalid("unknown tuner $key")
+}
+struct Edit { index: u64, start: u64, end: u64, text: str }
+struct Stage { path: str, before: str, after: str, edits: Vec<Edit> = [] }
+fn Stage.add(mut st: Stage, src: TunerSource, index: u64, item: mycelium.protocol.DirtyTunerValue,
+    f: mycelium.schema.FieldDescriptor, baseline: [u8]) fails { Error } {
+    let bounds = if src.path.ends_with(".ron") {
+        let .Ok(doc) = try mycelium.ron.parse(st.before) else { fail invalid("invalid RON") }
+        let .Some(node) = doc.root.field(item.field) else { fail invalid("missing RON field") }
+        (node.span.start,node.span.end)
+    } else if src.path.ends_with(".blood") { src.literal ?? fail invalid("missing literal span") }
+    else { fail invalid("unsupported tuner source") }
+    let (a,b) = bounds
+    if b <= a || b > st.before.len() { fail invalid("invalid literal span") }
+    let bytes: [u8] = st.before
+    let literal = token(bytes,a,b)?
+    let suffix = ""
+    if src.path.ends_with(".blood") {
+        if item.value.as_f64().is_none() && item.value.as_bool().is_none() { fail invalid("expected scalar") }
+        for tag in ["f32","f64","u8","u16","u32","u64","i8","i16","i32","i64"] {
+            if literal.ends_with(tag) { suffix = tag.clone(); break }
+        }
+    }
+    let raw = literal[..literal.len()-suffix.len()].clone()
+    let .Ok(old) = try mycelium.ron.parse(raw) else { fail invalid("expected literal") }
+    let original = Vec.zeroed_u8(f.size)
+    let syms = mycelium.schema.SymbolTable.new()
+    if (try mycelium.schema.decode_field_ron(f.kind,old.root,mut original,mut syms)).is_err() ||
+        !std.bytes.eq(original,baseline) { fail invalid("source changed") }
+    let text = item.value.encode()
+    if f.kind is .F32 | .F64 && !text.contains(".") && !text.contains("e") && !text.contains("E") { text.push(".0") }
+    let .Ok(next) = try mycelium.ron.parse(text) else { fail invalid("invalid replacement") }
+    if (try mycelium.schema.decode_field_ron(f.kind,next.root,mut original,mut syms)).is_err() { fail invalid("invalid field type") }
+    text.push(suffix)
+    st.edits.push(Edit { index, start: a, end: b, text })
+}
+fn Stage.prepare(mut st: Stage) fails { Error } {
+    st.edits.sort_unstable_by({ a,b => a.start.cmp(b.start) })
+    let at = 0u64
+    for e in st.edits {
+        if at > e.start { fail invalid("overlapping edits") }
+        st.after.push(st.before[at..e.start])
+        st.after.push(e.text)
+        at = e.end
+    }
+    st.after.push(st.before[at..])
+    if st.path.ends_with(".ron") && (try mycelium.ron.parse(st.after)).is_err() { fail invalid("bad RON replacement") }
+}
+pub fn TunerDrawer.commit_tuners(mut drawer: TunerDrawer, mut w: mycelium.ecs.World, mode: Mode)
+    needs { std.sys.Fs } fails { Error } {
+    if mode == .HistoryPreview { fail invalid("read-only preview") }
+    let stages = Vec.new<Stage>()
+    let reg = w.tuners()
+    for item in dirty(w) {
+        let key = "${item.target}.${item.field}"
+        let i = 0u64
+        while i < drawer.sources.len() && drawer.sources[i].key != key { i += 1 }
+        if i == drawer.sources.len() { fail invalid("unregistered source $key") }
+        let src = drawer.sources[i]
+        let resolved = project_path(drawer.root,src.path)?
+        let j = 0u64
+        while j < stages.len() && stages[j].path != resolved { j += 1 }
+        if j == stages.len() { stages.push(Stage { path: resolved.clone(), before: read(resolved)?, after: "" }) }
+        for t in descriptors(w) {
+            if t.slug != item.target { continue }
+            let .Some(base) = reg.baseline(t.slug_hash) else { fail invalid("no baseline") }
+            let .Some(f) = t.field(item.field) else { fail invalid("missing field") }
+            stages[j].add(src,i,item,f,base[f.offset..f.offset+f.size])?
+        }
+    }
+    if stages.is_empty() { return }
+    for st in mut stages { st.prepare()? }
+    // Stage.add checks pending fields against the previous baseline first.
+    // Merge unrelated disk changes before committing the resulting live row.
+    drawer.refresh(mut w,false)?
+    for i in 0..stages.len() {
+        let st = stages[i]
+        if (read(st.path) ?? "") != st.before || (try write(st.path,st.after)).is_err() {
+            for prev in stages[..i] { write(prev.path,prev.before)? }
+            fail invalid("could not replace ${st.path}")
+        }
+    }
+    for st in stages {
+        for i in 0..drawer.sources.len() {
+            let src = drawer.sources[i]
+            if project_path(drawer.root,src.path)? != st.path { continue }
+            let .Some((a,b)) = src.literal else { continue }
+            let start = a
+            let len = b-a
+            for e in st.edits {
+                if e.end <= a { start = start-(e.end-e.start)+e.text.len() }
+                if e.index == i { len = e.text.len() }
+            }
+            drawer.sources[i].literal = .Some((start,start+len))
+        }
+    }
+    for t in descriptors(w) { if reg.is_dirty(t.slug_hash) { w.commit_tuner(t.slug_hash) } }
+}
+
+/// Hit-testing and drawing share a scroll window. Scrubs decode through the
+/// registered schema, including integer sliders, toggles and color channels.
+pub fn TunerDrawer.visible(drawer:TunerDrawer,height:f32) -> u64 {
+    std.num.min(drawer.fields.len(),(std.num.max(0.0,height-70.0)/24.0).floor().to_u64())
+}
+pub fn TunerDrawer.adjust(drawer:TunerDrawer,mut w:mycelium.ecs.World,mode:Mode,index:u64,fraction:f32) fails { Error } {
+    if index >= drawer.fields.len() || !fraction.is_finite() { fail invalid("invalid tuner control") }
+    let key = drawer.fields[index]
+    let t = std.num.clamp(fraction,0.0,1.0)
+    for schema in descriptors(w) {
+        for f in schema.fields {
+            if "${schema.slug}.${f.name}" != key { continue }
+            if f.kind is .Bool { scrub(mut w,mode,key,.Bool(t >= 0.5))?; return }
+            if f.kind is .Vec3 | .Vec4 {
+                let n = if f.kind is .Vec3 { 3u64 } else { 4u64 }
+                let band = std.num.min(n-1,(t*n.to_f32()).to_u64())
+                let reg = w.tuners()
+                let .Some(current) = reg.read(schema.slug_hash) else { fail invalid("missing color") }
+                let row = current[f.offset..f.offset+f.size]
+                let channels = std.buf.new<std.json.Value>()
+                for j in 0..n {
+                    let x = if j == band { t*n.to_f32()-band.to_f32() } else { std.f32.from_bits(std.bytes.load_u32_le(row,4*j)) }
+                    channels.push(number(x))
+                }
+                scrub(mut w,mode,key,.List(channels))?
+                return
+            }
+            let .Some(range) = f.tune else { fail invalid("no slider range") }
+            let x = range.min+(range.max-range.min)*t.to_f64()
+            if range.step > 0.0 { x = range.min+((x-range.min)/range.step).round()*range.step }
+            x = std.num.clamp(x,range.min,range.max)
+            let value = if f.kind is .F32 | .F64 { std.json.Value.from_f64(x) } else { std.json.Value.from_i64(x.round().to_i64()) }
+            scrub(mut w,mode,key,value)?
+            return
+        }
+    }
+    fail invalid("unknown tuner")
+}
+
+priv fn adjacent(c:u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46 || c >= 128
+}
+priv fn token(bytes:[u8],a:u64,b:u64) -> str fails { Error } {
+    if b <= a || b > bytes.len() || (a > 0 && (adjacent(bytes[a-1]) || bytes[a-1] == 45 || bytes[a-1] == 43)) ||
+        (b < bytes.len() && adjacent(bytes[b])) { fail invalid("incomplete literal token") }
+    std.text.from_utf8_slice(bytes[a..b]) ?? fail invalid("invalid source span")
+}
+priv fn disk_value(src:TunerSource,field:str,text:str) -> mycelium.ron.Node fails { Error } {
+    if src.path.ends_with(".ron") {
+        let doc = mycelium.ron.parse(text) ?? fail invalid("bad tuner RON")
+        let .Some(node) = doc.root.field(field) else { fail invalid("missing tuner field") }
+        return node.to_owned()
+    }
+    let (a,b) = src.literal ?? fail invalid("missing literal span")
+    let raw = token(text,a,b)?
+    for tag in ["f32","f64","u8","u16","u32","u64","i8","i16","i32","i64"] {
+        if raw.ends_with(tag) { raw = raw[..raw.len()-tag.len()].clone(); break }
+    }
+    let doc = mycelium.ron.parse(raw) ?? fail invalid("bad tuner literal")
+    doc.root
+}
+pub fn TunerDrawer.refresh(drawer:TunerDrawer,mut w:mycelium.ecs.World,revert:bool) needs { std.sys.Fs } fails { Error } {
+    let snap = w.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move snap)
+    let edited = w.edited
+    errdefer { w.restore(snap); w.edited = edited }
+    let reg = w.tuners()
+    let syms = w.symbols()
+    for t in descriptors(w) {
+        let .Some(base) = reg.baseline(t.slug_hash) else { continue }
+        let row = std.slice.to_vec(base)
+        let found = false
+        for f in t.fields {
+            for src in drawer.sources {
+                if src.key != "${t.slug}.${f.name}" { continue }
+                let node = disk_value(src,f.name,read(project_path(drawer.root,src.path)?)?)?
+                if (try mycelium.schema.decode_field_ron(f.kind,node,mut row[f.offset..f.offset+f.size],mut syms)).is_err() { fail invalid("invalid disk value") }
+                found = true
+            }
+        }
+        if found {
+            if !revert && std.bytes.eq(row,base) { continue }
+            if !w.write_tuner_raw(t.slug_hash,row) { fail invalid("cannot apply tuner") }
+            w.commit_tuner(t.slug_hash)
+            if !revert && reg.is_dirty(t.slug_hash) && reg.read(t.slug_hash) is .Some(live) {
+                for f in t.fields {
+                    let end = f.offset+f.size
+                    if !std.bytes.eq(live[f.offset..end],base[f.offset..end]) {
+                        row.copy_from_slice(f.offset,live,f.offset,f.size)
+                    }
+                }
+                if !w.write_tuner_raw(t.slug_hash,row) { fail invalid("cannot merge tuner") }
+            }
+        } else if revert { w.revert_tuner(t.slug_hash) }
+    }
+}
+pub fn TunerDrawer.revert_tuners(drawer:TunerDrawer,mut w:mycelium.ecs.World,mode:Mode) needs { std.sys.Fs } fails { Error } {
+    if mode == .HistoryPreview { fail invalid("read-only preview") }
+    drawer.refresh(mut w,true)?
+}
+pub fn TunerDrawer.discover(mut drawer:TunerDrawer,root:str,mut w:mycelium.ecs.World) needs { std.sys.Fs } fails { Error } {
+    drawer.root = root.clone()
+    let dir = project_path(root,"world/tuning")?
+    let sources = Vec.new<TunerSource>()
+    for src in drawer.sources { if !src.path.starts_with("world/tuning/") { sources.push(src.clone()) } }
+    if std.sys.Fs.exists(dir) ?? false {
+        let files = std.sys.Fs.list(dir) ?? fail invalid("cannot list tuners")
+        for entry in files {
+            if !entry.name.ends_with(".ron") { continue }
+            let path = "world/tuning/${entry.name}"
+            let doc = mycelium.ron.parse(read(project_path(root,path)?)?) ?? fail invalid("invalid tuner file")
+            for t in descriptors(w) {
+                for f in t.fields {
+                    if doc.root.field(f.name).is_none() { continue }
+                    let key = "${t.slug}.${f.name}"
+                    if sources.any({ src => src.key == key }) { fail invalid("ambiguous tuner $key") }
+                    sources.push(TunerSource { key,path:path.clone() })
+                }
+            }
+        }
+    }
+    drawer.sources = move sources
+    drawer.refresh(mut w,false)?
+}

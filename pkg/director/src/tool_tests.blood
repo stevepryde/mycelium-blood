@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+linear struct Game {
+    sim: mycelium.sim.Simulation, pool: ForkPool, tools: ToolDispatcher,
+    d: Director = Director {}, drawer: TunerDrawer = TunerDrawer {},
+    depth:f32 = 3.0,source_id:u32 = 1,
+    sources: Vec<Option<mycelium.render.gpu.Pick>> = [],
+}
+priv fn Game.new(path: str) -> Game fails { mycelium.ecs.RegistrationError } {
+    let sim = mycelium.sim.Simulation.new(123,60,.Standalone,32.0)
+    errdefer mycelium.sim.Simulation.release(move sim)
+    let _ = sim.apply_module_manifest(mycelium.api.ModuleManifest { probes:[mycelium.api.ProbeDescriptor { slug:"boundary" }] })?
+    sim.world.trace.enabled = true
+    record_history(mut sim)
+    Game { sim:move sim,pool:ForkPool.new(2),tools:ToolDispatcher { root:path.clone() } }
+}
+priv fn Game.release(move game: Game) {
+    let Game { sim,pool,.. } = move game
+    ForkPool.release(move pool)
+    mycelium.sim.Simulation.release(move sim)
+}
+priv fn Game.invoke(mut g: Game,tool: str,args: std.json.Value)
+    -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } {
+    let q = Request { tool:tool.clone(),args:args.clone(),now_seconds:20 }
+    let sources = g.sources
+    let depth = g.depth
+    let source_id = g.source_id
+    g.tools.dispatch(mut g.sim,mut g.pool,mut g.d,mut g.drawer,mycelium.render.AssetSource.new(),q,
+        { _,_,_,_,_ => },{ mut s,_,tick =>
+            if tick < 2 { return .None }
+            .Some(mycelium.api.ProbeOutcome { passed:s.seed != 9,ticks_run:tick,metrics:obj([("seed",uint(s.seed))]) })
+        },{ s,r =>
+            assert !r.include_hud
+            let n = r.width.to_u64()*r.height.to_u64()
+            .Ok(Readback { rgba:Vec.filled(4*n,s.world.tick().to_u8()),depth:Vec.filled(n,depth),
+                ids:Vec.filled(n,source_id),sources:sources.clone() })
+        })
+}
+priv fn Game.call(mut g: Game,tool: str,args: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    let response = g.invoke(tool,args)
+    if response is .Error(message) { fail invalid("$tool failed: $message") }
+    let .Ok(items) = response else { fail invalid("unhandled tool") }
+    let .Text(text) = items[0] else { fail invalid("expected JSON") }
+    json(text)?
+}
+test "forwarded forks stop at watchpoints, expire after five minutes and reject stale targets" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let g = Game.new(".")?
+        defer Game.release(move g)
+        let original = g.sim.world.state_digest()
+        let id = string(g.call("fork_world",json("{}")?)?,"fork_id")
+        let args = obj([("target",.Str(id.clone())),("ticks",uint(100000)),("watchpoints",
+            json("[{\"kind\":\"entity_count\",\"component\":\"world_transform3d\",\"op\":\"eq\",\"value\":0}]")?)])
+        let r = g.call("step_sim",args)?
+        assert field(r,"ticks_run").as_u64() == .Some(1) && field(r,"matched_watchpoint").as_u64() == .Some(0)
+        assert g.sim.world.state_digest() == original
+        let _ = g.call("dispose_fork",obj([("target",.Str(id))]))?
+        assert g.invoke("step_sim",args) is .Error(_)
+        let _ = g.call("fork_world",obj([("from",.Str("fresh_seed:11"))]))?
+        g.pool.expire(319)
+        assert g.pool.len() == 1
+        g.pool.expire(320)
+        assert g.pool.len() == 0
+        assert g.invoke("step_sim",obj([("ticks",uint(0))])) is .Error(_)
+        assert g.invoke("step_sim",obj([("ticks",uint(100001))])) is .Error(_)
+        let _ = g.call("step_sim",obj([("ticks",uint(65))]))?
+        for src in ["tick:2","rewind:63","director"] {
+            let forked = g.call("fork_world",obj([("from",.Str(src.clone()))]))?
+            let report = g.call("step_sim",obj([("target",field(forked,"fork_id"))]))?
+            assert field(report,"final_tick").as_u64() == .Some(if src == "director" { 66 } else { 3 })
+            let _ = g.call("dispose_fork",obj([("target",field(forked,"fork_id"))]))?
+        }
+    }
+}
+test "schema filters, entity lineage, causal traces, spatial queries and region health use the selected ECS" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let g = Game.new(".")?
+        defer Game.release(move g)
+        let defs = g.call("describe_schemas",obj([("filter",.Str("boundary"))]))?
+        assert field(defs,"probes").len() == 1 && field(defs,"components").len() == 0
+        let created = g.call("patch_world",json("{\"op\":\"spawn\",\"name\":\"prop\",\"fields\":{\"chunk\":[3,0,0],\"local\":[2,1,2]}}")?)?
+        let id = field(created,"entity")
+        let row = g.call("inspect_entity",obj([("entity",id.clone())]))?
+        assert field(row,"name").as_str() == .Some("prop") && field(row,"components").get_view("world_transform3d").is_some()
+        let matches = g.call("query_entities",json("{\"components\":[\"world_transform3d\"],\"without\":[\"mesh3d\"],\"near\":{\"chunk\":[3,0,0],\"local\":[1,1,2],\"radius\":2}}")?)?
+        assert matches.len() == 1
+        let traces = g.call("read_trace",obj([("kind",.Str("spawned")),("entity",id)]))?
+        assert traces.len() == 1
+        let batch = g.call("spatial_query",json("{\"queries\":[{\"kind\":\"raycast\",\"params\":{\"origin\":[0,1,0],\"dir\":[0,-1,0]}},{\"kind\":\"overlap_sphere\",\"params\":{\"center\":[0,0,0],\"radius\":1}}]}")?)?
+        assert batch.len() == 2 && field(g.call("audit_region",obj([]))?,"failed_uploads").as_u64() == .Some(0)
+    }
+}
+test "live tune tools, annotation revisions and instruction delivery retain resolved spatial anchors" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let g = Game.new(tmp.path())?
+        defer Game.release(move g)
+        let path = tmp.join("sky.ron")?
+        std.sys.Fs.write_atomic(path,"(exposure_stops:0.0)")?
+        let key = "environment3d_tuner.exposure_stops"
+        g.drawer.sources.push(TunerSource { key:key.clone(),path:path.clone() })
+        let _ = g.call("present_tuners",obj([("fields",list([.Str(key)]))]))?
+        let _ = g.call("patch_world",json("{\"op\":\"set_tuner\",\"tuner\":\"environment3d_tuner\",\"fields\":{\"exposure_stops\":2}}")?)?
+        let focus = g.call("get_director_focus",obj([]))?
+        assert field(focus,"dirty_tuners").len() == 1
+        let _ = g.call("commit_tuners",obj([]))?
+        assert std.sys.Fs.read_text(path)?.contains("stops:2") && dirty(g.sim.world).is_empty()
+        let lineage = g.sim.lineage.register(.ProcGen { stage_slug:"pine",chunk:mycelium.schema.ChunkCoord.new(5,0,0),rule_tag:"tree",instance_seed:123 })?
+        g.d.toggle(.Standalone,mycelium.render.gpu.Camera3d {})
+        g.d.hover = .Some(mycelium.render.gpu.PickHit { entity:.None,lineage,depth:4.0,normal:math.Vec3.Y,
+            world_pos:mycelium.api.WorldPos3d { chunk:mycelium.schema.ChunkCoord.new(5,0,0),local:math.Vec3.X } })
+        g.d.begin()
+        g.d.select(g.sim)
+        g.d.save_note(tmp.path(),"tree",0,"pine",0)?
+        g.d.save_rule(tmp.path(),"rule",0,"keep",0)?
+        assert (try g.d.save_note(tmp.path(),"tree",2,"stale",0)).is_err()
+        let m = g.d.submit_instruction(tmp.path(),0,"edit","thread","move tree")?
+        assert m is .DirectorInstruction { revision:1,id:"edit",.. }
+        let rows = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(tmp.join("world.annotations.json")?)?)?
+        assert rows.len() == 3 && rows[0].status == .Saved && rows[2].status == .Queued
+        assert rows[0].pins[0].lineage is .ProcGen { instance_seed:123,.. } && rows[0].pins[0].global_pos == .Some([161.0,0.0,0.0])
+    }
+}
+test "sequence inputs survive tape replay, checkpoint divergence is refused and batch metrics remain isolated" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let g = Game.new(tmp.path())?
+        defer Game.release(move g)
+        let sequence_args = json("{\"capture_clip\":true,\"steps\":[{\"step\":\"tap_action\",\"action\":\"jump\"},{\"step\":\"wait_ticks\",\"ticks\":3}]}")?
+        let r = g.call("run_sequence",sequence_args)?
+        assert field(r,"passed").as_bool() == .Some(true) && g.sim.world.tick() == 4
+        let clip_data = field(r,"clip")
+        let digests = field(clip_data,"tick_digests")
+        assert digests.len() == 4 && (digests.at(3) ?? std.json.Value.Null).as_str() == .Some(g.sim.world.state_digest().to_hex())
+        let original = g.sim.world.state_digest()
+        let probe = g.call("run_probe",obj([("probe",.Str("boundary"))]))?
+        assert field(probe,"ticks_run").as_u64() == .Some(2)
+        let batch = g.call("sim_batch",json("{\"probe\":\"boundary\",\"seeds\":[7,8,9]}")?)?
+        assert field(batch,"passed").as_u64() == .Some(2) && field(batch,"failed").as_u64() == .Some(1)
+        let args = obj([("path",.Str("tapes/steps.tape.ron"))])
+        let saved = g.call("save_tape",args)?
+        assert (field(saved,"inputs").as_u64() ?? 0) > 0
+        let report = g.call("replay_tape",args)?
+        assert field(report,"verified_checkpoints").as_u64() == .Some(1) && g.sim.world.state_digest() == original
+        g.d.bookmark_clip(1,3)?
+        let subset = obj([("path",.Str("tapes/clip.tape.ron")),("from",.Str("@clip_1"))])
+        let segment = g.call("save_tape",subset)?
+        assert field(segment,"ticks").as_u64() == .Some(2)
+        let played = g.call("replay_tape",subset)?
+        assert field(played,"final_tick").as_u64() == .Some(3)
+        let path = tmp.join("tapes/steps.tape.ron")?
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.Fs.write_atomic(path,text.replace(original.to_hex(),"bad"))?
+        assert g.invoke("replay_tape",args) is .Error(_)
+    }
+}
+test "AgentView presets, mapped source picking and MP4 recording leave primary and live tick untouched" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let g = Game.new(tmp.path())?
+        defer Game.release(move g)
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = mycelium.render.gpu.RenderBridge.new(sgl.r3d.UploadContext { device:1,queue:2 },.Rgba8Unorm,[64;2],
+            mycelium.api.GraphicsSettings3d { preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:0 })?
+        defer mycelium.render.gpu.RenderBridge.release(move b)
+        let asset = mycelium.schema.AssetId { value:7 }
+        b.register_mesh(asset,mycelium.api.ChunkVisualMesh { chunk:mycelium.schema.ChunkCoord.ZERO,
+            positions:[math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y],indices:[0,1,2] })?
+        let id = g.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let f = mycelium.render.gpu.Presentation.new()
+        f.actors.push(mycelium.render.gpu.Actor { id,mesh:mycelium.api.Mesh3d { asset },lineage:mycelium.schema.LineageId { value:17 } })
+        let target = sgl.r3d.ViewTarget { view_id:51,size:[64;2],format:.Rgba8Unorm }
+        let offscreen = sgl.r3d.ViewTarget { view_id:52,size:[64;2],format:.Rgba8Unorm }
+        b.render_frame(f,mycelium.render.AssetSource.new(),[],mycelium.render.gpu.Frame { encoder:1,target },
+            [mycelium.render.gpu.AgentView { target:offscreen,camera:g.d.camera.clone() }])?
+        assert b.finish_frame()
+        let sources = mycelium.render.gpu.Sources.new()
+        b.snapshot_sources(mut sources)
+        g.sources = std.slice.to_vec(sources.entries())
+        let before = g.d.camera.pose
+        for preset in ["single","before_after","turntable_4","ortho_top_map"] {
+            let images = g.invoke("observe_view",obj([("preset",.Str(preset.clone())),("width",uint(64)),("height",uint(64)),("annotated",.Bool(true))]))
+            assert images is .Ok(items) && items.len() == 2 && items[0] is .ImagePng(base64) && base64.starts_with("iVBOR")
+        }
+        let picked = g.call("pick_pixel",json("{\"x\":32,\"y\":32,\"width\":64,\"height\":64}")?)?
+        assert field(picked,"entity").as_u64() == .Some(id.raw()) && field(picked,"lineage").as_u64() == .Some(17)
+        teleport(mut g.sim.world,.Director,id,mycelium.api.WorldPos3d { local:math.Vec3.new(0.0,0.0,-3.0) })?
+        let visible = badge_image(mut g)?
+        g.depth = 1.0
+        let occluded = badge_image(mut g)?
+        g.depth = 3.0
+        g.source_id = 0
+        let background = badge_image(mut g)?
+        assert visible != occluded && occluded == background
+        let clip_args = json("{\"duration_ticks\":8,\"width\":64,\"height\":64}")?
+        let manifest = g.call("capture_clip",clip_args)?
+        assert field(manifest,"frames").as_u64() == .Some(4) && !field(manifest,"audio").is_null()
+        assert std.sys.Fs.stat(string(manifest,"mp4_path"))?.len > 0 && std.sys.Fs.stat(string(manifest,"filmstrip_path"))?.len > 0
+        let again = g.call("capture_clip",clip_args)?
+        assert string(manifest,"mp4_path") != string(again,"mp4_path")
+        assert g.sim.world.tick() == 0 && g.d.camera.pose == before
+    }
+}
+
+
+test "fork recording replays from its retained nonzero base and never overwrites live entities" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let g = Game.new(tmp.path())?
+        defer Game.release(move g)
+        let retired = g.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert g.sim.world.despawn(retired)
+        let id = g.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let name = g.sim.world.intern_symbol("retained")
+        assert g.sim.world.set_name(id,name)
+        teleport(mut g.sim.world,.Director,id,mycelium.api.WorldPos3d { local:math.Vec3.X })?
+        let _ = g.call("step_sim",obj([("ticks",uint(2))]))?
+        let before = g.sim.world.state_digest()
+        let forked = g.call("fork_world",obj([]))?
+        let args = obj([("target",field(forked,"fork_id")),("path",.Str("snapshot.tape.ron"))])
+        let _ = g.call("step_sim",args)?
+        let _ = g.call("save_tape",args)?
+        g.pool.clear()
+        record_history(mut g.sim)
+        let verified = g.call("replay_tape",obj([("path",.Str("snapshot.tape.ron"))]))?
+        assert field(verified,"final_tick").as_u64() == .Some(3) && field(verified,"verified_checkpoints").as_u64() == .Some(1)
+        assert g.sim.world.header(id).is_some() && g.sim.world.state_digest() == before
+    }
+}
+
+test "preview refuses live commands and reconstructs an edit made between keyframes" {
+    provide { std.sys.Host } {
+        let g = Game.new(".")?
+        defer Game.release(move g)
+        let _ = g.call("step_sim",obj([]))?
+        let id = entity(field(g.call("patch_world",obj([("op",.Str("spawn")),("name",.Str("early"))]))?,"entity"))?
+        let _ = g.call("step_sim",obj([("ticks",uint(2))]))?
+        let .Some(ring) = g.sim.recording else { assert false; return }
+        let p = reconstruct(g.sim,ring,2,{ _,_,_,_,_ => })?
+        defer HistoryPreview.release(move p)
+        assert p.world().header(id).is_some()
+        g.d.mode = .HistoryPreview
+        let before = g.sim.world.state_digest()
+        for tool in ["step_sim","run_sequence","patch_world","run_probe","commit_tuners","teleport","set_tuner"] {
+            assert g.invoke(tool,json("{\"target\":\"live\",\"op\":\"spawn\",\"steps\":[{\"step\":\"wait_ticks\",\"ticks\":2}]}")?) is .Error(msg) && msg.contains("preview")
+        }
+        assert g.sim.world.state_digest() == before
+        g.d.bookmark_clip(1,2)?
+        let b = g.call("fork_world",obj([("from",.Str("clip:@clip_1"))]))?
+        let a = obj([("target",field(b,"fork_id"))])
+        let report = g.call("step_sim",a)?
+        assert field(report,"final_tick").as_u64() == .Some(2)
+        let audit = g.call("audit_region",a)?
+        assert audit.get_view("gpu_telemetry") is .Some(.Null) && audit.get_view("instances").is_none()
+    }
+}
+test "failed spawn patches leave neither entity nor causal history" {
+    provide { std.sys.Host } {
+        let g = Game.new(".")?
+        defer Game.release(move g)
+        let before = g.sim.world.state_digest()
+        for value in [uint(17),std.json.Value.Str("missing")] {
+            assert g.invoke("patch_world",obj([("op",.Str("spawn")),("component",value.clone())])) is .Error(_)
+            assert g.sim.world.state_digest() == before
+            assert g.call("read_trace",obj([("kind",.Str("spawned"))]))?.len() == 0
+        }
+    }
+}
+test "tuner commits enforce containment and complete tokens, revert follows the current disk value" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.join("game")?
+        std.sys.Fs.create_dir(root)?
+        let g = Game.new(root)?
+        defer Game.release(move g)
+        let path = "$root/value.blood"
+        let outside = tmp.join("value.blood")?
+        std.sys.Fs.write_atomic(path,"let x = 0.05")?
+        std.sys.Fs.write_atomic(outside,"let x = 0.0")?
+        let key = "environment3d_tuner.exposure_stops"
+        g.drawer.sources.push(TunerSource { key:key.clone(),path:outside.clone(),literal:.Some((8,11)) })
+        scrub(mut g.sim.world,.Director,key,uint(2))?
+        assert g.invoke("commit_tuners",obj([])) is .Error(_)
+        assert std.sys.Fs.read_text(outside)? == "let x = 0.0"
+        g.drawer.sources[0].path = path.clone()
+        assert g.invoke("commit_tuners",obj([])) is .Error(_)
+        assert std.sys.Fs.read_text(path)? == "let x = 0.05"
+        std.sys.Fs.write_atomic(path,"let x = 0.0")?
+        g.drawer.revert_tuners(mut g.sim.world,.Director)?
+        scrub(mut g.sim.world,.Director,key,uint(2))?
+        std.sys.Fs.write_atomic(path,"let x = 1.0")?
+        g.drawer.revert_tuners(mut g.sim.world,.Director)?
+        let reg = g.sim.world.tuners()
+        let .Some(row) = reg.read(mycelium.schema.fnv1a_64("environment3d_tuner")) else { assert false; return }
+        assert mycelium.api.Environment3d.read_bytes(row).exposure_stops == 1.0 && dirty(g.sim.world).is_empty()
+        let tape = obj([("path",.Str("test.tape.ron"))])
+        let _ = g.call("save_tape",tape)?
+        std.sys.Fs.rename("$root/test.tape.ron",tmp.join("outside.tape.ron")?)?
+        std.sys.Fs.symlink(tmp.join("outside.tape.ron")?,"$root/test.tape.ron")?
+        assert g.invoke("replay_tape",tape) is .Error(msg) && msg.contains("outside")
+    }
+}
+test "supervisor lock serializes competing annotation writes" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        std.sys.Fs.create_dir("$root/.mycelium")?
+        let ready = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move ready)
+        let done = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move done)
+        let d = Director.new()
+        d.save_note(root,"existing",0,"original",0)?
+        scope {
+            let task = fork { hold_lock(root,ready,done)? }
+            assert ready.recv_timeout(3000000000) is .Ok(1)
+            let started = std.sync.Channel.new<u64>(0)
+            defer std.sync.Channel.release(move started)
+            let saved = std.sync.Channel.new<u64>(0)
+            defer std.sync.Channel.release(move saved)
+            let writer = fork {
+                let editor = Director.new()
+                let _ = started.try_send(1)
+                editor.save_note(root,"existing",1,"changed",1)?
+                let _ = saved.try_send(1)
+            }
+            assert started.recv_timeout(3000000000) is .Ok(1)
+            assert saved.recv_timeout(50000000).is_err()
+            done.close()
+            assert std.tasks.Task.join(move task).is_ok()
+            assert std.tasks.Task.join(move writer).is_ok()
+            assert saved.recv_timeout(3000000000) is .Ok(1)
+        }
+        assert (try d.save_note(root,"existing",1,"stale",2)).is_err()
+        let records = mycelium.protocol.parse_annotations_json(read("$root/world.annotations.json")?)?
+        assert records[0].text == "changed"
+    }
+}
+
+priv fn hold_lock(root:str,ready:std.sync.Channel<u64>,done:std.sync.Channel<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.with_lock("$root/.mycelium/annotations.lock",.Exclusive) {
+        let _ = ready.try_send(1)
+        let _ = done.recv_timeout(3000000000)
+    }?
+}
+
+priv fn badge_image(mut g:Game) -> str needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    let outcome = g.invoke("observe_view",obj([("width",uint(128)),("height",uint(128)),("annotated",.Bool(true))]))
+    let .Ok(items) = outcome else { fail invalid("missing capture") }
+    let .ImagePng(image) = items[1] else { fail invalid("missing annotated image") }
+    image.clone()
+}
+
+test "fork tape replays the inputs after a mid-run world patch without retained history" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let g = Game.new(tmp.path())?
+        defer Game.release(move g)
+        let _ = g.call("step_sim",obj([]))?
+        let target = field(g.call("fork_world",obj([]))?,"fork_id")
+        let args = obj([("target",target.clone()),("path",.Str("edited.tape.ron"))])
+        let _ = g.call("step_sim",args)?
+        let _ = g.call("patch_world",obj([("target",target),("op",.Str("spawn")),("name",.Str("patched"))]))?
+        let final = g.call("step_sim",args)?
+        let saved = g.call("save_tape",args)?
+        assert field(saved,"ticks").as_u64() == .Some(1)
+        g.pool.clear()
+        record_history(mut g.sim)
+        let report = g.call("replay_tape",obj([("path",.Str("edited.tape.ron")),("verify_digests",.Bool(true))]))?
+        assert field(report,"final_tick").as_u64() == .Some(3) && field(report,"verified_checkpoints").as_u64() == .Some(1)
+        assert string(report,"digest") == string(final,"digest")
+    }
+}
+
+test "tuner refresh and commit merge external edits to clean fields of a dirty row" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let g = Game.new(tmp.path())?
+        defer Game.release(move g)
+        let path = tmp.join("sky.ron")?
+        g.drawer.root = tmp.path().clone()
+        for name in ["exposure_stops","bloom_intensity"] {
+            g.drawer.sources.push(TunerSource { key:"environment3d_tuner.$name",path:path.clone() })
+        }
+        std.sys.Fs.write_atomic(path,"(exposure_stops:0.0,bloom_intensity:0.25)")?
+        g.drawer.refresh(mut g.sim.world,false)?
+        scrub(mut g.sim.world,.Director,"environment3d_tuner.exposure_stops",uint(2))?
+        std.sys.Fs.write_atomic(path,"(exposure_stops:0.0,bloom_intensity:0.5)")?
+        g.drawer.refresh(mut g.sim.world,false)?
+        let hash = mycelium.schema.fnv1a_64("environment3d_tuner")
+        let pending = g.sim.world.tuners()
+        let .Some(before) = pending.read(hash) else { assert false; return }
+        let value = mycelium.api.Environment3d.read_bytes(before)
+        assert value.exposure_stops == 2.0 && value.bloom_intensity == 0.5 && dirty(g.sim.world).len() == 1
+        std.sys.Fs.write_atomic(path,"(exposure_stops:0.0,bloom_intensity:0.75)")?
+        let _ = g.call("commit_tuners",obj([]))?
+        let doc = mycelium.ron.parse(std.sys.Fs.read_text(path)?)?
+        assert doc.root.field("exposure_stops") is .Some(x) && x.as_f64() == .Some(2.0)
+        assert doc.root.field("bloom_intensity") is .Some(x) && x.as_f64() == .Some(0.75)
+        let reg = g.sim.world.tuners()
+        let .Some(row) = reg.read(hash) else { assert false; return }
+        let merged = mycelium.api.Environment3d.read_bytes(row)
+        assert merged.exposure_stops == 2.0 && merged.bloom_intensity == 0.75 && dirty(g.sim.world).is_empty()
+    }
+}
+
+test "trace rejects non-string filters and treats null filters as absent" {
+    provide { std.sys.Host } {
+        let g = Game.new(".")?
+        defer Game.release(move g)
+        for args in ["{\"system\":7}","{\"component\":true}","{\"event\":[]}","{\"kind\":{}}"] {
+            assert g.invoke("read_trace",json(args)?) is .Error(_)
+        }
+        let _ = g.call("patch_world",obj([("op",.Str("spawn"))]))?
+        let rows = g.call("read_trace",json("{\"system\":null,\"component\":null,\"event\":null,\"kind\":null}")?)?
+        assert rows.len() == 1
+    }
+}
