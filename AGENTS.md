@@ -1,0 +1,51 @@
+# Agent Instructions — Mycelium Engine for Blood
+
+Mycelium Engine for Blood is an AI-first game engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood) on top of [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents are the sole authors and maintainers of both this engine and the games built on it; the human owner steers visually and spatially from inside the running game (`D-1`, `D-11`, `D-12`).
+
+Never assume a person writes Blood/RON/WGSL by hand or performs authoring steps in a traditional GUI editor. Every build, hot-reload, spatial inspection, visual/audio capture, automated QA audit, simulation fork, playtest, and release export must be deterministic and drivable programmatically by agents.
+
+## Non-Negotiable Invariants
+
+1. **100% Blood + RON + WGSL (`D-1`):** There is no embedded scripting language. All gameplay logic, procedural generation, and custom playtest probes are pure Blood (`caps: []`, no `ffi`) inside a game's `pkg/game_logic`. Authored data files use `.ron` (parsed by `mycelium.ron`) for parity with Rust Mycelium; `world.annotations.json`, `.mcp.json`, and MCP/control-channel wire messages use JSON (`std.json`).
+2. **Host-Owned State & Clean Package Boundaries (`D-2`..`D-7`, `ARCH-1`, `ARCH-2`):**
+   - Authoritative state lives in `mycelium.ecs`'s 64 KiB Copy-on-Write archetype pages and host `Arena` (value/Pod components + `SymbolId`/`BlobId`/`SliceId` handles — never heap pointers escaping a hot-reloaded module).
+   - `mycelium.ron`, `mycelium.schema`, `mycelium.api`, `mycelium.ecs`, `mycelium.world`, `mycelium.protocol`, and game `game_logic` must **never** declare `ffi`, `allow_ffi`, or depend on `sgl.gpu`, `sgl.r3d`, `sgl.r2d`, `sgl.host`, `sgl.audio`, `sgl.input`, or `http`.
+   - Native FFI is confined strictly to `mycelium.loader` (native `dev-hot` dynamic library shim) and `sgl-blood`'s own FFI packages consumed by `mycelium.render`, `mycelium.director`, and `mycelium.client*`.
+   - Release stripping and zero-GPU servers are enforced by package separation (`mycelium.engine` headless/server, `mycelium.client` release presentation, `mycelium.client_dev` live Director + hot-reload).
+3. **Zero Steady-State Allocations (`ARCH-4`, `D-21`):** Warmed-up simulation ticks and render frames allocate zero CPU heap memory (`@budget(max_heap_allocs: 0)` / `std.perf.heap_allocs()`) and create zero GPU resources/views/bind-groups.
+4. **Large-World First & Pure-Blood Physics (`D-15`..`D-20`):** Never build flat global scene or global `TriangleSet` assumptions. All spatial systems operate on `(ChunkCoord, LocalPos)` chunks, `ProcGen ⊕ .region.ron Stamps ⊕ Entities` layers, chunk-aligned `sgl.r3d.Scene.move_origin`, chunk-local pure-Blood `sgl.physics` worlds (no rigid-body FFI; respecting `4,096` triangle/cell query caps), `Mobility.Static` defaults, and dirty-checked skeletal deformations.
+5. **Linear Ownership & Native/Browser Parity (`ARCH-10`, `D-25`):** Linear owners (worlds, render bridges, `sgl.r3d` scenes/views, audio outputs, capture writers, network handles, dylib generations) are released explicitly (`Type.release(move x)` / `defer` / `errdefer`). Desktop native (`sgl.host` + `tools/wgpu`) and `wasm32-unknown-unknown` (WebGPU) are both first-class targets.
+6. **SGL Upstream Boundary (`ARCH-11`, `D-26`):** Consume `sgl-blood` packages at one shared Git revision pinned in `package.lock` (`https://github.com/stevepryde/sgl-blood.git`). Never fork or vendor patched SGL code; land reusable rendering, audio, physics, or transport primitives upstream in `sgl-blood`.
+
+## Read by Task
+
+| Task | Owning Contract |
+| --- | --- |
+| Plan or implement an engine package, or check the 4-phase build order | [Spec Index & Roadmap](specs/README.md), [Architecture](specs/architecture.md), [Decisions](specs/decisions.md) |
+| Work on RON parser, schema reflection, CoW ECS, hot-swap, rewind, or trap rollback | [ECS and Hot Reload](specs/ecs-and-hot-reload.md) |
+| Work on chunk streaming, `ProcGen ⊕ Stamps`, prefabs, `Lineage`, `sgl.physics`, or tiled NavMesh | [World and Procedural Generation](specs/world-and-procgen.md) |
+| Work on `sgl.r3d`/`sgl.r2d` rendering, `AgentView`, GPU readback ring, audio telemetry, or MP4 capture | [Rendering and Media](specs/rendering-and-media.md) |
+| Work on `mycelium.dev` MCP server, Director Mode (`@pin`/`@zone`, rewind, `@tune`), `audit_region`, or bots/tapes | [Director and Agent Loop](specs/director-and-agent.md) |
+| Work on `standalone`/`server`/`client` netcode, `Predictor`, or chunk-AOI replication | [Multiplayer](specs/multiplayer.md) |
+| Work on `myce` CLI, game template, automated asset daemon, `game.bundle`, or exports | [Projects and Export](specs/projects-and-export.md) |
+
+## Verification Commands
+
+Run from the repository root (`workspace.blood` pins Blood `0.0.22`):
+
+```sh
+blood check                                     # Type-check & ownership verify workspace
+blood lint                                      # Soundness, style & dead-code lints
+blood test                                      # Run all unit/integration tests
+blood test <package-name>                       # Run one package's tests (e.g. mycelium.ron)
+BLOOD_NO_VERDICT_CACHE=1 blood test <pkg>       # Bypass test verdict cache when debugging
+blood map 'mycelium.*' --sig                    # Inspect exact signatures across packages
+blood guide list                                # Blood 0.0.22 language/std/ffi/traps reference
+```
+
+## Workflow & Engineering Discipline
+
+- **Spec before code:** If an implementation reveals a better boundary or contradicts a spec, amend the owning `specs/*.md` and record/supersede the decision in [specs/decisions.md](specs/decisions.md) in the same change. Leave no compatibility shims or dead paths behind (`ARCH-12`).
+- **Cohesion:** Keep `.blood` modules focused on a single responsibility (split files before ~600 LoC where distinct concerns emerge).
+- **Blood `0.0.22` rules:** Prefer `blood guide` / `blood map` over guessing stdlib or `sgl.*` signatures. Avoid hidden clones (`v.get_view(i)` / `v[i]` over `v.get(i)`), use `std.SecureMap` for untrusted keys, and test zero-allocation hot paths with `@budget(max_heap_allocs: 0)` / `std.perf.heap_allocs()`.
+- **Determinism & allocation guards:** Accompany ECS, physics, worldgen, and netcode features with canonical `BLAKE3` `state_digest()` (`sgl.core.StateHasher`) tests and zero-steady-state-allocation tests.

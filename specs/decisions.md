@@ -1,0 +1,62 @@
+# Decisions
+
+Durable architectural decisions for Mycelium Engine for Blood (ported from [mycelium-engine](https://github.com/stevepryde/mycelium-engine) onto Blood `0.0.22` and [sgl-blood](https://github.com/stevepryde/sgl-blood)). Keep identifiers stable; supersede a decision with a new entry rather than rewriting history.
+
+- **D-1** Games and engine systems are 100% Blood (`0.0.22`), RON data (`.ron`), and WGSL shaders. There is no embedded scripting language. Authored manifests, prefabs, regions, material kits, tuning tables, and replay tapes use RON via a pure-Blood parser (`mycelium.ron`) for format parity with Rust Mycelium; `world.annotations.json`, `.mcp.json`, and MCP/control-channel wire messages use JSON (`std.json`).
+  *Why:* Keeps full authored-content compatibility with Rust Mycelium while letting AI agents author strongly typed, ownership-checked Blood gameplay code and pure-Blood tooling with zero scripting overhead.
+- **D-2** All persistent world state is owned by the long-lived engine host process; gameplay code (`game_logic`) is stateless systems, procedural generators, and schema declarations.
+  *Why:* Hot-reloading code, deterministic snapshots, `<1 ms` world forks, 60-second rewind previews, and network replication require the engine host to own and inspect every byte of game state while code swaps underneath.
+- **D-3** Dual-linkage gameplay package: in native development (`dev-hot`), `game_logic` compiles as a hot-swappable shared library (`blood build --dev --emit dylib`/`cdylib`) swapped atomically between ticks; in release, server, and `wasm32` builds, the exact same `game_logic` package links statically into the shell executable.
+  *Why:* Sub-500 ms live code reload while the 3D window stays running in development, with zero dynamic-loader overhead and full LTO on native, headless server, and browser exports.
+- **D-4** Pure-Blood capability discipline: `game_logic` and all core engine packages (`mycelium.ron`, `mycelium.schema`, `mycelium.api`, `mycelium.ecs`, `mycelium.world`, `mycelium.protocol`) declare `caps: []` and zero `ffi`/`allow_ffi`. Native FFI in Mycelium is restricted strictly to `mycelium.loader` (native `dev-hot` dynamic library shim); GPU, window, audio, and input FFI enter solely via `sgl-blood`.
+  *Why:* Guarantees gameplay and simulation code stay memory-safe, deterministic, and portable to `wasm32` without host escapes.
+- **D-5** `game_logic` is forbidden from depending on heavy host packages (`sgl.gpu`, `sgl.r3d`, `sgl.r2d`, `sgl.host`, `sgl.audio`, `sgl.input`, `http`, or any `ffi` package). It depends only on `mycelium.api`, `sgl.core`, `sgl.physics`, and `math`.
+  *Why:* Keeps incremental compilation and hot-reload linking under `<450 ms` on Apple Silicon as a game scales.
+- **D-6** ECS components are `@repr(C)` Pod/value types composed of scalars, `math` vector/quaternion/matrix types, fixed arrays, tagged enums, `EntityId`, `AssetId`, and host-owned arena handles (`SymbolId`, `BlobId`, `SliceId`) — never module-allocated `Box`, `Vec`, or `str` pointers.
+  *Why:* Prevents cross-generation allocator drops across dynamic library reloads and makes archetype pages trivially byte-copyable, CoW snapshotable, and canonically hashable (`BLAKE3`).
+- **D-7** Columnar archetype storage backed by fixed 64 KiB Copy-on-Write (CoW) memory pages (using explicit reference-counted page ownership in `mycelium.ecs`).
+  *Why:* Enables cache-friendly columnar iteration alongside `<1 ms` headless world forks, zero-cost trap rollback transactions, and a continuous 60-second in-RAM rewind ring.
+- **D-8** Three-way field preservation on live schema and prefab reloads: fields still equal to their previous authored value update to the new authored value; fields mutated by gameplay retain their live value if name and type remain compatible; added fields take defaults.
+  *Why:* Editing a prefab's scale, tint, or tuning constant updates live actors immediately without wiping played positions, health, or scores.
+- **D-9** An out-of-process dev host (`mycelium.dev`, built on Blood's `http` and `watch` packages) is the project's single immortal MCP endpoint; game processes (`standalone`, `server`, `client`, `web` browser tabs) connect *out* to it over loopback WebSocket.
+  *Why:* The agent's MCP connection survives game rebuilds, traps, hangs, multi-process multiplayer restarts, and browser reloads.
+- **D-10** Repository files (`.blood`, `.ron`, `.wgsl`, `world.annotations.json`, source assets) are the sole durable source of truth. Runtime mutations (MCP patches, `@tune` slider scrubs, spawned test entities) are ephemeral until explicitly committed back to files.
+  *Why:* Keeps the entire game deterministic, reviewable, and diffable in Git with no hidden binary editor state.
+- **D-11** No traditional human scene editor. Instead, `mycelium.client_dev` compiles an in-game **Director Mode** overlay (`mycelium.director` using `sgl.r2d` UI + overlays + `sgl.r3d` outlines), omitted completely from release shells (`mycelium.client`) and headless servers (`mycelium.engine`).
+  *Why:* Package-level separation enforces zero dev/Director code in release exports without needing Cargo feature flags.
+- **D-12** Spatial Deixis (`@pin` and `@zone` anchors) with automatic `Lineage` tracking (`Prefab`, `RegionStamp`, or `ProcGen` rule + file/span). Click selects preview; save or send creates an anchor. Humans and agents share `world.annotations.json`. Only explicit human submissions initiate agent work, queued FIFO per connected thread.
+  *Why:* Gives the agent exact coordinates, surface normals, entity state, and the responsible source file/rule from a single click or volume drag in God Mode.
+- **D-13** Multi-view single-pass agent perception: `mycelium.render` maintains an independent offscreen `AgentView` rendered alongside `PlayerView`/`DirectorView` in a single `sgl.r3d.Renderer.render` submission.
+  *Why:* `sgl.r3d` shares scene prep, skinning, BVH/BLAS/TLAS, and GI across views in one render pass so agents inspect freely without hijacking the human's camera.
+- **D-14** Persistent triple-buffered GPU staging readback ring for captures (RGB, Annotated `@id` Overlay, Linear Depth, World Normal, and `SourceId` entity/primitive IDs).
+  *Why:* Avoids per-capture GPU buffer allocation and synchronous queue stalls during video recording and multi-angle agent inspection.
+- **D-15** Authoritative world coordinates use `(ChunkCoord: IVec3, LocalPos: Vec3)` (`32 m` default chunk edge) with `f64` world-offset helpers, driving automatic chunk-aligned `sgl.r3d.Scene.move_origin` and chunk-local `sgl.physics` queries.
+  *Why:* Eliminates `f32` rendering jitter and preserves `sgl.physics` skin ULP precision across multi-kilometre open worlds without resetting shadow caches or TAA history.
+- **D-16** Chunk content evaluates as a deterministic three-layer stack: `Layer 0 (Blood ProcGen)` ⊕ `Layer 1 (Spatial Region Modifiers/Splines/Stamps in .region.ron)` ⊕ `Layer 2 (Persistent Dynamic Entities)`.
+  *Why:* Scales to large procedural worlds without monolithic scene files while allowing localized non-destructive edits that hot-remesh only affected chunks on background workers.
+- **D-17** Static mesh/terrain collision is partitioned per chunk (`sgl.physics.TriangleSet` or `HeightField` per chunk + chunk-indexed `ColliderSet` broadphase for authored solids), composing only overlapping chunks per query.
+  *Why:* Respects `sgl.physics`'s immutable `TriangleSet` design and hard `4,096` triangle/cell query caps while keeping chunk remeshing `O(1)` in world size.
+- **D-18** Pure-Blood `sgl.physics` kinematic simulation (`move_and_slide`, `MoverState`, ray/sphere/capsule sweeps, triggers) is the sole physics backend. The Rust port's optional `rapier3d` (`physics-rigid`) backend is intentionally omitted.
+  *Why:* Keeps the entire simulation layer 100% pure Blood, deterministic across native and `wasm32`, zero-FFI, and free of cross-language rigid-body solver dependencies.
+- **D-19** Built-in off-thread tiled NavMesh generation (derived directly from each chunk's walkable `sgl.physics` geometry and `Mover3d` capsule metrics), hierarchical pathfinding (HPA\*), and crowd steering.
+  *Why:* Agents and NPCs need out-of-the-box 3D navigation, reachability auditing, and closed-loop `MoveTo` tactical control on any procedural or imported geometry.
+- **D-20** World architecture and props default to `sgl.r3d.Mobility.Static`; skeletal `Pose` and `SpringBones` updates are dirty-checked before calling `Scene.set_instance_deformation`.
+  *Why:* Preserves `sgl.r3d` static local-shadow caching, static BVH/BLAS reuse, and TAA footprint budgets.
+- **D-21** Zero steady-state per-frame and per-tick heap allocations or GPU resource creations on simulation and rendering hot paths, verified via Blood's `@budget(max_heap_allocs: 0)` and `std.perf.heap_allocs()` / `buffer_copies()`.
+  *Why:* Extends `sgl-blood`'s zero-allocation discipline across ECS iteration, transform propagation, spatial queries, and render extraction.
+- **D-22** Unified simulation across `standalone`, `server`, and `client` roles using `sgl.core` `Predictor` for local client prediction, `SnapshotBuffer` for remote interpolation, and chunk-based Area-of-Interest (AOI) quantized delta baselines over `sgl.net`.
+  *Why:* Scales beyond single-datagram `LatestState` limits to large multiplayer worlds with responsive zero-lag local movement.
+- **D-23** Inspection and tape playback never rewind the live game; test forks are temporary, isolated, and discarded without write-back. Three-layer autonomous playtesting stack: (1) zero-compile JSON Tactical Goal & Watchpoint sequences over MCP, (2) hot-loaded Blood probe functions in `game_logic`, and (3) deterministic `.tape.ron` input/digest replay files.
+  *Why:* Solves LLM round-trip latency during 60 Hz 3D gameplay while turning every reproduced bug into a fast headless regression test.
+- **D-24** Deterministic offline fixed-`dt` video + audio clip capture (`capture_clip`) via `sgl.capture` (FFmpeg H.264/AAC) and `sgl.audio` offline stereo rendering, producing synced `.mp4`, a keyframe contact-sheet `.png`, and structured audio telemetry JSON.
+  *Why:* Lets multimodal agents inspect motion defects and verify audio timing, panning, silence, clipping, and voice spam deterministically faster than real time.
+- **D-25** Native desktop (`dev-hot` via `sgl.host` + `scripts/sgl-cc`) is the primary authoring loop; browser (`wasm32-unknown-unknown` + WebGPU) is a first-class verification and release target supporting live `.ron`/`.wgsl` reload over the control channel.
+  *Why:* Native dynamic-library hot-swap and `PoolTasks` maximize AI iteration speed while keeping `sgl-blood`'s native/browser parity intact.
+- **D-26** Never fork or vendor patched `sgl-blood` packages. Pin `https://github.com/stevepryde/sgl-blood.git` at one shared revision in `package.lock` across the workspace, and land reusable rendering, audio, physics, or transport primitives upstream in `sgl-blood`.
+  *Why:* Preserves a single clean boundary between reusable SGL primitives and Mycelium's engine/world/agent runtime.
+- **D-27** One repository per game, consuming `mycelium-blood` and matching `sgl-blood` revisions via `package.lock`, managed by the `myce` CLI.
+  *Why:* Each game pins its exact engine revision and cleanly strips dev packages on export.
+- **D-28** Automated asset ingestion daemon in `mycelium.dev` compiles raw source assets (`assets/`) into content-addressed cached runtime artifacts (validated green-up normals, `mikktspace` tangents, LODs, KTX2, PMREM, collision hulls) and packs `game.bundle` + combined third-party licence notices on export.
+  *Why:* Agents drop raw `.glb`/`.png`/`.wav` assets into `assets/` and get optimal GPU/streaming formats and hot-swaps automatically.
+- **D-29..D-36** Presentation & runtime parity inherited from Rust Mycelium: live scene lighting and runtime voxel GI only (no baked diffuse lightmaps, `D-29`); bounded live reflection probe refreshes (`D-30`); bounded native worker pool for isolated agent experiments and captures (`D-31`); local `HdrEffect3d` presentation singleton (`D-32`); explicit scene-switch loading gate (`D-33`); per-model+shader GLB caching (`D-34`); standalone gameplay pause distinct from Director pause (`D-35`); resilient native audio output recovery on the window host (`D-36`).
+  *Why:* Maintains behavioral parity with Rust Mycelium's battle-tested presentation and supervision contracts.

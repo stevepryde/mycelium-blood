@@ -1,0 +1,86 @@
+# ECS, RON, and Hot Reload
+
+`mycelium.ron`, `mycelium.schema`, `mycelium.api`, `mycelium.ecs`, and `mycelium.loader` own RON parsing/serialization, component schema reflection, 64 KiB Copy-on-Write columnar world state, deterministic system execution, dynamic-library hot-reload, trap rollback, 60-second rewind previews, and `<1 ms` world forks (`D-1`..`D-8`).
+
+## Pure-Blood RON (`mycelium.ron`)
+
+- **RON-1 — Syntax coverage.** `mycelium.ron` must parse and serialize the RON subset used across Mycelium authored files (`engine.ron`, `*.prefab.ron`, `*.region.ron`, `*.mat.ron`, `*.tape.ron`, `tuning/*.ron`, `assets/LICENSES.ron`):
+  - Scalars: `bool`, signed/unsigned integers (decimal, hex `0x`, binary `0b`, octal `0o`, `_` separators), IEEE-754 floats (`f32`/`f64`, scientific notation; finite check enforced by schema callers), chars (`'a'`, escapes), quoted strings (`"..."` with `\n \r \t \\ \" \0 \xNN \u{...}`) and raw strings (`r#"..."#`).
+  - Compounds: unit `()`, tuples `(a, b)`, lists `[a, b]`, maps `{ k: v }`, named structs `Name(field: val, ...)` and anonymous structs `(field: val, ...)`, enum variants (unit `Foo`, tuple `Foo(a, b)`, struct `Foo(x: 1)`), `Some(v)` / `None`.
+  - Comments & trivia: `//` line comments, nested `/* ... */` block comments, trailing commas, and optional `#![enable(...)]` extension headers (`implicit_some`, `unwrap_newtypes`, `unwrap_variant_newtypes`).
+- **RON-2 — Exact source spans & diagnostics.** Every parsed `RonNode` retains byte offsets and 1-based `(line, col)` spans. Parse errors return a typed `RonError` containing kind, message, byte offset, `(line, col)`, and context token — never trapping on malformed or adversarial input (including deep nesting, which must fail cleanly once `MAX_DEPTH = 128` is exceeded).
+- **RON-3 — Canonical formatting & round-trip.** `RonValue.to_ron_pretty()` and `to_ron_compact()` serialize deterministically (stable map/struct field order) such that `parse(serialize(v)) == v` for all finite values.
+- **RON-4 — Zero-FFI purity.** `mycelium.ron` declares `caps: []`, zero `ffi`, and zero external dependencies beyond Blood `std`.
+
+## Data Model & Schema Reflection (`mycelium.schema`, `mycelium.api`)
+
+- **ECS-1 — Generational `EntityId`.** An `EntityId` is a non-zero `u64` packing a 32-bit slot index and a non-zero 32-bit generation. Despawned slots increment generation on reuse; stale `EntityId` lookups return `.None` in `O(1)`.
+- **ECS-2 — Built-in entity headers.** Every live entity carries an engine-owned header column: `parent: Option<EntityId>`, intrusive first-child / sibling links (allocation-free deterministic hierarchy traversal), `flags: EntityFlags` (`VISIBLE`, `ENABLED`, `PERSISTENT`, `STATIC`), `name: SymbolId` (`SymbolId.EMPTY` when unnamed), and `lineage: LineageId` (`LineageId.DYNAMIC` when spawned imperatively).
+- **ECS-3 — Value-only `@repr(C)` components (`D-6`).** Every component registered by engine or `game_logic` must be `@derive(Copy)` `@repr(C)` with deterministic zero-initialized padding. Allowed `FieldKind`s:
+  - Primitives: `bool`, `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `f32`, `f64` (`NaN` and `±Inf` rejected at validation boundaries).
+  - Math (`math`): `Vec2`, `Vec3`, `Vec4`, `IVec2`, `IVec3`, `Quat`, `Mat4`, `ChunkCoord` (`IVec3`).
+  - Handles: `Option<EntityId>`, `SymbolId` (host-interned immutable UTF-8), `AssetId`, `BlobId` / `SliceId` (immutable CoW slice in host `Arena`).
+  - Composites: fixed arrays `[T; N]`, nested `@repr(C)` schema structs, and `@repr(C, u32)` tagged enums containing only `FieldKind` fields.
+  - Heap-owning types (`Box`, `Vec`, `str`, `Map`, raw pointers) inside components are rejected by schema validation.
+- **ECS-4 — `SchemaDescriptor`.** Each registered component provides a `SchemaDescriptor` (authored via `@derive(mycelium.schema.Component)` using `std.meta` where supported, or explicit descriptor constructors):
+  - `slug: str` (globally unique `lower_snake_case`, e.g. `"health"`, `"transform3d"`),
+  - `slug_hash: u64` (FNV-1a 64-bit hash; collision checked at registration),
+  - `layout_hash: sgl.core.Digest` (canonical `BLAKE3` over field names, `FieldKind` tags, byte offsets, size, and alignment),
+  - `size: u32`, `align: u32`, `flags: ComponentFlags` (`REPLICATED`, `PREDICTED`, `SPATIAL`, `TUNEABLE`),
+  - `fields: Vec<FieldDescriptor>` (name, `FieldKind`, byte offset, default bytes, optional `TuneRange { min, max, step, unit }`),
+  - `default_bytes: Vec<u8>` (canonical zero-padded default image).
+- **ECS-5 — Stable host `ComponentId` binding.** Archetype lookup, queries, serialization, replication, and MCP inspection key components solely by host-assigned dense `ComponentId` (`u16`, resolved from `slug` / `slug_hash`), never compiler-internal type IDs. Modules bind their cached `ComponentId` slots at load/init time and validate against the world's slug table so fresh and migrated worlds can run the same module concurrently.
+
+## 64 KiB Copy-on-Write Storage (`mycelium.ecs`)
+
+- **ECS-6 — CoW archetype pages (`D-7`).** Every archetype table partitions entities into fixed **64 KiB `Page` blocks** managed by explicit reference-counted handles (`SharedPage` / refcount table owned by the host). Each page stores contiguous SoA columns (`capacity = floor((65536 - header) / sum(component_sizes))`) plus per-column dirty-tick stamps.
+  - Reading a page borrows directly with zero copy.
+  - Writing a column on a uniquely owned page (`refcount == 1`) mutates in place with **zero heap allocation and zero copy**.
+  - Writing a column on a shared page (`refcount > 1`, retained by a snapshot, rewind checkpoint, or active fork) claims one 64 KiB block from the host's pooled page freelist, copies the 64 KiB block, decrements the old refcount, and mutates the private copy.
+  - Linear ownership: `World` and `WorldSnapshot` explicitly release page refcounts back to the pool on `release(move ...)`.
+- **ECS-7 — Host `Arena` CoW.** Interned `SymbolId` tables are append-only per world lineage; `BlobId` / `SliceId` payloads live in 64 KiB CoW arena pages under the same refcounted discipline so snapshots and forks share variable-length strings/paths/inventories in `O(1)`.
+- **ECS-8 — Snapshots, Rewind Ring, and `<1 ms` Forks.**
+  - `World.snapshot()` clones only page handle tables, entity slot directory pages, RNG cursor, tick counter, active event ring header, and chunk delta headers — completing in **`<100 µs` for 100,000 entities**.
+  - **Continuous Rewind Ring (dev):** Retains 60 seconds of recorded input and periodic CoW checkpoints (plus checkpoints on edits and chunk residency changes) to reconstruct read-only inspection worlds.
+  - **`World.fork()`:** Materializes any live or historical `WorldSnapshot` into an independent `World` in `<1 ms` for isolated headless simulation (`AGT-9`).
+- **ECS-9 — Canonical `BLAKE3` World Digest.** `World.state_digest()` feeds tick, RNG cursor, sorted live `EntityId`s, and every authoritative component's declared field bytes (skipping padding via `SchemaDescriptor`) into `sgl.core.StateHasher`, yielding a target-independent 32-byte `sgl.core.Digest` (`ARCH-5`).
+
+## Deterministic System Execution & Causal Trace
+
+- **ECS-10 — Fixed Step Schedule.** Each authoritative `SimWorld.step(inputs)` executes deterministic phases in strict order:
+  1. Advance `tick += 1`; apply queued structural world/region/scene transitions.
+  2. Ingest tick-stamped player `ActionState` edges and external commands.
+  3. **`PreSim`** systems (timers, lifecycle hooks, AI sensor refresh).
+  4. **`Gameplay`** systems (`game_logic` systems in topological `before`/`after` order; ties broken lexicographically by `slug`).
+  5. **`Physics`** systems (built-in 3D/2D `sgl.physics` movers, sweep contacts, trigger overlaps).
+  6. **`PostSim`** systems (`game_logic` reaction handlers, hierarchy world-matrix & spatial broadphase cache refresh).
+  7. Flush deferred `Commands` (`spawn`, `despawn`, `insert`, `remove`, typed events) deterministically at each phase barrier in ascending `(system_index, lane, sequence)` order.
+  - In standalone play, sample `GameplayPause` at the tick boundary; while active only presentation runs while tick numbers and input history keep advancing (`D-35`).
+- **ECS-11 — Typed Event Ring.** Gameplay events live in double-buffered typed ring queues (readable during current and next phase, cleared after `PostSim`), capped by `max_events_per_step` (`65,536` default).
+- **ECS-12 — Causal Trace Ring (dev).** Records up to `8,192` recent structural commands, emitted events, trap reports, and sampled component mutations `(tick, phase, system_slug, entity, component_slug, old_bytes, new_bytes)`. Disabled in release builds with zero overhead.
+
+## Dual-Linkage Blood Hot Reload & Trap Isolation (`mycelium.loader`)
+
+- **HOT-1 — `LogicVTable` ABI Contract (`D-3`).** `mycelium.api` defines a `@repr(C)` `LogicVTable` carrying `abi_version: u32`, `compiler_version_hash: u64`, `engine_api_hash: [u8; 32]`, schema/system/procgen/probe descriptors, and `bind_ids`.
+  - Under native `dev-hot`: a generated thin shared-library wrapper compiles `game_logic` via `blood build --dev --emit cdylib` (or `--emit dylib`), exporting `mycelium_logic_entry() -> Ptr<LogicVTable>` while `game_logic` itself keeps `caps: []` and zero `ffi`.
+  - Under release, server, `wasm32`, and tests: the exact same `game_logic` package links statically via a safe Blood `logic_vtable()` entry.
+- **HOT-2 — Background Build & Epoch Swap.** When `mycelium.dev` detects changes under `pkg/game_logic/`:
+  1. Runs `blood build ... --dev --emit cdylib --json` asynchronously while the game continues running at full frame rate.
+  2. On compiler refusal: keeps the current generation running and publishes structured `file:line:col` diagnostics to `build_status` and Director.
+  3. On success: copies the artifact to `.mycelium/hot/libgame_logic_gen<N>.<ext>` and sends `SwapLogic { gen: N, path }` over the control channel.
+- **HOT-3 — Tick-Boundary 3-Way Schema Migration (`D-8`).** At the tick barrier:
+  1. Verify `abi_version`, `compiler_version_hash`, and `engine_api_hash`.
+  2. Unchanged `layout_hash`: keep archetype pages untouched (`O(1)`).
+  3. Changed `layout_hash`: rewrite affected pages once using the 3-way field rule (preserve gameplay-mutated fields of identical/widened compatible `FieldKind`, update unchanged fields to new authored/default values, initialize added fields from prefab override or default, drop removed fields).
+  4. Bind `ComponentId`s, swap active `LogicVTable`, and keep up to `4` retired library handles parked until all detached workers and trace frames finish using them before `dlclose`.
+- **HOT-4 — Trap Rollback Transaction.** In dev builds, before `SimWorld.step`, the host takes a `<100 µs` CoW `pre_tick_snapshot`. Each hot-loaded `@export` system/generator/probe call checks `blood_last_trap_code()` immediately upon return:
+  - If a trap occurred (non-zero trap code): restore `pre_tick_snapshot`, record the trap code and message (`blood_last_trap_msg()`) against the faulting `system_slug`, fault-pause that system until the next `SwapLogic`, and **keep the window, GPU renderer, and MCP connection alive**.
+- **HOT-5 — Infinite-Loop Watchdog.** `mycelium.dev` monitors tick heartbeats; if a tick exceeds `watchdog_ms` (`500 ms` default), `mycelium.dev` captures a diagnostic sample, terminates the wedged process, respawns it from the last periodic CoW checkpoint in `.mycelium/recovery.snap`, and reports the fault to the agent.
+
+## Acceptance
+
+- `mycelium.ron` round-trips every Mycelium `.ron` fixture with exact `(line, col)` spans and refuses malformed/over-nested inputs cleanly without trapping (`RON-1`..`RON-4`).
+- Adding `armor: f32` (default `25.0`) to `Health` and hot-swapping into a 10,000-entity world preserves live `hp`, initializes `armor == 25.0`, and completes in `<450 ms` (`ECS-6`, `HOT-2`, `HOT-3`).
+- `World.fork()` on a 50,000-entity world completes in `<1 ms`; mutating 100 entities copies only touched 64 KiB pages; steady-state tick passes `@budget(max_heap_allocs: 0)` (`ECS-6`, `ECS-8`, `ARCH-4`).
+- Scrubbing back 1,200 ticks in the rewind ring and stepping forward reproduces the exact 32-byte `BLAKE3` `state_digest()` (`ECS-8`, `ECS-9`).
+- A deliberate trap inside a hot-loaded `Gameplay` system restores the exact pre-tick digest and keeps rendering and MCP alive (`HOT-4`).
