@@ -33,17 +33,17 @@
 
 ## 64 KiB Copy-on-Write Storage (`mycelium.ecs`)
 
-- **ECS-6 — CoW archetype pages (`D-7`).** Every archetype table partitions entities into fixed **64 KiB `Page` blocks** managed by explicit reference-counted handles (`SharedPage` / refcount table owned by the host). Each page stores contiguous SoA columns (`capacity = floor((65536 - header) / sum(component_sizes))`) plus per-column dirty-tick stamps.
+- **ECS-6 — CoW archetype pages (`D-7`).** Every archetype table partitions entities into fixed **64 KiB `Page` blocks** managed by explicit reference-counted handles (`PageHandle` / refcount table owned by the host). Each page stores contiguous SoA columns (`capacity = floor((65536 - header) / sum(component_sizes))`) plus per-column dirty-tick stamps; rare rows exceeding 64 KiB fall back to a `capacity = 1` overflow block under the same refcounted CoW discipline (matching Rust `mycelium-ecs`).
   - Reading a page borrows directly with zero copy.
   - Writing a column on a uniquely owned page (`refcount == 1`) mutates in place with **zero heap allocation and zero copy**.
   - Writing a column on a shared page (`refcount > 1`, retained by a snapshot, rewind checkpoint, or active fork) claims one 64 KiB block from the host's pooled page freelist, copies the 64 KiB block, decrements the old refcount, and mutates the private copy.
   - Linear ownership: `World` and `WorldSnapshot` explicitly release page refcounts back to the pool on `release(move ...)`.
-- **ECS-7 — Host `Arena` CoW.** Interned `SymbolId` tables are append-only per world lineage; `BlobId` / `SliceId` payloads live in 64 KiB CoW arena pages under the same refcounted discipline so snapshots and forks share variable-length strings/paths/inventories in `O(1)`.
+- **ECS-7 — Host `Arena` CoW.** Interned `SymbolId` tables are append-only per world lineage; `BlobId` / `SliceId` payloads up to 64 KiB live in 64 KiB CoW arena pages under the same refcounted discipline (payloads `> 64 KiB` use dedicated immutable large-blob blocks), so snapshots and forks share variable-length strings/paths/inventories in `O(1)`.
 - **ECS-8 — Snapshots, Rewind Ring, and `<1 ms` Forks.**
   - `World.snapshot()` clones only page handle tables, entity slot directory pages, RNG cursor, tick counter, active event ring header, and chunk delta headers — completing in **`<100 µs` for 100,000 entities**.
   - **Continuous Rewind Ring (dev):** Retains 60 seconds of recorded input and periodic CoW checkpoints (plus checkpoints on edits and chunk residency changes) to reconstruct read-only inspection worlds.
   - **`World.fork()`:** Materializes any live or historical `WorldSnapshot` into an independent `World` in `<1 ms` for isolated headless simulation (`AGT-9`).
-- **ECS-9 — Canonical `BLAKE3` World Digest.** `World.state_digest()` feeds tick, RNG cursor, sorted live `EntityId`s, and every authoritative component's declared field bytes (skipping padding via `SchemaDescriptor`) into `sgl.core.StateHasher`, yielding a target-independent 32-byte `sgl.core.Digest` (`ARCH-5`).
+- **ECS-9 — Canonical `BLAKE3` World Digest.** `World.state_digest()` feeds tick, RNG cursor, sorted live non-local `EntityId`s, entity headers, and every authoritative component's declared field bytes (skipping padding via `SchemaDescriptor`, normalizing `-0.0` to `+0.0`, hashing `SymbolId`/`BlobId`/`SliceId` handle values directly for zero-alloc `O(entity_bytes)` speed) into `sgl.core.StateHasher`, yielding a target-independent 32-byte `sgl.core.Digest` (`ARCH-5`).
 
 ## Deterministic System Execution & Causal Trace
 

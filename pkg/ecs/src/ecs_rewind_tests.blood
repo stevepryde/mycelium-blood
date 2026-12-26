@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+test "overwriting an input releases future checkpoints and cuts off replay" {
+    let w = World.new(71, 60, .Server)
+    defer World.release(move w)
+    let ring = RewindRing.new(60)
+    defer RewindRing.release(move ring)
+    let _ = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems: [mycelium.api.SystemDescriptor { slug: "roll" }],
+    })?
+    for tick in 1..=130 {
+        ring.record(w)
+        roll(mut w)
+    }
+    let original = ring.reconstruct_tick(73, { mut v => roll(mut v) }).get()?
+    defer World.release(move original)
+    let owners = w.host.strong_count()
+    let input = PlayerInputState {}
+    input.set_action(0, Action { hash: 13, held: true, value: 1.0 })
+    ring.record_input(73, input)
+    assert w.host.strong_count() + 1 == owners
+    assert ring.replay_window(74).is_none() && ring.replay_window(120).is_none()
+    let changed = ring.reconstruct_tick(73, { mut v => roll(mut v) }).get()?
+    defer World.release(move changed)
+    assert changed.state_digest() != original.state_digest()
+}
+
+test "edit checkpoints preserve the full elapsed rewind window and partial interval anchor" {
+    let w = World.new(11, 60, .Standalone)
+    defer World.release(move w)
+    let ring = RewindRing.new(60)
+    defer RewindRing.release(move ring)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems: [mycelium.api.SystemDescriptor { slug: "roll" }],
+    })?
+    let first = w.state_digest()
+    for tick in 1..=3600 {
+        w.set_action(0, Action { hash: 13, held: tick % 3 != 0, value: 1.0 })
+        ring.record(w)
+        roll(mut w)
+        if tick == 1 { first = w.state_digest() }
+        if tick % 47 == 0 { ring.record_keyframe(w) }
+    }
+    ring.record_keyframe(w)
+    let one = ring.reconstruct_tick(1, { mut v => roll(mut v) }).get()?
+    defer World.release(move one)
+    assert one.state_digest() == first
+    for tick in 3601..=3655 {
+        ring.record(w)
+        roll(mut w)
+    }
+    assert ring.replay_window(1).is_none()
+    let live = ring.reconstruct_tick(3655, { mut v => roll(mut v) }).get()?
+    defer World.release(move live)
+    assert live.state_digest() == w.state_digest()
+    assert ring.replay_window(55).is_some()
+}
+
+fn sound_step(mut w: World, e: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) {
+    assert w.remove(e, id)
+    assert w.insert_raw(e, id, [1u8])
+    w.step_with({ _, frame, _, mut _v, mut q =>
+        let bytes = [0u8; 48]
+        let sound = mycelium.api.PlaySoundEvent { clip: mycelium.schema.AssetId { value: frame.tick } }
+        sound.write_bytes(mut bytes)
+        q.emit_event(mycelium.schema.fnv1a_64("play_sound"), bytes)
+    })
+}
+@budget(max_heap_allocs: 0)
+fn warmed_detach(mut w: World, mut ring: RewindRing, e: mycelium.schema.EntityId,
+    id: mycelium.schema.ComponentId) {
+    for i in 0..12 {
+        ring.record(w)
+        sound_step(mut w, e, id)
+    }
+}
+test "warmed periodic checkpoints and structural, event and sound detaches allocate nothing" {
+    let w = World.new(1, 60, .Server)
+    defer World.release(move w)
+    let ring = RewindRing.with_window(4, 8)
+    defer RewindRing.release(move ring)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems: [mycelium.api.SystemDescriptor { slug: "sound" }],
+    })?
+    let id = w.resolve_id("gameplay_pause").get()?
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let other = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.insert_raw(e, id, [1u8])
+    assert w.insert_raw(other, id, [0u8])
+    w.set_action(7, Action { hash: 8, held: true, value: 0.75 })
+    w.prewarm(6)
+    for i in 0..SOUND_EVENT_RING_CAP+32 {
+        ring.record(w)
+        sound_step(mut w, e, id)
+    }
+    let before = std.perf.heap_allocs()
+    warmed_detach(mut w, mut ring, e, id)
+    assert std.perf.heap_allocs() == before
+    assert w.header(e).get()?.location.row_idx != w.header(other).get()?.location.row_idx
+    let past = ring.reconstruct_tick(w.tick()-8, { mut _v => assert false }).get()?
+    defer World.release(move past)
+    assert past.sounds().cursor == w.tick()-8
+    let replay = ring.reconstruct_tick(w.tick(), { mut v => sound_step(mut v, e, id) }).get()?
+    defer World.release(move replay)
+    assert replay.input().action(7, 8).value == 0.75
+    assert replay.state_digest() == w.state_digest()
+    let clip: u64 = 0
+    let cursor = replay.sounds().read_since(w.tick()-1, { event => clip = event.clip.value })
+    assert cursor == w.tick() && clip == w.tick()
+}
+
+test "isolated fork uses only referenced pages and runs while its parent pool is checked out" {
+    let w = World.new(33, 60, .Server)
+    defer World.release(move w)
+    let id = w.resolve_id("gameplay_pause").get()?
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.insert_raw(e, id, [0u8])
+    let blob = w.alloc_slice([11u8, 12, 13])
+    let saved = w.snapshot()
+    defer WorldSnapshot.release(move saved)
+    let _ = w.alloc_blob([20u8])
+    w.prewarm(8)
+    let worker = w.fork_isolated()
+    defer World.release(move worker)
+    let original = w.state_digest()
+    lease(w.host, { mut _parent =>
+        assert worker.state_digest() == original
+        assert worker.insert_raw(e, id, [1u8])
+        worker.visit({ mut v, mut _q =>
+            assert v.read_slice(blob) is .Some(data) && data[2] == 13
+        })
+        lease(worker.host, { mut p =>
+            assert p.pages.allocations == 1 && p.blobs.allocations == 1
+        })
+    })
+    assert w.state_digest() == original && worker.state_digest() != original
+}
+
+test "snapshots retain event payloads, tuners, player input and recycled IDs until first write" {
+    let w = World.new(71, 60, .Server)
+    defer World.release(move w)
+    let d = health(false)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { events: [d.clone()], tuners: [d.clone()] })?
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.despawn(e)
+    w.set_action(7, Action { hash: 5, held: true, value: 1.0 })
+    w.visit({ mut _v, mut q =>
+        for i in 0..4096 { q.emit_event(d.slug_hash, [9u8, 0, 0, 0]) }
+        q.write_tuner(d.slug_hash, [7u8, 0, 0, 0])
+    })
+    let snap = w.snapshot()
+    defer WorldSnapshot.release(move snap)
+    lease(w.host, { mut p =>
+        assert p.events.entries[w.state.events].refs == 2
+        assert p.tuners.entries[w.state.tuners].refs == 2
+        assert p.inputs.entries[w.state.inputs].refs == 2
+        assert p.reservations.entries[w.state.reservations].refs == 2
+    })
+    let fresh = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    w.set_action(7, Action { hash: 5, held: false, value: 0.0 })
+    w.revert_tuner(d.slug_hash)
+    roll(mut w)
+    w.restore(snap)
+    assert w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR) == fresh
+    let seen: u64 = 0
+    w.visit({ mut v, mut _q =>
+        assert v.action_held(7, 5)
+        let row = [0u8; 4]
+        assert v.read_tuner(d.slug_hash, mut row) && row[0] == 7
+        v.read_events(d.slug_hash, { bytes => seen += bytes[0].to_u64() })
+    })
+    assert seen == 4096 * 9
+}

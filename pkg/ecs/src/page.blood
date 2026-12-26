@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+pub const PAGE_BYTES: u64 = 65536
+
+@derive(Copy, Eq)
+pub struct PageHandle { pub value: u32 }
+
+// The first SoA column is packed little-endian u64. A reusable typed index
+// lets the API borrow those IDs as a slice without casts or per-visit decoding.
+struct Page {
+    bytes: Vec<u8>, entities: Vec<mycelium.schema.EntityId> = [],
+    refs: u32 = 1,
+}
+pub struct PageStore {
+    priv pages: Vec<Page> = [],
+    priv free_pages: Vec<u32> = [],
+    pub allocations: u64 = 0, pub reuses: u64 = 0, pub cow_copies: u64 = 0,
+}
+pub fn PageStore.pooled_count(s: PageStore) -> u64 { s.free_pages.len() }
+pub fn PageStore.refcount(s: PageStore, h: PageHandle) -> u32 { s.pages[h.value.to_u64()].refs }
+pub fn PageStore.read(s: PageStore, h: PageHandle) -> [u8] from { s } {
+    s.pages[h.value.to_u64()].bytes.view_of()
+}
+fn PageStore.grow(mut s: PageStore, size: u64) -> PageHandle {
+    let h = PageHandle { value: s.pages.len().to_u32() }
+    s.pages.push(Page { bytes: Vec.zeroed_u8(size) })
+    s.allocations += 1
+    h
+}
+pub fn PageStore.prewarm(mut s: PageStore, count: u64) {
+    let available: u64 = 0
+    for i in s.free_pages { if s.pages[i.to_u64()].bytes.len() == PAGE_BYTES { available += 1 } }
+    while available < count {
+        available += 1
+        let h = s.grow(PAGE_BYTES)
+        s.release(h)
+    }
+}
+pub fn PageStore.acquire_for_copy(mut s: PageStore, size: u64) -> PageHandle {
+    let i = s.free_pages.len()
+    while i > 0 {
+        i -= 1
+        let n = s.free_pages[i]
+        if s.pages[n.to_u64()].bytes.len() != size { continue }
+        let _ = s.free_pages.swap_remove(i) ?? n
+        s.pages[n.to_u64()].refs = 1
+        s.reuses += 1
+        return PageHandle { value: n }
+    }
+    s.grow(size)
+}
+pub fn PageStore.acquire(mut s: PageStore) -> PageHandle {
+    let reused = s.reuses
+    let h = s.acquire_for_copy(PAGE_BYTES)
+    if s.reuses == reused { return h }
+    std.slice.fill(mut s.pages[h.value.to_u64()].bytes.view_of_mut(), 0u8)
+    h
+}
+pub fn PageStore.retain(mut s: PageStore, h: PageHandle) {
+    s.pages[h.value.to_u64()].refs += 1
+}
+pub fn PageStore.release(mut s: PageStore, h: PageHandle) {
+    let i = h.value.to_u64()
+    s.pages[i].refs -= 1
+    if s.pages[i].refs == 0 {
+        s.pages[i].entities.clear()
+        s.free_pages.push(h.value)
+    }
+}
+pub fn PageStore.ensure_unique(mut s: PageStore, mut h: PageHandle) {
+    if s.refcount(h) == 1 { return }
+    let old = h.value.to_u64()
+    let size = s.pages[old].bytes.len()
+    let fresh = s.acquire_for_copy(size)
+    let i = fresh.value.to_u64()
+    let page = std.mem.replace(mut s.pages[i], Page { bytes: [] })
+    let _ = std.slice.copy_bytes(mut page.bytes.view_of_mut(), s.pages[old].bytes)
+    page.entities.append_copy(s.pages[old].entities)
+    s.pages[i] = move page
+    s.release(h)
+    h = fresh
+    s.cow_copies += 1
+}
+pub fn PageStore.write(mut s: PageStore, mut h: PageHandle, edit: (mut [u8]) -> ()) {
+    s.ensure_unique(mut h)
+    edit(mut s.pages[h.value.to_u64()].bytes.view_of_mut())
+}
+
+// Slot blocks and immutable registration data use typed handles. Released
+// blocks remain allocated for the next detach.
+@derive(Copy)
+struct Cell<T> { refs: u32 = 1, data: T }
+struct Pool<T> { entries: Vec<Cell<T>> = [], free: Vec<u64> = [] }
+fn pool_add<T>(mut p: Pool<T>, move data: T) -> u64 {
+    if p.free.try_pop() is .Some(i) {
+        p.entries[i] = Cell { data }
+        return i
+    }
+    p.entries.push(Cell { data })
+    p.entries.len() - 1
+}
+fn pool_retain<T>(mut p: Pool<T>, i: u64) { p.entries[i].refs += 1 }
+fn pool_drop_ref<T>(mut p: Pool<T>, i: u64) -> bool {
+    p.entries[i].refs -= 1
+    if p.entries[i].refs > 0 { return false }
+    p.free.push(i)
+    true
+}
+// Recycle the actual backing storage, not just its index in the pool.
+fn detach_reusing<T: std.Storable>(mut p: Pool<T>, i: u64, move empty: T, refill: (mut T, T) -> ()) -> u64 {
+    if p.entries[i].refs == 1 { return i }
+    let .Some(j) = p.free.try_pop() else {
+        refill(mut empty, p.entries[i].data)
+        p.entries[i].refs -= 1
+        return pool_add(mut p, move empty)
+    }
+    p.entries[i].refs -= 1
+    p.entries[j].refs = 1
+    let dst = std.mem.replace(mut p.entries[j].data, move empty)
+    refill(mut dst, p.entries[i].data)
+    p.entries[j].data = move dst
+    j
+}

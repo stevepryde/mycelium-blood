@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+@derive(Copy, Eq)
+pub struct Location { pub archetype_id: u32 = 0, pub page_idx: u32 = 0, pub row_idx: u32 = 0 }
+@derive(Copy)
+pub struct Header {
+    pub parent: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
+    pub first_child: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
+    pub prev_sibling: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
+    pub next_sibling: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
+    pub flags: mycelium.schema.EntityFlags = mycelium.schema.EntityFlags.DEFAULT_ACTOR,
+    pub name: mycelium.schema.SymbolId = mycelium.schema.SymbolId.EMPTY,
+    pub lineage: mycelium.schema.LineageId = mycelium.schema.LineageId.DYNAMIC,
+    pub location: Location = Location {},
+}
+@derive(Copy)
+struct Slot { generation: u32 = 0, header: Header = Header {} }
+const BLOCK: u64 = PAGE_BYTES / std.mem.size_of<Slot>()
+struct Slots { blocks: Vec<u64> = [] }
+pub struct EntityDirectory { priv authority: Slots = Slots {}, priv local: Slots = Slots {} }
+struct IdSource {
+    next: u32 = 0,
+    free: Vec<mycelium.schema.EntityId> = [],
+}
+struct Reservations { authority: IdSource = IdSource {}, local: IdSource = IdSource {} }
+fn IdSource.reserve(mut a: IdSource, local: bool) -> mycelium.schema.EntityId {
+    if a.free.try_pop() is .Some(id) { return id }
+    assert a.next < mycelium.schema.EntityId.LOCAL_SLOT_BIT
+    let index = a.next
+    a.next += 1
+    let slot = if local { index | mycelium.schema.EntityId.LOCAL_SLOT_BIT } else { index }
+    loop {
+        if mycelium.schema.EntityId.new(slot, 1) is .Some(id) { break id }
+        assert false
+    }
+}
+fn Reservations.reserve(mut r: Reservations, flags: mycelium.schema.EntityFlags) -> mycelium.schema.EntityId {
+    if flags.contains(mycelium.schema.EntityFlags.LOCAL_ONLY) { r.local.reserve(true) }
+    else { r.authority.reserve(false) }
+}
+fn Reservations.recycle(mut r: Reservations, id: mycelium.schema.EntityId) {
+    if id.generation() == 0xffffffff { return }
+    if mycelium.schema.EntityId.new(id.slot(), id.generation() + 1) is .Some(next) {
+        if id.is_local() { r.local.free.push(next) } else { r.authority.free.push(next) }
+    }
+}
+fn EntityDirectory.lookup(d: EntityDirectory, pool: Pool<Vec<Slot>>, id: mycelium.schema.EntityId) -> Option<Header> {
+    let n = id.table_slot().to_u64()
+    let page = if id.is_local() { d.local.blocks.get_view(n / BLOCK)? } else { d.authority.blocks.get_view(n / BLOCK)? }
+    let slot = pool.entries[page].data[n % BLOCK]
+    if slot.generation != id.generation() { return .None }
+    .Some(slot.header)
+}
+fn Slots.put(mut slots: Slots, mut pool: Pool<Vec<Slot>>, n: u64, v: Slot) {
+    let i = n / BLOCK
+    while slots.blocks.len() <= i {
+        if pool.free.try_pop() is .Some(i) {
+            pool.entries[i].refs = 1
+            std.slice.fill(mut pool.entries[i].data.view_of_mut(), Slot {})
+            slots.blocks.push(i)
+        } else {
+            slots.blocks.push(pool_add(mut pool, Vec.filled<Slot>(BLOCK, Slot {})))
+        }
+    }
+    let handle = detach_reusing(mut pool, slots.blocks[i], [], { mut dst, src =>
+        dst.clear()
+        dst.append_copy(src)
+    })
+    slots.blocks[i] = handle
+    pool.entries[handle].data[n % BLOCK] = v
+}
+fn EntityDirectory.put(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, id: mycelium.schema.EntityId, slot: Slot) {
+    let n = id.table_slot().to_u64()
+    if id.is_local() { d.local.put(mut pool, n, slot) }
+    else { d.authority.put(mut pool, n, slot) }
+}
+fn EntityDirectory.set(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, id: mycelium.schema.EntityId, header: Header) {
+    d.put(mut pool, id, Slot { generation: id.generation(), header })
+}
+fn EntityDirectory.edit(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, id: mycelium.schema.EntityId,
+    change: (mut Header) -> ()) -> bool {
+    let .Some(h) = d.lookup(pool, id) else { return false }
+    change(mut h)
+    d.set(mut pool, id, h)
+    true
+}
+fn EntityDirectory.set_parent(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>,
+    id: mycelium.schema.EntityId, parent: Option<mycelium.schema.EntityId>) -> bool {
+    let .Some(h) = d.lookup(pool, id) else { return false }
+    if h.parent.get() == parent { return true }
+    let cursor = parent
+    while cursor is .Some(p) {
+        if p == id || p.is_local() != id.is_local() { return false }
+        let .Some(ancestor) = d.lookup(pool, p) else { return false }
+        cursor = ancestor.parent.get()
+    }
+    if h.prev_sibling.get() is .Some(prev) {
+        let _ = d.edit(mut pool, prev, { mut v => v.next_sibling = h.next_sibling })
+    } else if h.parent.get() is .Some(old) {
+        let _ = d.edit(mut pool, old, { mut v => v.first_child = h.next_sibling })
+    }
+    if h.next_sibling.get() is .Some(next) {
+        let _ = d.edit(mut pool, next, { mut v => v.prev_sibling = h.prev_sibling })
+    }
+    h.parent = mycelium.schema.PodEntityId.from_option(parent)
+    h.prev_sibling = mycelium.schema.PodEntityId.NONE
+    h.next_sibling = mycelium.schema.PodEntityId.NONE
+    if parent is .Some(p) {
+        let _ = d.edit(mut pool, p, { mut v =>
+            h.next_sibling = v.first_child
+            v.first_child = mycelium.schema.PodEntityId.some(id)
+        })
+        if h.next_sibling.get() is .Some(next) {
+            let _ = d.edit(mut pool, next, { mut v => v.prev_sibling = mycelium.schema.PodEntityId.some(id) })
+        }
+    }
+    d.set(mut pool, id, h)
+    true
+}
+
+fn detach_ids(mut pool: Pool<Reservations>, id: u64) -> u64 {
+    detach_reusing(mut pool, id, Reservations {}, { mut dst, src =>
+        dst.authority.next = src.authority.next
+        dst.local.next = src.local.next
+        dst.authority.free.clear()
+        dst.authority.free.append_copy(src.authority.free)
+        dst.local.free.clear()
+        dst.local.free.append_copy(src.local.free)
+    })
+}

@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+@derive(Copy)
+enum Op {
+    Spawn { entity: mycelium.schema.EntityId, flags: mycelium.schema.EntityFlags },
+    Despawn(mycelium.schema.EntityId),
+    Insert { entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId },
+    Remove { entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId },
+    Emit(u64), Intent { player: u32, hash: u64 }, Tune(u64),
+    SetAction { player: u32, action: Action }, SetAim { player: u32, aim: mycelium.api.PlayerAim },
+}
+@derive(Copy, Eq, Ord)
+struct Order { system: u32, lane: u32, sequence: u64 }
+@derive(Copy)
+struct Command { order: Order, op: Op, start: u64, end: u64 }
+struct CommandList {
+    items: Vec<Command> = [], data: Vec<u8> = [],
+    authority: PendingHandles = PendingHandles {}, local: PendingHandles = PendingHandles {},
+}
+struct PendingHandles {
+    symbols: Vec<str> = [], blobs: Vec<(u64, u64)> = [],
+}
+pub struct CommandBuffer {
+    priv authority: HandleIndex, priv local: HandleIndex,
+    priv reservations: Pool<Reservations>, priv ids: u64,
+    priv domain: mycelium.api.SystemDomain = .Authority, priv role: mycelium.api.SimRole, priv list: CommandList,
+    priv system: u32 = 0xffffffff, priv lane: u32 = 0,
+}
+pub fn CommandBuffer.set_lane(mut q: CommandBuffer, lane: u32) { q.lane = lane }
+fn CommandBuffer.enqueue(mut q: CommandBuffer, op: Op, data: [u8]) {
+    let start = q.list.data.len()
+    q.list.data.push_bytes(data)
+    let order = Order { system: q.system, lane: q.lane, sequence: q.list.items.len() }
+    q.list.items.push(Command { order, op, start, end: q.list.data.len() })
+}
+struct HandleIndex {
+    names: std.BTreeMap<str, u32>, next_symbol: u64, blob_count: u64,
+}
+fn HandleTable.take_index(mut a: HandleTable) -> HandleIndex {
+    HandleIndex {
+        names: std.mem.replace(mut a.names, std.BTreeMap.new<str, u32>()),
+        next_symbol: a.symbols.len() + 1, blob_count: a.blobs.len(),
+    }
+}
+fn HandleIndex.intern(index: HandleIndex, mut pending: PendingHandles, text: str, bit: u32) -> mycelium.schema.SymbolId {
+    if index.names.get_cloned(text) is .Some(value) { return mycelium.schema.SymbolId { value } }
+    let i = pending.symbols.index_of(text) ?? pending.symbols.len()
+    if i == pending.symbols.len() { pending.symbols.push(text.clone()) }
+    assert index.next_symbol + i < LOCAL_SYMBOL_BIT.to_u64()
+    mycelium.schema.SymbolId { value: (index.next_symbol + i).to_u32() | bit }
+}
+impl mycelium.api.CommandQueue for CommandBuffer {
+    fn spawn(mut q: CommandBuffer, flags: mycelium.schema.EntityFlags) -> mycelium.schema.EntityId {
+        let effective = if q.domain == .Presentation && q.role.has_presentation() { flags.with(mycelium.schema.EntityFlags.LOCAL_ONLY, true) } else { flags }
+        q.ids = detach_ids(mut q.reservations, q.ids)
+        let entity = q.reservations.entries[q.ids].data.reserve(effective)
+        q.enqueue(.Spawn { entity, flags: effective }, [])
+        entity
+    }
+    fn despawn(mut q: CommandBuffer, entity: mycelium.schema.EntityId) {
+        if q.domain != .Presentation || entity.is_local() { q.enqueue(.Despawn(entity), []) }
+    }
+    fn insert(mut q: CommandBuffer, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) {
+        if q.domain == .Presentation && !entity.is_local() { return }
+        q.enqueue(.Insert { entity, id }, row)
+    }
+    fn remove(mut q: CommandBuffer, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) {
+        if q.domain == .Presentation && !entity.is_local() { return }
+        q.enqueue(.Remove { entity, id }, [])
+    }
+    fn emit_event(mut q: CommandBuffer, slug_hash: u64, row: [u8]) { q.enqueue(.Emit(slug_hash), row) }
+    fn send_intent(mut q: CommandBuffer, player: u32, slug_hash: u64, row: [u8]) {
+        q.enqueue(.Intent { player, hash: slug_hash }, row)
+    }
+    fn write_tuner(mut q: CommandBuffer, slug_hash: u64, row: [u8]) {
+        if q.domain != .Presentation { q.enqueue(.Tune(slug_hash), row) }
+    }
+    fn intern_symbol(mut q: CommandBuffer, text: str) -> mycelium.schema.SymbolId {
+        if text.is_empty() { return mycelium.schema.SymbolId.EMPTY }
+        if q.domain == .Presentation { return q.local.intern(mut q.list.local, text, LOCAL_SYMBOL_BIT) }
+        q.authority.intern(mut q.list.authority, text, 0)
+    }
+    fn alloc_blob(mut q: CommandBuffer, bytes: [u8]) -> mycelium.schema.BlobId {
+        if bytes.is_empty() { return mycelium.schema.BlobId.EMPTY }
+        let start = q.list.data.len()
+        q.list.data.push_bytes(bytes)
+        let span = (start, q.list.data.len())
+        if q.domain == .Presentation {
+            q.list.local.blobs.push(span)
+            return mycelium.schema.BlobId { value: LOCAL_BLOB_BIT | (q.local.blob_count + q.list.local.blobs.len()) }
+        }
+        q.list.authority.blobs.push(span)
+        mycelium.schema.BlobId { value: q.authority.blob_count + q.list.authority.blobs.len() }
+    }
+    fn set_bot_action(mut q: CommandBuffer, player: u32, action: u64, held: bool, value: f32) {
+        if q.domain == .Presentation { return }
+        q.enqueue(.SetAction { player, action: Action { hash: action, held, value } }, [])
+    }
+    fn set_bot_aim(mut q: CommandBuffer, player: u32, aim: mycelium.api.PlayerAim) {
+        if q.domain == .Presentation { return }
+        q.enqueue(.SetAim { player, aim }, [])
+    }
+}
+
+fn State.flush_handles(mut s: State, mut p: Pools, pending: PendingHandles, data: [u8], local: bool) {
+    if pending.symbols.is_empty() && pending.blobs.is_empty() { return }
+    s.detach_arena(mut p)
+    for text in pending.symbols {
+        if local { let _ = p.arenas.entries[s.arena].data.local.intern_symbol(text, LOCAL_SYMBOL_BIT) }
+        else { let _ = p.arenas.entries[s.arena].data.authority.intern_symbol(text, 0) }
+    }
+    for span in pending.blobs {
+        let _ = p.arenas.entries[s.arena].data.alloc_blob(mut p.blobs, data[span.0..span.1], local)
+    }
+}
+fn State.flush(mut s: State, mut p: Pools, mut q: CommandList, mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, schedule: SystemSchedule) {
+    s.flush_handles(mut p, q.authority, q.data, false)
+    s.flush_handles(mut p, q.local, q.data, true)
+    q.items.sort_unstable_by { a, b => a.order.cmp(b.order) }
+    for cmd in q.items {
+        let data = q.data[cmd.start..cmd.end]
+        let i = cmd.order.system.to_u64()
+        let system: view str = if trace.enabled && i < schedule.order.len() {
+            schedule.systems[schedule.order[i]].slug
+        } else { "" }
+        match cmd.op {
+            .Spawn { entity, flags } => {
+                s.spawn_reserved(mut p, entity, flags)
+                trace.record(s.tick, phase, system, .Spawned, .Some(entity), "", [], [])
+            },
+            .Despawn(entity) => { let _ = s.despawn(mut p, entity, mut trace, phase, system) },
+            .Insert { entity, id } => { let _ = s.change(mut p, entity, id, .Some(data), mut trace, phase, system) },
+            .Remove { entity, id } => { let _ = s.change(mut p, entity, id, .None, mut trace, phase, system) },
+            .Emit(hash) => {
+                s.events = detach_events(mut p.events, s.events)
+                if p.events.entries[s.events].data.emit_raw(hash, data) {
+                    if hash == mycelium.schema.fnv1a_64("play_sound") {
+                        s.sounds = detach_sounds(mut p.sounds, s.sounds)
+                        p.sounds.entries[s.sounds].data.push(mycelium.api.PlaySoundEvent.read_bytes(data))
+                    }
+                    if trace.enabled {
+                        for stream in p.events.entries[s.events].data.streams {
+                            if stream.schema.slug_hash == hash {
+                                trace.record(s.tick, phase, system, .EventEmitted, .None, stream.schema.slug, [], data)
+                            }
+                        }
+                    }
+                }
+            },
+            .Intent { player, hash } => {
+                s.intents = detach_intents(mut p.intents, s.intents)
+                let _ = p.intents.entries[s.intents].data.push(player, hash, data)
+            },
+            .Tune(hash) => {
+                s.tuners = detach_tuners(mut p.tuners, s.tuners)
+                let _ = p.tuners.entries[s.tuners].data.write(hash, data)
+            },
+            .SetAction { player, action } => {
+                s.inputs = detach_input(mut p.inputs, s.inputs)
+                p.inputs.entries[s.inputs].data.set_action(player, action)
+            },
+            .SetAim { player, aim } => {
+                s.inputs = detach_input(mut p.inputs, s.inputs)
+                p.inputs.entries[s.inputs].data.set_aim(player, aim)
+            },
+        }
+    }
+    q.clear()
+}
+fn CommandList.clear(mut q: CommandList) {
+    q.items.clear()
+    q.data.clear()
+    q.authority.symbols.clear()
+    q.authority.blobs.clear()
+    q.local.symbols.clear()
+    q.local.blobs.clear()
+}

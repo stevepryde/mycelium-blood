@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+@derive(Copy)
+struct Blob { page: u64, offset: u64, size: u64 }
+
+pub const LOCAL_SYMBOL_BIT: u32 = 0x80000000
+pub const LOCAL_BLOB_BIT: u64 = 0x8000000000000000
+
+struct HandleTable {
+    priv symbols: Vec<str> = [],
+    priv names: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    priv blobs: Vec<Blob> = [],
+}
+struct Arena {
+    priv authority: HandleTable = HandleTable {}, priv local: HandleTable = HandleTable {},
+    priv pages: Vec<PageHandle> = [],
+    priv tail: u64 = 0, priv used: u64 = PAGE_BYTES,
+}
+fn Arena.resolve_symbol(a: Arena, id: mycelium.schema.SymbolId) -> Option<view str> from { a } {
+    if id.value == 0 { return .Some("") }
+    let n = (id.value & ~LOCAL_SYMBOL_BIT).to_u64()
+    if n == 0 { return .None }
+    if id.value & LOCAL_SYMBOL_BIT != 0 { return a.local.symbols.get_view(n - 1) }
+    a.authority.symbols.get_view(n - 1)
+}
+fn Arena.symbol_at(a: Arena, i: u64) -> Option<view str> from { a } {
+    if i == 0 { return .Some("") }
+    a.authority.symbols.get_view(i - 1)
+}
+fn HandleTable.lookup(a: HandleTable, text: str) -> Option<mycelium.schema.SymbolId> {
+    if text.is_empty() { return .Some(mycelium.schema.SymbolId.EMPTY) }
+    let value = a.names.get_cloned(text)?
+    .Some(mycelium.schema.SymbolId { value })
+}
+fn HandleTable.intern_symbol(mut a: HandleTable, text: str, bit: u32) -> mycelium.schema.SymbolId {
+    if a.lookup(text) is .Some(id) { return id }
+    assert a.symbols.len() + 1 < LOCAL_SYMBOL_BIT.to_u64()
+    let value = (a.symbols.len() + 1).to_u32() | bit
+    a.names.insert(text.clone(), value)
+    a.symbols.push(text.clone())
+    mycelium.schema.SymbolId { value }
+}
+fn HandleTable.refill(mut dst: HandleTable, src: HandleTable, bit: u32) {
+    // A recycled branch may have interned a different suffix.
+    let common: u64 = 0
+    while common < dst.symbols.len() && common < src.symbols.len() && dst.symbols[common] == src.symbols[common] {
+        common += 1
+    }
+    for name in dst.symbols[common..] { let _ = dst.names.remove(name) }
+    dst.symbols.truncate(common)
+    for name in src.symbols[common..] { let _ = dst.intern_symbol(name, bit) }
+    dst.blobs.clear()
+    dst.blobs.append_copy(src.blobs)
+}
+fn Arena.resolve_asset_path(a: Arena, id: mycelium.schema.AssetId) -> Option<view str> from { a } {
+    if id.is_none() { return .None }
+    for path in a.authority.symbols {
+        if mycelium.schema.AssetId.from_path(path) == id { return .Some(path) }
+    }
+    for path in a.local.symbols {
+        if mycelium.schema.AssetId.from_path(path) == id { return .Some(path) }
+    }
+    .None
+}
+fn Arena.alloc_blob(mut a: Arena, mut store: PageStore, data: [u8], local: bool) -> mycelium.schema.BlobId {
+    if data.is_empty() { return mycelium.schema.BlobId.EMPTY }
+    let size = data.len()
+    let offset = (a.used + 15) & ~15u64
+    let page = a.tail
+    if size > PAGE_BYTES || offset + size > PAGE_BYTES {
+        page = a.pages.len()
+        a.pages.push(store.acquire_for_copy(std.num.max(size, PAGE_BYTES)))
+        offset = 0
+    }
+    if size <= PAGE_BYTES {
+        a.tail = page
+        a.used = offset + size
+    }
+    store.write(mut a.pages[page], { mut bytes =>
+        let _ = std.slice.copy_bytes(mut bytes[offset..offset + size], data)
+    })
+    let blob = Blob { page, offset, size }
+    if local {
+        a.local.blobs.push(blob)
+        return mycelium.schema.BlobId { value: LOCAL_BLOB_BIT | a.local.blobs.len() }
+    }
+    a.authority.blobs.push(blob)
+    mycelium.schema.BlobId { value: a.authority.blobs.len() }
+}
+fn Arena.read_blob(a: Arena, store: PageStore, id: mycelium.schema.BlobId) -> Option<[u8]> from { store } {
+    if id.value == 0 { return .Some([]) }
+    let n = id.value & ~LOCAL_BLOB_BIT
+    if n == 0 { return .None }
+    let b = if id.value & LOCAL_BLOB_BIT != 0 { a.local.blobs.get_view(n - 1)? }
+        else { a.authority.blobs.get_view(n - 1)? }
+    .Some(store.read(a.pages[b.page])[b.offset..b.offset + b.size])
+}
+fn Arena.alloc_slice(mut a: Arena, mut store: PageStore, data: [u8]) -> mycelium.schema.SliceId {
+    mycelium.schema.SliceId { raw: a.alloc_blob(mut store, data, false).value }
+}
+fn Arena.read_slice(a: Arena, store: PageStore, id: mycelium.schema.SliceId) -> Option<[u8]> from { store } {
+    a.read_blob(store, mycelium.schema.BlobId { value: id.raw })
+}
+
+pub fn World.alloc_slice(mut w: World, data: [u8]) -> mycelium.schema.SliceId {
+    w.edit({ mut p, mut s, mut _trace =>
+        s.detach_arena(mut p)
+        p.arenas.entries[s.arena].data.alloc_slice(mut p.blobs, data)
+    })
+}
+pub fn SystemView.read_slice(w: SystemView, id: mycelium.schema.SliceId) -> Option<[u8]> from { w } {
+    w.pools.arenas.entries[w.state.arena].data.read_slice(w.pools.blobs, id)
+}
+pub fn SystemView.resolve_asset_path(w: SystemView, id: mycelium.schema.AssetId) -> Option<view str> from { w } {
+    w.pools.arenas.entries[w.state.arena].data.resolve_asset_path(id)
+}
+pub fn SystemView.symbol_at(w: SystemView, i: u64) -> Option<view str> from { w } {
+    w.pools.arenas.entries[w.state.arena].data.symbol_at(i)
+}

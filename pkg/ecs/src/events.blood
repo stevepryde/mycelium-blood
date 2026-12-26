@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+pub const DEFAULT_MAX_EVENTS_PER_STEP: u64 = 65536
+pub const SOUND_EVENT_RING_CAP: u64 = 256
+
+struct Stream {
+    schema: mycelium.schema.Descriptor,
+    previous: Vec<u8> = [], current: Vec<u8> = [],
+    previous_count: u64 = 0, count: u64 = 0,
+}
+pub struct EventRegistry {
+    priv streams: Vec<Stream> = [],
+    pub max_events_per_step: u64 = DEFAULT_MAX_EVENTS_PER_STEP,
+    pub emitted: u64 = 0,
+}
+pub fn EventRegistry.register(mut r: EventRegistry, d: mycelium.schema.Descriptor) -> bool {
+    if r.streams.any({ s => s.schema.slug_hash == d.slug_hash }) { return false }
+    if (try d.validate()).is_err() { return false }
+    r.streams.push(Stream { schema: d.clone() })
+    true
+}
+pub fn EventRegistry.begin_step(mut r: EventRegistry) {
+    r.emitted = 0
+    r.advance_phase(.PostSim)
+}
+pub fn EventRegistry.advance_phase(mut r: EventRegistry, phase: mycelium.api.SystemPhase) {
+    for s in mut r.streams {
+        let old = std.mem.take(mut s.previous)
+        s.previous = std.mem.replace(mut s.current, move old)
+        s.previous_count = s.count
+        if phase == .PostSim { s.previous.clear(); s.previous_count = 0 }
+        s.current.clear()
+        s.count = 0
+    }
+}
+pub fn EventRegistry.emit_raw(mut r: EventRegistry, hash: u64, row: [u8]) -> bool {
+    if r.emitted >= r.max_events_per_step { return false }
+    for s in mut r.streams {
+        if s.schema.slug_hash != hash { continue }
+        if !valid_column(s.schema, row, 1) { return false }
+        s.current.push_bytes(row)
+        s.count += 1
+        r.emitted += 1
+        return true
+    }
+    false
+}
+pub fn EventRegistry.read_raw(r: EventRegistry, hash: u64, visit: [u8] -> ()) {
+    for s in r.streams {
+        if s.schema.slug_hash != hash { continue }
+        let n = s.schema.size
+        for i in 0..s.previous_count { visit(s.previous[i*n..i*n+n]) }
+        for i in 0..s.count { visit(s.current[i*n..i*n+n]) }
+    }
+}
+pub struct SoundEventRing {
+    priv rows: Vec<mycelium.api.PlaySoundEvent> = [],
+    pub cursor: u64 = 0,
+}
+pub fn SoundEventRing.push(mut r: SoundEventRing, sound: mycelium.api.PlaySoundEvent) {
+    if r.rows.len() < SOUND_EVENT_RING_CAP { r.rows.push(sound) }
+    else { r.rows[r.cursor % SOUND_EVENT_RING_CAP] = sound }
+    r.cursor += 1
+}
+pub fn SoundEventRing.read_since(r: SoundEventRing, cursor: u64, visit: mycelium.api.PlaySoundEvent -> ()) -> u64 {
+    let start = std.num.max(cursor, r.cursor - r.rows.len())
+    for i in start..r.cursor { visit(r.rows[i % SOUND_EVENT_RING_CAP]) }
+    r.cursor
+}
+
+struct Tuner { schema: mycelium.schema.Descriptor, disk: Vec<u8>, live: Vec<u8>, dirty: bool = false }
+pub struct TunerRegistry { priv rows: Vec<Tuner> = [] }
+pub fn TunerRegistry.register(mut r: TunerRegistry, d: mycelium.schema.Descriptor) -> bool {
+    if r.rows.any({ s => s.schema.slug_hash == d.slug_hash }) { return false }
+    if (try d.validate()).is_err() { return false }
+    r.rows.push(Tuner { schema: d.clone(), disk: d.default_bytes.clone(), live: d.default_bytes.clone() })
+    r.rows.sort_unstable_by { a, b => a.schema.slug_hash.cmp(b.schema.slug_hash) }
+    true
+}
+pub fn TunerRegistry.read(r: TunerRegistry, hash: u64) -> Option<[u8]> from { r } {
+    for t in r.rows { if t.schema.slug_hash == hash { return .Some(t.live.view_of()) } }
+    .None
+}
+pub fn TunerRegistry.is_dirty(r: TunerRegistry, hash: u64) -> bool {
+    for t in r.rows { if t.schema.slug_hash == hash { return t.dirty } }
+    false
+}
+pub fn TunerRegistry.write(mut r: TunerRegistry, hash: u64, row: [u8]) -> bool {
+    for t in mut r.rows {
+        if t.schema.slug_hash != hash { continue }
+        if !valid_column(t.schema, row, 1) { return false }
+        let _ = std.slice.copy_bytes(mut t.live.view_of_mut(), row)
+        t.dirty = !std.bytes.eq(t.live, t.disk)
+        return true
+    }
+    false
+}
+pub fn TunerRegistry.commit(mut r: TunerRegistry, hash: u64) {
+    for t in mut r.rows {
+        if t.schema.slug_hash != hash { continue }
+        for i in 0..t.disk.len() { t.disk[i] = t.live[i] }
+        t.dirty = false
+    }
+}
+pub fn TunerRegistry.revert(mut r: TunerRegistry, hash: u64) {
+    for t in mut r.rows {
+        if t.schema.slug_hash != hash { continue }
+        for i in 0..t.live.len() { t.live[i] = t.disk[i] }
+        t.dirty = false
+    }
+}
+struct IntentStream { schema: mycelium.schema.Descriptor, players: Vec<u32> = [], data: Vec<u8> = [] }
+pub struct IntentRegistry { priv streams: Vec<IntentStream> = [] }
+pub fn IntentRegistry.register(mut r: IntentRegistry, d: mycelium.schema.Descriptor) -> bool {
+    if r.streams.any({ s => s.schema.slug_hash == d.slug_hash }) { return false }
+    if (try d.validate()).is_err() { return false }
+    r.streams.push(IntentStream { schema: d.clone() })
+    true
+}
+pub fn IntentRegistry.push(mut r: IntentRegistry, player: u32, hash: u64, data: [u8]) -> bool {
+    for s in mut r.streams {
+        if s.schema.slug_hash != hash { continue }
+        if !valid_column(s.schema, data, 1) { return false }
+        s.players.push(player)
+        s.data.push_bytes(data)
+        return true
+    }
+    false
+}
+pub fn IntentRegistry.read(r: IntentRegistry, hash: u64, visit: (u32, [u8]) -> ()) {
+    for s in r.streams {
+        if s.schema.slug_hash != hash { continue }
+        let n = s.schema.size
+        for i in 0..s.players.len() { visit(s.players[i], s.data[i*n..i*n+n]) }
+    }
+}
+pub fn IntentRegistry.clear(mut r: IntentRegistry) {
+    for s in mut r.streams { s.players.clear(); s.data.clear() }
+}
+@derive(Copy)
+pub struct Action { pub hash: u64, pub held: bool, pub value: f32 }
+pub struct PlayerActionFrame { pub aim: mycelium.api.PlayerAim = mycelium.api.PlayerAim {}, pub actions: Vec<Action> = [] }
+pub struct PlayerInputState {
+    pub presentation: mycelium.schema.PresentationInput = mycelium.schema.PresentationInput {},
+    priv ids: Vec<u32> = [], priv frames: Vec<PlayerActionFrame> = [],
+}
+fn PlayerInputState.ensure(mut p: PlayerInputState, player: u32) -> u64 {
+    if (try p.ids.index_of(player)) is .Ok(i) { return i }
+    p.ids.push(player)
+    if p.frames.len() < p.ids.len() { p.frames.push(PlayerActionFrame {}) }
+    else {
+        let i = p.ids.len() - 1
+        p.frames[i].actions.clear()
+        p.frames[i].aim = mycelium.api.PlayerAim {}
+    }
+    p.ids.len() - 1
+}
+pub fn PlayerInputState.set_action(mut p: PlayerInputState, player: u32, action: Action) {
+    let i = p.ensure(player)
+    for a in mut p.frames[i].actions {
+        if a.hash == action.hash { a = action; return }
+    }
+    p.frames[i].actions.push(action)
+}
+pub fn PlayerInputState.set_aim(mut p: PlayerInputState, player: u32, aim: mycelium.api.PlayerAim) {
+    let i = p.ensure(player)
+    p.frames[i].aim = aim
+}
+pub fn PlayerInputState.action(p: PlayerInputState, player: u32, hash: u64) -> Action {
+    if (try p.ids.index_of(player)) is .Ok(i) {
+        for a in p.frames[i].actions { if a.hash == hash { return a } }
+    }
+    Action { hash, held: false, value: 0.0 }
+}
+pub fn PlayerInputState.aim(p: PlayerInputState, player: u32) -> mycelium.api.PlayerAim {
+    if (try p.ids.index_of(player)) is .Ok(i) { return p.frames[i].aim }
+    mycelium.api.PlayerAim {}
+}
+
+fn PlayerInputState.refill(mut dst: PlayerInputState, src: PlayerInputState) {
+    dst.presentation = src.presentation
+    dst.ids.clear()
+    dst.ids.append_copy(src.ids)
+    while dst.frames.len() < src.ids.len() { dst.frames.push(PlayerActionFrame {}) }
+    for i in 0..src.ids.len() {
+        dst.frames[i].aim = src.frames[i].aim
+        dst.frames[i].actions.clear()
+        dst.frames[i].actions.append_copy(src.frames[i].actions)
+    }
+}
+fn detach_input(mut pool: Pool<PlayerInputState>, id: u64) -> u64 {
+    detach_reusing(mut pool, id, PlayerInputState {}, { mut dst, src => dst.refill(src) })
+}
+
+// A recycled slot may belong to another module generation. Rebuild schema
+// owners only for new or changed layouts, retaining the hot payload buffers.
+fn detach_events(mut pool: Pool<EventRegistry>, id: u64) -> u64 {
+    detach_reusing(mut pool, id, EventRegistry {}, { mut dst, src =>
+        dst.max_events_per_step = src.max_events_per_step
+        dst.emitted = src.emitted
+        dst.streams.truncate(std.num.min(dst.streams.len(), src.streams.len()))
+        for i in 0..src.streams.len() {
+            let s = src.streams[i]
+            if i == dst.streams.len() { dst.streams.push(Stream { schema: s.schema.clone() }) }
+            else if dst.streams[i].schema.layout_hash() != s.schema.layout_hash() {
+                dst.streams[i].schema = s.schema.clone()
+            }
+            dst.streams[i].previous_count = s.previous_count
+            dst.streams[i].count = s.count
+            dst.streams[i].previous.clear()
+            dst.streams[i].previous.push_bytes(s.previous)
+            dst.streams[i].current.clear()
+            dst.streams[i].current.push_bytes(s.current)
+        }
+    })
+}
+fn detach_sounds(mut pool: Pool<SoundEventRing>, id: u64) -> u64 {
+    detach_reusing(mut pool, id, SoundEventRing {}, { mut dst, src =>
+        dst.cursor = src.cursor
+        dst.rows.clear()
+        dst.rows.append_copy(src.rows)
+    })
+}
+fn detach_intents(mut pool: Pool<IntentRegistry>, id: u64) -> u64 {
+    detach_reusing(mut pool, id, IntentRegistry {}, { mut dst, src =>
+        dst.streams.truncate(std.num.min(dst.streams.len(), src.streams.len()))
+        for i in 0..src.streams.len() {
+            let s = src.streams[i]
+            if i == dst.streams.len() { dst.streams.push(IntentStream { schema: s.schema.clone() }) }
+            else if dst.streams[i].schema.layout_hash() != s.schema.layout_hash() {
+                dst.streams[i].schema = s.schema.clone()
+            }
+            dst.streams[i].players.clear()
+            dst.streams[i].players.append_copy(s.players)
+            dst.streams[i].data.clear()
+            dst.streams[i].data.push_bytes(s.data)
+        }
+    })
+}
+fn detach_tuners(mut pool: Pool<TunerRegistry>, id: u64) -> u64 {
+    detach_reusing(mut pool, id, TunerRegistry {}, { mut dst, src =>
+        dst.rows.truncate(std.num.min(dst.rows.len(), src.rows.len()))
+        for i in 0..src.rows.len() {
+            let t = src.rows[i]
+            if i == dst.rows.len() { dst.rows.push(t.clone()); continue }
+            if dst.rows[i].schema.layout_hash() != t.schema.layout_hash() {
+                dst.rows[i].schema = t.schema.clone()
+            }
+            dst.rows[i].dirty = t.dirty
+            dst.rows[i].live.clear()
+            dst.rows[i].live.push_bytes(t.live)
+            dst.rows[i].disk.clear()
+            dst.rows[i].disk.push_bytes(t.disk)
+        }
+    })
+}

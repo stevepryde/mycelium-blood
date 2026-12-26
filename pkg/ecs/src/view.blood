@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+/// Valid only during dispatch. The writable columns and RNG move into this
+/// adapter for the call, along with the host-owned lookup tables.
+pub struct SystemView {
+    priv pools: Pools, priv state: State, priv trace: CausalTraceRing,
+    priv domain: mycelium.api.SystemDomain = .Authority, priv role: mycelium.api.SimRole,
+    priv phase: mycelium.api.SystemPhase, priv system: str = "",
+    priv write_faulted: bool = false,
+}
+/// A direct visit has no tick transaction. Restore a snapshot or repair the
+/// column before continuing if a callback left a unique page invalid.
+pub fn SystemView.write_faulted(w: SystemView) -> bool { w.write_faulted }
+impl mycelium.api.WorldView for SystemView {
+    fn is_alive(w: SystemView, entity: mycelium.schema.EntityId) -> bool { w.state.directory.lookup(w.pools.slots, entity).is_some() }
+    fn entity_flags(w: SystemView, entity: mycelium.schema.EntityId) -> Option<mycelium.schema.EntityFlags> {
+        let h = w.state.directory.lookup(w.pools.slots, entity)?
+        .Some(h.flags)
+    }
+    fn component_id(w: SystemView, slug: str) -> Option<mycelium.schema.ComponentId> { w.pools.generations.entries[w.state.generation].data.registry.resolve_id(slug) }
+    fn read_component(w: SystemView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, mut row: [u8]) -> bool {
+        let .Some(h) = w.state.directory.lookup(w.pools.slots, entity) else { return false }
+        let .Some(data) = w.state.storage.read(w.pools.pages, h.location, id) else { return false }
+        if data.len() != row.len() { return false }
+        let _ = std.slice.copy_bytes(mut row, data)
+        true
+    }
+    fn read_pages(w: SystemView, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], [u8]) -> ()) {
+        for t in w.state.storage.tables {
+            let .Some(i) = t.layout.column_index(id) else { continue }
+            let c = t.layout.columns[i]
+            for h in t.pages {
+                let page = w.pools.pages.pages[h.value.to_u64()]
+                visit(page.entities, page.bytes[c.offset..c.offset + page.entities.len() * c.size])
+            }
+        }
+    }
+    fn write_pages(mut w: SystemView, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], mut [u8]) -> ()) {
+        let .Some(d) = w.pools.generations.entries[w.state.generation].data.registry.descriptor(id) else { return }
+        for t in mut w.state.storage.tables {
+            let .Some(i) = t.layout.column_index(id) else { continue }
+            let c = t.layout.columns[i]
+            for j in 0..t.pages.len() {
+                let old = t.pages[j].value.to_u64()
+                if w.domain == .Presentation && !w.pools.pages.pages[old].entities.any({ e => e.is_local() }) { continue }
+                w.pools.pages.ensure_unique(mut t.pages[j])
+                let index = t.pages[j].value.to_u64()
+                let n = w.pools.pages.pages[index].entities.len()
+                let end = c.offset + n * c.size
+                // Tracing alone needs a before-image on a unique page. On a
+                // detached page the retained version already contains it.
+                if w.trace.enabled && old == index {
+                    w.trace.before.clear()
+                    w.trace.before.push_bytes(w.pools.pages.pages[index].bytes[c.offset..end])
+                }
+                let entities = w.pools.pages.pages[index].entities
+                let valid = true
+                if w.domain == .Presentation {
+                    let at: u64 = 0
+                    while at < n {
+                        if !entities[at].is_local() { at += 1; continue }
+                        let first = at
+                        while at < n && entities[at].is_local() { at += 1 }
+                        let start = c.offset + first * c.size
+                        let limit = c.offset + at * c.size
+                        visit(entities[first..at], mut w.pools.pages.pages[index].bytes[start..limit])
+                        valid = valid_column(d, w.pools.pages.pages[index].bytes[start..limit], at - first)
+                        if !valid { break }
+                    }
+                } else {
+                    visit(entities, mut w.pools.pages.pages[index].bytes[c.offset..end])
+                    valid = valid_column(d, w.pools.pages.pages[index].bytes[c.offset..end], n)
+                }
+                if !valid {
+                    if index != old {
+                        let prior = PageHandle { value: old.to_u32() }
+                        w.pools.pages.retain(prior)
+                        w.pools.pages.release(t.pages[j])
+                        t.pages[j] = prior
+                    }
+                    w.write_faulted = true
+                    w.state.rejected_pages += 1
+                    w.trace.record(w.state.tick, w.phase, w.system, .InvalidWrite, .None, d.slug, [], [])
+                    return
+                }
+                if w.trace.enabled {
+                    let data = w.pools.pages.pages[index].bytes[c.offset..end]
+                    let saved = std.mem.take(mut w.trace.before)
+                    let prior = if old == index { saved.view_of() } else { w.pools.pages.pages[old].bytes[c.offset..end] }
+                    for row in 0..n {
+                        let off = row * c.size
+                        let before = prior[off..off+c.size]
+                        let after = data[off..off+c.size]
+                        if !std.bytes.eq(before, after) {
+                            w.trace.record(w.state.tick, w.phase, w.system, .ComponentMutated, .Some(entities[row]), d.slug, before, after)
+                        }
+                    }
+                    w.trace.before = move saved
+                }
+                t.dirty.stamps[j * t.layout.columns.len() + i] = w.state.tick
+            }
+        }
+    }
+    fn read_events(w: SystemView, slug_hash: u64, visit: [u8] -> ()) {
+        w.pools.events.entries[w.state.events].data.read_raw(slug_hash, { data => visit(data) })
+    }
+    fn read_intents(w: SystemView, slug_hash: u64, visit: (u32, [u8]) -> ()) {
+        w.pools.intents.entries[w.state.intents].data.read(slug_hash, { player, data => visit(player, data) })
+    }
+    fn read_tuner(w: SystemView, slug_hash: u64, mut row: [u8]) -> bool {
+        let .Some(data) = w.pools.tuners.entries[w.state.tuners].data.read(slug_hash) else { return false }
+        if data.len() != row.len() { return false }
+        let _ = std.slice.copy_bytes(mut row, data)
+        true
+    }
+    fn resolve_symbol(w: SystemView, id: mycelium.schema.SymbolId) -> Option<view str> { w.pools.arenas.entries[w.state.arena].data.resolve_symbol(id) }
+    fn read_blob(w: SystemView, id: mycelium.schema.BlobId) -> Option<[u8]> { w.pools.arenas.entries[w.state.arena].data.read_blob(w.pools.blobs, id) }
+    fn players(w: SystemView) -> [u32] { w.pools.inputs.entries[w.state.inputs].data.ids.view_of() }
+    fn player_aim(w: SystemView, player: u32) -> mycelium.api.PlayerAim { w.pools.inputs.entries[w.state.inputs].data.aim(player) }
+    fn action_held(w: SystemView, player: u32, action: u64) -> bool { w.pools.inputs.entries[w.state.inputs].data.action(player, action).held }
+    fn action_value(w: SystemView, player: u32, action: u64) -> f32 { w.pools.inputs.entries[w.state.inputs].data.action(player, action).value }
+    fn presentation_input(w: SystemView) -> mycelium.schema.PresentationInput { w.pools.inputs.entries[w.state.inputs].data.presentation }
+    fn random_u64(mut w: SystemView) -> u64 {
+        if w.domain == .Presentation { return w.state.presentation_rng.next_u64() }
+        w.state.rng.next_u64()
+    }
+}
+
+fn State.paused(s: State, p: Pools) -> bool {
+    if s.role != .Standalone { return false }
+    let registry = p.generations.entries[s.generation].data.registry
+    let .Some(id) = registry.resolve_id("gameplay_pause") else { return false }
+    for t in s.storage.tables {
+        let .Some(i) = t.layout.column_index(id) else { continue }
+        let c = t.layout.columns[i]
+        for h in t.pages {
+            let page = p.pages.pages[h.value.to_u64()]
+            for j in 0..page.entities.len() {
+                if !page.entities[j].is_local() && page.bytes[c.offset + j * c.size] != 0 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, paused: bool,
+    scheduled: bool, run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> ()) -> Option<u64> {
+    let fault: Option<u64> = .None
+    let reservations = std.mem.replace(mut p.reservations, Pool<Reservations> {})
+    let list = std.mem.replace(mut p.commands, CommandList {})
+    let commands = CommandBuffer {
+        authority: p.arenas.entries[s.arena].data.authority.take_index(),
+        local: p.arenas.entries[s.arena].data.local.take_index(),
+        reservations, ids: s.reservations, role: s.role, list,
+    }
+    let schedule = std.mem.replace(mut p.generations.entries[s.generation].data.schedule, SystemSchedule {})
+    let bindings = std.mem.take(mut p.generations.entries[s.generation].data.ids)
+    let frame = mycelium.api.SystemFrame {
+        tick: s.tick, fixed_dt: 1.0 / s.tick_hz.to_f32(), chunk_size: s.chunk_size,
+        role: s.role, phase, system_index: 0, lane: 0, is_prediction_step: s.prediction,
+    }
+    let state = std.mem.replace(mut s, State {
+        tick_hz: s.tick_hz, role: s.role, rng: s.rng, presentation_rng: s.presentation_rng, generation: 0, arena: 0, baseline: 0,
+    })
+    let system = std.mem.replace(mut trace.active_system, "")
+    let view_data = SystemView {
+        pools: std.mem.replace(mut p, Pools {}), state, phase, system, role: frame.role,
+        trace: std.mem.replace(mut trace, CausalTraceRing {}),
+    }
+    if view_data.trace.enabled { view_data.system.clear() }
+    if scheduled {
+        for i in 0..schedule.order.len() {
+            let index = schedule.order[i]
+            let sys = schedule.systems[index]
+            if sys.phase != phase || !sys.domain.runs_in_role(view_data.role, frame.is_prediction_step) { continue }
+            if paused && sys.domain != .Presentation { continue }
+            if view_data.pools.faults.entries[view_data.state.faults].data.contains(index) { continue }
+            view_data.domain = sys.domain
+            commands.domain = sys.domain
+            commands.system = i.to_u32()
+            commands.lane = 0
+            if view_data.trace.enabled {
+                view_data.system.clear()
+                view_data.system.push(sys.slug)
+            }
+            run(index, mycelium.api.SystemFrame { system_index: i.to_u32(), ..frame }, bindings, mut view_data, mut commands)
+            if view_data.write_faulted { fault = .Some(index); break }
+        }
+    } else { run(0, frame, bindings, mut view_data, mut commands) }
+    let CommandBuffer { authority, local, reservations: sources, ids, list: pending, .. } = move commands
+    let SystemView { state: updated, pools, trace: recorded, system: label, .. } = move view_data
+    trace = move recorded
+    trace.active_system = move label
+    s = move updated
+    p = move pools
+    p.arenas.entries[s.arena].data.authority.names = move authority.names
+    p.arenas.entries[s.arena].data.local.names = move local.names
+    p.generations.entries[s.generation].data.ids = move bindings
+    p.reservations = move sources
+    s.reservations = ids
+    if fault.is_none() { s.flush(mut p, mut pending, mut trace, phase, schedule) }
+    else { pending.clear() }
+    p.generations.entries[s.generation].data.schedule = move schedule
+    p.commands = move pending
+    fault
+}
+
+/// Borrow the adapters for one barrier. Use only the supplied view inside
+/// dispatch, as sibling forks share the pool until this call returns.
+pub fn World.visit(mut w: World, visit: (mut SystemView, mut CommandBuffer) -> ()) {
+    w.edit({ mut p, mut s, mut trace =>
+        let _ = s.dispatch(mut p, mut trace, .PreSim, false, false, { _, _, _, mut v, mut q => visit(mut v, mut q) })
+    })
+}
+/// Static adapters that own their world and queue can move the two arguments
+/// into their game, dispatch run_system, then move both fields back.
+pub fn World.step_with(mut w: World,
+    run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> ()) {
+    let fault: Option<u64> = .None
+    {
+        let p = checkout(w.host)
+        defer checkin(w.host, move p)
+        let before = w.state.snapshot_into(std.mem.replace(mut w.rollback, .None))
+        before.references(mut p, true)
+        w.state.tick += 1
+        if p.events.entries[w.state.events].data.emitted > 0 {
+            w.state.events = detach_events(mut p.events, w.state.events)
+            p.events.entries[w.state.events].data.begin_step()
+        }
+        let paused = w.state.paused(p)
+        for phase in PHASES {
+            let failed = w.state.dispatch(mut p, mut w.trace, phase, paused, true, { index, frame, ids, mut v, mut q =>
+                run(index, frame, ids, mut v, mut q)
+            })
+            if failed.is_some() {
+                std.mem.swap(mut w.state, mut before)
+                w.state.rejected_pages = before.rejected_pages
+                fault = failed
+                break
+            }
+            if p.events.entries[w.state.events].data.emitted > 0 { p.events.entries[w.state.events].data.advance_phase(phase) }
+        }
+        if fault.is_none() {
+            if p.intents.entries[w.state.intents].data.streams.any({ stream => !stream.players.is_empty() }) {
+                w.state.intents = detach_intents(mut p.intents, w.state.intents)
+                p.intents.entries[w.state.intents].data.clear()
+            }
+        }
+        before.references(mut p, false)
+        w.rollback = .Some(move before)
+    }
+    if fault is .Some(index) { w.fault(index, "invalid component write") }
+}
+/// Indexed dispatch for modules with an existing host binding. LogicModule
+/// itself has no host injection operation. Use step_with for owned adapters.
+pub fn World.step_with_module<M: mycelium.api.LogicModule>(mut w: World, mut module: M) {
+    w.step_with({ index, frame, ids, mut _v, mut _q => module.run_system(index, frame, ids) })
+}
+pub fn World.fault(mut w: World, index: u64, message: str) {
+    w.edit({ mut p, mut s, mut _trace =>
+        if !p.faults.entries[s.faults].data.contains(index) {
+            s.faults = detach_reusing(mut p.faults, s.faults, [], { mut dst, src =>
+                dst.clear()
+                dst.append_copy(src)
+            })
+            p.faults.entries[s.faults].data.push(index)
+        }
+    })
+    if w.trace.enabled {
+        w.edit({ mut p, mut s, mut trace =>
+            let systems = p.generations.entries[s.generation].data.schedule.systems
+            if index < systems.len() {
+                trace.record(s.tick, systems[index].phase, systems[index].slug, .SystemPanicked, .None, "", [], message)
+            }
+        })
+    }
+}

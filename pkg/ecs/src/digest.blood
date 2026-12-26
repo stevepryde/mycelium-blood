@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+fn State.digest(s: State, mut p: Pools) -> sgl.core.Digest {
+    let hash = sgl.core.StateHasher.new()
+    hash.u32(1)
+    hash.u64(s.tick)
+    hash.u64(s.rng.stream_seed())
+    hash.u64(s.rng.cursor())
+    p.sorted.clear()
+    for t in s.storage.tables {
+        for h in t.pages {
+            for id in p.pages.pages[h.value.to_u64()].entities {
+                if !id.is_local() { p.sorted.push(id) }
+            }
+        }
+    }
+    p.sorted.sort_unstable()
+    hash.length(p.sorted.len())
+    let registry = p.generations.entries[s.generation].data.registry
+    for id in p.sorted {
+        let .Some(h) = s.directory.lookup(p.slots, id) else { assert false; continue }
+        hash.u64(id.raw())
+        hash.u16(h.flags.value)
+        hash.u32(h.name.value)
+        hash.u32(h.lineage.value)
+        hash.u64(h.parent.value)
+        let t = s.storage.tables[h.location.archetype_id.to_u64()]
+        hash.length(t.layout.columns.len())
+        for i in t.layout.digest_col_order {
+            let c = t.layout.columns[i]
+            let d = registry.rows[c.id.value.to_u64()].descriptor
+            let data = t.read(p.pages, h.location, c)
+            hash.u64(d.slug_hash)
+            hash_fields(mut hash, d.fields, data)
+        }
+    }
+    hash.length(p.tuners.entries[s.tuners].data.rows.len())
+    for t in p.tuners.entries[s.tuners].data.rows {
+        hash.u64(t.schema.slug_hash)
+        hash_fields(mut hash, t.schema.fields, t.live)
+    }
+    hash.finish()
+}
+pub fn World.state_digest(w: World) -> sgl.core.Digest {
+    lease(w.host, { mut p => w.state.digest(mut p) })
+}
+
+// Follow the schema's canonical field order even when a low-level writer
+// has left malformed bytes. Do not feed a partial row then append raw padding.
+fn hash_fields(mut hash: sgl.core.StateHasher, fields: [mycelium.schema.FieldDescriptor], row: [u8]) {
+    for f in fields { hash_value(mut hash, f.kind, row[f.offset..f.offset+f.size]) }
+}
+fn hash_value(mut hash: sgl.core.StateHasher, kind: mycelium.schema.FieldKind, bytes: [u8]) {
+    match kind {
+        .Bool => hash.bool(bytes[0] != 0),
+        .F64 => {
+            let bits = std.bytes.load_u64_le(bytes, 0)
+            let value = std.f64.from_bits(bits)
+            hash.u64(if !std.f64.is_finite(value) { 0x7ff8000000000000 } else if value == 0.0 { 0 } else { bits })
+        },
+        .F32 | .Vec2 | .Vec3 | .Vec4 | .Quat | .Mat4 => {
+            for i in 0..bytes.len()/4 {
+                let bits = std.bytes.load_u32_le(bytes, i*4)
+                let value = std.f32.from_bits(bits)
+                hash.u32(if !std.f32.is_finite(value) { 0x7fc00000 } else if value == 0.0 { 0 } else { bits })
+            }
+        },
+        .Record { fields, .. } => hash_fields(mut hash, fields, bytes),
+        .Enum { variants, .. } => {
+            let tag = std.bytes.load_u32_le(bytes, 0)
+            hash.u32(tag)
+            for v in variants {
+                if v.discriminant == tag { hash_fields(mut hash, v.fields, bytes); break }
+            }
+        },
+        .Array { elem, len, stride } => {
+            let width = elem.view().byte_size()
+            for i in 0..len { hash_value(mut hash, elem.view(), bytes[i*stride..i*stride+width]) }
+        },
+        _ => { for b in bytes { hash.u8(b) } },
+    }
+}

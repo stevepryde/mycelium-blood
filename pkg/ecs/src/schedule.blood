@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+@derive(Copy, Eq, Show)
+pub enum RegistrationError { Incompatible, InvalidDescriptor, Collision, Full, DuplicateSystem, Cycle, MissingDependency }
+@derive(Copy, Eq)
+pub enum Source { Builtin, Game }
+struct Binding { descriptor: mycelium.schema.Descriptor, source: Source, active: bool = true }
+pub struct ComponentRegistry { priv rows: Vec<Binding> = [] }
+pub fn ComponentRegistry.resolve_hash(r: ComponentRegistry, hash: u64) -> Option<mycelium.schema.ComponentId> {
+    for i in 0..r.rows.len() {
+        if r.rows[i].active && r.rows[i].descriptor.slug_hash == hash {
+            return .Some(mycelium.schema.ComponentId { value: i.to_u16() })
+        }
+    }
+    .None
+}
+pub fn ComponentRegistry.resolve_id(r: ComponentRegistry, slug: str) -> Option<mycelium.schema.ComponentId> {
+    let id = r.resolve_hash(mycelium.schema.fnv1a_64(slug))?
+    if r.rows[id.value.to_u64()].descriptor.slug == slug { .Some(id) } else { .None }
+}
+pub fn ComponentRegistry.descriptor(r: ComponentRegistry, id: mycelium.schema.ComponentId) -> Option<view mycelium.schema.Descriptor> from { r } {
+    let row = r.rows.get_view(id.value.to_u64())?
+    if row.active { .Some(row.descriptor) } else { .None }
+}
+pub fn ComponentRegistry.register(mut r: ComponentRegistry, d: mycelium.schema.Descriptor, source: Source) -> mycelium.schema.ComponentId fails { RegistrationError } {
+    if (try d.validate()).is_err() { fail .InvalidDescriptor }
+    for i in 0..r.rows.len() {
+        let row = r.rows[i]
+        if row.descriptor.slug_hash != d.slug_hash { continue }
+        if row.descriptor.slug != d.slug || row.active { fail .Collision }
+        r.rows[i] = Binding { descriptor: d.clone(), source }
+        return mycelium.schema.ComponentId { value: i.to_u16() }
+    }
+    if r.rows.len() >= 65535 { fail .Full }
+    let value = r.rows.len().to_u16()
+    r.rows.push(Binding { descriptor: d.clone(), source })
+    mycelium.schema.ComponentId { value }
+}
+fn builtins(rows: [mycelium.schema.Descriptor]) -> ComponentRegistry {
+    let r = ComponentRegistry {}
+    for d in rows {
+        let result = try r.register(d, .Builtin)
+        assert result.is_ok()
+    }
+    r
+}
+const PHASES: [mycelium.api.SystemPhase; 4] = [.PreSim, .Gameplay, .Physics, .PostSim]
+pub struct SystemSchedule {
+    pub systems: Vec<mycelium.api.SystemDescriptor> = [],
+    pub order: Vec<u64> = [],
+}
+fn target(rows: [mycelium.api.SystemDescriptor], slug: str, phase: mycelium.api.SystemPhase) -> u64 fails { RegistrationError } {
+    for i in 0..rows.len() {
+        if rows[i].slug == slug && rows[i].phase == phase { return i }
+    }
+    fail .MissingDependency
+}
+pub fn SystemSchedule.build(rows: [mycelium.api.SystemDescriptor]) -> SystemSchedule fails { RegistrationError } {
+    let incoming = Vec.filled<u64>(rows.len(), 0)
+    let edges = Vec.filled<Vec<u64>>(rows.len(), [])
+    let order = Vec.new<u64>()
+    for i in 0..rows.len() {
+        let s = rows[i]
+        for j in 0..i { if rows[j].slug == s.slug { fail .DuplicateSystem } }
+        for slug in s.before {
+            let j = target(rows, slug, s.phase)?
+            edges[i].push(j)
+            incoming[j] += 1
+        }
+        for slug in s.after {
+            let j = target(rows, slug, s.phase)?
+            edges[j].push(i)
+            incoming[i] += 1
+        }
+    }
+    for phase in PHASES {
+        loop {
+            let best = rows.len()
+            for i in 0..rows.len() {
+                if rows[i].phase != phase || incoming[i] != 0 { continue }
+                if best == rows.len() || rows[i].slug < rows[best].slug { best = i }
+            }
+            if best == rows.len() { break }
+            order.push(best)
+            incoming[best] = std.u64.MAX
+            for i in edges[best] { incoming[i] -= 1 }
+        }
+    }
+    if order.len() != rows.len() { fail .Cycle }
+    SystemSchedule { systems: rows.to_vec(), order }
+}
+pub struct MigrationReport {
+    pub added: u64 = 0, pub removed: u64 = 0, pub changed: u64 = 0,
+    pub rewritten_rows: u64 = 0, pub notices: Vec<str> = [],
+}

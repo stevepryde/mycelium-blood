@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+struct Generation {
+    registry: ComponentRegistry, schedule: SystemSchedule = SystemSchedule {},
+    ids: Vec<mycelium.schema.ComponentId> = [], header: mycelium.api.LogicModuleHeader,
+}
+struct Pools {
+    reservations: Pool<Reservations> = Pool<Reservations> {},
+    events: Pool<EventRegistry> = Pool<EventRegistry> {},
+    sounds: Pool<SoundEventRing> = Pool<SoundEventRing> {},
+    tuners: Pool<TunerRegistry> = Pool<TunerRegistry> {},
+    intents: Pool<IntentRegistry> = Pool<IntentRegistry> {},
+    inputs: Pool<PlayerInputState> = Pool<PlayerInputState> {},
+    faults: Pool<Vec<u64>> = Pool<Vec<u64>> {},
+    leased_by: Option<u64> = .None,
+    commands: CommandList = CommandList {},
+    pages: PageStore = PageStore {}, slots: Pool<Vec<Slot>> = Pool<Vec<Slot>> {},
+    arenas: Pool<Arena> = Pool<Arena> {}, blobs: PageStore = PageStore {},
+    generations: Pool<Generation> = Pool<Generation> {},
+    baselines: Pool<AuthoredBaselineStore> = Pool<AuthoredBaselineStore> {},
+    scratch: Vec<mycelium.schema.ComponentId> = [], sorted: Vec<mycelium.schema.EntityId> = [],
+}
+struct State {
+    tick: u64 = 0, tick_hz: u32, role: mycelium.api.SimRole, rng: sgl.core.SplitMix64,
+    chunk_size: f32 = 32.0, prediction: bool = false,
+    generation: u64, arena: u64, baseline: u64,
+    directory: EntityDirectory = EntityDirectory {}, storage: ArchetypeStorage = ArchetypeStorage {},
+    reservations: u64 = 0, events: u64 = 0, sounds: u64 = 0, tuners: u64 = 0,
+    intents: u64 = 0, inputs: u64 = 0, faults: u64 = 0,
+    presentation_rng: sgl.core.SplitMix64,
+    rejected_pages: u64 = 0,
+}
+pub linear struct World {
+    priv host: std.sync.Shared<std.sync.Mutex<Pools>>, priv state: State,
+    priv rollback: Option<State> = .None,
+    pub trace: CausalTraceRing = CausalTraceRing {},
+}
+pub fn World.new(seed: u64, tick_hz: u32, role: mycelium.api.SimRole) -> World {
+    World.with_header(seed, tick_hz, role, mycelium.api.LogicModuleHeader.current())
+}
+/// Native hosts pass their compiler-specific header for HOT-3 compatibility checks.
+pub fn World.with_header(seed: u64, tick_hz: u32, role: mycelium.api.SimRole, header: mycelium.api.LogicModuleHeader) -> World {
+    assert tick_hz > 0
+    let p = Pools {}
+    let g = Generation {
+        registry: builtins(mycelium.api.builtin_component_descriptors()), header,
+    }
+    let s = State {
+        reservations: pool_add(mut p.reservations, Reservations {}),
+        events: pool_add(mut p.events, EventRegistry {}),
+        sounds: pool_add(mut p.sounds, SoundEventRing {}),
+        tuners: pool_add(mut p.tuners, TunerRegistry {}),
+        intents: pool_add(mut p.intents, IntentRegistry {}),
+        inputs: pool_add(mut p.inputs, PlayerInputState {}),
+        faults: pool_add(mut p.faults, []),
+        presentation_rng: sgl.core.SplitMix64.new(sgl.core.derive_stream_seed(seed, 0, 0, 1)),
+        tick_hz, role, rng: sgl.core.SplitMix64.new(sgl.core.derive_stream_seed(seed, 0, 0, 0)),
+        generation: pool_add(mut p.generations, move g), arena: pool_add(mut p.arenas, Arena {}),
+        baseline: pool_add(mut p.baselines, AuthoredBaselineStore {}),
+    }
+    let _ = s.storage.table_for(p.generations.entries[s.generation].data.registry, [])
+    for d in mycelium.api.builtin_event_descriptors() { let _ = p.events.entries[s.events].data.register(d) }
+    for d in mycelium.api.builtin_tuner_descriptors() { let _ = p.tuners.entries[s.tuners].data.register(d) }
+    World { host: std.sync.Shared.new_mutex(move p), state: move s }
+}
+pub fn World.tick(w: World) -> u64 { w.state.tick }
+pub fn World.configure(mut w: World, chunk_size: f32, prediction: bool) {
+    w.state.chunk_size = chunk_size
+    w.state.prediction = prediction
+}
+// Owned inspection results can outlive the pool lease. Dispatch and rewind
+// use the pooled views directly.
+pub fn World.input(w: World) -> PlayerInputState {
+    lease(w.host, { mut p => p.inputs.entries[w.state.inputs].data.clone() })
+}
+pub fn World.set_input(mut w: World, move input: PlayerInputState) {
+    let p = checkout(w.host)
+    defer checkin(w.host, move p)
+    let _ = pool_drop_ref(mut p.inputs, w.state.inputs)
+    w.state.inputs = pool_add(mut p.inputs, move input)
+}
+pub fn World.sounds(w: World) -> SoundEventRing {
+    lease(w.host, { mut p => p.sounds.entries[w.state.sounds].data.clone() })
+}
+pub fn World.rejected_pages(w: World) -> u64 { w.state.rejected_pages }
+pub fn World.resolve_id(w: World, slug: str) -> Option<mycelium.schema.ComponentId> {
+    lease(w.host, { mut p => p.generations.entries[w.state.generation].data.registry.resolve_id(slug) })
+}
+pub fn World.header(w: World, id: mycelium.schema.EntityId) -> Option<Header> {
+    lease(w.host, { mut p => w.state.directory.lookup(p.slots, id) })
+}
+pub fn World.set_parent(mut w: World, id: mycelium.schema.EntityId, parent: Option<mycelium.schema.EntityId>) -> bool {
+    w.edit({ mut p, mut s, mut _trace => s.directory.set_parent(mut p.slots, id, parent) })
+}
+pub fn World.set_flags(mut w: World, id: mycelium.schema.EntityId, flags: mycelium.schema.EntityFlags) -> bool {
+    if flags.contains(mycelium.schema.EntityFlags.LOCAL_ONLY) != id.is_local() { return false }
+    w.edit({ mut p, mut s, mut _trace => s.directory.edit(mut p.slots, id, { mut h => h.flags = flags }) })
+}
+pub fn World.set_lineage(mut w: World, id: mycelium.schema.EntityId, lineage: mycelium.schema.LineageId) -> bool {
+    w.edit({ mut p, mut s, mut _trace => s.directory.edit(mut p.slots, id, { mut h => h.lineage = lineage }) })
+}
+pub fn World.set_name(mut w: World, id: mycelium.schema.EntityId, name: mycelium.schema.SymbolId) -> bool {
+    w.edit({ mut p, mut s, mut _trace => s.directory.edit(mut p.slots, id, { mut h => h.name = name }) })
+}
+
+fn State.spawn_reserved(mut s: State, mut p: Pools, id: mycelium.schema.EntityId, flags: mycelium.schema.EntityFlags) {
+    let location = s.storage.tables[0].append(mut p.pages, 0, id, s.tick)
+    s.directory.set(mut p.slots, id, Header { location, flags })
+}
+pub fn World.spawn(mut w: World, flags: mycelium.schema.EntityFlags) -> mycelium.schema.EntityId {
+    let id = w.edit({ mut p, mut s, mut _trace =>
+        s.reservations = detach_ids(mut p.reservations, s.reservations)
+        let id = p.reservations.entries[s.reservations].data.reserve(flags)
+        s.spawn_reserved(mut p, id, flags)
+        id
+    })
+    w.trace.record(w.state.tick, .PreSim, "", .Spawned, .Some(id), "", [], [])
+    id
+}
+fn State.erase(mut s: State, mut p: Pools, loc: Location) {
+    let i = loc.archetype_id.to_u64()
+    if s.storage.tables[i].erase(mut p.pages, loc, s.tick) is .Some(moved) {
+        let _ = s.directory.edit(mut p.slots, moved, { mut h => h.location = loc })
+    }
+}
+fn State.forget(mut s: State, mut p: Pools, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) {
+    if !p.baselines.entries[s.baseline].data.contains(entity, id) { return }
+    s.baseline = detach_baseline(mut p.baselines, s.baseline)
+    let _ = p.baselines.entries[s.baseline].data.remove(entity, id)
+}
+// Walk down first-child links and back up parents. A deep hierarchy never
+// consumes the call stack, and every erase repairs the moved row immediately.
+fn State.despawn(mut s: State, mut p: Pools, root: mycelium.schema.EntityId, mut trace: CausalTraceRing,
+    phase: mycelium.api.SystemPhase, system: str) -> bool {
+    let id = root
+    loop {
+        let .Some(h) = s.directory.lookup(p.slots, id) else { return false }
+        if h.first_child.get() is .Some(child) { id = child; continue }
+        let _ = s.directory.set_parent(mut p.slots, id, .None)
+        let table = h.location.archetype_id.to_u64()
+        for i in 0..s.storage.tables[table].layout.columns.len() {
+            let component = s.storage.tables[table].layout.columns[i].id
+            s.forget(mut p, id, component)
+        }
+        s.erase(mut p, h.location)
+        s.directory.put(mut p.slots, id, Slot {})
+        s.reservations = detach_ids(mut p.reservations, s.reservations)
+        p.reservations.entries[s.reservations].data.recycle(id)
+        trace.record(s.tick, phase, system, .Despawned, .Some(id), "", [], [])
+        if id == root { return true }
+        id = h.parent.get() ?? root
+    }
+}
+pub fn World.despawn(mut w: World, id: mycelium.schema.EntityId) -> bool {
+    w.edit({ mut p, mut s, mut trace => s.despawn(mut p, id, mut trace, .PreSim, "") })
+}
+fn State.change(mut s: State, mut p: Pools, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId,
+    row: Option<[u8]>, mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, system: str) -> bool {
+    let .Some(h) = s.directory.lookup(p.slots, entity) else { return false }
+    let registry = p.generations.entries[s.generation].data.registry
+    let .Some(d) = registry.descriptor(id) else { return false }
+    let loc = h.location
+    let i = loc.archetype_id.to_u64()
+    let col = s.storage.tables[i].layout.column_index(id)
+    if row is .Some(bytes) {
+        if !valid_column(d, bytes, 1) { return false }
+    } else if col.is_none() { return false }
+    if trace.enabled {
+        let before = s.storage.read(p.pages, loc, id)
+        trace.record(s.tick, phase, system, .ComponentMutated, .Some(entity), d.slug, before ?? [], row ?? [])
+    }
+    if row is .Some(bytes) && col is .Some(c) {
+        s.storage.tables[i].write(mut p.pages, loc, c, s.tick, bytes)
+        return true
+    }
+    let dest = s.storage.transition(mut p.pages, registry, loc, entity, id, row, s.tick, mut p.scratch)
+    if row.is_none() { s.forget(mut p, entity, id) }
+    s.erase(mut p, loc)
+    s.directory.edit(mut p.slots, entity, { mut v => v.location = dest })
+}
+pub fn World.insert_raw(mut w: World, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) -> bool {
+    w.edit({ mut p, mut s, mut trace => s.change(mut p, entity, id, .Some(row), mut trace, .PreSim, "") })
+}
+pub fn World.remove(mut w: World, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> bool {
+    w.edit({ mut p, mut s, mut trace => s.change(mut p, entity, id, .None, mut trace, .PreSim, "") })
+}
+fn State.read(s: State, slots: Pool<Vec<Slot>>, pages: PageStore,
+    entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, mut row: [u8]) -> bool {
+    let .Some(h) = s.directory.lookup(slots, entity) else { return false }
+    let .Some(bytes) = s.storage.read(pages, h.location, id) else { return false }
+    if bytes.len() != row.len() { return false }
+    let _ = std.slice.copy_bytes(mut row, bytes)
+    true
+}
+pub fn World.read_raw(w: World, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, mut row: [u8]) -> bool {
+    lease(w.host, { mut p => w.state.read(p.slots, p.pages, entity, id, mut row) })
+}
+fn State.detach_arena(mut s: State, mut p: Pools) {
+    let old = s.arena
+    s.arena = detach_reusing(mut p.arenas, old, Arena {}, { mut dst, src =>
+        dst.authority.refill(src.authority, 0)
+        dst.local.refill(src.local, LOCAL_SYMBOL_BIT)
+        dst.pages.clear()
+        dst.pages.append_copy(src.pages)
+        dst.tail = src.tail
+        dst.used = src.used
+    })
+    if old != s.arena { for h in p.arenas.entries[s.arena].data.pages { p.blobs.retain(h) } }
+}
+pub fn World.intern_symbol(mut w: World, text: str) -> mycelium.schema.SymbolId {
+    w.edit({ mut p, mut s, mut _trace =>
+        if p.arenas.entries[s.arena].data.authority.lookup(text) is .Some(id) { return id }
+        s.detach_arena(mut p)
+        p.arenas.entries[s.arena].data.authority.intern_symbol(text, 0)
+    })
+}
+pub fn World.alloc_blob(mut w: World, data: [u8]) -> mycelium.schema.BlobId {
+    w.edit({ mut p, mut s, mut _trace =>
+        s.detach_arena(mut p)
+        p.arenas.entries[s.arena].data.alloc_blob(mut p.blobs, data, false)
+    })
+}
+
+// Blood 0.0.22 cannot pass a caller's mutable slice or second-class callback
+// through Shared.with_mutex. Loan the storage to this synchronous call.
+fn checkout(host: std.sync.Shared<std.sync.Mutex<Pools>>) -> Pools {
+    let thread = std.perf.thread_id()
+    let local = Pools { leased_by: .Some(thread) }
+    loop {
+        let acquired = std.sync.Shared.with_mutex(host, { mut p =>
+            // A callback must use its borrowed adapter. Waiting for a reentrant
+            // call from the same thread would permanently stall both worlds.
+            if p.leased_by is .Some(owner) { assert owner != thread; false }
+            else { std.mem.swap(mut p, mut local); true }
+        })
+        if acquired { break }
+    }
+    local
+}
+fn checkin(host: std.sync.Shared<std.sync.Mutex<Pools>>, move local: Pools) {
+    std.sync.Shared.with_mutex(host, { mut p => std.mem.swap(mut p, mut local) })
+}
+fn lease<R>(host: std.sync.Shared<std.sync.Mutex<Pools>>, body: (mut Pools) -> R) -> R {
+    let local = checkout(host)
+    defer checkin(host, move local)
+    body(mut local)
+}
+fn World.edit<R>(mut w: World, body: (mut Pools, mut State, mut CausalTraceRing) -> R) -> R {
+    let local = checkout(w.host)
+    defer checkin(w.host, move local)
+    body(mut local, mut w.state, mut w.trace)
+}
+
+/// Reserve ordinary pages, typed entity indexes and directory blocks for CoW edits.
+pub fn World.prewarm(mut w: World, count: u64) {
+    w.edit({ mut p, mut _s, mut _trace =>
+        p.pages.prewarm(count)
+        while p.slots.free.len() < count {
+            p.slots.free.push(p.slots.entries.len())
+            p.slots.entries.push(Cell { refs: 0, data: Vec.filled<Slot>(BLOCK, Slot {}) })
+        }
+        for i in p.pages.free_pages {
+            if p.pages.pages[i.to_u64()].bytes.len() == PAGE_BYTES {
+                p.pages.pages[i.to_u64()].entities.reserve(PAGE_BYTES / 8)
+            }
+        }
+    })
+}
+pub fn World.tuners(w: World) -> TunerRegistry {
+    lease(w.host, { mut p => p.tuners.entries[w.state.tuners].data.clone() })
+}
+pub fn World.commit_tuner(mut w: World, hash: u64) {
+    w.edit({ mut p, mut s, mut _trace =>
+        s.tuners = detach_tuners(mut p.tuners, s.tuners)
+        p.tuners.entries[s.tuners].data.commit(hash)
+    })
+}
+pub fn World.revert_tuner(mut w: World, hash: u64) {
+    w.edit({ mut p, mut s, mut _trace =>
+        s.tuners = detach_tuners(mut p.tuners, s.tuners)
+        p.tuners.entries[s.tuners].data.revert(hash)
+    })
+}
+pub fn World.ingest_intent(mut w: World, player: u32, hash: u64, data: [u8]) -> bool {
+    w.edit({ mut p, mut s, mut _trace =>
+        s.intents = detach_intents(mut p.intents, s.intents)
+        p.intents.entries[s.intents].data.push(player, hash, data)
+    })
+}
+fn World.edit_input(mut w: World, edit: (mut PlayerInputState) -> ()) {
+    w.edit({ mut p, mut s, mut _trace =>
+        s.inputs = detach_input(mut p.inputs, s.inputs)
+        edit(mut p.inputs.entries[s.inputs].data)
+    })
+}
+pub fn World.set_action(mut w: World, player: u32, action: Action) {
+    w.edit_input({ mut input => input.set_action(player, action) })
+}
+pub fn World.set_aim(mut w: World, player: u32, aim: mycelium.api.PlayerAim) {
+    w.edit_input({ mut input => input.set_aim(player, aim) })
+}
+pub fn World.set_presentation_input(mut w: World, input: mycelium.schema.PresentationInput) {
+    w.edit_input({ mut state => state.presentation = input })
+}
+
+fn copy_page(mut dst: PageStore, src: PageStore, h: PageHandle) -> PageHandle {
+    let page = src.pages[h.value.to_u64()]
+    let fresh = PageHandle { value: dst.pages.len().to_u32() }
+    dst.pages.push(Page { bytes: page.bytes.clone(), entities: page.entities.clone() })
+    dst.allocations += 1
+    fresh
+}
+/// Materialize a worker-owned pool. Only the initial copy leases the source.
+/// Same-thread inspection should use fork() to retain handles instead.
+pub fn World.fork_isolated(w: World) -> World {
+    let s = w.state.clone()
+    let dst = Pools {}
+    lease(w.host, { mut src =>
+        for table in mut s.storage.tables {
+            for h in mut table.pages { h = copy_page(mut dst.pages, src.pages, h) }
+        }
+        for block in mut s.directory.authority.blocks {
+            block = pool_add(mut dst.slots, src.slots.entries[block].data.clone())
+        }
+        for block in mut s.directory.local.blocks {
+            block = pool_add(mut dst.slots, src.slots.entries[block].data.clone())
+        }
+        let arena = src.arenas.entries[s.arena].data.clone()
+        for h in mut arena.pages { h = copy_page(mut dst.blobs, src.blobs, h) }
+        s.arena = pool_add(mut dst.arenas, move arena)
+        s.generation = pool_add(mut dst.generations, src.generations.entries[s.generation].data.clone())
+        s.baseline = pool_add(mut dst.baselines, src.baselines.entries[s.baseline].data.clone())
+        s.reservations = pool_add(mut dst.reservations, src.reservations.entries[s.reservations].data.clone())
+        s.events = pool_add(mut dst.events, src.events.entries[s.events].data.clone())
+        s.inputs = pool_add(mut dst.inputs, src.inputs.entries[s.inputs].data.clone())
+        s.intents = pool_add(mut dst.intents, src.intents.entries[s.intents].data.clone())
+        s.tuners = pool_add(mut dst.tuners, src.tuners.entries[s.tuners].data.clone())
+        s.sounds = pool_add(mut dst.sounds, src.sounds.entries[s.sounds].data.clone())
+        s.faults = pool_add(mut dst.faults, src.faults.entries[s.faults].data.clone())
+    })
+    World { host: std.sync.Shared.new_mutex(move dst), state: move s }
+}

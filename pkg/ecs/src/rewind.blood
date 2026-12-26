@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+pub linear struct WorldSnapshot { priv world: World }
+fn State.references(s: State, mut p: Pools, retain: bool) {
+    for t in s.storage.tables {
+        for h in t.pages { if retain { p.pages.retain(h) } else { p.pages.release(h) } }
+    }
+    for i in s.directory.authority.blocks {
+        if retain { pool_retain(mut p.slots, i) } else { let _ = pool_drop_ref(mut p.slots, i) }
+    }
+    for i in s.directory.local.blocks {
+        if retain { pool_retain(mut p.slots, i) } else { let _ = pool_drop_ref(mut p.slots, i) }
+    }
+    if retain {
+        pool_retain(mut p.reservations, s.reservations)
+        pool_retain(mut p.events, s.events)
+        pool_retain(mut p.inputs, s.inputs)
+        pool_retain(mut p.intents, s.intents)
+        pool_retain(mut p.tuners, s.tuners)
+        pool_retain(mut p.sounds, s.sounds)
+        pool_retain(mut p.faults, s.faults)
+        pool_retain(mut p.arenas, s.arena)
+        pool_retain(mut p.generations, s.generation)
+        pool_retain(mut p.baselines, s.baseline)
+    } else {
+        let _ = pool_drop_ref(mut p.reservations, s.reservations)
+        let _ = pool_drop_ref(mut p.events, s.events)
+        let _ = pool_drop_ref(mut p.inputs, s.inputs)
+        let _ = pool_drop_ref(mut p.intents, s.intents)
+        let _ = pool_drop_ref(mut p.tuners, s.tuners)
+        let _ = pool_drop_ref(mut p.sounds, s.sounds)
+        let _ = pool_drop_ref(mut p.faults, s.faults)
+        if pool_drop_ref(mut p.arenas, s.arena) {
+            for h in p.arenas.entries[s.arena].data.pages { p.blobs.release(h) }
+        }
+        let _ = pool_drop_ref(mut p.generations, s.generation)
+        let _ = pool_drop_ref(mut p.baselines, s.baseline)
+    }
+}
+// Spare states own only vector capacity. The live handles are released before
+// recycling, so neither the host nor any pages are pinned by a spare.
+fn State.snapshot_into(src: State, move spare: Option<State>) -> State {
+    let .Some(dst) = move spare else { return src.clone() }
+    let State { directory, storage, .. } = move dst
+    directory.authority.blocks.clear()
+    directory.authority.blocks.append_copy(src.directory.authority.blocks)
+    directory.local.blocks.clear()
+    directory.local.blocks.append_copy(src.directory.local.blocks)
+    storage.tables.truncate(std.num.min(storage.tables.len(), src.storage.tables.len()))
+    for i in 0..src.storage.tables.len() {
+        let t = src.storage.tables[i]
+        if i == storage.tables.len() { storage.tables.push(t.clone()); continue }
+        storage.tables[i].count = t.count
+        storage.tables[i].pages.clear()
+        storage.tables[i].pages.append_copy(t.pages)
+        storage.tables[i].dirty.stamps.clear()
+        storage.tables[i].dirty.stamps.append_copy(t.dirty.stamps)
+        storage.tables[i].layout.capacity = t.layout.capacity
+        storage.tables[i].layout.page_bytes = t.layout.page_bytes
+        storage.tables[i].layout.columns.clear()
+        storage.tables[i].layout.columns.append_copy(t.layout.columns)
+        storage.tables[i].layout.digest_col_order.clear()
+        storage.tables[i].layout.digest_col_order.append_copy(t.layout.digest_col_order)
+    }
+    State {
+        directory, storage, tick: src.tick, tick_hz: src.tick_hz, role: src.role, rng: src.rng,
+        chunk_size: src.chunk_size, prediction: src.prediction, presentation_rng: src.presentation_rng,
+        generation: src.generation, arena: src.arena, baseline: src.baseline, reservations: src.reservations,
+        events: src.events, sounds: src.sounds, tuners: src.tuners, intents: src.intents,
+        inputs: src.inputs, faults: src.faults, rejected_pages: src.rejected_pages,
+    }
+}
+pub fn World.release(move w: World) {
+    lease(w.host, { mut p => w.state.references(mut p, false) })
+    let World { host, .. } = move w
+    std.sync.Shared.release_mutex(move host)
+}
+pub fn World.fork(w: World) -> World {
+    lease(w.host, { mut p => w.state.references(mut p, true) })
+    World { host: w.host.share(), state: w.state.clone() }
+}
+pub fn World.snapshot(w: World) -> WorldSnapshot { WorldSnapshot { world: w.fork() } }
+pub fn WorldSnapshot.fork(snap: WorldSnapshot) -> World { snap.world.fork() }
+pub fn WorldSnapshot.tick(snap: WorldSnapshot) -> u64 { snap.world.tick() }
+pub fn WorldSnapshot.release(move snap: WorldSnapshot) { let WorldSnapshot { world } = move snap; World.release(move world) }
+pub fn World.release_snapshot(w: World, move snap: WorldSnapshot) { WorldSnapshot.release(move snap) }
+pub fn World.restore(mut w: World, snap: WorldSnapshot) {
+    let restored = snap.fork()
+    std.mem.swap(mut restored.trace, mut w.trace)
+    World.release(std.mem.replace(mut w, move restored))
+}
+
+pub const DEFAULT_KEYFRAME_INTERVAL: u64 = 60
+pub linear struct RewindRing {
+    priv spare: Vec<State> = [], priv frames: Vec<WorldSnapshot>, priv inputs: Vec<PlayerInputState> = [],
+    priv start: u64 = 0, priv head: u64 = 0, priv first: u64 = 0, priv count: u64 = 0,
+    pub interval: u64, pub window_ticks: u64,
+}
+pub fn RewindRing.new(tick_hz: u32) -> RewindRing {
+    RewindRing.with_window(DEFAULT_KEYFRAME_INTERVAL, 60 * tick_hz.to_u64())
+}
+pub fn RewindRing.with_window(keyframe_interval: u64, window_ticks: u64) -> RewindRing {
+    assert keyframe_interval > 0 && window_ticks > 0
+    RewindRing { frames: Vec.new_linear<WorldSnapshot>(), interval: keyframe_interval, window_ticks }
+}
+pub fn RewindRing.release(move r: RewindRing) {
+    let RewindRing { frames, .. } = move r
+    Vec.drain_with(move frames) { move frame => WorldSnapshot.release(move frame) }
+}
+fn RewindRing.recycle(mut r: RewindRing, move snap: WorldSnapshot) {
+    let WorldSnapshot { world } = move snap
+    let World { host, state, .. } = move world
+    lease(host, { mut p => state.references(mut p, false) })
+    std.sync.Shared.release_mutex(move host)
+    r.spare.push(move state)
+}
+fn RewindRing.drop_first(mut r: RewindRing) {
+    match try r.frames.remove(0) {
+        .Ok(frame) => r.recycle(move frame),
+        .Err(_) => { assert false },
+    }
+}
+pub fn RewindRing.trim_before(mut r: RewindRing, tick: u64) {
+    // The latest checkpoint at or before the cutoff anchors fractional seconds.
+    while r.frames.len() > 1 && r.frames[1].tick() <= tick { r.drop_first() }
+    let keep = if r.frames.len() == 0 { tick } else { r.frames[0].tick() + 1 }
+    if keep > r.start && r.count > 0 {
+        let drop = std.num.min(keep - r.start, r.count)
+        r.first = (r.first + drop) % r.inputs.len()
+        r.start += drop
+        r.count -= drop
+    }
+}
+fn RewindRing.invalidate(mut r: RewindRing, tick: u64) {
+    while r.frames.len() > 0 && r.frames[r.frames.len() - 1].tick() >= tick {
+        if r.frames.try_pop() is .Some(frame) { r.recycle(move frame) }
+    }
+}
+fn RewindRing.evict(mut r: RewindRing) {
+    r.trim_before(std.u64.saturating_sub(r.head, r.window_ticks))
+}
+pub fn RewindRing.record_keyframe(mut r: RewindRing, w: World) {
+    r.invalidate(w.tick())
+    if w.tick() < r.start { r.count = 0 }
+    else { r.count = std.num.min(r.count, w.tick() - r.start + 1) }
+    r.head = w.tick()
+    let state = w.state.snapshot_into(r.spare.try_pop())
+    lease(w.host, { mut p => state.references(mut p, true) })
+    r.frames.push_linear(WorldSnapshot { world: World { host: w.host.share(), state } })
+    r.evict()
+}
+/// Supply inputs for the tick they will drive, before that tick runs.
+pub fn RewindRing.record_input(mut r: RewindRing, tick: u64, input: PlayerInputState) {
+    let slot = r.begin_input(tick)
+    r.inputs[slot].refill(input)
+}
+// Release obsolete checkpoints before borrowing a live world's input. Their
+// release may itself need the same pool lease.
+fn RewindRing.begin_input(mut r: RewindRing, tick: u64) -> u64 {
+    r.invalidate(tick)
+    if tick < r.start || tick - r.start > r.count || r.count == 0 {
+        r.start = tick
+        r.count = 0
+    } else { r.count = tick - r.start }
+    r.head = tick
+    r.evict()
+    // Keep nested action buffers in expired slots. Only grow on a new
+    // high-water mark, including the partial interval before the cutoff.
+    if r.count == r.inputs.len() {
+        if r.first == 0 { r.inputs.push(PlayerInputState {}) }
+        else {
+            let result = try r.inputs.insert(r.first, PlayerInputState {})
+            assert result.is_ok()
+            r.first += 1
+        }
+    }
+    let slot = (r.first + r.count) % r.inputs.len()
+    r.count += 1
+    slot
+}
+pub fn RewindRing.record(mut r: RewindRing, w: World) {
+    if r.frames.len() == 0 || w.tick() < r.head || w.tick() % r.interval == 0 { r.record_keyframe(w) }
+    let slot = r.begin_input(w.tick() + 1)
+    lease(w.host, { mut p => r.inputs[slot].refill(p.inputs.entries[w.state.inputs].data) })
+}
+pub fn RewindRing.replay_window(r: RewindRing, tick: u64) -> Option<(u64, u64)> {
+    if tick > r.head { return .None }
+    let i = r.frames.len()
+    while i > 0 {
+        i -= 1
+        let base = r.frames[i].tick()
+        if base > tick { continue }
+        if base == tick || (base + 1 >= r.start && tick >= r.start && tick - r.start < r.count) {
+            return .Some((i, base))
+        }
+        break
+    }
+    .None
+}
+pub fn RewindRing.reconstruct_tick(r: RewindRing, tick: u64, step: (mut World) -> ()) -> Option<World> {
+    let .Some(window) = r.replay_window(tick) else { return .None }
+    let w = r.frames[window.0].fork()
+    for t in window.1 + 1..=tick {
+        let slot = (r.first + (t - r.start)) % r.inputs.len()
+        w.edit_input({ mut input => input.refill(r.inputs[slot]) })
+        step(mut w)
+        if w.tick() != t { World.release(move w); return .None }
+    }
+    .Some(move w)
+}

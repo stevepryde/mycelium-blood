@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+pub const TRACE_RING_CAPACITY: u64 = 8192
+@derive(Copy, Eq)
+pub enum TraceKind { Spawned, Despawned, ComponentMutated, EventEmitted, LogicSwapped, SystemPanicked, InvalidWrite }
+@derive(Copy)
+pub struct TraceFilter {
+    pub kind: Option<TraceKind> = .None, pub entity: Option<mycelium.schema.EntityId> = .None,
+    pub since: u64 = 0, pub component_hash: Option<u64> = .None, pub system_hash: Option<u64> = .None,
+}
+pub struct TraceEntry {
+    pub tick: u64 = 0, pub phase: mycelium.api.SystemPhase = .PreSim,
+    pub kind: TraceKind = .Spawned, pub entity: Option<mycelium.schema.EntityId> = .None,
+    pub system_slug: str = "", pub component_slug: str = "",
+    pub old_bytes: Vec<u8> = [], pub new_bytes: Vec<u8> = [],
+}
+pub struct CausalTraceRing {
+    priv active_system: str = "", priv before: Vec<u8> = [],
+    pub enabled: bool = false, priv entries: Vec<TraceEntry> = [], priv cursor: u64 = 0,
+}
+pub fn CausalTraceRing.prewarm(mut r: CausalTraceRing, width: u64) {
+    r.before.reserve(PAGE_BYTES)
+    std.text.reserve(mut r.active_system, width)
+    while r.entries.len() < TRACE_RING_CAPACITY {
+        let system_slug = ""
+        let component_slug = ""
+        std.text.reserve(mut system_slug, width)
+        std.text.reserve(mut component_slug, width)
+        r.entries.push(TraceEntry { system_slug, component_slug, old_bytes: Vec.with_capacity<u8>(width), new_bytes: Vec.with_capacity<u8>(width) })
+    }
+}
+pub fn CausalTraceRing.record(mut r: CausalTraceRing, tick: u64, phase: mycelium.api.SystemPhase, system: str,
+    kind: TraceKind, entity: Option<mycelium.schema.EntityId>, component: str, old: [u8], new: [u8]) {
+    if !r.enabled { return }
+    let i = r.cursor % TRACE_RING_CAPACITY
+    r.cursor += 1
+    if i == r.entries.len() { r.entries.push(TraceEntry {}) }
+    r.entries[i].tick = tick
+    r.entries[i].phase = phase
+    r.entries[i].kind = kind
+    r.entries[i].entity = entity
+    r.entries[i].system_slug.clear()
+    r.entries[i].system_slug.push(system)
+    r.entries[i].component_slug.clear()
+    r.entries[i].component_slug.push(component)
+    r.entries[i].old_bytes.clear()
+    r.entries[i].old_bytes.push_bytes(old)
+    r.entries[i].new_bytes.clear()
+    r.entries[i].new_bytes.push_bytes(new)
+}
+pub fn CausalTraceRing.query(r: CausalTraceRing, filter: TraceFilter) -> Vec<TraceEntry> {
+    let result = Vec.new<TraceEntry>()
+    for seq in r.cursor - std.num.min(TRACE_RING_CAPACITY, r.cursor)..r.cursor {
+        let e = r.entries[seq % TRACE_RING_CAPACITY]
+        if e.tick < filter.since || (filter.entity.is_some() && filter.entity != e.entity) { continue }
+        if filter.kind is .Some(k) && e.kind != k { continue }
+        if filter.system_hash is .Some(h) && mycelium.schema.fnv1a_64(e.system_slug) != h { continue }
+        if filter.component_hash is .Some(h) && mycelium.schema.fnv1a_64(e.component_slug) != h { continue }
+        result.push(e.clone())
+    }
+    result
+}

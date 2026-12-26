@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+@derive(Copy)
+pub struct Column { pub id: mycelium.schema.ComponentId, pub offset: u64, pub size: u64, pub slug_hash: u64 }
+pub struct ArchetypeLayout {
+    pub columns: Vec<Column> = [], pub digest_col_order: Vec<u64> = [],
+    pub capacity: u64 = 0, pub page_bytes: u64 = PAGE_BYTES,
+}
+fn aligned(n: u64, alignment: u64) -> u64 { (n + alignment - 1) / alignment * alignment }
+pub fn ArchetypeLayout.compute(registry: ComponentRegistry, ids: [mycelium.schema.ComponentId]) -> ArchetypeLayout {
+    let layout = ArchetypeLayout {}
+    let stride: u64 = 8
+    for id in ids {
+        let d = registry.rows[id.value.to_u64()].descriptor
+        layout.columns.push(Column { id, offset: 0, size: d.size, slug_hash: d.slug_hash })
+        stride += d.size
+    }
+    layout.columns.sort_unstable_by { a, b => a.id.cmp(b.id) }
+    for i in 0..ids.len() { layout.digest_col_order.push(i) }
+    let columns = layout.columns; layout.digest_col_order.sort_unstable_by { a, b => columns[a].slug_hash.cmp(columns[b].slug_hash) }
+    let count = std.num.max(1u64, PAGE_BYTES / stride)
+    loop {
+        let end = count * 8
+        for c in mut layout.columns {
+            let alignment = registry.rows[c.id.value.to_u64()].descriptor.align
+            c.offset = aligned(end, std.num.max(64u64, alignment))
+            end = c.offset + count * c.size
+        }
+        if end <= PAGE_BYTES || count == 1 {
+            layout.capacity = count
+            layout.page_bytes = std.num.max(PAGE_BYTES, end)
+            break
+        }
+        count -= 1
+    }
+    layout
+}
+pub fn ArchetypeLayout.column_index(l: ArchetypeLayout, id: mycelium.schema.ComponentId) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = l.columns.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = l.columns[mid].id
+        if x == id { return .Some(mid) }
+        if x < id { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+pub struct DirtyTicks { priv stamps: Vec<u64> = [] }
+pub struct ArchetypeTable {
+    pub layout: ArchetypeLayout, priv pages: Vec<PageHandle> = [],
+    pub dirty: DirtyTicks = DirtyTicks {}, pub count: u64 = 0,
+}
+pub fn ArchetypeTable.dirty_tick(t: ArchetypeTable, page: u64, col: u64) -> u64 {
+    t.dirty.stamps[page * t.layout.columns.len() + col]
+}
+fn ArchetypeTable.mark_row(mut t: ArchetypeTable, p: u64, tick: u64) {
+    let n = t.layout.columns.len()
+    for c in 0..n { t.dirty.stamps[p * n + c] = tick }
+}
+fn ArchetypeTable.append(mut t: ArchetypeTable, mut store: PageStore, table: u64,
+    entity: mycelium.schema.EntityId, tick: u64) -> Location {
+    let p = t.count / t.layout.capacity
+    if p == t.pages.len() {
+        let h = store.acquire_for_copy(t.layout.page_bytes)
+        t.pages.push(h)
+        for c in t.layout.columns { t.dirty.stamps.push(tick) }
+    } else {
+        store.ensure_unique(mut t.pages[p])
+        t.mark_row(p, tick)
+    }
+    let i = t.pages[p].value.to_u64()
+    let row = t.count % t.layout.capacity
+    store.pages[i].entities.push(entity)
+    store.pages[i].bytes.put_u64_le(row * 8, entity.raw())
+    t.count += 1
+    Location { archetype_id: table.to_u32(), page_idx: p.to_u32(), row_idx: row.to_u32() }
+}
+fn Column.start(c: Column, loc: Location) -> u64 { c.offset + c.size * loc.row_idx.to_u64() }
+fn ArchetypeTable.page(t: ArchetypeTable, loc: Location) -> u64 {
+    t.pages[loc.page_idx.to_u64()].value.to_u64()
+}
+fn ArchetypeTable.read(t: ArchetypeTable, store: PageStore, loc: Location, c: Column) -> [u8] from { store } {
+    let start = c.start(loc)
+    store.pages[t.page(loc)].bytes[start..start + c.size]
+}
+fn ArchetypeTable.write(mut t: ArchetypeTable, mut store: PageStore, loc: Location,
+    col: u64, tick: u64, data: [u8]) {
+    let p = loc.page_idx.to_u64()
+    store.ensure_unique(mut t.pages[p])
+    t.dirty.stamps[p * t.layout.columns.len() + col] = tick
+    let start = t.layout.columns[col].start(loc)
+    store.pages[t.page(loc)].bytes.copy_from_slice(start, data, 0, data.len())
+}
+fn ArchetypeTable.erase(mut t: ArchetypeTable, mut store: PageStore, loc: Location,
+    tick: u64) -> Option<mycelium.schema.EntityId> {
+    let p = loc.page_idx.to_u64()
+    let r = loc.row_idx.to_u64()
+    let last = t.pages.len() - 1
+    let tail = (t.count - 1) % t.layout.capacity
+    let moved: Option<mycelium.schema.EntityId> = .None
+    if p != last || r != tail {
+        store.ensure_unique(mut t.pages[p])
+        let dst = t.pages[p].value.to_u64()
+        let src = t.pages[last].value.to_u64()
+        let id = store.pages[src].entities[tail]
+        moved = .Some(id)
+        store.pages[dst].entities[r] = id
+        store.pages[dst].bytes.put_u64_le(r * 8, id.raw())
+        if src == dst {
+            for c in t.layout.columns {
+                store.pages[dst].bytes.copy_within(c.start(loc), c.offset + tail * c.size, c.size)
+            }
+        } else {
+            let bytes = std.mem.take(mut store.pages[dst].bytes)
+            for c in t.layout.columns {
+                bytes.copy_from_slice(c.start(loc), store.pages[src].bytes, c.offset + tail * c.size, c.size)
+            }
+            store.pages[dst].bytes = move bytes
+        }
+        t.mark_row(p, tick)
+    }
+    if tail == 0 {
+        store.release(t.pages[last])
+        t.pages.truncate(last)
+        t.dirty.stamps.truncate(last * t.layout.columns.len())
+    } else {
+        store.ensure_unique(mut t.pages[last])
+        store.pages[t.pages[last].value.to_u64()].entities.truncate(tail)
+        t.mark_row(last, tick)
+    }
+    t.count -= 1
+    moved
+}
+
+pub struct ArchetypeStorage { pub tables: Vec<ArchetypeTable> = [] }
+fn ArchetypeStorage.table_for(mut a: ArchetypeStorage, registry: ComponentRegistry, ids: [mycelium.schema.ComponentId]) -> u64 {
+    for i in 0..a.tables.len() {
+        let cols = a.tables[i].layout.columns
+        if cols.len() != ids.len() { continue }
+        let matches = for j in 0..ids.len() { if cols[j].id != ids[j] { break false } } else { true }
+        if matches { return i }
+    }
+    let table = ArchetypeTable { layout: ArchetypeLayout.compute(registry, ids) }
+    for i in 1..a.tables.len() {
+        if a.tables[i].layout.capacity == 0 { a.tables[i] = move table; return i }
+    }
+    a.tables.push(move table)
+    a.tables.len() - 1
+}
+fn ArchetypeStorage.read(a: ArchetypeStorage, store: PageStore, loc: Location,
+    id: mycelium.schema.ComponentId) -> Option<[u8]> from { store } {
+    let table = a.tables[loc.archetype_id.to_u64()]
+    let i = table.layout.column_index(id)?
+    .Some(table.read(store, loc, table.layout.columns[i]))
+}
+fn ArchetypeStorage.transition(mut a: ArchetypeStorage, mut store: PageStore, registry: ComponentRegistry,
+    old: Location, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, data: Option<[u8]>, tick: u64,
+    mut scratch: Vec<mycelium.schema.ComponentId>) -> Location {
+    scratch.clear()
+    let src = old.archetype_id.to_u64()
+    for c in a.tables[src].layout.columns { if c.id != id { scratch.push(c.id) } }
+    if data.is_some() { scratch.push(id); scratch.sort_unstable() }
+    let dst = a.table_for(registry, scratch)
+    let loc = a.tables[dst].append(mut store, dst, entity, tick)
+    let page = a.tables[dst].page(loc)
+    let bytes = std.mem.take(mut store.pages[page].bytes)
+    for c in a.tables[dst].layout.columns {
+        let row = if c.id == id { data } else { a.read(store, old, c.id) }
+        if row is .Some(v) { bytes.copy_from_slice(c.start(loc), v, 0, c.size) }
+    }
+    store.pages[page].bytes = move bytes
+    loc
+}
+
+@derive(Copy, Eq)
+struct BaselineSlot { entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, start: u64, len: u64 }
+
+pub struct AuthoredBaselineStore {
+    priv slots: Vec<BaselineSlot> = [],
+    priv bytes: Vec<u8> = [],
+}
+priv fn AuthoredBaselineStore.find(a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> Option<u64> {
+    for i in 0..a.slots.len() {
+        let s = a.slots[i]
+        if s.entity == entity && s.id == id { return .Some(i) }
+    }
+    .None
+}
+pub fn AuthoredBaselineStore.contains(a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> bool {
+    a.find(entity, id).is_some()
+}
+pub fn AuthoredBaselineStore.set(mut a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) {
+    if a.find(entity, id) is .Some(i) {
+        let s = a.slots[i]
+        if s.len == row.len() {
+            a.bytes.copy_from_slice(s.start, row, 0, row.len())
+            return
+        }
+        let start = a.bytes.len()
+        for b in row { a.bytes.push(b) }
+        a.slots[i] = BaselineSlot { entity, id, start, len: row.len() }
+        return
+    }
+    let start = a.bytes.len()
+    for b in row { a.bytes.push(b) }
+    a.slots.push(BaselineSlot { entity, id, start, len: row.len() })
+}
+pub fn AuthoredBaselineStore.remove(mut a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> bool {
+    let .Some(i) = a.find(entity, id) else { return false }
+    let last = a.slots.len() - 1
+    if i != last { a.slots[i] = a.slots[last] }
+    let _ = a.slots.try_pop()
+    true
+}
+pub fn AuthoredBaselineStore.get(a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> Option<[u8]> from { a } {
+    let i = a.find(entity, id)?
+    let s = a.slots[i]
+    .Some(a.bytes[s.start..s.start + s.len])
+}
+
+// Flat CoW store reuses pooled slot and byte buffers on detach so warmed
+// removal/despawn of authored components performs zero heap allocations.
+fn detach_baseline(mut p: Pool<AuthoredBaselineStore>, i: u64) -> u64 {
+    detach_reusing(mut p, i, AuthoredBaselineStore {}, { mut dst, src =>
+        dst.slots.clear()
+        dst.slots.append_copy(src.slots)
+        dst.bytes.clear()
+        dst.bytes.append_copy(src.bytes)
+    })
+}

@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+test "unique writes, snapshot isolation, and pool recycling" {
+    let p = PageStore {}
+    p.prewarm(2)
+    let a = p.acquire()
+    p.write(mut a, { mut b => b[0] = 7 })
+    assert p.cow_copies == 0
+    let b = a
+    p.retain(b)
+    p.write(mut a, { mut bytes => bytes[0] = 9 })
+    assert p.read(a)[0] == 9 && p.read(b)[0] == 7
+    assert p.refcount(a) == 1 && p.refcount(b) == 1
+    p.release(b)
+    let c = p.acquire()
+    assert p.read(c)[0] == 0 && p.allocations == 2 && p.reuses == 3
+    p.release(a)
+    p.release(c)
+    assert p.pooled_count() == 2
+}
+test "fork isolates component writes, hierarchy and recycled generations" {
+    let w = World.new(71, 60, .Standalone)
+    defer World.release(move w)
+    let parent = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let child = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.set_parent(child, .Some(parent))
+    assert !w.set_parent(parent, .Some(child))
+    assert !w.set_parent(parent, .Some(parent))
+    let id = w.resolve_id("gameplay_pause").get()?
+    assert w.insert_raw(child, id, [1u8])
+    let original = w.state_digest()
+    let snap = w.snapshot()
+    defer WorldSnapshot.release(move snap)
+    let other = snap.fork()
+    defer World.release(move other)
+    assert other.insert_raw(child, id, [0u8])
+    assert other.state_digest() != original
+    assert w.state_digest() == original
+    let row = [0u8; 1]
+    assert w.read_raw(child, id, mut row) && row[0] == 1
+    assert w.despawn(parent)
+    let fresh = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert fresh.slot() == parent.slot() && fresh != parent
+    assert w.header(parent).is_none() && w.header(child).is_none()
+    w.restore(snap)
+    assert w.state_digest() == original
+    let _ = w.spawn(mycelium.schema.EntityFlags.LOCAL_ONLY)
+    assert w.state_digest() == original
+}
+
+test "barrier orders lanes, writes borrowed pages and detaches snapshots" {
+    let w = World.new(21, 60, .Standalone)
+    defer World.release(move w)
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let id = w.resolve_id("gameplay_pause").get()?
+    w.visit({ mut v, mut q =>
+        q.set_lane(1)
+        q.insert(e, id, [1u8])
+        q.set_lane(0)
+        q.insert(e, id, [0u8])
+        v.read_pages(id, { _, _ => assert false })
+    })
+    let snap = w.snapshot()
+    defer WorldSnapshot.release(move snap)
+    let row = [0u8; 1]
+    assert w.read_raw(e, id, mut row) && row[0] == 1
+    w.visit({ mut v, mut _q =>
+        v.write_pages(id, { entities, bytes => assert entities[0] == e; bytes[0] = 0 })
+    })
+    assert w.read_raw(e, id, mut row) && row[0] == 0
+    w.restore(snap)
+    assert w.read_raw(e, id, mut row) && row[0] == 1
+}
+
+fn health(wide: bool) -> mycelium.schema.Descriptor {
+    if wide {
+        let row = Vec.zeroed_u8(16)
+        row.put_u64_le(0, 150)
+        row.put_u32_le(8, 25.0f32.to_bits())
+        return mycelium.schema.Descriptor.new("health", 8, [
+            mycelium.schema.FieldDescriptor.new("hp", .I64, 0), mycelium.schema.FieldDescriptor.new("armor", .F32, 8),
+        ], move row)
+    }
+    mycelium.schema.Descriptor.new("health", 4, [mycelium.schema.FieldDescriptor.new("hp", .I32, 0)], [100u8, 0, 0, 0])
+}
+test "three-way migration preserves damage, updates prefab overrides and detaches removed types" {
+    let w = World.new(3, 60, .Server)
+    defer World.release(move w)
+    let first = mycelium.api.ModuleManifest { components: [health(false)] }
+    let _ = w.apply_module_manifest(first)?
+    let id = w.resolve_id("health").get()?
+    let a = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let b = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let c = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.insert_raw(a, id, [7u8, 0, 0, 0])
+    assert w.insert_raw(b, id, [100u8, 0, 0, 0])
+    assert w.insert_raw(c, id, [80u8, 0, 0, 0])
+    assert w.set_authored(c, id, [80u8, 0, 0, 0])
+    let snap = w.snapshot()
+    defer WorldSnapshot.release(move snap)
+    let original = w.state_digest()
+    let before = lease(w.host, { mut p => p.pages.allocations })
+    let _ = w.apply_module_manifest(first)?
+    assert lease(w.host, { mut p => p.pages.allocations }) == before
+    let new = mycelium.api.ModuleManifest { components: [health(true)] }
+    let authored = AuthoredBaselineStore {}
+    let custom = new.components[0].default_bytes.clone()
+    custom.put_u64_le(0, 200)
+    authored.set(c, id, custom)
+    let report = w.apply_authored(new, authored)?
+    assert report.rewritten_rows == 3
+    assert w.resolve_id("health") == .Some(id)
+    let row = [0u8; 16]
+    assert w.read_raw(a, id, mut row)
+    assert std.bytes.load_u64_le(row, 0) == 7
+    assert std.f32.from_bits(std.bytes.load_u32_le(row, 8)) == 25.0
+    assert w.read_raw(b, id, mut row) && std.bytes.load_u64_le(row, 0) == 150
+    assert w.read_raw(c, id, mut row) && std.bytes.load_u64_le(row, 0) == 200
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {})?
+    assert w.resolve_id("health").is_none() && !w.read_raw(a, id, mut row)
+    assert w.header(a).is_some() && w.header(c).is_some()
+    w.restore(snap)
+    assert w.state_digest() == original
+}
+test "arena handles survive shared tail writes and isolated overflow storage" {
+    let w = World.new(1, 60, .Standalone)
+    defer World.release(move w)
+    let asset = w.intern_symbol("models/fern.glb")
+    assert w.intern_symbol("models/fern.glb") == asset
+    let first = w.alloc_blob([1u8, 2, 3])
+    let other = w.fork()
+    defer World.release(move other)
+    let next = w.alloc_blob([7u8])
+    let huge = Vec.filled<u8>(70000, 9)
+    let big = w.alloc_blob(huge)
+    w.visit({ mut v, mut _q =>
+        assert v.resolve_symbol(mycelium.schema.SymbolId.EMPTY) == .Some("")
+        assert v.read_blob(first) is .Some(data) && data[2] == 3
+        assert v.read_blob(big) is .Some(bytes) && bytes[69999] == 9
+    })
+    other.visit({ mut v, mut _q =>
+        assert v.read_blob(first) is .Some(data) && data[0] == 1
+        assert v.read_blob(next).is_none()
+        assert v.resolve_symbol(asset) == .Some("models/fern.glb")
+    })
+    lease(w.host, { mut p =>
+        let a = p.arenas.entries[w.state.arena].data
+        assert a.authority.blobs[1].offset == 16
+        assert a.resolve_asset_path(mycelium.schema.AssetId.from_path("./models/fern.glb")) == .Some("models/fern.glb")
+    })
+}
+test "digest ignores padding, negative zero, viewport, local entities and archetype insertion order" {
+    let w = World.new(41, 60, .Standalone)
+    defer World.release(move w)
+    let other = World.new(41, 60, .Standalone)
+    defer World.release(move other)
+    let id = w.resolve_id("mover3d").get()?
+    let a = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let b = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let _ = other.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let _ = other.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let row = mycelium.api.Mover3d.schema().default_bytes
+    assert w.insert_raw(a, id, row) && w.insert_raw(b, id, row)
+    row[60] = 117
+    row.put_u32_le(0, 0x80000000)
+    assert other.insert_raw(b, id, row) && other.insert_raw(a, id, row)
+    let presentation = mycelium.schema.PresentationInput {}
+    presentation.frame_time_ms = 25.0
+    presentation.viewport_size.x = 800.0
+    presentation.cursor_position.y = 140.0
+    other.set_presentation_input(presentation)
+    let _ = other.spawn(mycelium.schema.EntityFlags.LOCAL_ONLY)
+    assert w.state_digest() == other.state_digest()
+    row.put_u32_le(0, 0x3f800000)
+    assert other.insert_raw(a, id, row)
+    assert w.state_digest() != other.state_digest()
+}
+
+struct Recorder { order: Vec<u64> = [] }
+impl mycelium.api.LogicModule for Recorder {
+    fn manifest(module: Recorder) -> mycelium.api.ModuleManifest {
+        mycelium.api.ModuleManifest {
+            components: [mycelium.api.GameplayPause.schema()],
+            systems: [
+                mycelium.api.SystemDescriptor { slug: "last", after: ["middle"] },
+                mycelium.api.SystemDescriptor { slug: "middle", after: ["zulu"] },
+                mycelium.api.SystemDescriptor { slug: "zulu" },
+                mycelium.api.SystemDescriptor { slug: "alpha" },
+                mycelium.api.SystemDescriptor { slug: "render", phase: .PostSim, domain: .Presentation },
+                mycelium.api.SystemDescriptor { slug: "move", phase: .Physics },
+                mycelium.api.SystemDescriptor { slug: "start", phase: .PreSim },
+            ],
+        }
+    }
+    fn run_system(mut module: Recorder, index: u64, frame: mycelium.api.SystemFrame, ids: [mycelium.schema.ComponentId]) {
+        module.order.push(index)
+    }
+    fn step_probe(mut module: Recorder, index: u64, step: u64, frame: mycelium.api.SystemFrame,
+        ids: [mycelium.schema.ComponentId]) -> Option<mycelium.api.ProbeOutcome> { .None }
+    fn generate(module: Recorder, index: u64, mut ctx: mycelium.api.ChunkGenCtx, mut output: mycelium.api.ChunkGenOutput) {}
+}
+test "ordered module dispatch, cycle rejection, fault skip and standalone pause" {
+    let w = World.new(1, 60, .Standalone)
+    defer World.release(move w)
+    let m = Recorder {}
+    let _ = w.apply_module_manifest(m.manifest())?
+    w.step_with_module(mut m)
+    let expected = [6u64, 3, 2, 1, 0, 5, 4]
+    assert m.order.len() == expected.len()
+    for i in 0..expected.len() { assert m.order[i] == expected[i] }
+    let bad = m.manifest()
+    bad.systems[2].before.push("middle")
+    bad.systems[0].before.push("zulu")
+    assert (try w.apply_module_manifest(bad)) is .Err(.Cycle)
+    m.order.clear()
+    w.fault(2, "trap")
+    w.step_with_module(mut m)
+    assert m.order.len() == 6 && !m.order.contains(2)
+    let id = w.resolve_id("gameplay_pause").get()?
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.insert_raw(e, id, [1u8])
+    m.order.clear()
+    w.step_with_module(mut m)
+    assert m.order.len() == 1 && m.order[0] == 4 && w.tick() == 3
+}
+test "typed event cap spans phases and expires at the barrier after PostSim" {
+    let r = EventRegistry { max_events_per_step: 2 }
+    let d = health(false)
+    assert r.register(d)
+    r.begin_step()
+    assert !r.emit_raw(d.slug_hash, [1u8])
+    assert r.emit_raw(d.slug_hash, [1u8, 0, 0, 0])
+    r.advance_phase(.PreSim)
+    assert r.emit_raw(d.slug_hash, [2u8, 0, 0, 0])
+    let sum: u64 = 0
+    r.read_raw(d.slug_hash, { row => sum += row[0].to_u64() })
+    assert sum == 3
+    r.advance_phase(.Gameplay)
+    assert !r.emit_raw(d.slug_hash, [4u8, 0, 0, 0])
+    r.read_raw(d.slug_hash, { row => sum += row[0].to_u64() })
+    assert sum == 5
+    r.advance_phase(.Physics)
+    r.read_raw(d.slug_hash, { _ => assert false })
+    r.begin_step()
+    assert r.emit_raw(d.slug_hash, [4u8, 0, 0, 0])
+    r.advance_phase(.PostSim)
+    r.read_raw(d.slug_hash, { _ => assert false })
+}
+fn advance(mut w: World) {
+    w.step_with({ _, _, ids, mut v, mut q =>
+        if v.action_held(0, 77) { let _ = v.random_u64() }
+        v.write_pages(ids[0], { entities, mut bytes =>
+            bytes[0] += 1
+            q.insert(entities[0], ids[0], bytes[..4])
+        })
+    })
+}
+test "rewind reconstructs a tick between keyframes without changing the live world" {
+    let w = World.new(71, 60, .Server)
+    defer World.release(move w)
+    let ring = RewindRing.new(60)
+    defer RewindRing.release(move ring)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {
+        components: [health(false)], systems: [mycelium.api.SystemDescriptor { slug: "increment" }],
+    })?
+    let entity = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let id = w.resolve_id("health").get()?
+    assert w.insert_raw(entity, id, [0u8, 0, 0, 0])
+    let history = w.state_digest()
+    for tick in 1..=180 {
+        w.set_action(0, Action { hash: 77, held: tick % 3 == 0, value: 1.0 })
+        ring.record(w)
+        advance(mut w)
+        if tick == 73 { history = w.state_digest() }
+    }
+    let live = w.state_digest()
+    let inspection = ring.reconstruct_tick(73, { mut world => advance(mut world) }).get()?
+    defer World.release(move inspection)
+    assert inspection.state_digest() == history
+    assert w.state_digest() == live && live != history
+    ring.trim_before(120)
+    assert ring.replay_window(73).is_none()
+}
+@budget(max_heap_allocs: 0)
+fn steady(mut w: World, mut module: Recorder, id: mycelium.schema.ComponentId) -> sgl.core.Digest {
+    module.order.clear()
+    w.step_with_module(mut module)
+    w.visit({ mut v, mut q =>
+        v.write_pages(id, { entities, mut bytes =>
+            bytes[0] = 0
+            q.insert(entities[0], id, bytes[..1])
+        })
+    })
+    lease(w.host, { mut p => p.sounds.entries[w.state.sounds].data.push(mycelium.api.PlaySoundEvent {}) })
+    w.state_digest()
+}
+test "warmed module, page writes, command flush, sound and digest stay allocation free" {
+    let w = World.new(71, 60, .Standalone)
+    defer World.release(move w)
+    let m = Recorder {}
+    let _ = w.apply_module_manifest(m.manifest())?
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let id = w.resolve_id("gameplay_pause").get()?
+    assert w.insert_raw(e, id, [0u8])
+    for i in 0..SOUND_EVENT_RING_CAP { lease(w.host, { mut p => p.sounds.entries[w.state.sounds].data.push(mycelium.api.PlaySoundEvent {}) }) }
+    w.step_with_module(mut m)
+    w.visit({ mut _v, mut q => q.insert(e, id, [0u8]) })
+    let _ = w.state_digest()
+    let before = std.perf.heap_allocs()
+    let digest = steady(mut w, mut m, id)
+    let count = std.perf.heap_allocs() - before
+    assert count == 0
+    assert digest == w.state_digest()
+}
+
+test "large world snapshots and selective copy on write" {
+    let w = World.new(11, 60, .Server)
+    defer World.release(move w)
+    let id = w.resolve_id("transform3d").get()?
+    let row = mycelium.api.Transform3d.schema().default_bytes
+    let sample = Vec.new<mycelium.schema.EntityId>()
+    for i in 0..100000 {
+        let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        if i < 100 { sample.push(e) }
+        assert w.insert_raw(e, id, row)
+    }
+    let start = std.perf.now_ns()
+    let snap = w.snapshot()
+    let middle = std.perf.now_ns()
+    let copy = w.fork()
+    let finish = std.perf.now_ns()
+    assert middle - start < 1000000
+    assert finish - middle < 5000000
+    let baseline = lease(w.host, { mut p => p.pages.cow_copies })
+    row.put_u32_le(16, 0x3f800000)
+    for e in sample { assert copy.insert_raw(e, id, row) }
+    assert lease(w.host, { mut p => p.pages.cow_copies }) == baseline + 1
+    World.release(move copy)
+    w.release_snapshot(move snap)
+    lease(w.host, { mut p =>
+        assert p.pages.pooled_count() + w.state.storage.tables[1].pages.len() == p.pages.allocations
+        for page in w.state.storage.tables[1].pages { assert p.pages.refcount(page) == 1 }
+    })
+}
+
+struct Game { world: SystemView, queue: CommandBuffer }
+impl mycelium.api.LogicModule for Game {
+    fn manifest(module: Game) -> mycelium.api.ModuleManifest { gameplay() }
+    fn run_system(mut module: Game, index: u64, frame: mycelium.api.SystemFrame, ids: [mycelium.schema.ComponentId]) {
+        let health_id = ids[0]
+        if frame.phase == .PreSim {
+            let e = module.queue.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            module.queue.insert(e, health_id, [3u8, 0, 0, 0])
+            let _ = module.queue.intern_symbol("hello")
+            let _ = module.queue.alloc_blob([5u8])
+            module.queue.set_bot_action(1, 91, true, 0.75)
+        } else {
+            let held = module.world.action_held(1, 91)
+            module.world.write_pages(health_id, { _, mut rows => if held { rows[0] += 1 } })
+        }
+    }
+    fn step_probe(mut module: Game, index: u64, step: u64, frame: mycelium.api.SystemFrame, ids: [mycelium.schema.ComponentId]) -> Option<mycelium.api.ProbeOutcome> { .None }
+    fn generate(module: Game, index: u64, mut ctx: mycelium.api.ChunkGenCtx, mut output: mycelium.api.ChunkGenOutput) {}
+}
+fn gameplay() -> mycelium.api.ModuleManifest {
+    mycelium.api.ModuleManifest {
+        components: [health(false)],
+        systems: [mycelium.api.SystemDescriptor { slug: "spawn", phase: .PreSim }, mycelium.api.SystemDescriptor { slug: "update" }],
+    }
+}
+test "static game adapter observes deferred host writes in the next phase" {
+    let w = World.new(1, 60, .Standalone)
+    defer World.release(move w)
+    let _ = w.apply_module_manifest(gameplay())?
+    w.step_with({ i, frame, ids, mut v, mut q =>
+        let game = Game { world: move v, queue: move q }
+        game.run_system(i, frame, ids)
+        let Game { world, queue } = move game
+        v = move world
+        q = move queue
+    })
+    let observed: u64 = 0
+    w.visit({ mut v, mut _q =>
+        let id = v.component_id("health") ?? mycelium.schema.ComponentId.UNBOUND
+        v.read_pages(id, { _, rows => observed += rows[0].to_u64() })
+        assert v.resolve_symbol(mycelium.schema.SymbolId { value: 1 }) == .Some("hello")
+        assert v.read_blob(mycelium.schema.BlobId { value: 1 }) is .Some(bytes) && bytes[0] == 5
+    })
+    assert observed == 4
+}
+
+test "prewarmed shared writes preserve trace before-images and recycle the last owner" {
+    let w = World.new(41, 60, .Server)
+    defer World.release(move w)
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let id = w.resolve_id("gameplay_pause").get()?
+    assert w.insert_raw(e, id, [0u8])
+    w.prewarm(1)
+    let snap = w.snapshot()
+    w.trace.prewarm(32)
+    w.trace.enabled = true
+    let before = std.perf.heap_allocs()
+    assert w.set_flags(e, mycelium.schema.EntityFlags.VISIBLE)
+    w.visit({ mut v, mut _q =>
+        v.write_pages(id, { _, mut bytes => bytes[0] = 1 })
+    })
+    let count = std.perf.heap_allocs() - before
+    assert count == 0
+    assert w.header(e) is .Some(live) && live.flags == mycelium.schema.EntityFlags.VISIBLE
+    assert snap.world.header(e) is .Some(old) && old.flags == mycelium.schema.EntityFlags.DEFAULT_ACTOR
+    let trace = w.trace.query(TraceFilter { entity: .Some(e), kind: .Some(.ComponentMutated) })
+    assert trace.len() == 1
+    assert trace[0].old_bytes[0] == 0 && trace[0].new_bytes[0] == 1
+    let pooled = lease(w.host, { mut p => p.pages.pooled_count() })
+    w.release_snapshot(move snap)
+    assert lease(w.host, { mut p => p.pages.pooled_count() }) == pooled + 1
+}
+test "sound readers are independent and tuner edits follow commit and revert" {
+    let w = World.new(13, 60, .Standalone)
+    defer World.release(move w)
+    let d = health(false)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { tuners: [d.clone()], intents: [d.clone()] })?
+    let original = w.state_digest()
+    let sound = mycelium.api.PlaySoundEvent.schema()
+    let bytes = sound.default_bytes.clone()
+    w.visit({ mut _v, mut q =>
+        for i in 0..260 {
+            bytes.put_u64_le(0, i)
+            q.emit_event(sound.slug_hash, bytes)
+        }
+        q.write_tuner(d.slug_hash, [35u8, 0, 0, 0])
+        q.send_intent(7, d.slug_hash, [2u8, 0, 0, 0])
+    })
+    let first: u64 = 0
+    let cursor = w.sounds().read_since(0, { event =>
+        if first == 0 { first = event.clip.value }
+    })
+    assert first == 4 && cursor == 260
+    let last: u64 = 0
+    let _ = w.sounds().read_since(259, { event => last = event.clip.value })
+    assert last == 259
+    assert w.tuners().is_dirty(d.slug_hash) && w.state_digest() != original
+    w.revert_tuner(d.slug_hash)
+    assert w.state_digest() == original
+    let seen: u32 = 0
+    w.visit({ mut v, mut q =>
+        v.read_intents(d.slug_hash, { player, row => if row[0] == 2 { seen = player } })
+        q.write_tuner(d.slug_hash, [49u8, 0, 0, 0])
+    })
+    assert seen == 7
+    w.commit_tuner(d.slug_hash)
+    w.revert_tuner(d.slug_hash)
+    assert w.tuners().read(d.slug_hash) is .Some(row) && row[0] == 49
+    assert !w.tuners().is_dirty(d.slug_hash)
+}
+test "cross-page swap remove repairs locations, including the overflow single-row case" {
+    let w = World.new(71, 60, .Server)
+    defer World.release(move w)
+    let big = mycelium.schema.Descriptor.new("large", 8, [mycelium.schema.FieldDescriptor.new("id", .U64, 0)], Vec.zeroed_u8(70000))
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { components: [big.clone()] })?
+    let id = w.resolve_id("large").get()?
+    let one = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let two = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let row = big.default_bytes.clone()
+    assert w.insert_raw(one, id, row)
+    row.put_u64_le(0, 123)
+    assert w.insert_raw(two, id, row)
+    let snap = w.snapshot()
+    defer WorldSnapshot.release(move snap)
+    assert w.remove(one, id)
+    row.put_u64_le(0, 0)
+    assert w.read_raw(two, id, mut row.view_of_mut()) && std.bytes.load_u64_le(row, 0) == 123
+    w.restore(snap)
+    assert w.read_raw(one, id, mut row.view_of_mut()) && std.bytes.load_u64_le(row, 0) == 0
+}
+
+test "ten thousand migrated rows retain stable bindings across removal and return" {
+    let w = World.new(27, 60, .Server)
+    defer World.release(move w)
+    let first = mycelium.api.ModuleManifest { components: [health(false)] }
+    let _ = w.apply_module_manifest(first)?
+    let id = w.resolve_id("health").get()?
+    for i in 0..10000 {
+        let entity = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(entity, id, [i.to_u8() % 70, 0, 0, 0])
+    }
+    let candidate = mycelium.api.ModuleManifest { components: [health(true)] }
+    let report = w.apply_module_manifest(candidate)?
+    assert report.rewritten_rows == 10000
+    let n: u64 = 0
+    w.visit({ mut v, mut _q =>
+        v.read_pages(id, { entities, bytes =>
+            for j in 0..entities.len() {
+                let hp = std.bytes.load_u64_le(bytes, j * 16)
+                let armor = std.f32.from_bits(std.bytes.load_u32_le(bytes, j * 16 + 8))
+                assert hp == (entities[j].slot().to_u8() % 70).to_u64() && armor == 25.0
+                n += 1
+            }
+        })
+    })
+    assert n == 10000
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {})?
+    let _ = w.apply_module_manifest(first)?
+    assert w.resolve_id("health") == .Some(id)
+    lease(w.host, { mut p =>
+        assert p.pages.pooled_count() + w.state.storage.tables[0].pages.len() == p.pages.allocations
+    })
+}
+
+test "scrubbing 1200 ticks and replaying inputs returns to the live digest" {
+    let w = World.new(17, 60, .Standalone)
+    defer World.release(move w)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "roll" }] })?
+    let ring = RewindRing.new(60)
+    defer RewindRing.release(move ring)
+    for t in 1..=1273 {
+        w.set_action(0, Action { hash: 13, held: t % 11 != 0, value: 0.0 })
+        ring.record(w)
+        roll(mut w)
+    }
+    let inspection = ring.reconstruct_tick(73, { mut v => roll(mut v) }).get()?
+    defer World.release(move inspection)
+    for t in 74..=1273 {
+        inspection.set_action(0, Action { hash: 13, held: t % 11 != 0, value: 0.0 })
+        roll(mut inspection)
+    }
+    assert inspection.state_digest() == w.state_digest()
+    let branch = ring.reconstruct_tick(94, { mut v => roll(mut v) }).get()?
+    defer World.release(move branch)
+    ring.record_keyframe(branch)
+    assert ring.replay_window(120).is_none()
+    assert ring.replay_window(93).is_some()
+}
+fn roll(mut w: World) {
+    w.step_with({ _, _, _, mut v, mut _q => if v.action_held(0, 13) { let _ = v.random_u64() } })
+}
