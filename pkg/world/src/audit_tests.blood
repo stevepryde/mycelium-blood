@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+fn audit_crate(mut w: mycelium.ecs.World, id: mycelium.schema.EntityId, local: math.Vec3) {
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d { position: local } }.write_bytes(mut row.view_of_mut())
+    let transform = w.resolve_id("world_transform3d") ?? mycelium.schema.ComponentId.UNBOUND
+    assert w.insert_raw(id, transform, row)
+    let bytes = Vec.zeroed_u8(mycelium.api.Collider3d.ROW_SIZE)
+    mycelium.api.Collider3d {}.write_bytes(mut bytes.view_of_mut())
+    let collider = w.resolve_id("collider3d") ?? mycelium.schema.ComponentId.UNBOUND
+    assert w.insert_raw(id, collider, bytes)
+}
+test "cpu audit measures floating crate with source lineage and tolerates a centimetre" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let cache = HierarchyTransformCache.new()
+    let lineage = LineageTable.new()
+    let origin = OriginKind.Prefab { file: "crate.ron", prefab_slug: "crate", key_path: "base" }
+    let source = lineage.register(origin.clone())?
+    let id = world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    assert world.set_lineage(id, source)
+    let p = PhysicsPartition.new(8.0)
+    p.admit_chunk(mycelium.schema.ChunkCoord.ZERO, test_floor(mycelium.schema.ChunkCoord.ZERO, 8.0))
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile {})
+    let range = ChunkRange { min: mycelium.schema.ChunkCoord.ZERO, max: mycelium.schema.ChunkCoord.ZERO }
+    audit_crate(mut world, id, math.Vec3.new(2.0, 1.25, 2.0))
+    cache.update(mut world, 8.0)
+    let findings = audit_region_cpu(world, cache, p, nav, lineage, range)?
+    assert findings.len() == 1 && findings[0].kind == .FloatingProp
+    assert findings[0].entity == .Some(id) && findings[0].lineage == origin
+    assert (findings[0].metric - 0.25).abs() < 0.00001
+    audit_crate(mut world, id, math.Vec3.new(2.0, 1.01, 2.0))
+    cache.update(mut world, 8.0)
+    assert audit_region_cpu(world, cache, p, nav, lineage, range)?.is_empty()
+}
+test "cpu audit reports penetration and coplanar area in canonical order" {
+    let w = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let cache = HierarchyTransformCache.new()
+    let lineage = LineageTable.new()
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile {})
+    let range = ChunkRange { min: mycelium.schema.ChunkCoord.ZERO, max: mycelium.schema.ChunkCoord.ZERO }
+    let p = PhysicsPartition.new(8.0)
+    let first = Vec.new<AuditFinding>()
+    for reversed in [false, true] {
+        let d = ChunkPhysicsData.new(mycelium.schema.ChunkCoord.ZERO)
+        let centers = [math.Vec3.splat(1.0), math.Vec3.new(1.85, 1.1, 1.1), math.Vec3.splat(4.0), math.Vec3.new(4.1, 5.001, 4.1)]
+        for i in 0..4 {
+            let j = if reversed { 3 - i } else { i }
+            let _ = d.static_primitives.insert(test_box(j, centers[j], math.Vec3.splat(0.5)))
+            d.metadata.insert(j, ColliderOwner { entity: mycelium.schema.EntityId.new(j.to_u32(), 1) })
+        }
+        p.admit_chunk(mycelium.schema.ChunkCoord.ZERO, move d)
+        let findings = audit_region_cpu(w, cache, p, nav, lineage, range)?
+        assert findings.len() == 2
+        assert findings[0].kind == .SolidPenetration && (findings[0].metric - 0.15).abs() < 0.00001
+        assert findings[1].kind == .ZFighting && (findings[1].metric - 0.001).abs() < 0.00001
+        if reversed { assert findings == first } else { first = move findings }
+    }
+}
+test "cpu audit identifies elevated island and a narrow passage" {
+    let w = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile {})
+    let d = ChunkPhysicsData.new(mycelium.schema.ChunkCoord.ZERO)
+    let _ = d.static_primitives.insert(test_box(1, math.Vec3.new(2.0, 0.0, 4.0), math.Vec3.new(2.0, 0.5, 4.0)))
+    let _ = d.static_primitives.insert(test_box(2, math.Vec3.new(6.25, 2.0, 4.0), math.Vec3.new(0.25, 0.5, 2.0)))
+    nav.admit_tile(bake_chunk_nav_tile(mycelium.schema.ChunkCoord.ZERO, 8.0, d, nav.profile)?)
+    let p = PhysicsPartition.new(8.0)
+    let range = ChunkRange { min: mycelium.schema.ChunkCoord.ZERO, max: mycelium.schema.ChunkCoord.ZERO }
+    let findings = audit_region_cpu(w, HierarchyTransformCache.new(), p, nav, LineageTable.new(), range)?
+    assert findings.len() > 1 && findings[0].kind == .NavIsland && findings[0].position.local.y == 2.5
+    assert findings[1].kind == .ChokePoint && findings[1].metric == 0.5
+}
+
+test "cpu audit separates edge-only mesh contact from overlapping triangles" {
+    let w = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let p = PhysicsPartition.new(8.0)
+    let d = ChunkPhysicsData.new(mycelium.schema.ChunkCoord.ZERO)
+    let a = math.Vec3.new(1.0, 1.0, 1.0)
+    let b = math.Vec3.new(1.0, 1.0, 3.0)
+    let c = math.Vec3.new(3.0, 1.0, 1.0)
+    let shift = math.Vec3.Y.scale(0.001)
+    d.static_mesh = .Some(sgl.physics.TriangleSet.new([a, b, c, math.Vec3.new(3.0, 1.0, 3.0), a.add(shift), b.add(shift), c.add(shift)],
+        [0u32, 1, 2, 1, 2, 3, 4, 5, 6], [1u64, 2, 3])?)
+    p.admit_chunk(mycelium.schema.ChunkCoord.ZERO, move d)
+    let findings = audit_region_cpu(w, HierarchyTransformCache.new(), p, NavMeshWorld.new(8.0, NavAgentProfile {}),
+        LineageTable.new(), ChunkRange { min: mycelium.schema.ChunkCoord.ZERO, max: mycelium.schema.ChunkCoord.ZERO })?
+    assert findings.len() == 1 && findings[0].kind == .ZFighting
+    assert (findings[0].metric - 0.001).abs() < 0.00001
+}
+
+test "cpu audit measures a quarter metre of flat terrain penetration" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let d = ChunkPhysicsData.new(chunk)
+    d.terrain_field = .Some(sgl.physics.HeightField.new([0.0f32, 0.0, 0.0, 0.0], 2, 2, 8.0, math.Vec3.ZERO, [20u64])?)
+    let _ = d.static_primitives.insert(test_box(7, math.Vec3.new(4.0, 0.25, 4.0), math.Vec3.splat(0.5)))
+    let owner = mycelium.schema.EntityId.new(1, 1).get()?
+    d.metadata.insert(7, ColliderOwner { entity: .Some(owner) })
+    let p = PhysicsPartition.new(8.0)
+    p.admit_chunk(chunk, move d)
+    let findings = audit_region_cpu(world, HierarchyTransformCache.new(), p, NavMeshWorld.new(8.0, NavAgentProfile {}),
+        LineageTable.new(), ChunkRange { min: chunk, max: chunk })?
+    assert findings.len() == 1 && findings[0].kind == .SolidPenetration
+    assert findings[0].entity == .Some(owner) && (findings[0].metric - 0.25).abs() < 0.00001
+}
+test "cpu audit keeps deepest penetration per canonical mesh entity pair" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let d = ChunkPhysicsData.new(chunk)
+    let a = math.Vec3.new(1.0, 1.0, 1.0)
+    let b = math.Vec3.new(1.0, 1.0, 7.0)
+    let c = math.Vec3.new(7.0, 1.0, 1.0)
+    let shift = math.Vec3.Y.scale(0.125)
+    d.static_mesh = .Some(sgl.physics.TriangleSet.new([a, b, c, a.add(shift), b.add(shift), c.add(shift)],
+        [0u32, 1, 2, 3, 4, 5], [11u64, 12])?)
+    let _ = d.static_primitives.insert(test_box(7, math.Vec3.new(2.0, 1.25, 2.0), math.Vec3.splat(0.5)))
+    let mesh = mycelium.schema.EntityId.new(1, 1).get()?
+    let box = mycelium.schema.EntityId.new(2, 1).get()?
+    for k in [11u64, 12u64] { d.metadata.insert(k, ColliderOwner { entity: .Some(mesh) }) }
+    d.metadata.insert(7, ColliderOwner { entity: .Some(box) })
+    let p = PhysicsPartition.new(8.0)
+    p.admit_chunk(chunk, move d)
+    let findings = audit_region_cpu(world, HierarchyTransformCache.new(), p, NavMeshWorld.new(8.0, NavAgentProfile {}),
+        LineageTable.new(), ChunkRange { min: chunk, max: chunk })?
+    assert findings.len() == 1 && findings[0].kind == .SolidPenetration
+    assert findings[0].entity == .Some(mesh) && findings[0].other_entity == .Some(box)
+    assert (findings[0].metric - 0.375).abs() < 0.00001
+}
+test "cpu audit respects convex cut plane after rotation and scaling" {
+    let c = mycelium.api.Collider3d { half_extents: math.Vec3.ONE, has_cut: true, cut_normal: math.Vec3.X, cut_offset: 0.25 }
+    let pose = CachedWorldPose { local_matrix: math.Mat4.from_scale_rotation_translation(math.Vec3.new(2.0, 1.0, 1.0),
+        math.Quat.from_rotation_y(std.f32.HALF_PI), math.Vec3.ZERO) }
+    let hull = sgl.physics.Collider.new(1, world_box(c, pose).get()?, math.Vec3.ZERO)
+    let inside = test_box(2, math.Vec3.Z.scale(-0.6), math.Vec3.splat(0.25))
+    let clear = test_box(3, math.Vec3.Z.scale(-1.0), math.Vec3.splat(0.25))
+    assert (solid_depth(hull, inside) - 0.15).abs() < 0.00001
+    assert solid_depth(hull, clear) <= 0.0
+}
+test "deeply overlapping small spheres report exact signed penetration depth" {
+    let a = sgl.physics.Collider.new(1u64, sgl.physics.Shape.Ball(0.04), math.Vec3.new(1.0, 1.0, 1.0))
+    let b = sgl.physics.Collider.new(2u64, sgl.physics.Shape.Ball(0.04), math.Vec3.new(1.01, 1.0, 1.0))
+    assert (solid_depth(a, b) - 0.07).abs() < 0.0001
+}

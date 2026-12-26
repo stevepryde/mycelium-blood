@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+// Faces are triangles or rectangles in the first collider's chunk frame.
+struct AuditFace { points: [math.Vec3; 4], count: u64, normal: math.Vec3 }
+fn audit_faces(c: sgl.physics.Collider<math.Vec3>, visit: AuditFace -> ()) {
+    match c.shape {
+        .Box(h) => {
+            let axes = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+            for i in 0..3 {
+                let u = axes[(i + 1) % 3].mul(h)
+                let v = axes[(i + 2) % 3].mul(h)
+                for sign in [-1.0f32, 1.0f32] {
+                    let normal = axes[i].scale(sign)
+                    let p = c.position.add(normal.mul(h))
+                    visit(AuditFace { normal, count: 4, points: [p.sub(u).sub(v), p.add(u).sub(v), p.add(u).add(v), p.sub(u).add(v)] })
+                }
+            }
+        },
+        .Convex(hull) => {
+            let points = hull.points()
+            if points.len() != 3 { return }
+            let a = c.position.add(points[0])
+            let b = c.position.add(points[1])
+            let d = c.position.add(points[2])
+            let .Some(normal) = b.sub(a).cross(d.sub(a)).try_normalize() else { return }
+            visit(AuditFace { normal, count: 3, points: [a, b, d, a] })
+        },
+        _ => {},
+    }
+}
+fn project_face(f: AuditFace, axis: math.Vec3) -> (f32, f32) {
+    let lo = f.points[0].dot(axis)
+    let hi = lo
+    for i in 1..f.count {
+        let d = f.points[i].dot(axis)
+        lo = std.f32.min(lo, d)
+        hi = std.f32.max(hi, d)
+    }
+    (lo, hi)
+}
+// Positive overlap on every in-plane edge normal rejects edge-only
+// contact and disjoint triangles with overlapping bounding rectangles.
+fn face_overlap(a: AuditFace, b: AuditFace) -> bool {
+    for i in 0..a.count {
+        let edge = a.points[(i + 1) % a.count].sub(a.points[i])
+        let axis = a.normal.cross(edge)
+        let (lo, hi) = project_face(a, axis)
+        let (u, v) = project_face(b, axis)
+        if hi <= u || v <= lo { return false }
+    }
+    true
+}
+fn face_separation(a: sgl.physics.Collider<math.Vec3>, b: sgl.physics.Collider<math.Vec3>) -> Option<f32> {
+    let best = 0.002f32
+    audit_faces(a) { first =>
+        audit_faces(b) { second =>
+            if first.normal.dot(second.normal).abs() < 0.999999 { return }
+            let distance = first.points[0].sub(second.points[0]).dot(first.normal).abs()
+            if distance < best && face_overlap(first, second) && face_overlap(second, first) { best = distance }
+        }
+    }
+    if best < 0.002 { .Some(best) } else { .None }
+}
+fn triangle_depth(face: AuditFace, center: math.Vec3, h: math.Vec3) -> f32 {
+    let depth = std.f32.MAX
+    for axis in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z, face.normal] {
+        let (lo, hi) = project_face(face, axis)
+        let r = h.dot(axis.abs())
+        let d = center.dot(axis)
+        depth = std.f32.min(depth, std.f32.min(d + r - lo, hi + r - d))
+    }
+    for i in 0..3 {
+        let edge = face.points[(i + 1) % 3].sub(face.points[i])
+        for v in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+            let .Some(axis) = edge.cross(v).try_normalize() else { continue }
+            let (lo, hi) = project_face(face, axis)
+            let r = h.dot(axis.abs())
+            let d = center.dot(axis)
+            depth = std.f32.min(depth, std.f32.min(d + r - lo, hi + r - d))
+        }
+    }
+    depth
+}
+fn seg_point_dist(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let len2 = ab.dot(ab)
+    if len2 <= 1e-12 { return p.sub(a).length() }
+    let t = std.f32.clamp(p.sub(a).dot(ab) / len2, 0.0, 1.0)
+    p.sub(a.add(ab.scale(t))).length()
+}
+fn seg_seg_dist(a0: math.Vec3, a1: math.Vec3, b0: math.Vec3, b1: math.Vec3) -> f32 {
+    let d1 = a1.sub(a0)
+    let d2 = b1.sub(b0)
+    let r = a0.sub(b0)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    if a <= 1e-12 && e <= 1e-12 { return r.length() }
+    if a <= 1e-12 { return seg_point_dist(a0, b0, b1) }
+    if e <= 1e-12 { return seg_point_dist(b0, a0, a1) }
+    let c = d1.dot(r)
+    let b = d1.dot(d2)
+    let denom = a * e - b * b
+    let s = if denom > 1e-12 { std.f32.clamp((b * f - c * e) / denom, 0.0, 1.0) } else { 0.0 }
+    let t = (b * s + f) / e
+    if t < 0.0 {
+        t = 0.0
+        s = std.f32.clamp(-c / a, 0.0, 1.0)
+    } else if t > 1.0 {
+        t = 1.0
+        s = std.f32.clamp((b - c) / a, 0.0, 1.0)
+    }
+    a0.add(d1.scale(s)).sub(b0.add(d2.scale(t))).length()
+}
+fn box_signed_dist(p: math.Vec3, center: math.Vec3, h: math.Vec3) -> f32 {
+    let q = p.sub(center).abs().sub(h)
+    let out = q.max(math.Vec3.ZERO).length()
+    let inside = std.f32.min(std.f32.max(q.x, std.f32.max(q.y, q.z)), 0.0)
+    out + inside
+}
+fn round_depth(a: sgl.physics.Collider<math.Vec3>, b: sgl.physics.Collider<math.Vec3>) -> Option<f32> {
+    let (axis, radius) = match a.shape {
+        .Ball(r) => (math.Vec3.ZERO, r),
+        .Capsule { half_axis, radius } => (half_axis, radius),
+        _ => { return .None },
+    }
+    match b.shape {
+        .Ball(rb) => {
+            let d = if axis == math.Vec3.ZERO { a.position.sub(b.position).length() }
+                else { seg_point_dist(b.position, a.position.sub(axis), a.position.add(axis)) }
+            return .Some(radius + rb - d)
+        },
+        .Capsule { half_axis: hb, radius: rb } => {
+            let d = if axis == math.Vec3.ZERO { seg_point_dist(a.position, b.position.sub(hb), b.position.add(hb)) }
+                else { seg_seg_dist(a.position.sub(axis), a.position.add(axis), b.position.sub(hb), b.position.add(hb)) }
+            return .Some(radius + rb - d)
+        },
+        .Box(h) if b.cut.is_none() && axis == math.Vec3.ZERO => {
+            return .Some(radius - box_signed_dist(a.position, b.position, h))
+        },
+        _ => {},
+    }
+    let core: sgl.physics.Shape<math.Vec3> = if axis == math.Vec3.ZERO { .Box(math.Vec3.ZERO) } else { .Capsule { half_axis: axis, radius: 0.0 } }
+    let sep = sgl.physics.distance(core, a.position, b)?
+    .Some(radius - sep.distance)
+}
+fn solid_depth(a: sgl.physics.Collider<math.Vec3>, b: sgl.physics.Collider<math.Vec3>) -> f32 {
+    let delta = a.position.sub(b.position).abs()
+    let overlap = a.shape.half_extents().add(b.shape.half_extents()).sub(delta)
+    let depth = std.f32.min(overlap.x, std.f32.min(overlap.y, overlap.z))
+    if depth <= 0.0 { return 0.0 }
+    if a.shape is .Box(_) && b.shape is .Box(_) && a.cut.is_none() && b.cut.is_none() { return depth }
+    if round_depth(a, b) is .Some(d) { return d }
+    if round_depth(b, a) is .Some(d) { return d }
+    let result = 0.0f32
+    if a.shape is .Box(h) && a.cut.is_none() && b.shape is .Convex(hull) && hull.points().len() == 3 {
+        audit_faces(b) { f => result = triangle_depth(f, a.position, h) }
+    } else if b.shape is .Box(h) && b.cut.is_none() && a.shape is .Convex(hull) && hull.points().len() == 3 {
+        audit_faces(a) { f => result = triangle_depth(f, b.position, h) }
+    } else { return hull_depth(audit_vertices(a), audit_vertices(b)) }
+    result
+}
+
+// Project hulls on face normals and edge cross products. Testing all
+// vertex pairs/triples includes the support edges and faces without
+// requiring topology from SGL's point-only convex hulls.
+fn audit_vertices(c: sgl.physics.Collider<math.Vec3>) -> BoxVertices {
+    let v = BoxVertices {}
+    match c.shape {
+        .Box(h) => {
+            if c.cut is .Some(plane) { v = box_vertices(h, plane.normal(), plane.offset()) }
+            else { v = box_vertices(h, math.Vec3.ZERO, 0.0) }
+        },
+        .Convex(hull) => {
+            for point in hull.points() { v.points[v.count] = point; v.count += 1 }
+        },
+        _ => {},
+    }
+    for i in 0..v.count { v.points[i] = v.points[i].add(c.position) }
+    v
+}
+fn hull_projection(v: BoxVertices, axis: math.Vec3) -> (f32, f32) {
+    let low = std.f32.MAX
+    let high = -std.f32.MAX
+    for i in 0..v.count {
+        let d = v.points[i].dot(axis)
+        low = std.f32.min(low, d)
+        high = std.f32.max(high, d)
+    }
+    (low, high)
+}
+fn axis_depth(a: BoxVertices, b: BoxVertices, n: math.Vec3) -> f32 {
+    let .Some(axis) = n.try_normalize() else { return std.f32.MAX }
+    let (lo, hi) = hull_projection(a, axis)
+    let (u, v) = hull_projection(b, axis)
+    std.f32.min(hi - u, v - lo)
+}
+fn face_depth(a: BoxVertices, b: BoxVertices) -> f32 {
+    let depth = std.f32.MAX
+    for i in 0..a.count {
+        for j in i + 1..a.count {
+            let edge = a.points[j].sub(a.points[i])
+            for k in j + 1..a.count {
+                depth = std.f32.min(depth, axis_depth(a, b, edge.cross(a.points[k].sub(a.points[i]))))
+                if depth <= 0.0 { return 0.0 }
+            }
+        }
+    }
+    depth
+}
+fn hull_depth(a: BoxVertices, b: BoxVertices) -> f32 {
+    if a.count == 0 || b.count == 0 || (a.count <= 3 && b.count <= 3) { return 0.0 }
+    let depth = std.f32.min(face_depth(a, b), face_depth(b, a))
+    if depth <= 0.0 { return 0.0 }
+    for i in 0..a.count {
+        for j in i + 1..a.count {
+            let edge = a.points[j].sub(a.points[i])
+            for u in 0..b.count {
+                for v in u + 1..b.count {
+                    depth = std.f32.min(depth, axis_depth(a, b, edge.cross(b.points[v].sub(b.points[u]))))
+                    if depth <= 0.0 { return 0.0 }
+                }
+            }
+        }
+    }
+    depth
+}

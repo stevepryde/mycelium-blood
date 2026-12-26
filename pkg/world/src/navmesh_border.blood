@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+// Keep physical border geometry separate from walkability. A wall can
+// invalidate a neighbor's clearance even when its own column has no floor.
+fn border_geometry(data: ChunkPhysicsData, size: f32, profile: NavAgentProfile) -> Vec<sgl.physics.Collider<math.Vec3>> fails { sgl.physics.Unanswered } {
+    let border = Vec.new<sgl.physics.Collider<math.Vec3>>()
+    let margin = std.f32.max(profile.radius, profile.cell_size)
+    let lo = math.Vec3.new(-margin, -profile.step_height, -margin)
+    let hi = math.Vec3.new(size + margin, size + profile.height, size + margin)
+    visit_static(data, lo, hi, math.Vec3.ZERO) { c =>
+        if !solid_floor(c) { return }
+        let h = c.shape.half_extents()
+        let a = c.position.sub(h)
+        let b = c.position.add(h)
+        if a.x <= margin || a.z <= margin || b.x >= size - margin || b.z >= size - margin { border.push(c) }
+    }?
+    border
+}
+fn NavTile.set_border(mut t: NavTile, side: u64, geometry: [sgl.physics.Collider<math.Vec3>]) -> bool {
+    let .Some(chunk) = cardinal(t.chunk, side) else { return false }
+    let offset = mycelium.api.WorldPos3d { chunk }.relative_to(t.chunk, t.size)
+    let bit = 1u32 << side.to_u32()
+    let changed = false
+    let pitch = t.pitch()
+    let overhang = 0.0f32
+    for c in geometry {
+        let h = c.shape.half_extents()
+        let inward = match side {
+            0 => c.position.x + h.x + offset.x,
+            1 => t.size - (c.position.x - h.x + offset.x),
+            2 => c.position.z + h.z + offset.z,
+            _ => t.size - (c.position.z - h.z + offset.z),
+        }
+        overhang = std.f32.max(overhang, inward)
+    }
+    let rows = std.num.min(t.width, std.f32.ceil((t.profile.radius + overhang) / pitch).to_u64())
+    for row in 0..rows {
+        let across = if side % 2 == 0 { row } else { t.width - 1 - row }
+        for k in 0..t.width {
+            let i = if side < 2 { k * t.width + across } else { across * t.width + k }
+            if !t.cells[i].surface { continue }
+            let p = t.center(i).local.sub(offset)
+            let low = std.f32.min(t.profile.step_height, t.profile.height)
+            let h = (t.profile.height - low) * 0.5
+            let r = t.profile.radius + pitch * 0.5
+            let half = math.Vec3.new(r, h, r)
+            let center = p.add(math.Vec3.Y.scale(low + h + 0.001))
+            let prior = t.cells[i].border
+            t.cells[i].border = prior & ~bit
+            for c in geometry {
+                let gap = center.sub(c.position).abs().sub(half).sub(c.shape.half_extents())
+                if gap.x > 0.0 || gap.y > 0.0 || gap.z > 0.0 { continue }
+                if sgl.physics.distance(sgl.physics.Shape.Box(half), center, c) is .Some(sep) && sep.distance == 0.0 {
+                    t.cells[i].border |= bit
+                    break
+                }
+            }
+            if prior != t.cells[i].border { changed = true }
+        }
+    }
+    changed
+}
+pub fn bake_chunk_nav_tile_in_partition(chunk: mycelium.schema.ChunkCoord, physics: PhysicsPartition, profile: NavAgentProfile) -> NavTile fails { sgl.physics.Unanswered } {
+    let .Some(i) = physics.residents.lookup(chunk) else { fail sgl.physics.Unanswered {} }
+    let t = bake_chunk_nav_tile(chunk, physics.chunk_size, physics.chunks[i], profile)?
+    let changed = false
+    for side in 0..4 {
+        let .Some(c) = cardinal(chunk, side) else { continue }
+        let .Some(j) = physics.residents.lookup(c) else { continue }
+        let border = border_geometry(physics.chunks[j], physics.chunk_size, profile)?
+        if t.set_border(side, border) { changed = true }
+    }
+    if changed { t.regions() }
+    t
+}

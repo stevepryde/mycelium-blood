@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Copy, Eq)
+pub struct NavAgentProfile {
+    pub radius: f32 = 0.4, pub height: f32 = 1.8, pub max_slope_deg: f32 = 45.0,
+    pub step_height: f32 = 0.35, pub cell_size: f32 = 0.5,
+}
+pub fn NavAgentProfile.valid(p: NavAgentProfile) -> bool {
+    for v in [p.radius, p.height, p.max_slope_deg, p.step_height, p.cell_size] {
+        if v <= 0.0 || !v.is_finite() { return false }
+    }
+    p.max_slope_deg <= 90.0
+}
+@derive(Copy)
+struct NavCell {
+    height: f32 = 0.0, surface: bool = false, cuts: u32 = 0, border: u32 = 0, region_id: u64 = 0,
+}
+@derive(Copy)
+pub struct NavPortal { pub cell: u64, pub side: u64, pub adjacent: u64, pub linked: bool = false }
+pub struct NavTile {
+    pub chunk: mycelium.schema.ChunkCoord, pub profile: NavAgentProfile, pub size: f32, pub width: u64,
+    pub portals: Vec<NavPortal> = [],
+    priv cells: Vec<NavCell> = [], priv queue: Vec<u64> = [],
+    priv border: Vec<sgl.physics.Collider<math.Vec3>> = [],
+    priv neighbors: [Option<u64>; 4] = [.None; 4],
+}
+fn NavTile.pitch(t: NavTile) -> f32 { t.size / t.width.to_f32() }
+fn NavTile.center(t: NavTile, i: u64) -> mycelium.api.WorldPos3d {
+    mycelium.api.WorldPos3d { chunk: t.chunk, local: math.Vec3.new(((i % t.width).to_f32() + 0.5) * t.pitch(),
+        t.cells[i].height, ((i / t.width).to_f32() + 0.5) * t.pitch()) }
+}
+// Sides are paired (-X,+X,-Z,+Z). Wrapping gives the matching cell
+// across a boundary, but crossing it also requires a stitched portal.
+fn cell_step(i: u64, side: u64, n: u64) -> (u64, bool) {
+    let x = i % n
+    let z = i / n
+    match side {
+        0 => (z * n + (x + n - 1) % n, x == 0),
+        1 => (z * n + (x + 1) % n, x + 1 == n),
+        2 => (((z + n - 1) % n) * n + x, z == 0),
+        _ => (((z + 1) % n) * n + x, z + 1 == n),
+    }
+}
+fn NavCell.open(c: NavCell) -> bool { c.surface && c.cuts == 0 && c.border == 0 }
+fn NavTile.regions(mut t: NavTile) {
+    for cell in mut t.cells { cell.region_id = 0 }
+    t.portals.clear()
+    t.queue.clear()
+    for start in 0..t.cells.len() {
+        if !t.cells[start].open() || t.cells[start].region_id != 0 { continue }
+        t.cells[start].region_id = start + 1
+        t.queue.push(start)
+        while t.queue.try_pop() is .Some(i) {
+            for side in 0..4 {
+                let (j, border) = cell_step(i, side, t.width)
+                if border {
+                    t.portals.push(NavPortal { cell: i, side, adjacent: j })
+                    continue
+                }
+                if !t.cells[j].open() || t.cells[j].region_id != 0 { continue }
+                if (t.cells[i].height - t.cells[j].height).abs() > t.profile.step_height { continue }
+                t.cells[j].region_id = start + 1
+                t.queue.push(j)
+            }
+        }
+    }
+}
+fn solid_floor(c: sgl.physics.Collider<math.Vec3>) -> bool {
+    c.kind != .Sensor && (c.layers & LAYER_WORLD_SOLID) != 0
+}
+@derive(Copy)
+struct SolidSpan { bottom: f32, top: f32, walkable: bool }
+// One height per column. Merge contiguous solids from the bottom up,
+// leaving a suspended ceiling out of the supporting surface.
+fn sample_column(mut spans: Vec<SolidSpan>, data: ChunkPhysicsData, x: f32, z: f32, size: f32, profile: NavAgentProfile, slope: f32, pitch: f32) -> NavCell fails { sgl.physics.Unanswered } {
+    let top = math.Vec3.new(x, size + profile.height, z)
+    let down = math.Vec3.new(0.0, -top.y - profile.step_height, 0.0)
+    spans.clear()
+    visit_static(data, top, top, down) { c =>
+        if !solid_floor(c) { return }
+        let .Some(h) = single_cast(.Box(math.Vec3.ZERO), top, down, [c]) else { return }
+        let y = top.y + down.y * h.t
+        let base = c.position.y - c.shape.half_extents().y
+        let bottom = base
+        if !(c.shape is .Box(_)) || c.cut.is_some() {
+            let foot = math.Vec3.new(x, base - 1.0, z)
+            let up = math.Vec3.Y.scale(y - foot.y + 1.0)
+            if single_cast(.Box(math.Vec3.ZERO), foot, up, [c]) is .Some(back) { bottom = foot.y + up.y * back.t }
+        }
+        spans.push(SolidSpan { bottom, top: y, walkable: h.normal.y >= slope && y < size })
+    }?
+    if spans.is_empty() { return NavCell {} }
+    spans.sort_by { a, b => a.bottom.cmp(b.bottom) }
+    let cell = NavCell { surface: spans[0].walkable, height: spans[0].top }
+    for span in spans {
+        if span.bottom > cell.height + 0.0001 { break }
+        if span.top > cell.height || (span.top == cell.height && span.walkable) {
+            cell = NavCell { surface: span.walkable, height: span.top }
+        }
+    }
+    if !cell.surface { return cell }
+    // Test the body above the step band, including nearby walls whose
+    // footprints miss the centre ray. The upward ray covers low ceilings.
+    let feet = math.Vec3.new(x, cell.height + 0.001, z)
+    let up = math.Vec3.Y.scale(profile.height - 0.002)
+    let extent = profile.radius + pitch * 0.5
+    let r = math.Vec3.new(extent, 0.0, extent)
+    let ramp_low = std.f32.min(profile.height - 0.05,
+        std.f32.max(profile.step_height, extent * 1.4142136 * std.f32.tan(profile.max_slope_deg * 0.01745329252) + 0.02))
+    visit_static(data, feet.sub(r), feet.add(r), up) { c =>
+        if !solid_floor(c) { return }
+        if single_cast(.Box(math.Vec3.ZERO), feet, up, [c]) is .Some(h) && h.t > 0.0 && h.t < 1.0 {
+            cell.surface = false
+        }
+        let walkable_ramp = false
+        if c.shape is .Convex(hull) && hull.points().len() == 3 {
+            let pts = hull.points()
+            let n = pts[1].sub(pts[0]).cross(pts[2].sub(pts[0])).try_normalize() ?? math.Vec3.ZERO
+            if n.y.abs() >= slope { walkable_ramp = true }
+        }
+        let low = std.f32.min(if walkable_ramp { ramp_low } else { profile.step_height }, profile.height)
+        let axis = math.Vec3.Y.scale(std.f32.max(0.0, profile.height - low - 0.002) * 0.5)
+        let center = feet.add(math.Vec3.Y.scale(low)).add(axis)
+        if sgl.physics.distance(sgl.physics.Shape.Box(r.add(axis)), center, c) is .Some(sep) && sep.distance == 0.0 {
+            cell.surface = false
+        }
+    }?
+    cell
+}
+pub fn bake_chunk_nav_tile(chunk: mycelium.schema.ChunkCoord, chunk_size: f32, physics_data: ChunkPhysicsData, profile: NavAgentProfile) -> NavTile fails { sgl.physics.Unanswered } {
+    assert profile.valid() && chunk_size > 0.0 && chunk_size.is_finite() && chunk == physics_data.chunk
+    let n = std.f32.ceil(chunk_size / profile.cell_size).to_u64()
+    let t = NavTile { chunk, profile, size: chunk_size, width: n }
+    t.border = border_geometry(physics_data, chunk_size, profile)?
+    let slope = std.f32.cos(profile.max_slope_deg * 0.01745329252)
+    let pitch = t.pitch()
+    let halo = Vec.new<NavCell>()
+    let spans = Vec.new<SolidSpan>()
+    for z in 0..n + 2 {
+        for x in 0..n + 2 {
+            halo.push(sample_column(mut spans, physics_data, (x.to_f32() - 0.5) * pitch, (z.to_f32() - 0.5) * pitch, chunk_size, profile, slope, pitch)?)
+        }
+    }
+    for z in 1..=n {
+        for x in 1..=n {
+            let i = z * (n + 2) + x
+            let cell = halo[i]
+            // Border geometry can extend into the tile from a neighboring
+            // cliff. Missing halo samples are resolved by resident stitching.
+            for j in [i - 1, i + 1, i - n - 2, i + n + 2] {
+                if profile.radius > pitch * 0.5 && halo[j].surface && halo[j].height > cell.height + profile.step_height {
+                    cell.surface = false
+                }
+            }
+            t.cells.push(cell)
+        }
+    }
+    t.regions()
+    t
+}

@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Copy, Eq, Ord)
+pub enum AuditFindingKind { FloatingProp, SolidPenetration, ZFighting, NavIsland, ChokePoint }
+
+@derive(Eq)
+pub struct AuditFinding {
+    pub kind: AuditFindingKind, pub entity: Option<mycelium.schema.EntityId> = .None, pub other_entity: Option<mycelium.schema.EntityId> = .None,
+    pub chunk: mycelium.schema.ChunkCoord, pub position: mycelium.api.WorldPos3d, pub metric: f32, pub lineage: OriginKind = .Dynamic, pub message: str,
+}
+fn audit_order(a: AuditFinding, b: AuditFinding) -> std.Ordering {
+    if a.chunk != b.chunk { return a.chunk.cmp(b.chunk) }
+    if a.kind != b.kind { return a.kind.cmp(b.kind) }
+    if a.entity != b.entity { return owner_key(a.entity).cmp(owner_key(b.entity)) }
+    if a.other_entity != b.other_entity { return owner_key(a.other_entity).cmp(owner_key(b.other_entity)) }
+    let p = a.position.local
+    let q = b.position.local
+    if p.x != q.x { return p.x.cmp(q.x) }
+    if p.y != q.y { return p.y.cmp(q.y) }
+    if p.z != q.z { return p.z.cmp(q.z) }
+    if a.metric != b.metric { return a.metric.cmp(b.metric) }
+    a.lineage.cmp(b.lineage)
+}
+fn body_finding(body: DynamicBody, other: Option<mycelium.schema.EntityId>, table: LineageTable,
+    kind: AuditFindingKind, metric: f32, message: str) -> AuditFinding {
+    let lineage = if table.origin(body.owner.lineage) is .Some(origin) { origin.to_owned() } else { OriginKind.Dynamic }
+    AuditFinding { kind, entity: body.owner.entity, other_entity: other, chunk: body.chunk,
+        position: mycelium.api.WorldPos3d { chunk: body.chunk, local: body.collider.position }, metric, lineage, message: message.clone() }
+}
+@derive(Copy, Eq, Hash)
+struct AuditOwner { id: u64, chunk: mycelium.schema.ChunkCoord, collider: u64 }
+fn audit_owner(b: DynamicBody) -> AuditOwner {
+    if b.owner.entity is .Some(id) { return AuditOwner { id: id.raw(), chunk: mycelium.schema.ChunkCoord.ZERO, collider: 0 } }
+    AuditOwner { id: std.u64.MAX, chunk: b.chunk, collider: b.collider.id }
+}
+@derive(Copy, Eq, Hash)
+struct AuditPair { first: AuditOwner, second: AuditOwner }
+struct Penetrations { by_pair: Map<AuditPair, u64> = Map.new<AuditPair, u64>() }
+fn Penetrations.record(mut pairs: Penetrations, a: DynamicBody, b: DynamicBody, depth: f32, table: LineageTable, mut out: Vec<AuditFinding>) {
+    if depth <= 0.05 || (a.owner.entity.is_some() && a.owner.entity == b.owner.entity) { return }
+    let key = AuditPair { first: audit_owner(a), second: audit_owner(b) }
+    if pairs.by_pair.lookup(key) is .Some(i) {
+        if out[i].metric > depth { return }
+        let finding = body_finding(a, b.owner.entity, table, .SolidPenetration, depth, "Solid colliders intersect")
+        if depth > out[i].metric || audit_order(finding, out[i]) == .Less { out[i] = move finding }
+        return
+    }
+    pairs.by_pair.insert(key, out.len())
+    out.push(body_finding(a, b.owner.entity, table, .SolidPenetration, depth, "Solid colliders intersect"))
+}
+fn audit_pair(a: DynamicBody, b: DynamicBody, size: f32, table: LineageTable, mut pairs: Penetrations, mut out: Vec<AuditFinding>) {
+    if a.owner.entity.is_some() && a.owner.entity == b.owner.entity { return }
+    let p = mycelium.api.WorldPos3d { chunk: b.chunk, local: b.collider.position }
+    let other = sgl.physics.Collider { position: p.relative_to(a.chunk, size), ..b.collider }
+    let h = a.collider.shape.half_extents().add(other.shape.half_extents())
+    let gap = a.collider.position.sub(other.position).abs().sub(h)
+    if gap.x >= 0.002 || gap.y >= 0.002 || gap.z >= 0.002 { return }
+    let depth = solid_depth(a.collider, other)
+    pairs.record(a, b, depth, table, mut out)
+    if face_separation(a.collider, other) is .Some(distance) {
+        out.push(body_finding(a, b.owner.entity, table, .ZFighting, distance, "Overlapping coplanar faces"))
+    }
+}
+fn audit_bodies(world: mycelium.ecs.World, hierarchy: HierarchyTransformCache, physics: PhysicsPartition,
+    range: ChunkRange) -> Vec<DynamicBody> fails { sgl.physics.Unanswered } {
+    let bodies = Vec.new<DynamicBody>()
+    let seen = Map.new<mycelium.schema.EntityId, bool>()
+    for d in physics.chunks {
+        if !range.contains(d.chunk) { continue }
+        let hi = math.Vec3.splat(physics.chunk_size)
+        visit_primitives(d.static_primitives, math.Vec3.ZERO, hi) { c =>
+            if c.kind != .Solid { return }
+            let owner = d.metadata.lookup(c.id) ?? ColliderOwner {}
+            if owner.entity is .Some(id) { seen.insert(id, true) }
+            bodies.push(DynamicBody { chunk: d.chunk, collider: c, owner })
+        }
+        if d.static_mesh is .Some(mesh) {
+            visit_window(mesh, math.Vec3.ZERO, hi, math.Vec3.ZERO, mesh.len() > sgl.physics.MAX_QUERY_TRIANGLES, 0) { c =>
+                bodies.push(DynamicBody { chunk: d.chunk, collider: c, owner: d.metadata.lookup(c.id) ?? ColliderOwner {} })
+            }?
+        }
+    }
+    for b in physics.bodies {
+        if !range.contains(b.chunk) || b.collider.kind != .Solid { continue }
+        if b.owner.entity is .Some(id) { seen.insert(id, true) }
+        bodies.push(b.clone())
+    }
+    for bank in [hierarchy.authority.view_of(), hierarchy.local.view_of()] {
+        for slot in bank {
+            if !range.contains(slot.pose.position.chunk) { continue }
+            let .Some(id) = slot.id.get() else { continue }
+            if seen.contains(id) { continue }
+            if entity_body(world, slot, physics.chunk_size) is .Some(b) && b.collider.kind == .Solid { bodies.push(b) }
+        }
+    }
+    bodies
+}
+@derive(Copy)
+struct AuditInterval { index: u64, low: f64, high: f64 }
+// Sweep a single axis for broad-phase pruning. Narrow-phase coordinates
+// are still relative to the first body's chunk, including across seams.
+fn audit_intersections(bodies: [DynamicBody], size: f32, table: LineageTable, mut pairs: Penetrations, mut out: Vec<AuditFinding>) {
+    let sorted = Vec.with_capacity<AuditInterval>(bodies.len())
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        let x = b.chunk.x.to_f64() * size.to_f64() + b.collider.position.x.to_f64()
+        let r = b.collider.shape.half_extents().x.to_f64()
+        sorted.push(AuditInterval { index: i, low: x - r, high: x + r })
+    }
+    sorted.sort_by { a, b => a.low.cmp(b.low) }
+    for i in 0..sorted.len() {
+        let a = bodies[sorted[i].index]
+        for j in i + 1..sorted.len() {
+            if sorted[j].low > sorted[i].high + 0.002 { break }
+            let b = bodies[sorted[j].index]
+            let x = (owner_key(a.owner.entity), a.chunk, a.collider.id)
+            let y = (owner_key(b.owner.entity), b.chunk, b.collider.id)
+            if x <= y { audit_pair(a, b, size, table, mut pairs, mut out) }
+            else { audit_pair(b, a, size, table, mut pairs, mut out) }
+        }
+    }
+}
+// Stream just the terrain beneath each solid. Do not materialize a whole
+// field or compare terrain triangles with each other.
+fn audit_terrain(b: DynamicBody, physics: PhysicsPartition, range: ChunkRange, table: LineageTable,
+    mut pairs: Penetrations, mut out: Vec<AuditFinding>) fails { sgl.physics.Unanswered } {
+    if b.collider.shape is .Convex(hull) && hull.points().len() == 3 { return }
+    let size = physics.chunk_size
+    let h = b.collider.shape.half_extents()
+    let pos = mycelium.api.WorldPos3d { chunk: b.chunk, local: b.collider.position }
+    let low = pos.add_offset(h.scale(-1.0), size).chunk
+    let high = pos.add_offset(h, size).chunk
+    for z in low.z.to_i64()..=high.z.to_i64() {
+        for y in low.y.to_i64()..=high.y.to_i64() {
+            for x in low.x.to_i64()..=high.x.to_i64() {
+                let chunk = mycelium.schema.ChunkCoord.new(x.to_i32(), y.to_i32(), z.to_i32())
+                if !range.contains(chunk) { continue }
+                let .Some(i) = physics.residents.lookup(chunk) else { continue }
+                let d = physics.chunks[i]
+                let .Some(field) = d.terrain_field else { continue }
+                let center = pos.relative_to(chunk, size)
+                let local = sgl.physics.Collider { position: center, ..b.collider }
+                visit_window(field, center.sub(h), center.add(h), math.Vec3.ZERO, false, 0) { face =>
+                    let depth = solid_depth(local, face)
+                    if depth <= 0.05 { return }
+                    let ground = DynamicBody { chunk, collider: face, owner: d.metadata.lookup(face.id) ?? ColliderOwner {} }
+                    if owner_key(b.owner.entity) <= owner_key(ground.owner.entity) {
+                        pairs.record(b, ground, depth, table, mut out)
+                    } else { pairs.record(ground, b, depth, table, mut out) }
+                }?
+            }
+        }
+    }
+}
+fn audit_navigation(nav: NavMeshWorld, range: ChunkRange, mut out: Vec<AuditFinding>) {
+    let islands = nav.connected_islands(range)
+    for i in 1..islands.len() {
+        let position = islands[i].position
+        out.push(AuditFinding { kind: .NavIsland, chunk: position.chunk, position,
+            metric: islands[i].cell_count.to_f32(), message: "Disconnected walkable island" })
+    }
+    for node in 0..nav.tiles.len() * nav.area() {
+        let tile = nav.tiles[node / nav.area()]
+        if !range.contains(tile.chunk) || tile.cells[node % nav.area()].region_id == 0 { continue }
+        for side in [0u64, 2u64] {
+            if nav.step(node, side).is_some() { continue }
+            let along = 2 - side
+            if nav.step(node, along).is_none() || nav.step(node, along + 1).is_none() { continue }
+            let width = tile.pitch()
+            let cur = node
+            while width < 2.0 * nav.profile.radius {
+                let .Some(j) = nav.step(cur, side + 1) else { break }
+                cur = j
+                width += tile.pitch()
+            }
+            if width < 2.0 * nav.profile.radius {
+                let position = nav.position(node)
+                out.push(AuditFinding { kind: .ChokePoint, chunk: position.chunk, position,
+                    metric: width, message: "Passage narrower than agent diameter" })
+            }
+        }
+    }
+}
+pub fn audit_region_cpu(world: mycelium.ecs.World, hierarchy: HierarchyTransformCache, physics: PhysicsPartition,
+    nav: NavMeshWorld, lineage: LineageTable, range: ChunkRange) -> Vec<AuditFinding> fails { sgl.physics.Unanswered } {
+    let out = Vec.new<AuditFinding>()
+    let bodies = audit_bodies(world, hierarchy, physics, range)?
+    let pairs = Penetrations {}
+    audit_intersections(bodies, physics.chunk_size, lineage, mut pairs, mut out)
+    for b in bodies {
+        audit_terrain(b, physics, range, lineage, mut pairs, mut out)?
+        let .Some(id) = b.owner.entity else { continue }
+        let .Some(header) = world.header(id) else { continue }
+        let grounded = read_mover(world, id) is .Some(m) && m.grounded
+        if !grounded && !header.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
+        let feet = b.collider.position.sub(math.Vec3.Y.scale(b.collider.shape.half_extents().y))
+        let pos = mycelium.api.WorldPos3d { chunk: b.chunk, local: feet }
+        if physics.ground_under_3d(pos, physics.chunk_size * 2.0, LAYER_WORLD_SOLID, .Some(id))? is .Some(g) && g.distance > 0.02 {
+            out.push(body_finding(b, .None, lineage, .FloatingProp, g.distance, "Prop above ground"))
+        }
+    }
+    audit_navigation(nav, range, mut out)
+    out.sort_by { a, b => audit_order(a, b) }
+    out
+}

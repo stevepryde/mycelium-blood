@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Copy)
+struct SearchNode {
+    chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+    stamp: u64 = 0, corridor: u64 = 0, parent: u64 = 0,
+    cost: u64 = 0, score: u64 = 0, slot: u64 = 0,
+}
+pub struct NavSearchScratch {
+    priv nodes: Vec<SearchNode> = [], priv heap: Vec<u64> = [],
+    priv raw: Vec<u64> = [], priv generation: u64 = 0,
+}
+/// Call again on streaming growth. A cell has at most one heap entry
+/// and one predecessor, even when a cheaper route is found.
+pub fn NavSearchScratch.prewarm(mut s: NavSearchScratch, w: NavMeshWorld) {
+    let n = w.area() * w.tiles.len()
+    if n <= s.nodes.len() { return }
+    s.heap.clear()
+    s.raw.clear()
+    s.heap.reserve(n)
+    s.raw.reserve(n)
+    s.nodes.reserve(n - s.nodes.len())
+    while s.nodes.len() < n { s.nodes.push(SearchNode {}) }
+}
+pub fn NavSearchScratch.new(w: NavMeshWorld) -> NavSearchScratch {
+    let s = NavSearchScratch {}
+    s.prewarm(w)
+    s
+}
+fn NavSearchScratch.begin(mut s: NavSearchScratch) {
+    s.heap.clear()
+    if s.generation == std.u64.MAX {
+        for n in mut s.nodes { n = SearchNode {} }
+        s.generation = 0
+    }
+    s.generation += 1
+}
+fn NavSearchScratch.before(s: NavSearchScratch, a: u64, b: u64) -> bool {
+    let x = s.heap[a]
+    let y = s.heap[b]
+    (s.nodes[x].score, s.nodes[x].chunk, x) < (s.nodes[y].score, s.nodes[y].chunk, y)
+}
+fn NavSearchScratch.exchange(mut s: NavSearchScratch, a: u64, b: u64) {
+    s.heap.swap(a, b)
+    s.nodes[s.heap[a]].slot = a
+    s.nodes[s.heap[b]].slot = b
+}
+fn NavSearchScratch.offer(mut s: NavSearchScratch, w: NavMeshWorld, node: u64, parent: u64, cost: u64, h: u64) {
+    if s.nodes[node].stamp == s.generation {
+        if s.nodes[node].cost <= cost { return }
+    } else {
+        s.nodes[node].chunk = w.tiles[node / w.area()].chunk
+        s.nodes[node].stamp = s.generation
+        s.nodes[node].slot = s.heap.len()
+        s.heap.push(node)
+    }
+    s.nodes[node].parent = parent
+    s.nodes[node].cost = cost
+    s.nodes[node].score = cost + h
+    let i = s.nodes[node].slot
+    while i > 0 && s.before(i, (i - 1) / 2) {
+        s.exchange(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+fn NavSearchScratch.take_best(mut s: NavSearchScratch) -> Option<u64> {
+    if s.heap.is_empty() { return .None }
+    s.exchange(0, s.heap.len() - 1)
+    let best = s.heap.try_pop()
+    let i = 0u64
+    while i * 2 + 1 < s.heap.len() {
+        let j = i * 2 + 1
+        if j + 1 < s.heap.len() && s.before(j + 1, j) { j += 1 }
+        if !s.before(j, i) { break }
+        s.exchange(i, j)
+        i = j
+    }
+    best
+}
+fn NavMeshWorld.cluster(w: NavMeshWorld, node: u64) -> u64 {
+    let tile = node / w.area()
+    tile * w.area() + w.tiles[tile].cells[node % w.area()].region_id - 1
+}
+fn NavMeshWorld.grid_delta(w: NavMeshWorld, a: u64, b: u64, coarse: bool) -> (i64, i64) {
+    let u = w.tiles[a / w.area()].chunk
+    let v = w.tiles[b / w.area()].chunk
+    let x = v.x.to_i64() - u.x.to_i64()
+    let z = v.z.to_i64() - u.z.to_i64()
+    if coarse { return (x, z) }
+    let n = w.width.to_i64()
+    (x * n + (b % w.width).to_i64() - (a % w.width).to_i64(),
+        z * n + (b % w.area() / w.width).to_i64() - (a % w.area() / w.width).to_i64())
+}
+fn NavMeshWorld.estimate(w: NavMeshWorld, a: u64, b: u64, coarse: bool) -> u64 {
+    let (dx, dz) = w.grid_delta(a, b, coarse)
+    dx.abs().to_u64() + dz.abs().to_u64()
+}
+// Region representatives use their first cell's index, so both A* passes
+// can reuse the same indexed heap and score storage.
+fn NavMeshWorld.route(w: NavMeshWorld, start: u64, goal: u64, mut s: NavSearchScratch) -> bool {
+    assert s.nodes.len() >= w.area() * w.tiles.len()
+    if s.generation == std.u64.MAX - 1 { s.generation = std.u64.MAX }
+    let source = w.cluster(start)
+    let target = w.cluster(goal)
+    s.begin()
+    s.offer(w, source, source, 0, w.estimate(source, target, true))
+    while s.take_best() is .Some(node) {
+        if node == target {
+            let i = node
+            loop {
+                s.nodes[i].corridor = s.generation
+                if i == source { return true }
+                i = s.nodes[i].parent
+            }
+        }
+        let tile = node / w.area()
+        let cost = s.nodes[node].cost + 1
+        for edge in w.tiles[tile].portals {
+            if w.cluster(tile * w.area() + edge.cell) != node { continue }
+            let .Some(next) = w.tiles[tile].neighbors[edge.side] else { continue }
+            if !w.connected(tile, edge.cell, next, edge.adjacent) { continue }
+            let j = w.cluster(next * w.area() + edge.adjacent)
+            s.offer(w, j, node, cost, w.estimate(j, target, true))
+        }
+    }
+    false
+}
+@budget(max_heap_allocs: 0)
+pub fn NavMeshWorld.is_reachable(w: NavMeshWorld, a: mycelium.api.WorldPos3d, b: mycelium.api.WorldPos3d, mut scratch: NavSearchScratch) -> bool {
+    let .Some(start) = w.locate(a) else { return false }
+    let .Some(goal) = w.locate(b) else { return false }
+    w.route(start, goal, mut scratch)
+}
+fn NavMeshWorld.refine(w: NavMeshWorld, start: u64, goal: u64, mut s: NavSearchScratch) -> bool {
+    let corridor = s.generation
+    s.begin()
+    s.offer(w, start, start, 0, w.estimate(start, goal, false))
+    while s.take_best() is .Some(node) {
+        if node == goal {
+            s.raw.clear()
+            let i = goal
+            while i != start {
+                s.raw.push(i)
+                i = s.nodes[i].parent
+            }
+            s.raw.push(start)
+            return true
+        }
+        let cost = s.nodes[node].cost + 1
+        for side in 0..4 {
+            let .Some(j) = w.step(node, side) else { continue }
+            if s.nodes[w.cluster(j)].corridor == corridor {
+                // Prefer a clear center over hugging the blocked-cell halo.
+                // Keep tight passages available to the unsmoothed path.
+                let penalty = if w.clear_segment(j, w.position(j), math.Vec3.ZERO) { 0u64 } else { 1u64 }
+                s.offer(w, j, node, cost + penalty, w.estimate(j, goal, false))
+            }
+        }
+    }
+    false
+}
+// Visit a radius-wide halo along the supercover. Test the actual segment
+// against expanded blocked footprints, including the two endpoint cells.
+// Dynamic obstacles already cut every cell their expanded bounds touch.
+fn NavMeshWorld.clear_segment(w: NavMeshWorld, node: u64, from: mycelium.api.WorldPos3d, delta: math.Vec3) -> bool {
+    let center = w.position(node)
+    let pitch = w.tiles[node / w.area()].pitch()
+    let reach = std.f32.ceil(w.profile.radius / pitch).to_i64()
+    let extent = pitch * 0.5 + w.profile.radius
+    for z in -reach..=reach {
+        for x in -reach..=reach {
+            if x == 0 && z == 0 { continue }
+            let pos = center.add_offset(math.Vec3.new(x.to_f32() * pitch, 0.0, z.to_f32() * pitch), w.chunk_size)
+            if !w.indices.contains(pos.chunk) || w.locate(pos).is_some() { continue }
+            let origin = pos.delta_to(from, w.chunk_size)
+            let span = RayInterval {}
+            if span.clip(math.Vec3.X, extent, origin, delta) && span.clip(math.Vec3.X.scale(-1.0), extent, origin, delta) &&
+                span.clip(math.Vec3.Z, extent, origin, delta) && span.clip(math.Vec3.Z.scale(-1.0), extent, origin, delta) { return false }
+        }
+    }
+    true
+}
+// Supercover line traversal. At a corner both cardinal routes must
+// be open. Retain changes in elevation so smoothing cannot skip stairs.
+fn NavMeshWorld.visible(w: NavMeshWorld, a: u64, b: u64, from: mycelium.api.WorldPos3d, to: mycelium.api.WorldPos3d) -> bool {
+    let (dx, dz) = w.grid_delta(a, b, false)
+    let sx = if dx > 0 { 1u64 } else { 0u64 }
+    let sz = if dz > 0 { 3u64 } else { 2u64 }
+    let nx = dx.abs()
+    let nz = dz.abs()
+    let x = 0i64
+    let z = 0i64
+    let i = a
+    let origin = w.position(a).local
+    let height = origin.y
+    let half = w.tiles[a / w.area()].pitch().to_f64() * 0.5
+    let segment = from.delta_to(to, w.chunk_size)
+    let delta = segment.abs()
+    if !w.clear_segment(i, from, segment) { return false }
+    let offset = from.local.sub(origin)
+    let first_x = half + if dx > 0 { -offset.x.to_f64() } else { offset.x.to_f64() }
+    let first_z = half + if dz > 0 { -offset.z.to_f64() } else { offset.z.to_f64() }
+    while x < nx || z < nz {
+        let tx = if x == nx { std.f64.MAX } else { (first_x + x.to_f64() * 2.0 * half) * delta.z.to_f64() }
+        let tz = if z == nz { std.f64.MAX } else { (first_z + z.to_f64() * 2.0 * half) * delta.x.to_f64() }
+        if tx == tz {
+            let .Some(other) = w.step(i, sz) else { return false }
+            if w.step(other, sx).is_none() || w.position(other).local.y != height { return false }
+        }
+        if tx <= tz {
+            let .Some(next) = w.step(i, sx) else { return false }
+            if w.position(next).local.y != height { return false }
+            i = next
+            x += 1
+        }
+        if tz <= tx {
+            let .Some(next) = w.step(i, sz) else { return false }
+            if w.position(next).local.y != height { return false }
+            i = next
+            z += 1
+        }
+        if !w.clear_segment(i, from, segment) { return false }
+    }
+    i == b
+}
+/// Returns zero for no route or insufficient output space. Scratch must
+/// have been sized for the current resident high-water mark.
+@budget(max_heap_allocs: 0)
+pub fn NavMeshWorld.find_path(w: NavMeshWorld, start: mycelium.api.WorldPos3d, goal: mycelium.api.WorldPos3d, mut scratch: NavSearchScratch, mut out: [mycelium.api.WorldPos3d]) -> u64 {
+    let .Some(a) = w.locate(start) else { return 0 }
+    let .Some(b) = w.locate(goal) else { return 0 }
+    if !w.route(a, b, mut scratch) || !w.refine(a, b, mut scratch) { return 0 }
+    let i = scratch.raw.len() - 1
+    let count = 0u64
+    loop {
+        if count == out.len() { return 0 }
+        let pos = w.position(scratch.raw[i])
+        if count == 0 { pos.local.x = start.local.x; pos.local.z = start.local.z }
+        if i == 0 { pos.local.x = goal.local.x; pos.local.z = goal.local.z }
+        out[count] = pos
+        count += 1
+        if i == 0 { break }
+        let next = i - 1
+        while next > 0 {
+            let candidate = scratch.raw[next - 1]
+            let end = if next == 1 { goal } else { w.position(candidate) }
+            if !w.visible(scratch.raw[i], candidate, pos, end) { break }
+            next -= 1
+        }
+        i = next
+    }
+    count
+}

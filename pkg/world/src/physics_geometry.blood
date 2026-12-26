@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+// Clip in authored coordinates before applying the full linear transform.
+// A plane through a box leaves at most ten vertices, including edge crossings.
+struct BoxVertices { points: [math.Vec3; 16] = [math.Vec3.ZERO; 16], count: u64 = 0 }
+fn box_vertices(h: math.Vec3, normal: math.Vec3, limit: f32) -> BoxVertices {
+    let result = BoxVertices {}
+    let corners = [math.Vec3.ZERO; 8]
+    for i in 0..8 {
+        let a = math.Vec3.new(if i & 1 == 0 { -h.x } else { h.x }, if i & 2 == 0 { -h.y } else { h.y },
+            if i & 4 == 0 { -h.z } else { h.z })
+        corners[i] = a
+        let d = a.dot(normal) - limit
+        if d <= 0.0 {
+            result.points[result.count] = a
+            result.count += 1
+        }
+        for bit in [1u64, 2u64, 4u64] {
+            if i & bit == 0 { continue }
+            let b = corners[i - bit]
+            let e = b.dot(normal) - limit
+            if (d < 0.0 && e > 0.0) || (d > 0.0 && e < 0.0) {
+                result.points[result.count] = a.add(b.sub(a).scale(d / (d - e)))
+                result.count += 1
+            }
+        }
+    }
+    result
+}
+fn world_box(c: mycelium.api.Collider3d, pose: CachedWorldPose) -> Option<sgl.physics.Shape<math.Vec3>> {
+    let m = pose.local_matrix
+    if !c.has_cut && m.mul_vec4(math.Vec3.X.extend(0.0)).truncate() == math.Vec3.X.scale(pose.scale.x) &&
+        m.mul_vec4(math.Vec3.Y.extend(0.0)).truncate() == math.Vec3.Y.scale(pose.scale.y) &&
+        m.mul_vec4(math.Vec3.Z.extend(0.0)).truncate() == math.Vec3.Z.scale(pose.scale.z) {
+        return .Some(.Box(c.half_extents.mul(pose.scale.abs())))
+    }
+    let normal = if c.has_cut { c.cut_normal.try_normalize()? } else { math.Vec3.ZERO }
+    let vertices = box_vertices(c.half_extents, normal, if c.has_cut { c.cut_offset } else { 0.0 })
+    if vertices.count == 0 { return .None }
+    for i in 0..vertices.count {
+        vertices.points[i] = m.mul_vec4(vertices.points[i].extend(0.0)).truncate()
+    }
+    .Some(.Convex(sgl.physics.Convex.hull(vertices.points[0..vertices.count], math.Quat.IDENTITY)))
+}
+
+// SGL's ray_spans returns an owned vector. Picking only needs the first
+// closed entry for a single primitive, including a tangent or clipped start.
+@derive(Copy)
+struct RayInterval { enter: f32 = 0.0, exit: f32 = 1.0, normal: math.Vec3 = math.Vec3.ZERO }
+fn RayInterval.clip(mut span: RayInterval, n: math.Vec3, limit: f32, p: math.Vec3, d: math.Vec3) -> bool {
+    let room = limit - n.dot(p)
+    let speed = n.dot(d)
+    if speed == 0.0 { return room >= 0.0 }
+    let t = room / speed
+    if speed < 0.0 {
+        if t >= span.enter { span.enter = t; span.normal = n }
+    } else { span.exit = std.f32.min(span.exit, t) }
+    span.enter <= span.exit
+}
+fn round_entry(p: math.Vec3, d: math.Vec3, radius: f32) -> Option<f32> {
+    let a = d.length_sq()
+    if p.length_sq() <= radius * radius { return .Some(0.0) }
+    if a == 0.0 { return .None }
+    let middle = -p.dot(d) / a
+    let chord = radius * radius - p.add(d.scale(middle)).length_sq()
+    if chord < 0.0 || middle < 0.0 { return .None }
+    let t = middle - std.f32.sqrt(chord / a)
+    if t <= 1.0 { .Some(std.f32.max(t, 0.0)) } else { .None }
+}
+fn closed_ray(c: sgl.physics.Collider<math.Vec3>, origin: math.Vec3, d: math.Vec3) -> Option<sgl.physics.Hit<math.Vec3>> {
+    let p = origin.sub(c.position)
+    let span = RayInterval {}
+    match c.shape {
+        .Box(h) => {
+            for axis in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+                if !span.clip(axis, h.dot(axis), p, d) || !span.clip(axis.scale(-1.0), h.dot(axis), p, d) { return .None }
+            }
+            if c.cut is .Some(cut) && !span.clip(cut.normal(), cut.offset(), p, d) { return .None }
+        },
+        .Ball(radius) => {
+            span.enter = round_entry(p, d, radius)?
+            span.normal = p.add(d.scale(span.enter)).try_normalize() ?? math.Vec3.ZERO
+        },
+        .Capsule { radius, half_axis } => {
+            let axis = half_axis.try_normalize() ?? math.Vec3.ZERO
+            let r = p.sub(axis.scale(axis.dot(p)))
+            let v = d.sub(axis.scale(axis.dot(d)))
+            let best = 2.0f32
+            if round_entry(r, v, radius) is .Some(t) && p.add(d.scale(t)).dot(axis).abs() <= half_axis.length() {
+                best = t
+                span.normal = r.add(v.scale(t)).try_normalize() ?? math.Vec3.ZERO
+            }
+            for q in [p.sub(half_axis), p.add(half_axis)] {
+                if round_entry(q, d, radius) is .Some(t) && t < best {
+                    best = t
+                    span.normal = q.add(d.scale(t)).try_normalize() ?? math.Vec3.ZERO
+                }
+            }
+            if best > 1.0 { return .None }
+            span.enter = best
+        },
+        .Convex(_) => {
+            let solid = c.with_kind(.Solid)
+            if sgl.physics.distance(sgl.physics.Shape.Box(math.Vec3.ZERO), origin, solid) is .Some(sep) && sep.distance == 0.0 {
+                return .Some(sgl.physics.Hit { t: 0.0, normal: math.Vec3.ZERO, id: c.id })
+            }
+            return single_cast(.Box(math.Vec3.ZERO), origin, d, [solid])
+        },
+    }
+    .Some(sgl.physics.Hit { t: span.enter, normal: span.normal, id: c.id })
+}
