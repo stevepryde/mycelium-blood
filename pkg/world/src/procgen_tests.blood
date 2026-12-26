@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Copy)
+struct Landscape {}
+impl mycelium.api.LogicModule for Landscape {
+    fn manifest(module: Landscape) -> mycelium.api.ModuleManifest {
+        mycelium.api.ModuleManifest { procgen_stages: [
+            mycelium.api.ProcGenDescriptor { slug: "forest", priority: 5 },
+            mycelium.api.ProcGenDescriptor { slug: "base", priority: -1 },
+        ] }
+    }
+    fn run_system(mut module: Landscape, index: u64, frame: mycelium.api.SystemFrame, ids: [mycelium.schema.ComponentId]) {}
+    fn step_probe(mut module: Landscape, index: u64, step: u64, frame: mycelium.api.SystemFrame, ids: [mycelium.schema.ComponentId]) -> Option<mycelium.api.ProbeOutcome> { .None }
+    fn generate(module: Landscape, index: u64, mut ctx: mycelium.api.ChunkGenCtx, mut output: mycelium.api.ChunkGenOutput) {
+        output.height_grid_resolution = 3
+        let height: f32 = if index == 0 { 2.0 } else { 12.0 }
+        output.height_samples = Vec.filled<mycelium.api.TerrainSample>(9,mycelium.api.TerrainSample { height, material_id: 1 })
+        if index != 0 { return }
+        for tag in ["tree","rock","grass"] {
+            output.scatter.push(mycelium.api.ScatterPlacement { tag: tag.clone(), prefab_or_asset: "pine",
+                local_position: math.Vec3.splat(2.0), instance_seed: ctx.rng.u64(1,10000000) })
+        }
+        let mesh = mycelium.api.ChunkVisualMesh {
+            positions: [math.Vec3.splat(7.0),math.Vec3.ZERO,math.Vec3.Z,math.Vec3.X], normals: Vec.filled<math.Vec3>(4,math.Vec3.Y),
+            indices: [1,2,3,3,2,0], tangents: Vec.filled<math.Vec4>(4,math.Vec4.ZERO), uvs: [math.Vec2.ONE,math.Vec2.ZERO,math.Vec2.Y,math.Vec2.X],
+        }
+        output.meshes.push(mycelium.api.ProcMeshData { tag: "rock", mesh, walkable_collider: true })
+        output.static_colliders.push(sgl.physics.Collider.new(77,sgl.physics.Shape.Box(math.Vec3.ONE),math.Vec3.ONE))
+    }
+}
+fn state_digest(out: EvaluatedChunk) -> sgl.core.Digest {
+    let hash = sgl.core.StateHasher.new()
+    hash.write(out.chunk)
+    for h in out.terrain_heights { hash.u32(h.to_bits()) }
+    for m in out.terrain_materials { hash.u16(m) }
+    for mesh in out.visual_meshes {
+        hash.u32(mesh.lineage.value)
+        for index in mesh.indices { hash.u32(index) }
+        for t in mesh.tangents { for v in [t.x,t.y,t.z,t.w] { hash.u32(v.to_bits()) } }
+    }
+    for p in out.scatter { hash.u64(p.placement.instance_seed); hash.u32(p.lineage.value) }
+    for p in out.prefab_spawns { hash.bytes(p.prefab); hash.u32(p.lineage.value) }
+    hash.finish()
+}
+test "stage scheduling, stamp order, collision surfaces, lineage and repeatable chunk digest" {
+    let regions = RegionRegistry.new()
+    let shape = "Box3d(center:(16,8,16),half_extents:(16,8,16))"
+    let text = r#"(slug:"forest",stamps:[
+        (key:"raise",priority:2,shape:VOLUME,op:AddHeight(delta_y:2)),
+        (key:"flat",priority:1,shape:VOLUME,op:Flatten(target_y:4,blend:0.5)),
+        (key:"paint",priority:3,shape:VOLUME,op:PaintMaterial(material_id:321)),
+        (key:"clear",shape:VOLUME,op:ClearScatter(tag_filter:Some("tree"))),
+        (key:"thin",shape:VOLUME,op:OverrideDensity(tag:"grass",multiplier:0)),
+        (key:"camp",shape:VOLUME,op:SpawnPrefab(prefab:"house"))
+    ])"#.replace("VOLUME",shape)
+    let _ = regions.load_region_ron("forest",text,32.0)?
+    let t = LineageTable.new()
+    let c = mycelium.schema.ChunkCoord.ZERO
+    let out = evaluate_chunk(42,c,32.0,3,Landscape {},regions,mut t)?
+    let again = evaluate_chunk(42,c,32.0,3,Landscape {},regions,mut t)?
+    let other = evaluate_chunk(43,c,32.0,3,Landscape {},regions,mut t)?
+    assert state_digest(out) == state_digest(again) && state_digest(out) != state_digest(other)
+    assert out.terrain_heights[4] == 5.0 && out.terrain_materials[4] == 321
+    assert out.scatter.len() == 1 && out.scatter[0].placement.tag == "rock"
+    assert t.origin(out.scatter[0].lineage) is .Some(.ProcGen { stage_slug, rule_tag, instance_seed, .. }) &&
+        stage_slug == "forest" && rule_tag == "rock" && instance_seed == out.scatter[0].placement.instance_seed
+    assert out.prefab_spawns.len() == 1 && t.origin(out.prefab_spawns[0].lineage) is .Some(.RegionStamp { target, .. }) && target == "house"
+    assert t.origin(out.static_colliders[0].1) is .Some(.ProcGen { rule_tag, .. }) && rule_tag == "collider"
+    assert out.visual_meshes.len() == 2
+    for m in out.visual_meshes {
+        assert m.lineage != mycelium.schema.LineageId.DYNAMIC && t.get(m.lineage).is_some()
+        assert m.tangents.len() == m.positions.len()
+        for i in 0..m.tangents.len() {
+            let v = m.tangents[i]
+            assert v.is_finite() && (v.truncate().length()-1.0).abs() < 1e-5 && v.w.abs() == 1.0
+            assert v.truncate().dot(m.normals[i]).abs() < 1e-5
+        }
+    }
+    let p = math.Vec3.new(0.25,6.0,0.25)
+    let .Some(field) = out.terrain_field else { assert false; return }
+    let g = sgl.physics.ground_under(p,0.0,8.0,field,sgl.physics.ALL_LAYERS)?.get()?
+    assert g.height == 5.0 && g.id == out.terrain_lineage.value.to_u64()
+    let .Some(triangles) = out.static_mesh else { assert false; return }
+    let hit = sgl.physics.ground_under(p,0.0,8.0,triangles,sgl.physics.ALL_LAYERS)?.get()?
+    assert hit.height == 0.0 && hit.id == out.visual_meshes[0].lineage.value.to_u64()
+}
+test "slope triangulation winds up and degenerate UV frames remain orthogonal" {
+    let mesh = triangulate_height_grid(2,[0.0,1.0,0.0,1.0],[1,1,1,1],1.0)?
+    assert mesh.indices.len() == 6
+    let tangents = ensure_tangents(mesh.positions,mesh.normals,[math.Vec2.ZERO;4],mesh.indices)
+    for i in 0..4 {
+        let n = mesh.normals[i]
+        assert n.y > 0.7 && n.x < -0.7
+        assert tangents[i].is_finite() && tangents[i].truncate().dot(n).abs() < 1e-5
+    }
+    let far = mycelium.schema.ChunkCoord.new(-30000,11,30000)
+    let ctx = mycelium.api.ChunkGenCtx.new(73,far,32.0,mycelium.schema.fnv1a_64("trees"))
+    let rng = sgl.core.Rng.from_seed(derive_chunk_stage_seed(73,"trees",far))
+    assert ctx.rng.u32(0,1000000) == rng.u32(0,1000000)
+}
+
+test "terrain footprints survive elevation changes and ramps stay inside their width" {
+    let r = RegionRegistry.new()
+    let t = LineageTable.new()
+    let text = r#"(slug:"ridge",stamps:[
+        (key:"raise",priority:1,shape:VOLUME,op:SdfUnion(strength:1)),
+        (key:"cut",priority:2,shape:VOLUME,op:SdfCarve(strength:0.5)),
+        (key:"path",priority:3,shape:VOLUME,op:Ramp(start:(0,4,16),end:(32,8,16),width:4)),
+        (key:"paint",priority:4,shape:VOLUME,op:PaintMaterial(material_id:9))
+    ])"#.replace("VOLUME","Box3d(center:(16,1,16),half_extents:(16,1,16))")
+    let _ = r.load_region_ron("ridge",text,32.0)?
+    let out = evaluate_chunk(1,mycelium.schema.ChunkCoord.ZERO,32.0,1,Landscape {},r,mut t)?
+    assert out.terrain_heights[0] == 1.0 && out.terrain_heights[4] == 6.0 && out.terrain_materials[4] == 9
+}
+
+test "stamp generation has a distinct stream, filters each output and owns its provenance" {
+    let r = RegionRegistry.new()
+    let t = LineageTable.new()
+    let text = r#"(slug:"wood",stamps:[
+        (key:"kit",shape:Box3d(center:(1,1,1),half_extents:(1,1,1)),op:RunGenerator(stage_slug:"forest")),
+        (key:"empty",shape:Sphere(center:(8,2,8),radius:1),op:RunGenerator(stage_slug:"forest"))])"#
+    let _ = r.load_region_ron("wood.ron",text,32.0)?
+    let a = evaluate_chunk(5,mycelium.schema.ChunkCoord.ZERO,32.0,1,Landscape {},r,mut t)?
+    assert a.scatter.len() == 6 && a.static_colliders.len() == 2 && a.visual_meshes.len() == 3
+    assert a.scatter[0].placement.instance_seed != a.scatter[3].placement.instance_seed
+    assert a.static_colliders[0].0.id != a.static_colliders[1].0.id
+    for id in [a.scatter[3].lineage,a.visual_meshes[1].lineage,a.static_colliders[1].1] {
+        assert t.origin(id) is .Some(.RegionStamp { file,region_slug,stamp_key,target }) &&
+            file == "wood.ron" && region_slug == "wood" && stamp_key == "kit" && target == "forest"
+    }
+}
+fn admitted_digest(a: EvaluatedChunk) -> sgl.core.Digest {
+    let w = mycelium.ecs.World.new(5,60,.Standalone)
+    defer mycelium.ecs.World.release(move w)
+    for item in a.scatter {
+        let id = w.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+        assert w.set_lineage(id,item.lineage)
+    }
+    w.state_digest()
+}
+test "evaluating another chunk first does not renumber lineage or change the admitted world" {
+    let r = RegionRegistry.new()
+    let a = mycelium.schema.ChunkCoord.ZERO
+    let b = mycelium.schema.ChunkCoord.new(-4,0,1)
+    let solo = LineageTable.new()
+    let first = evaluate_chunk(5,a,32.0,1,Landscape {},r,mut solo)?
+    let digest = admitted_digest(first)
+    for order in [[a,b],[b,a]] {
+        let table = LineageTable.new()
+        for c in order {
+            let out = evaluate_chunk(5,c,32.0,1,Landscape {},r,mut table)?
+            if c == a {
+                assert out.scatter[0].lineage == first.scatter[0].lineage
+                assert state_digest(out) == state_digest(first) && admitted_digest(out) == digest
+            }
+        }
+        assert table.origin(first.scatter[0].lineage) is .Some(.ProcGen { chunk, .. }) && chunk == a
+    }
+}
+
+test "opposite UV orientations split shared indices and regenerate invalid supplied frames" {
+    let mesh = mycelium.api.ChunkVisualMesh {
+        positions: [math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y,math.Vec3.X.scale(-1.0)],
+        normals: [math.Vec3.Z,math.Vec3.Z,math.Vec3.Z,math.Vec3.Z],
+        uvs: [math.Vec2.ZERO,math.Vec2.X,math.Vec2.Y,math.Vec2.X],
+        indices: [0,1,2,0,2,3],tangents: Vec.filled<math.Vec4>(4,math.Vec3.Y.extend(0.0)),
+    }
+    regenerate_tangents(mut mesh)
+    for j in 0..3 {
+        let positive = mesh.tangents[mesh.indices[j].to_u64()]
+        let negative = mesh.tangents[mesh.indices[j+3].to_u64()]
+        assert positive.w == 1.0 && positive.x == 1.0 && negative.w == -1.0 && negative.x == -1.0
+    }
+}
+
+test "only matching edges connect coincident corners for angle-weighted tangents" {
+    // The first corner spans 90 degrees with tangent +X. The second spans
+    // 45 degrees with tangent +Y, separated by a UV seam.
+    let positions = [math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y,
+        math.Vec3.ZERO,math.Vec3.Y,math.Vec3.Y.sub(math.Vec3.X)]
+    let uv = [math.Vec2.ZERO,math.Vec2.X,math.Vec2.Y,
+        math.Vec2.ZERO,math.Vec2.X.scale(4.0),math.Vec2.new(4.0,1.0)]
+    let frames = ensure_tangents(positions,[math.Vec3.Z;6],uv,[0,1,2,3,4,5])
+    assert frames[0].x == 1.0 && frames[3].y == 1.0
+    // A bow tie with one shared index needs two different tangent frames.
+    let bow = mycelium.api.ChunkVisualMesh {
+        positions: [math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y,math.Vec3.X.scale(-1.0),math.Vec3.Y.scale(-1.0)],
+        normals: Vec.filled<math.Vec3>(5,math.Vec3.Z),
+        uvs: [math.Vec2.ZERO,math.Vec2.X,math.Vec2.Y,math.Vec2.X,math.Vec2.Y],indices: [0,1,2,0,3,4],
+    }
+    regenerate_tangents(mut bow)
+    assert bow.tangents[bow.indices[0].to_u64()].x == 1.0 && bow.tangents[bow.indices[3].to_u64()].x == -1.0
+    // Matching the second endpoint joins the edge. The second face now
+    // contributes a normalized (1,-1) tangent at half the first face's angle.
+    uv[4] = math.Vec2.Y
+    uv[5] = math.Vec2.X.scale(-1.0)
+    let smooth = ensure_tangents(positions,[math.Vec3.Z;6],uv,[0,1,2,3,4,5])
+    assert smooth[0] == smooth[3] && smooth[2] == smooth[4]
+    assert (smooth[0].x-0.9675382).abs() < 1e-5 && (smooth[0].y+0.2527247).abs() < 1e-5
+}
+
+test "height grid final borders meet the adjacent chunk exactly" {
+    let grid = triangulate_height_grid(42,Vec.filled<f32>(1764,0.0),Vec.filled<u16>(1764,1),32.0)?
+    for i in 0..42 {
+        assert grid.positions[42*i+41].x == 32.0 && grid.positions[42*41+i].z == 32.0
+    }
+}
+
+test "generator drops oversized solids and compacts only contained triangles" {
+    let r = RegionRegistry.new()
+    let t = LineageTable.new()
+    let text = r#"(slug:"kit",stamps:[
+        (key:"small",shape:Box3d(center:(0.6,0.6,0.6),half_extents:(0.6,0.6,0.6)),op:RunGenerator(stage_slug:"forest"))])"#
+    let _ = r.load_region_ron("kit",text,32.0)?
+    let out = evaluate_chunk(5,mycelium.schema.ChunkCoord.ZERO,32.0,1,Landscape {},r,mut t)?
+    assert out.static_colliders.len() == 1 && out.static_colliders[0].0.id == 77
+    assert out.visual_meshes[0].indices.len() == 6
+    let clipped = out.visual_meshes[1]
+    assert clipped.indices.len() == 3 && clipped.positions.len() == 3
+    assert clipped.positions[clipped.indices[0].to_u64()] == math.Vec3.ZERO
+    assert clipped.positions[clipped.indices[1].to_u64()] == math.Vec3.Z
+    assert clipped.positions[clipped.indices[2].to_u64()] == math.Vec3.X
+    assert clipped.uvs[0] == math.Vec2.ZERO && clipped.tangents[0].x == 1.0
+}
+test "parallel nonunit and wrong handed frames are regenerated" {
+    for invalid in [math.Vec3.Z.extend(1.0),math.Vec3.Y.scale(2.0).extend(1.0),math.Vec3.X.extend(-1.0)] {
+        let m = mycelium.api.ChunkVisualMesh {
+            positions: [math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y],normals: Vec.filled<math.Vec3>(3,math.Vec3.Z),
+            uvs: [math.Vec2.ZERO,math.Vec2.X,math.Vec2.Y],indices: [0,1,2],tangents: Vec.filled<math.Vec4>(3,invalid),
+        }
+        regenerate_tangents(mut m)
+        for t in m.tangents { assert t == math.Vec3.X.extend(1.0) }
+    }
+}

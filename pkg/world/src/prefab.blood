@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Copy, Eq)
+pub struct PrefabFlags {
+    pub is_static: Option<bool> = .None, pub visible: bool = true, pub enabled: bool = true,
+    pub persistent: bool = false, pub local_only: bool = false,
+}
+pub fn PrefabFlags.resolve_entity_flags(f: PrefabFlags, has_mover: bool) -> mycelium.schema.EntityFlags {
+    mycelium.schema.EntityFlags.NONE.with(mycelium.schema.EntityFlags.VISIBLE,f.visible)
+        .with(mycelium.schema.EntityFlags.ENABLED,f.enabled).with(mycelium.schema.EntityFlags.PERSISTENT,f.persistent)
+        .with(mycelium.schema.EntityFlags.LOCAL_ONLY,f.local_only).with(mycelium.schema.EntityFlags.STATIC,f.is_static ?? !has_mover)
+}
+pub struct PrefabChildDef {
+    pub key: str, pub prefab: Option<str> = .None, pub name: Option<str> = .None,
+    pub flags: PrefabFlags = PrefabFlags {}, pub components: Vec<(str,mycelium.ron.Node)> = [],
+    pub children: Vec<PrefabChildDef> = [], priv span: mycelium.ron.Span, priv explicit_flags: Vec<str> = [],
+}
+pub struct PrefabDef {
+    pub slug: str, pub inherit: Option<str>, pub flags: PrefabFlags,
+    pub components: Vec<(str,mycelium.ron.Node)>, pub children: Vec<PrefabChildDef>,
+    priv file: str, priv span: mycelium.ron.Span, priv explicit_flags: Vec<str>,
+}
+@derive(Eq)
+pub struct ComponentRow { pub slug: str, pub bytes: Vec<u8>, priv bindings: Vec<Binding> = [] }
+@derive(Eq)
+struct ResolvedNode {
+    path: str, parent: Option<u64>, flags: mycelium.schema.EntityFlags, name: str, rows: Vec<ComponentRow>,
+}
+struct Blueprint { def: PrefabDef, nodes: Vec<ResolvedNode> = [] }
+pub struct PrefabRegistry {
+    priv defs: Vec<Blueprint> = [], priv descriptors: Vec<mycelium.schema.Descriptor> = [],
+    priv live: Vec<PrefabInstance> = [],
+}
+pub fn PrefabRegistry.new() -> PrefabRegistry { PrefabRegistry {} }
+pub fn PrefabRegistry.instances(r: PrefabRegistry) -> [PrefabInstance] { r.live.view_of() }
+fn parse_flags(n: mycelium.ron.Node, mut node: PrefabChildDef) fails { Error } {
+    fields(n,["static","visible","enabled","persistent","local_only"])?
+    for f in n.as_struct_fields() ?? [] {
+        let .Some(v) = optional(n,f.name) else {
+            if f.name == "static" { continue }
+            fail problem(f.span,"expected flag")
+        }
+        let .Some(b) = v.as_bool() else { fail problem(v.span,"expected boolean") }
+        node.explicit_flags.push(f.name.clone())
+        match f.name {
+            "static" => node.flags.is_static = .Some(b),
+            "visible" => node.flags.visible = b,
+            "enabled" => node.flags.enabled = b,
+            "persistent" => node.flags.persistent = b,
+            _ => node.flags.local_only = b,
+        }
+    }
+}
+fn parse_node(n: mycelium.ron.Node, key: str) -> PrefabChildDef fails { Error } {
+    let node = PrefabChildDef { key: key.clone(), span: n.span }
+    if optional(n,"name") is .Some(name) { node.name = .Some(text_value(name)?) }
+    if optional(n,"prefab") is .Some(p) { node.prefab = .Some(slug_value(p)?); node.span = p.span }
+    if optional(n,"flags") is .Some(flags) { parse_flags(flags,mut node)? }
+    if n.field("components") is .Some(map) {
+        let .Some(entries) = map.as_map() else { fail problem(map.span,"expected component map") }
+        for e in entries {
+            let slug = slug_value(e.key)?
+            if node.components.any({ row => row.0 == slug }) { fail problem(e.key.span,"duplicate component") }
+            node.components.push((move slug,e.value.clone()))
+        }
+    }
+    if n.field("children") is .Some(children) {
+        for child in list(children)? {
+            fields(child,["key","prefab","name","flags","components","children"])?
+            let k = required(child,"key")?
+            let name = text_value(k)?
+            if name.contains("/") || node.children.any({ v => v.key == name }) { fail problem(k.span,"invalid or duplicate child key") }
+            node.children.push(parse_node(child,name)?)
+        }
+    }
+    node
+}
+fn parse_prefab(file: str, n: mycelium.ron.Node) -> PrefabDef fails { Error } {
+    fields(n,["slug","inherit","flags","components","children"])?
+    let slug = slug_value(required(n,"slug")?)?
+    let inherit: Option<str> = .None
+    let span = n.span
+    if optional(n,"inherit") is .Some(p) { inherit = .Some(slug_value(p)?); span = p.span }
+    let root = parse_node(n,"")?
+    PrefabDef { slug, inherit, file: file.clone(), span, flags: root.flags, explicit_flags: move root.explicit_flags,
+        components: move root.components, children: move root.children }
+}
+fn descriptor(ds: [mycelium.schema.Descriptor], slug: str) -> Option<view mycelium.schema.Descriptor> from { ds } {
+    for d in ds { if d.slug == slug { return .Some(d) } }
+    .None
+}
+fn find_def(defs: [Blueprint], slug: str) -> Option<view Blueprint> from { defs } {
+    for b in defs { if b.def.slug == slug { return .Some(b) } }
+    .None
+}
+fn apply_rows(mut rows: Vec<ComponentRow>, components: [(str,mycelium.ron.Node)], ds: [mycelium.schema.Descriptor],
+    mut symbols: mycelium.schema.SymbolTable) fails { Error } {
+    for pair in components {
+        let .Some(d) = descriptor(ds,pair.0) else { fail problem(pair.1.span,"unknown component ${pair.0}") }
+        let at = rows.len()
+        for i in 0..rows.len() { if rows[i].slug == d.slug { at = i; break } }
+        if at == rows.len() { rows.push(ComponentRow { slug: d.slug.clone(), bytes: d.default_bytes.clone() }) }
+        try { mycelium.schema.decode_component_ron_patch(d,pair.1,mut rows[at].bytes.view_of_mut(),mut symbols)? }
+        catch { e => fail Error { path: e.path.clone(), message: e.message.clone(), line: e.line, col: e.col } }
+        let bindings = Vec.new<Binding>()
+        for field in d.fields { collect_bindings(field.kind,rows[at].bytes,field.offset,symbols,mut bindings) }
+        rows[at].bindings = move bindings
+    }
+}
+struct Draft {
+    flags: PrefabFlags = PrefabFlags {}, rows: Vec<ComponentRow> = [],
+    children: Vec<PrefabChildDef> = [],
+}
+fn overlay(mut draft: Draft, flags: PrefabFlags, explicit: [str], children: [PrefabChildDef]) {
+    for key in explicit {
+        match key {
+            "static" => draft.flags.is_static = flags.is_static,
+            "visible" => draft.flags.visible = flags.visible,
+            "enabled" => draft.flags.enabled = flags.enabled,
+            "persistent" => draft.flags.persistent = flags.persistent,
+            _ => draft.flags.local_only = flags.local_only,
+        }
+    }
+    for child in children {
+        let replaced = for old in mut draft.children {
+            if old.key == child.key { old = child.clone(); break true }
+        } else { false }
+        if !replaced { draft.children.push(child.clone()) }
+    }
+}
+fn inherit_node(defs: [Blueprint], slug: str, span: mycelium.ron.Span, ds: [mycelium.schema.Descriptor], mut symbols: mycelium.schema.SymbolTable,
+    mut path: Vec<str>, mut draft: Draft) fails { Error } {
+    if path.contains(slug) { fail problem(span,"cyclic prefab $slug") }
+    let .Some(b) = find_def(defs,slug) else { fail problem(span,"unknown prefab $slug") }
+    path.push(slug.clone())
+    defer path.truncate(path.len()-1)
+    let d = b.def
+    if d.inherit is .Some(base) { inherit_node(defs,base,d.span,ds,mut symbols,mut path,mut draft)? }
+    overlay(mut draft,d.flags,d.explicit_flags,d.children)
+    apply_rows(mut draft.rows,d.components,ds,mut symbols)?
+}
+fn resolve_node(defs: [Blueprint], node: PrefabChildDef, ds: [mycelium.schema.Descriptor], mut symbols: mycelium.schema.SymbolTable,
+    mut visited: Vec<str>, mut nodes: Vec<ResolvedNode>, parent: Option<u64>, path: str) fails { Error } {
+    let count = visited.len()
+    let draft = Draft {}
+    if node.prefab is .Some(slug) {
+        if visited.contains(slug) { fail problem(node.span,"cyclic child prefab $slug") }
+        visited.push(slug.clone())
+        let bases = Vec.new<str>()
+        inherit_node(defs,slug,node.span,ds,mut symbols,mut bases,mut draft)?
+    }
+    overlay(mut draft,node.flags,node.explicit_flags,node.children)
+    apply_rows(mut draft.rows,node.components,ds,mut symbols)?
+    let mover = draft.rows.any({ v => v.slug == "mover3d" || v.slug == "mover2d" })
+    let flags = draft.flags.resolve_entity_flags(mover)
+    if parent is .Some(i) {
+        let local = nodes[i].flags.contains(mycelium.schema.EntityFlags.LOCAL_ONLY)
+        if !node.explicit_flags.contains("local_only") { flags = flags.with(mycelium.schema.EntityFlags.LOCAL_ONLY,local) }
+        if flags.contains(mycelium.schema.EntityFlags.LOCAL_ONLY) != local { fail problem(node.span,"mixed entity domains") }
+    }
+    let index = nodes.len()
+    nodes.push(ResolvedNode { path: path.clone(), parent, flags, name: node.name.clone() ?? node.key.clone(), rows: move draft.rows })
+    for c in draft.children {
+        let next = if path.is_empty() { c.key.clone() } else { "$path/${c.key}" }
+        resolve_node(defs,c,ds,mut symbols,mut visited,mut nodes,.Some(index),next)?
+    }
+    visited.truncate(count)
+}
+fn prepare(defs: [Blueprint], file: str, text: str, ds: [mycelium.schema.Descriptor], mut symbols: mycelium.schema.SymbolTable) -> Vec<Blueprint> fails { Error } {
+    let doc = document(file,text)?
+    let def = parse_prefab(file,doc.root)?
+    let next = Vec.new<Blueprint>()
+    for b in defs {
+        if b.def.file == file {
+            if b.def.slug != def.slug { fail problem(doc.root.span,"cannot change prefab slug") }
+        } else {
+            if b.def.slug == def.slug { fail problem(doc.root.span,"duplicate prefab slug") }
+            next.push(Blueprint { def: b.def.clone() })
+        }
+    }
+    next.push(Blueprint { def })
+    for i in 0..next.len() {
+        let d = next[i].def
+        let root = PrefabChildDef { key: d.slug.clone(), prefab: .Some(d.slug.clone()), span: d.span }
+        let nodes = Vec.new<ResolvedNode>()
+        let visited = Vec.new<str>()
+        resolve_node(next,root,ds,mut symbols,mut visited,mut nodes,.None,"")?
+        next[i].nodes = move nodes
+    }
+    next
+}
+pub fn PrefabRegistry.load_prefab_ron(mut r: PrefabRegistry, file: str, text: str,
+    descriptors: [mycelium.schema.Descriptor], mut symbols: mycelium.schema.SymbolTable) fails { Error } {
+    let candidate = symbols.clone()
+    let next = prepare(r.defs,file,text,descriptors,mut candidate)?
+    r.defs = move next
+    r.descriptors = descriptors.to_vec()
+    symbols = move candidate
+}

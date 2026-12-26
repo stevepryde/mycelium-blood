@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+pub struct PrefabLiveNode {
+    pub key_path: str, pub entity: mycelium.schema.EntityId, pub lineage: mycelium.schema.LineageId,
+    pub authored_flags: mycelium.schema.EntityFlags, pub authored_name: Option<str>,
+    pub authored_components: Vec<ComponentRow>,
+}
+pub struct PrefabInstance {
+    priv placement: Option<StampPlacement> = .None,
+    pub root: mycelium.schema.EntityId, pub slug: str, pub nodes: Vec<PrefabLiveNode>,
+}
+pub fn PrefabInstance.node(instance: PrefabInstance, path: str) -> Option<view PrefabLiveNode> from { instance } {
+    for n in instance.nodes { if n.key_path == path { return .Some(n) } }
+    .None
+}
+@derive(Copy)
+pub struct PrefabPatchReport { pub patched: u64 = 0, pub spawned: u64 = 0, pub despawned: u64 = 0 }
+
+fn spawn_node(b: Blueprint, n: ResolvedNode, mut w: mycelium.ecs.World, mut table: LineageTable,
+    parent: Option<mycelium.schema.EntityId>, pos: Option<mycelium.api.WorldPos3d>) -> PrefabLiveNode fails { Error } {
+    let id = w.spawn(n.flags)
+    if !w.set_parent(id,parent) { fail problem(b.def.span,"invalid parent") }
+    let origin = OriginKind.Prefab { file: b.def.file.clone(), prefab_slug: b.def.slug.clone(), key_path: n.path.clone() }
+    let lineage = try { table.register(move origin)? } catch { _ => fail problem(b.def.span,"lineage overflow") }
+    let _ = w.set_lineage(id,lineage)
+    let name = w.intern_symbol(n.name)
+    let _ = w.set_name(id,name)
+    let authored_components = bound_rows(n,mut w)
+    for row in authored_components {
+        let .Some(cid) = w.resolve_id(row.slug) else { fail problem(b.def.span,"unknown component ${row.slug}") }
+        if !w.insert_raw(id,cid,row.bytes) { fail problem(b.def.span,"invalid row ${row.slug}") }
+    }
+    if pos is .Some(p) {
+        let .Some(cid) = w.resolve_id("world_transform3d") else { fail problem(b.def.span,"missing world_transform3d") }
+        let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+        let transform = mycelium.api.WorldTransform3d {}
+        if w.read_raw(id,cid,mut row.view_of_mut()) { transform = mycelium.api.WorldTransform3d.read_bytes(row) }
+        transform.chunk = p.chunk
+        transform.local.position = p.local
+        transform.write_bytes(mut row.view_of_mut())
+        if !w.insert_raw(id,cid,row) { fail problem(b.def.span,"invalid position") }
+    }
+    PrefabLiveNode { key_path: n.path.clone(), entity: id, lineage, authored_flags: n.flags, authored_name: .Some(n.name.clone()), authored_components }
+}
+fn sync_lineage_remaps(table: LineageTable, since: u64, mut world: mycelium.ecs.World,
+    mut live: Vec<PrefabInstance>, mut active_nodes: Vec<PrefabLiveNode>) {
+    if since >= table.remaps().len() { return }
+    let map = table.final_remap_since(since)
+    for node in mut active_nodes {
+        if map.lookup(node.lineage.value) is .Some(next) {
+            node.lineage = mycelium.schema.LineageId { value: next }
+            let _ = world.set_lineage(node.entity, node.lineage)
+        }
+    }
+    for inst in mut live {
+        for node in mut inst.nodes {
+            if map.lookup(node.lineage.value) is .Some(next) {
+                node.lineage = mycelium.schema.LineageId { value: next }
+                let _ = world.set_lineage(node.entity, node.lineage)
+            }
+        }
+    }
+}
+pub fn PrefabRegistry.instantiate(mut r: PrefabRegistry, slug: str, mut world: mycelium.ecs.World, mut lineage: LineageTable,
+    parent_override: Option<mycelium.schema.EntityId>, pos_override: Option<mycelium.api.WorldPos3d>) -> PrefabInstance fails { Error } {
+    let .Some(b) = find_def(r.defs,slug) else { fail Error { path: slug.clone(), line: 1, col: 1, message: "unknown prefab" } }
+    let before = world.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move before)
+    let count = lineage.len()
+    let remap_mark = lineage.remaps().len()
+    errdefer { world.restore(before); lineage.rollback(count) }
+    let nodes = Vec.new<PrefabLiveNode>()
+    for n in b.nodes {
+        let parent = parent_override
+        let pos = pos_override
+        if n.parent is .Some(i) { parent = .Some(nodes[i].entity); pos = .None }
+        let step_mark = lineage.remaps().len()
+        let spawned = spawn_node(b,n,mut world,mut lineage,parent,pos)?
+        sync_lineage_remaps(lineage,step_mark,mut world,mut r.live,mut nodes)
+        nodes.push(move spawned)
+    }
+    let _ = remap_mark
+    let instance = PrefabInstance { root: nodes[0].entity, slug: slug.clone(), nodes }
+    r.live.push(instance.clone())
+    instance
+}
+fn previous(rows: [ComponentRow], slug: str) -> Option<[u8]> from { rows } {
+    for r in rows { if r.slug == slug { return .Some(r.bytes.view_of()) } }
+    .None
+}
+fn merge_field(kind: mycelium.schema.FieldKind, at: u64, live: [u8], base: [u8], mut data: [u8]) {
+    if kind is .Enum { variants, .. } {
+        let tag = std.bytes.load_u32_le(base,at)
+        if tag == std.bytes.load_u32_le(live,at) && tag == std.bytes.load_u32_le(data,at) {
+            for v in variants {
+                if v.discriminant != tag { continue }
+                for f in v.fields { merge_field(f.kind,at+f.offset,live,base,mut data) }
+                return
+            }
+        }
+    }
+    match kind {
+        .Record { fields, .. } => {
+            for f in fields { merge_field(f.kind,at+f.offset,live,base,mut data) }
+        },
+        .Array { elem, len, stride } => {
+            for i in 0..len { merge_field(elem.view(),at+i*stride,live,base,mut data) }
+        },
+        _ => {
+            let end = at+kind.byte_size()
+            if !std.bytes.eq(live[at..end],base[at..end]) {
+                let _ = std.slice.copy_bytes(mut data[at..end],live[at..end])
+            }
+        },
+    }
+}
+fn patch_rows(old: PrefabLiveNode, next: [ComponentRow], ds: [mycelium.schema.Descriptor], mut w: mycelium.ecs.World, span: mycelium.ron.Span) fails { Error } {
+    let id = old.entity
+    for row in next {
+        let .Some(cid) = w.resolve_id(row.slug) else { fail problem(span,"unknown component ${row.slug}") }
+        let data = row.bytes.clone()
+        let live = Vec.zeroed_u8(data.len())
+        let present = w.read_raw(id,cid,mut live.view_of_mut())
+        if previous(old.authored_components,row.slug) is .Some(base) {
+            if !present { continue }
+            if row.slug == "world_transform3d" && data.len() == mycelium.api.WorldTransform3d.ROW_SIZE {
+                let l = mycelium.api.WorldTransform3d.read_bytes(live)
+                let b = mycelium.api.WorldTransform3d.read_bytes(base)
+                let n = mycelium.api.WorldTransform3d.read_bytes(data)
+                if l.chunk != b.chunk || l.local.position != b.local.position {
+                    n.chunk = l.chunk
+                    n.local.position = l.local.position
+                }
+                if l.local.rotation != b.local.rotation { n.local.rotation = l.local.rotation }
+                if l.local.scale != b.local.scale { n.local.scale = l.local.scale }
+                n.write_bytes(mut data.view_of_mut())
+            } else {
+                let .Some(d) = descriptor(ds,row.slug) else { fail problem(span,"missing descriptor") }
+                for f in d.fields { merge_field(f.kind,f.offset,live,base,mut data.view_of_mut()) }
+            }
+        } else if present { continue }
+        if !w.insert_raw(id,cid,data) { fail problem(span,"invalid patch ${row.slug}") }
+    }
+    for row in old.authored_components {
+        if previous(next,row.slug).is_some() { continue }
+        let .Some(cid) = w.resolve_id(row.slug) else { continue }
+        let live = Vec.zeroed_u8(row.bytes.len())
+        if w.read_raw(id,cid,mut live.view_of_mut()) && std.bytes.eq(live,row.bytes) { let _ = w.remove(id,cid) }
+    }
+}
+fn patch_instance(mut instance: PrefabInstance, b: Blueprint, ds: [mycelium.schema.Descriptor], mut w: mycelium.ecs.World,
+    mut lineage: LineageTable, mut report: PrefabPatchReport) fails { Error } {
+    let nodes = Vec.new<PrefabLiveNode>()
+    for n in b.nodes {
+        if instance.node(n.path) is .Some(old) && w.header(old.entity) is .Some(h) {
+            if n.parent is .Some(i) && h.parent.get() != .Some(nodes[i].entity) {
+                if !w.set_parent(old.entity,.Some(nodes[i].entity)) { fail problem(b.def.span,"invalid parent") }
+            }
+            // Each bit still equal to the baseline follows the new authoring.
+            let changed = h.flags.value ^ old.authored_flags.value
+            let flags = mycelium.schema.EntityFlags { value: n.flags.value ^ ((n.flags.value ^ h.flags.value) & changed) }
+            if !w.set_flags(old.entity,flags) { fail problem(b.def.span,"cannot change entity domain") }
+            let prior = mycelium.schema.SymbolId.EMPTY
+            if old.authored_name.clone() is .Some(text) { prior = w.intern_symbol(text) }
+            if h.name == prior {
+                let name = w.intern_symbol(n.name)
+                let _ = w.set_name(old.entity,name)
+            }
+            let authored_components = bound_rows(n,mut w)
+            if n.parent.is_none() && instance.placement is .Some(stamp) {
+                place_root(mut authored_components,stamp)
+            }
+            patch_rows(old,authored_components,ds,mut w,b.def.span)?
+            nodes.push(PrefabLiveNode { entity: old.entity, key_path: n.path.clone(), lineage: old.lineage, authored_flags: n.flags, authored_name: .Some(n.name.clone()), authored_components })
+            report.patched += 1
+        } else {
+            let .Some(i) = n.parent else { fail problem(b.def.span,"missing live root") }
+            let step_mark = lineage.remaps().len()
+            let spawned = spawn_node(b,n,mut w,mut lineage,.Some(nodes[i].entity),.None)?
+            if step_mark < lineage.remaps().len() {
+                let map = lineage.final_remap_since(step_mark)
+                for prev in mut nodes {
+                    if map.lookup(prev.lineage.value) is .Some(next) {
+                        prev.lineage = mycelium.schema.LineageId { value: next }
+                        let _ = w.set_lineage(prev.entity, prev.lineage)
+                    }
+                }
+            }
+            nodes.push(move spawned)
+            report.spawned += 1
+        }
+    }
+    for i in 0..instance.nodes.len() {
+        let old = instance.nodes[instance.nodes.len()-1-i]
+        if !nodes.any({ n => n.key_path == old.key_path }) && w.despawn(old.entity) { report.despawned += 1 }
+    }
+    instance.nodes = move nodes
+}
+pub fn PrefabRegistry.reload_prefab_ron(mut r: PrefabRegistry, file: str, text: str, mut world: mycelium.ecs.World,
+    mut lineage: LineageTable, mut symbols: mycelium.schema.SymbolTable) -> PrefabPatchReport fails { Error } {
+    let candidate = symbols.clone()
+    let next = prepare(r.defs,file,text,r.descriptors,mut candidate)?
+    let live = r.live.clone()
+    let before = world.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move before)
+    let count = lineage.len()
+    errdefer { world.restore(before); lineage.rollback(count) }
+    let report = PrefabPatchReport {}
+    let mark = lineage.remaps().len()
+    live.retain({ inst => world.header(inst.root).is_some() })
+    for inst in mut live {
+        let .Some(b) = find_def(next,inst.slug) else { continue }
+        if find_def(r.defs,inst.slug) is .Some(old) && old.nodes == b.nodes { continue }
+        patch_instance(mut inst,b,r.descriptors,mut world,mut lineage,mut report)?
+    }
+    let empty_nodes = Vec.new<PrefabLiveNode>()
+    sync_lineage_remaps(lineage,mark,mut world,mut live,mut empty_nodes)
+    r.live = move live
+    r.defs = move next
+    symbols = move candidate
+    report
+}

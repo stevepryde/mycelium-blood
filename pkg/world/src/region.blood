@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Eq)
+pub enum StampOp {
+    Flatten { target_y: f64, blend: f32 }, AddHeight { delta_y: f32, blend: f32 },
+    Ramp { start: mycelium.api.WorldPos3d, end: mycelium.api.WorldPos3d, width: f64 },
+    SdfCarve { strength: f32 }, SdfUnion { strength: f32 }, PaintMaterial { material_id: u16 },
+    ClearScatter { tag_filter: Option<str> }, OverrideDensity { tag: str, multiplier: f32 },
+    SpawnPrefab { prefab: str, rotation: math.Quat }, RunGenerator { stage_slug: str },
+}
+@derive(Eq)
+pub struct RegionStamp {
+    pub key: str, pub priority: i32, pub shape: StampShape, pub op: StampOp, pub range: ChunkRange, priv samples: ChunkRange,
+}
+pub struct RegionDef { pub file: str, pub slug: str, pub stamps: Vec<RegionStamp> }
+pub struct IndexedStamp { pub file: str, pub region_slug: str, pub stamp: RegionStamp }
+pub struct RegionRegistry {
+    priv admitted: std.BTreeSet<mycelium.schema.ChunkCoord> = std.BTreeSet.new<mycelium.schema.ChunkCoord>(),
+    priv regions: Vec<RegionDef> = [],
+    priv index: Map<mycelium.schema.ChunkCoord, Vec<(u64,u64)>> = Map.new<mycelium.schema.ChunkCoord, Vec<(u64,u64)>>(),
+}
+pub fn RegionRegistry.new() -> RegionRegistry { RegionRegistry {} }
+
+fn parse_shape(n: mycelium.ron.Node,size: f32) -> StampShape fails { Error } {
+    match n.name() ?? "" {
+        "Box3d" => {
+            fields(n,["center","half_extents"])?
+            let h = vec3(required(n,"half_extents")?)?
+            if h.x <= 0.0 || h.y <= 0.0 || h.z <= 0.0 { fail problem(n.span,"invalid extents") }
+            .Box3d { center: position(required(n,"center")?,size)?, half_extents: h, chunk_size: size }
+        },
+        "Sphere" => {
+            fields(n,["center","radius"])?
+            .Sphere { center: position(required(n,"center")?,size)?, radius: extent(n,"radius")?, chunk_size: size }
+        },
+        "Cylinder" => {
+            fields(n,["center","radius","half_height"])?
+            .Cylinder { center: position(required(n,"center")?,size)?, radius: extent(n,"radius")?, half_height: extent(n,"half_height")?, chunk_size: size }
+        },
+        "Polygon2dExtruded" => {
+            fields(n,["points","min_y","max_y"])?
+            let points = Vec.new<mycelium.api.WorldPos3d>()
+            for p in list(required(n,"points")?)? {
+                let v = vector(p,2)?
+                points.push(anchor_point(StampPoint.new(precise(v[0])?,0.0,precise(v[1])?),size))
+            }
+            let min_y = precise(required(n,"min_y")?)?
+            let max_y = precise(required(n,"max_y")?)?
+            if points.len() < 3 || min_y >= max_y { fail problem(n.span,"invalid polygon") }
+            .Polygon2dExtruded { points, min_y, max_y, chunk_size: size }
+        },
+        "CatmullRomSpline3d" => {
+            fields(n,["control_points","width","falloff"])?
+            let control_points = Vec.new<mycelium.api.WorldPos3d>()
+            for p in list(required(n,"control_points")?)? { control_points.push(position(p,size)?) }
+            let falloff = if n.field("falloff") is .Some(f) { precise(f)? } else { 0.0 }
+            if control_points.len() < 2 || falloff < 0.0 { fail problem(n.span,"invalid spline") }
+            .CatmullRomSpline3d { control_points, width: extent(n,"width")?, falloff, chunk_size: size }
+        },
+        _ => fail problem(n.span,"unknown shape"),
+    }
+}
+fn blend_value(n: mycelium.ron.Node) -> f32 fails { Error } {
+    let .Some(b) = n.field("blend") else { return 1.0 }
+    let v = number(b)?
+    if v < 0.0 || v > 1.0 { fail problem(b.span,"blend outside [0,1]") }
+    v
+}
+fn optional(n: mycelium.ron.Node, key: str) -> Option<view mycelium.ron.Node> from { n } {
+    let v = n.field(key)?
+    if v.as_option() is .Some(o) { return o }
+    .Some(v)
+}
+fn parse_op(n: mycelium.ron.Node,size: f32) -> StampOp fails { Error } {
+    match n.name() ?? "" {
+        "Flatten" => {
+            fields(n,["target_y","blend"])?
+            .Flatten { target_y: precise(required(n,"target_y")?)?, blend: blend_value(n)? }
+        },
+        "AddHeight" => {
+            fields(n,["delta_y","blend"])?
+            .AddHeight { delta_y: scalar(n,"delta_y")?, blend: blend_value(n)? }
+        },
+        "Ramp" => {
+            fields(n,["start","end","width"])?
+            let start = position(required(n,"start")?,size)?
+            let end = position(required(n,"end")?,size)?
+            let delta = relative(end,start,size)
+            if delta.x == 0.0 && delta.z == 0.0 { fail problem(n.span,"vertical ramp") }
+            .Ramp { start, end, width: extent(n,"width")? }
+        },
+        "SdfCarve" => { fields(n,["strength"])?; .SdfCarve { strength: positive(n,"strength")? } },
+        "SdfUnion" => { fields(n,["strength"])?; .SdfUnion { strength: positive(n,"strength")? } },
+        "PaintMaterial" => {
+            fields(n,["material_id"])?
+            let m = required(n,"material_id")?
+            if m.as_u64() is .Some(id) && id <= 65535 { return .PaintMaterial(id.to_u16()) }
+            fail problem(m.span,"invalid material id")
+        },
+        "ClearScatter" => {
+            if n.as_tuple() is .Some(items) && items.is_empty() { return .ClearScatter(.None) }
+            fields(n,["tag_filter"])?
+            if optional(n,"tag_filter") is .Some(f) { return .ClearScatter(.Some(text_value(f)?)) }
+            .ClearScatter(.None)
+        },
+        "OverrideDensity" => {
+            fields(n,["tag","multiplier"])?
+            let multiplier = scalar(n,"multiplier")?
+            if multiplier < 0.0 || multiplier > 1.0 { fail problem(n.span,"multiplier outside [0,1]") }
+            .OverrideDensity { tag: text_value(required(n,"tag")?)?, multiplier }
+        },
+        "SpawnPrefab" => {
+            fields(n,["prefab","rotation"])?
+            let rotation = math.Quat.IDENTITY
+            if n.field("rotation") is .Some(q) {
+                let v = vector(q,4)?
+                let raw = math.Quat.from_xyzw(number(v[0])?,number(v[1])?,number(v[2])?,number(v[3])?)
+                let .Some(unit) = raw.try_normalize() else { fail problem(q.span,"invalid rotation") }
+                rotation = unit
+            }
+            .SpawnPrefab { prefab: slug_value(required(n,"prefab")?)?, rotation }
+        },
+        "RunGenerator" => { fields(n,["stage_slug"])?; .RunGenerator(slug_value(required(n,"stage_slug")?)?) },
+        _ => fail problem(n.span,"unknown operation"),
+    }
+}
+fn parse_region(file: str, n: mycelium.ron.Node, size: f32) -> RegionDef fails { Error } {
+    fields(n,["slug","stamps"])?
+    let slug = slug_value(required(n,"slug")?)?
+    let stamps = Vec.new<RegionStamp>()
+    for row in list(required(n,"stamps")?)? {
+        fields(row,["key","priority","shape","op"])?
+        let k = required(row,"key")?
+        let key = text_value(k)?
+        if stamps.any({ s => s.key == key }) { fail problem(k.span,"duplicate stamp key") }
+        let priority: i32 = 0
+        if row.field("priority") is .Some(p) {
+            let .Some(i) = p.as_i64() else { fail problem(p.span,"invalid priority") }
+            if i < std.i32.MIN.to_i64() || i > std.i32.MAX.to_i64() { fail problem(p.span,"priority overflow") }
+            priority = i.to_i32()
+        }
+        let shape = parse_shape(required(row,"shape")?,size)?
+        let op = parse_op(required(row,"op")?,size)?
+        let (lo,hi) = shape.world_aabb(size)
+        if !lo.is_finite() || !hi.is_finite() { fail problem(row.span,"nonfinite bounds") }
+        let range = stamp_range(lo,hi,size,false)
+        let samples = match op {
+            .SpawnPrefab { .. } => range,
+            _ => stamp_range(lo,hi,size,true),
+        }
+        stamps.push(RegionStamp { key, priority, shape, op, range, samples })
+    }
+    RegionDef { file: file.clone(), slug, stamps }
+}
+fn diff_stamps(a: RegionDef, b: RegionDef, mut out: Vec<mycelium.schema.ChunkCoord>, span: mycelium.ron.Span) fails { Error } {
+    for stamp in a.stamps {
+        if a.slug == b.slug && b.stamps.any({ other => other == stamp }) { continue }
+        if !stamp.samples.collect_chunks(mut out) { fail problem(span,"stamp spans too many chunks") }
+    }
+}
+pub fn RegionRegistry.load_region_ron(mut r: RegionRegistry, file: str, text: str, chunk_size: f32) -> Vec<mycelium.schema.ChunkCoord> fails { Error } {
+    let doc = document(file,text)?
+    if !chunk_size.is_finite() || chunk_size <= 0.0 { fail problem(doc.root.span,"invalid chunk size") }
+    let next = try { parse_region(file,doc.root,chunk_size)? } catch { e =>
+        fail Error { path: file.clone(), ..e }
+    }
+    let old = RegionDef { file: "", slug: "", stamps: [] }
+    let index = r.regions.len()
+    for i in 0..r.regions.len() {
+        if r.regions[i].file == file { old = r.regions[i].clone(); index = i }
+        else if r.regions[i].slug == next.slug { fail problem(doc.root.span,"duplicate region slug") }
+    }
+    let out = Vec.new<mycelium.schema.ChunkCoord>()
+    diff_stamps(old,next,mut out,doc.root.span)?
+    diff_stamps(next,old,mut out,doc.root.span)?
+    out.sort()
+    let count: u64 = 0
+    for i in 0..out.len() {
+        if count == 0 || out[i] != out[count-1] { out[count] = out[i]; count += 1 }
+    }
+    out.truncate(count)
+    // Keep stable region slots. Only this file's entries need to be reindexed,
+    // even when a reorder changes the ordinal of an otherwise identical stamp.
+    let cells = Vec.new<mycelium.schema.ChunkCoord>()
+    for stamp in old.stamps {
+        cells.clear()
+        let _ = stamp.samples.collect_chunks(mut cells)
+        for c in cells {
+            if r.index.remove(c) is .Some(refs) {
+                refs.retain({ pair => pair.0 != index })
+                if !refs.is_empty() { r.index.insert(c, move refs) }
+            }
+        }
+    }
+    for j in 0..next.stamps.len() {
+        cells.clear()
+        let _ = next.stamps[j].samples.collect_chunks(mut cells)
+        for c in cells {
+            let refs = r.index.remove(c) ?? []
+            refs.push((index,j))
+            r.index.insert(c, move refs)
+        }
+    }
+    if index == r.regions.len() { r.regions.push(move next) } else { r.regions[index] = move next }
+    out
+}
+pub fn RegionRegistry.stamps_for_chunk(r: RegionRegistry, chunk: mycelium.schema.ChunkCoord) -> Vec<IndexedStamp> {
+    let result = Vec.new<IndexedStamp>()
+    let .Some(refs) = r.index.get_view(chunk) else { return result }
+    for pair in refs.view_of() {
+        let area = r.regions[pair.0]
+        result.push(IndexedStamp { file: area.file.clone(), region_slug: area.slug.clone(), stamp: area.stamps[pair.1].clone() })
+    }
+    result.sort_by { a,b =>
+        if a.stamp.priority != b.stamp.priority { return a.stamp.priority.cmp(b.stamp.priority) }
+        if a.region_slug != b.region_slug { return a.region_slug.cmp(b.region_slug) }
+        a.stamp.key.cmp(b.stamp.key)
+    }
+    result
+}

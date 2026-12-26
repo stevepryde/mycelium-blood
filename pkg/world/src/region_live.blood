@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Eq)
+struct StampPlacement {
+    region_slug: str,key: str,pos: mycelium.api.WorldPos3d,rotation: math.Quat,
+}
+// Fold placement into the authored row so prefab and region reloads share
+// exactly one field baseline, including roots with no authored transform.
+fn place_root(mut rows: Vec<ComponentRow>,stamp: StampPlacement) {
+    let transform = mycelium.api.WorldTransform3d { chunk: stamp.pos.chunk }
+    transform.local.position = stamp.pos.local
+    transform.local.rotation = stamp.rotation
+    for row in mut rows {
+        if row.slug != "world_transform3d" { continue }
+        transform.local.scale = mycelium.api.WorldTransform3d.read_bytes(row.bytes).local.scale
+        transform.write_bytes(mut row.bytes.view_of_mut())
+        return
+    }
+    let bytes = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    transform.write_bytes(mut bytes.view_of_mut())
+    rows.push(ComponentRow { slug: "world_transform3d",bytes })
+}
+fn reconcile_chunk(r: RegionRegistry,chunk: mycelium.schema.ChunkCoord,size: f32,
+    mut kept: std.BTreeSet<mycelium.schema.EntityId>,mut prefabs: PrefabRegistry,mut w: mycelium.ecs.World,mut lineage: LineageTable) fails { Error } {
+    for s in r.stamps_for_chunk(chunk) {
+        let .SpawnPrefab { prefab,rotation } = s.stamp.op else { continue }
+        let pos = stamp_owner(s.stamp.shape,size)
+        if pos.chunk != chunk { continue }
+        let placement = StampPlacement { region_slug: s.region_slug.clone(),key: s.stamp.key.clone(),pos,rotation }
+        let index = prefabs.live.len()
+        for i in 0..prefabs.live.len() {
+            if prefabs.live[i].placement is .Some(old) &&
+                old.region_slug == placement.region_slug && old.key == placement.key { index = i; break }
+        }
+        if index == prefabs.live.len() {
+            let _ = prefabs.instantiate(prefab,mut w,mut lineage,.None,.None)?
+        }
+        let _ = kept.insert(prefabs.live[index].root)
+        if prefabs.live[index].slug == prefab && prefabs.live[index].placement is .Some(old) && old == placement { continue }
+        let .Some(b) = find_def(prefabs.defs,prefab) else {
+            fail Error { path: s.file.clone(),line: 1,col: 1,message: "unknown stamped prefab $prefab" }
+        }
+        let inst = prefabs.live[index].clone()
+        inst.placement = .Some(move placement)
+        let report = PrefabPatchReport {}
+        let step_mark = lineage.remaps().len()
+        patch_instance(mut inst,b,prefabs.descriptors,mut w,mut lineage,mut report)?
+        let empty_nodes = Vec.new<PrefabLiveNode>()
+        sync_lineage_remaps(lineage,step_mark,mut w,mut prefabs.live,mut empty_nodes)
+        for node_i in 0..inst.nodes.len() {
+            let origin = if inst.nodes[node_i].entity == inst.root { stamp_origin(s,prefab) } else {
+                OriginKind.Prefab { file: b.def.file.clone(),prefab_slug: prefab.clone(),key_path: inst.nodes[node_i].key_path.clone() }
+            }
+            let reg_mark = lineage.remaps().len()
+            let next_lin = try { lineage.register(move origin)? } catch { _ => fail problem(b.def.span,"lineage overflow") }
+            if reg_mark < lineage.remaps().len() {
+                let map = lineage.final_remap_since(reg_mark)
+                for prev_i in 0..node_i {
+                    if map.lookup(inst.nodes[prev_i].lineage.value) is .Some(remapped) {
+                        inst.nodes[prev_i].lineage = mycelium.schema.LineageId { value: remapped }
+                        let _ = w.set_lineage(inst.nodes[prev_i].entity, inst.nodes[prev_i].lineage)
+                    }
+                }
+                sync_lineage_remaps(lineage,reg_mark,mut w,mut prefabs.live,mut empty_nodes)
+            }
+            inst.nodes[node_i].lineage = next_lin
+            let _ = w.set_lineage(inst.nodes[node_i].entity,next_lin)
+        }
+        inst.slug = prefab.clone()
+        prefabs.live[index] = move inst
+    }
+}
+fn reconcile(r: RegionRegistry,coords: [mycelium.schema.ChunkCoord],size: f32,
+    mut prefabs: PrefabRegistry,mut world: mycelium.ecs.World,mut lineage: LineageTable) fails { Error } {
+    let before = world.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move before)
+    let live = prefabs.live.clone()
+    let count = lineage.len()
+    errdefer { world.restore(before); lineage.rollback(count); prefabs.live = move live }
+    prefabs.live.retain({ inst => world.header(inst.root).is_some() })
+    // Finish matching every destination before removing unclaimed sources.
+    let kept = std.BTreeSet.new<mycelium.schema.EntityId>()
+    for chunk in coords { reconcile_chunk(r,chunk,size,mut kept,mut prefabs,mut world,mut lineage)? }
+    prefabs.live.retain({ inst =>
+        if inst.placement is .Some(old) && coords.any({ c => c == old.pos.chunk }) && !kept.contains(inst.root) {
+            for node in inst.nodes { let _ = world.despawn(node.entity) }
+            return false
+        }
+        true
+    })
+}
+/// Admit even an empty chunk so a later region edit can add its first stamp.
+pub fn RegionRegistry.admit_stamped_prefabs(mut r: RegionRegistry,chunk: mycelium.schema.ChunkCoord,
+    mut prefabs: PrefabRegistry,mut world: mycelium.ecs.World,mut lineage: LineageTable) fails { Error } {
+    let size = world.chunk_size()
+    reconcile(r,[chunk],size,mut prefabs,mut world,mut lineage)?
+    let _ = r.admitted.insert(chunk)
+}
+/// Call alongside chunk entity eviction to stop live edits in this chunk.
+pub fn RegionRegistry.forget_chunk(mut r: RegionRegistry,chunk: mycelium.schema.ChunkCoord) {
+    let _ = r.admitted.remove(chunk)
+}
+pub fn RegionRegistry.reload_region_ron(mut r: RegionRegistry,file: str,text: str,chunk_size: f32,
+    mut prefabs: PrefabRegistry,mut world: mycelium.ecs.World,mut lineage: LineageTable) -> Vec<mycelium.schema.ChunkCoord> fails { Error } {
+    let next = r.clone()
+    let changed = next.load_region_ron(file,text,chunk_size)?
+    let resident = Vec.new<mycelium.schema.ChunkCoord>()
+    for c in changed { if r.admitted.contains(c) { resident.push(c) } }
+    if !resident.is_empty() { reconcile(next,resident,chunk_size,mut prefabs,mut world,mut lineage)? }
+    r = move next
+    changed
+}

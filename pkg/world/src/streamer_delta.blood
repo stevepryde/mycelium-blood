@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Eq)
+pub struct PersistedEntityDelta {
+    pub source: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
+    pub dirty: bool, pub origin: OriginKind, pub flags: mycelium.schema.EntityFlags,
+    pub name: Option<str> = .None, pub parent_index: Option<u64> = .None,
+    pub components: Vec<(str, Vec<u8>)> = [],
+}
+
+pub struct ChunkDeltaStore {
+    // Runtime spawns have no regenerable baseline and are dirty on creation.
+    priv clean: Map<mycelium.schema.EntityId, (mycelium.schema.PodEntityId,PersistedEntityDelta)> = Map.new<mycelium.schema.EntityId, (mycelium.schema.PodEntityId,PersistedEntityDelta)>(),
+    priv extra: Vec<mycelium.schema.Descriptor> = [],
+    priv saved: Map<mycelium.schema.ChunkCoord, Vec<PersistedEntityDelta>> = Map.new<mycelium.schema.ChunkCoord, Vec<PersistedEntityDelta>>(),
+}
+pub fn ChunkDeltaStore.len(s: ChunkDeltaStore) -> u64 { s.saved.len() }
+pub fn ChunkDeltaStore.has_chunk(s: ChunkDeltaStore, chunk: mycelium.schema.ChunkCoord) -> bool { s.saved.contains(chunk) }
+/// Parent indices refer to the supplied eviction batch. A discarded parent detaches its children.
+pub fn ChunkDeltaStore.save_chunk_deltas(mut s: ChunkDeltaStore, chunk: mycelium.schema.ChunkCoord, move batch: Vec<PersistedEntityDelta>) {
+    let indices = Vec.with_capacity<Option<u64>>(batch.len())
+    let kept = Vec.new<PersistedEntityDelta>()
+    for d in move batch {
+        if d.dirty && d.origin is .Dynamic && !d.flags.contains(mycelium.schema.EntityFlags.STATIC) {
+            indices.push(.Some(kept.len()))
+            kept.push(move d)
+        } else { indices.push(.None) }
+    }
+    for d in mut kept {
+        if d.parent_index is .Some(i) {
+            d.parent_index = if i < indices.len() { indices[i] } else { .None }
+        }
+    }
+    if kept.is_empty() { let _ = s.saved.remove(chunk) }
+    else { s.saved.insert(chunk, move kept) }
+}
+pub fn ChunkDeltaStore.take_chunk_deltas(mut s: ChunkDeltaStore, chunk: mycelium.schema.ChunkCoord) -> Vec<PersistedEntityDelta> {
+    s.saved.remove(chunk) ?? []
+}
+
+/// ECS exposes component lookup by slug. Supply game descriptors from the
+/// current module manifest in addition to the built-in spatial components.
+pub fn ChunkDeltaStore.set_game_components(mut s: ChunkDeltaStore,descriptors: [mycelium.schema.Descriptor]) {
+    s.extra = descriptors.to_vec()
+}
+fn capture_entity(id: mycelium.schema.EntityId,h: mycelium.ecs.Header,mut w: mycelium.ecs.World,
+    builtins: [mycelium.schema.Descriptor],extra: [mycelium.schema.Descriptor]) -> PersistedEntityDelta {
+    let d = PersistedEntityDelta { source: mycelium.schema.PodEntityId.some(id),dirty: true,origin: .Dynamic,flags: h.flags }
+    if h.name != mycelium.schema.SymbolId.EMPTY {
+        w.visit({ mut v,_ =>
+            if v.resolve_symbol(h.name) is .Some(name) { d.name = .Some(name.to_owned()) }
+        })
+    }
+    for descriptors in [builtins,extra] {
+        for desc in descriptors {
+            let .Some(cid) = w.resolve_id(desc.slug) else { continue }
+            let bytes = Vec.zeroed_u8(desc.size)
+            if w.read_raw(id,cid,mut bytes.view_of_mut()) { d.components.push((desc.slug.clone(),move bytes)) }
+        }
+    }
+    d
+}
+/// A regenerable Layer 2 entity can be marked clean at admission. Compare
+/// actual per-entity bytes and headers, never page-wide write timestamps.
+pub fn ChunkDeltaStore.mark_clean(mut s: ChunkDeltaStore,id: mycelium.schema.EntityId,mut w: mycelium.ecs.World) {
+    let .Some(h) = w.header(id) else { return }
+    let d = capture_entity(id,h,mut w,mycelium.api.builtin_component_descriptors(),s.extra)
+    s.clean.insert(id,(h.parent,move d))
+}
+fn chunk_members(chunk: mycelium.schema.ChunkCoord,mut w: mycelium.ecs.World) -> Vec<mycelium.schema.EntityId> {
+    let ids = Vec.new<mycelium.schema.EntityId>()
+    let absolute = Map.new<mycelium.schema.EntityId,bool>()
+    w.visit({ mut v,_ =>
+        let .Some(cid) = v.component_id("world_transform3d") else { return }
+        let size = mycelium.api.WorldTransform3d.ROW_SIZE
+        v.read_pages(cid,{ entities,rows =>
+            for i in 0..entities.len() {
+                let member = mycelium.api.WorldTransform3d.read_bytes(rows[i*size..(i+1)*size]).chunk == chunk
+                absolute.insert(entities[i],member)
+                if member { ids.push(entities[i]) }
+            }
+        })
+    })
+    // Relative children inherit the chunk. Absolute children in other chunks
+    // must be detached before the ECS recursively removes their parent.
+    let cursor: u64 = 0
+    while cursor < ids.len() {
+        let id = ids[cursor]
+        cursor += 1
+        let .Some(h) = w.header(id) else { continue }
+        let child = h.first_child.get()
+        while child is .Some(c) {
+            let .Some(ch) = w.header(c) else { break }
+            child = ch.next_sibling.get()
+            match absolute.lookup(c) {
+                .None => ids.push(c),
+                .Some(false) => { let _ = w.set_parent(c,.None) },
+                .Some(true) => {},
+            }
+        }
+    }
+    ids.sort()
+    ids
+}
+pub fn evict_chunk_entities(chunk: mycelium.schema.ChunkCoord,mut world: mycelium.ecs.World,lineage: LineageTable,
+    mut delta_store: ChunkDeltaStore) {
+    let cache = HierarchyTransformCache.new()
+    let size = world.chunk_size()
+    cache.update(mut world,size)
+    let ids = chunk_members(chunk,mut world)
+    if ids.is_empty() { return }
+    let builtins = mycelium.api.builtin_component_descriptors()
+    let batch = Vec.new<PersistedEntityDelta>()
+    let indices = Map.new<mycelium.schema.EntityId,u64>()
+    let parents = Vec.new<mycelium.schema.PodEntityId>()
+    for id in ids {
+        let clean = delta_store.clean.remove(id)
+        let .Some(h) = world.header(id) else { continue }
+        if h.flags.contains(mycelium.schema.EntityFlags.STATIC) || !(lineage.origin(h.lineage) is .Some(.Dynamic)) { continue }
+        let d = capture_entity(id,h,mut world,builtins,delta_store.extra)
+        if clean is .Some(base) && base.0 == h.parent && base.1 == d { continue }
+        indices.insert(id,batch.len())
+        parents.push(h.parent)
+        batch.push(move d)
+    }
+    for i in 0..batch.len() {
+        let .Some(parent) = parents[i].get() else { continue }
+        batch[i].parent_index = indices.lookup(parent)
+        if batch[i].parent_index.is_some() { continue }
+        let .Some(id) = batch[i].source.get() else { continue }
+        let .Some(pose) = cache.pose(id) else { continue }
+        let transform = mycelium.api.WorldTransform3d { chunk: pose.chunk,
+            local: mycelium.api.Transform3d { position: pose.position.local,rotation: pose.rotation,scale: pose.scale } }
+        let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+        transform.write_bytes(mut row.view_of_mut())
+        batch[i].components.retain({ pair => pair.0 != "transform3d" && pair.0 != "world_transform3d" })
+        batch[i].components.push(("world_transform3d",move row))
+    }
+    delta_store.save_chunk_deltas(chunk,move batch)
+    for id in ids { let _ = world.despawn(id) }
+}
+fn remap_field(k: mycelium.schema.FieldKind,at: u64,mut bytes: [u8],
+    replacements: Map<mycelium.schema.EntityId,mycelium.schema.EntityId>,world: mycelium.ecs.World) {
+    match k {
+        .EntityId => {
+            let .Some(old) = mycelium.schema.EntityId.from_raw(std.bytes.load_u64_le(bytes,at)) else { return }
+            if replacements.lookup(old) is .Some(id) {
+                std.bytes.store_u64_le_slice(mut bytes,at,id.raw())
+            } else if world.header(old).is_none() {
+                std.bytes.store_u64_le_slice(mut bytes,at,mycelium.schema.PodEntityId.NONE.value)
+            }
+        },
+        .Record { fields, .. } => {
+            for f in fields { remap_field(f.kind,at+f.offset,mut bytes,replacements,world) }
+        },
+        .Array { elem,len,stride } => {
+            for i in 0..len { remap_field(elem.view(),at+i*stride,mut bytes,replacements,world) }
+        },
+        .Enum { variants, .. } => {
+            let tag = std.bytes.load_u32_le(bytes,at)
+            for v in variants {
+                if v.discriminant != tag { continue }
+                for f in v.fields { remap_field(f.kind,at+f.offset,mut bytes,replacements,world) }
+            }
+        },
+        _ => {},
+    }
+}
+pub fn restore_chunk_deltas(chunk: mycelium.schema.ChunkCoord,mut world: mycelium.ecs.World,
+    mut delta_store: ChunkDeltaStore) -> Vec<mycelium.schema.EntityId> fails { Error } {
+    let ids = Vec.new<mycelium.schema.EntityId>()
+    let .Some(batch) = delta_store.saved.get_view(chunk) else { return ids }
+    let before = world.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move before)
+    errdefer world.restore(before)
+    let replacements = Map.new<mycelium.schema.EntityId,mycelium.schema.EntityId>()
+    let builtins = mycelium.api.builtin_component_descriptors()
+    for d in batch.view_of() {
+        let id = world.spawn(d.flags)
+        ids.push(id)
+        if d.source.get() is .Some(old) { replacements.insert(old,id) }
+    }
+    for i in 0..ids.len() {
+        let d = batch[i]
+        let id = ids[i]
+        if d.name.clone() is .Some(name) {
+            let symbol = world.intern_symbol(name)
+            let _ = world.set_name(id,symbol)
+        }
+        for row in d.components {
+            let bytes = row.1.clone()
+            for ds in [builtins.view_of(),delta_store.extra.view_of()] {
+                let .Some(desc) = descriptor(ds,row.0) else { continue }
+                if bytes.len() != desc.size { break }
+                for f in desc.fields { remap_field(f.kind,f.offset,mut bytes.view_of_mut(),replacements,world) }
+                break
+            }
+            if world.resolve_id(row.0) is .Some(cid) && world.insert_raw(id,cid,bytes) { continue }
+            fail Error { path: row.0.clone(),line: 1,col: 1,message: "cannot restore component" }
+        }
+    }
+    for i in 0..ids.len() {
+        if batch[i].parent_index is .Some(j) && (j >= ids.len() || !world.set_parent(ids[i],.Some(ids[j]))) {
+            fail Error { path: "",line: 1,col: 1,message: "invalid restored parent" }
+        }
+    }
+    let _ = delta_store.saved.remove(chunk)
+    ids
+}

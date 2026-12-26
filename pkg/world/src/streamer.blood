@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Copy, Eq)
+pub enum ChunkState { Unloaded, Queued, Generating, MeshingAndNavBaking, Admitting, Resident, Evicting }
+@derive(Copy, Eq)
+pub struct StreamConfig {
+    pub chunk_size: f32 = 32.0, pub sim_radius: u32 = 1, pub render_radius: u32 = 2,
+    pub y_radius: u32 = 0, pub hysteresis: u32 = 1,
+}
+@derive(Copy)
+pub struct ChunkJob { pub chunk: mycelium.schema.ChunkCoord, pub generation: u64 }
+@derive(Copy)
+struct Entry { state: ChunkState, generation: u64, claimed: bool = false }
+pub struct ChunkStreamer {
+    priv config: StreamConfig,
+    priv subscriptions: Map<mycelium.schema.ChunkCoord,std.BTreeSet<str>> = Map.new<mycelium.schema.ChunkCoord,std.BTreeSet<str>>(),
+    priv entries: Map<mycelium.schema.ChunkCoord, Entry> = Map.new<mycelium.schema.ChunkCoord, Entry>(),
+    priv anchors: Vec<mycelium.schema.ChunkCoord> = [],
+    priv desired: Vec<mycelium.schema.ChunkCoord> = [], priv current: Vec<mycelium.schema.ChunkCoord> = [],
+    priv to_queue: Vec<mycelium.schema.ChunkCoord> = [], priv to_evict: Vec<mycelium.schema.ChunkCoord> = [],
+    priv changed: bool = true, priv next_generation: u64 = 1,
+    pub deltas: ChunkDeltaStore = ChunkDeltaStore {},
+}
+pub fn ChunkStreamer.new(config: StreamConfig) -> ChunkStreamer {
+    let cfg = config
+    cfg.render_radius = std.num.max(cfg.render_radius, cfg.sim_radius)
+    ChunkStreamer { config: cfg }
+}
+pub fn ChunkStreamer.settings(s: ChunkStreamer) -> StreamConfig { s.config }
+pub fn ChunkStreamer.state(s: ChunkStreamer, chunk: mycelium.schema.ChunkCoord) -> ChunkState {
+    if s.entries.get_view(chunk) is .Some(e) { e.state } else { .Unloaded }
+}
+pub fn ChunkStreamer.generation(s: ChunkStreamer, chunk: mycelium.schema.ChunkCoord) -> u64 {
+    if s.entries.get_view(chunk) is .Some(e) { e.generation } else { 0 }
+}
+pub fn ChunkStreamer.evictions(s: ChunkStreamer) -> [mycelium.schema.ChunkCoord] { s.to_evict.view_of() }
+fn within(a: mycelium.schema.ChunkCoord, b: mycelium.schema.ChunkCoord, horizontal: i64, vertical: i64) -> bool {
+    (a.x.to_i64() - b.x.to_i64()).abs() <= horizontal &&
+    (a.z.to_i64() - b.z.to_i64()).abs() <= horizontal &&
+    (a.y.to_i64() - b.y.to_i64()).abs() <= vertical
+}
+pub fn ChunkStreamer.simulates(s: ChunkStreamer, chunk: mycelium.schema.ChunkCoord) -> bool {
+    s.state(chunk) == .Resident && s.anchors.any({ a => within(a, chunk, s.config.sim_radius.to_i64(), s.config.y_radius.to_i64()) })
+}
+fn distance_squared(c: mycelium.schema.ChunkCoord, anchors: [mycelium.schema.ChunkCoord]) -> f64 {
+    let best: f64 = 1e30
+    for a in anchors {
+        let x = (a.x.to_i64() - c.x.to_i64()).to_f64()
+        let y = (a.y.to_i64() - c.y.to_i64()).to_f64()
+        let z = (a.z.to_i64() - c.z.to_i64()).to_f64()
+        best = std.num.min(best, x*x + y*y + z*z)
+    }
+    best
+}
+fn bounded_axis(v: i32, r: i64) -> (i64, i64) {
+    (std.num.max(std.i32.MIN.to_i64(), v.to_i64() - r), std.num.min(std.i32.MAX.to_i64(), v.to_i64() + r))
+}
+fn ChunkStreamer.order_queue(mut s: ChunkStreamer) {
+    let anchors = s.anchors.view_of()
+    s.to_queue.clear()
+    s.entries.for_each({ c, e => if e.state == .Queued && !e.claimed { s.to_queue.push(c) } })
+    s.to_queue.sort_by { a, b =>
+        let da = distance_squared(a, anchors)
+        let db = distance_squared(b, anchors)
+        if da == db { b.cmp(a) } else { db.cmp(da) }
+    }
+}
+pub fn ChunkStreamer.update_anchors(mut s: ChunkStreamer, anchors: [mycelium.schema.ChunkCoord]) {
+    if !s.changed && s.anchors.view_of() == anchors { return }
+    s.changed = false
+    s.anchors.clear()
+    for a in anchors { s.anchors.push(a) }
+    s.desired.clear()
+    s.current.clear()
+    for c in s.entries.keys_view() { s.current.push(c) }
+    let r = s.config.render_radius.to_i64()
+    let h = s.config.hysteresis.to_i64()
+    let v = s.config.y_radius.to_i64()
+    for a in anchors {
+        let (x0, x1) = bounded_axis(a.x, r)
+        let (y0, y1) = bounded_axis(a.y, v)
+        let (z0, z1) = bounded_axis(a.z, r)
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                for x in x0..=x1 { s.desired.push(mycelium.schema.ChunkCoord.new(x.to_i32(), y.to_i32(), z.to_i32())) }
+            }
+        }
+    }
+    s.desired.sort()
+    for c in s.desired {
+        if !s.entries.contains(c) {
+            s.entries.insert(c, Entry { state: .Queued, generation: s.next_generation })
+            s.next_generation += 1
+        }
+    }
+    for c in s.current {
+        if s.state(c) != .Evicting && !anchors.any({ a => within(a, c, r+h, v+h) }) {
+            let generation = s.generation(c)
+            s.entries.insert(c, Entry { state: .Evicting, generation })
+            s.to_evict.push(c)
+        }
+    }
+    s.to_evict.sort()
+    s.order_queue()
+}
+pub fn ChunkStreamer.pop_next_queued(mut s: ChunkStreamer) -> Option<ChunkJob> {
+    let chunk = s.to_queue.try_pop()?
+    let generation = s.generation(chunk)
+    s.entries.insert(chunk, Entry { state: .Queued, generation, claimed: true })
+    .Some(ChunkJob { chunk, generation })
+}
+fn ChunkStreamer.advance(mut s: ChunkStreamer, job: ChunkJob, from_state: ChunkState, to: ChunkState) -> bool {
+    let .Some(e) = s.entries.lookup(job.chunk) else { return false }
+    if e.state != from_state || e.generation != job.generation || !e.claimed { return false }
+    s.entries.insert(job.chunk, Entry { state: to, generation: job.generation, claimed: true })
+    true
+}
+pub fn ChunkStreamer.mark_generating(mut s: ChunkStreamer, job: ChunkJob) -> bool {
+    s.advance(job, .Queued, .Generating)
+}
+pub fn ChunkStreamer.mark_meshing(mut s: ChunkStreamer, job: ChunkJob) -> bool {
+    s.advance(job, .Generating, .MeshingAndNavBaking)
+}
+pub fn ChunkStreamer.mark_admitting(mut s: ChunkStreamer, job: ChunkJob) -> bool {
+    s.advance(job, .MeshingAndNavBaking, .Admitting)
+}
+pub fn ChunkStreamer.admit_chunk(mut s: ChunkStreamer, job: ChunkJob) -> bool {
+    s.advance(job, .Admitting, .Resident)
+}
+pub fn ChunkStreamer.finish_eviction(mut s: ChunkStreamer, chunk: mycelium.schema.ChunkCoord) -> bool {
+    if s.state(chunk) != .Evicting { return false }
+    let _ = s.entries.remove(chunk)
+    let _ = s.subscriptions.remove(chunk)
+    s.to_evict.retain({ c => c != chunk })
+    s.changed = true
+    true
+}
+pub fn ChunkStreamer.invalidate_chunks(mut s: ChunkStreamer, coords: [mycelium.schema.ChunkCoord]) {
+    let seen = std.BTreeSet.new<mycelium.schema.ChunkCoord>()
+    for c in coords {
+        if s.state(c) is .Unloaded | .Evicting || !seen.insert(c) { continue }
+        let _ = s.subscriptions.remove(c)
+        let generation = s.generation(c) + 1
+        s.next_generation = std.num.max(s.next_generation, generation + 1)
+        s.entries.insert(c, Entry { state: .Queued, generation })
+    }
+    s.order_queue()
+}
+
+pub fn ChunkStreamer.set_chunk_stages(mut s: ChunkStreamer,job: ChunkJob,slugs: [str]) -> bool {
+    if s.generation(job.chunk) != job.generation || s.state(job.chunk) is .Unloaded | .Evicting { return false }
+    let stages = std.BTreeSet.new<str>()
+    for slug in slugs { let _ = stages.insert(slug.clone()) }
+    s.subscriptions.insert(job.chunk,move stages)
+    true
+}
+/// Record dependencies at dispatch so stage edits also cancel in-flight jobs.
+pub fn ChunkStreamer.subscribe_stage(mut s: ChunkStreamer,job: ChunkJob,slug: str) -> bool {
+    if s.generation(job.chunk) != job.generation || s.state(job.chunk) is .Unloaded | .Evicting { return false }
+    let stages = s.subscriptions.remove(job.chunk) ?? std.BTreeSet.new<str>()
+    let _ = stages.insert(slug.clone())
+    s.subscriptions.insert(job.chunk,move stages)
+    true
+}
+pub fn ChunkStreamer.invalidate_stage(mut s: ChunkStreamer,stage_slug: str) {
+    let coords = Vec.new<mycelium.schema.ChunkCoord>()
+    s.subscriptions.for_each({ c, stages => if stages.contains(stage_slug) { coords.push(c) } })
+    s.invalidate_chunks(coords)
+}

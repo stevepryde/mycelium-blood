@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+pub struct CachedWorldPose {
+    pub chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+    pub local_matrix: math.Mat4 = math.Mat4.IDENTITY,
+    pub position: mycelium.api.WorldPos3d = mycelium.api.WorldPos3d {},
+    pub rotation: math.Quat = math.Quat.IDENTITY,
+    pub scale: math.Vec3 = math.Vec3.ONE,
+    pub generation: u32 = 0,
+    pub valid: bool = false,
+}
+struct PoseSlot {
+    id: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
+    parent: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
+    world: Option<mycelium.api.WorldTransform3d> = .None,
+    local: Option<mycelium.api.Transform3d> = .None,
+    pose: CachedWorldPose = CachedWorldPose {},
+    seen_world: bool = false, seen_local: bool = false, dirty: bool = false,
+}
+pub struct HierarchyTransformCache {
+    priv authority: Vec<PoseSlot> = [], priv local: Vec<PoseSlot> = [],
+    priv dirty_roots: Vec<mycelium.schema.EntityId> = [], priv stack: Vec<mycelium.schema.EntityId> = [],
+    priv size: f32 = 0.0,
+}
+pub fn HierarchyTransformCache.new() -> HierarchyTransformCache { HierarchyTransformCache {} }
+fn grow_bank(mut bank: Vec<PoseSlot>, count: u64) {
+    if bank.len() < count {
+        bank.reserve(count - bank.len())
+        while bank.len() < count { bank.push(PoseSlot {}) }
+    }
+}
+pub fn HierarchyTransformCache.prewarm(mut c: HierarchyTransformCache, auth_slots: u64, local_slots: u64) {
+    grow_bank(mut c.authority, auth_slots)
+    grow_bank(mut c.local, local_slots)
+    c.stack.reserve(auth_slots + local_slots)
+    c.dirty_roots.reserve(auth_slots + local_slots)
+}
+pub fn HierarchyTransformCache.clear(mut c: HierarchyTransformCache) {
+    c.authority.clear()
+    c.local.clear()
+    c.dirty_roots.clear()
+    c.stack.clear()
+}
+fn bank_pose(bank: [PoseSlot], id: mycelium.schema.EntityId) -> Option<CachedWorldPose> {
+    let i = id.table_slot().to_u64()
+    if i >= bank.len() { return .None }
+    let p = bank[i].pose
+    if p.valid && p.generation == id.generation() { .Some(p.clone()) } else { .None }
+}
+pub fn HierarchyTransformCache.pose(c: HierarchyTransformCache, id: mycelium.schema.EntityId) -> Option<CachedWorldPose> {
+    if id.is_local() { bank_pose(c.local, id) } else { bank_pose(c.authority, id) }
+}
+pub fn HierarchyTransformCache.world_pos(c: HierarchyTransformCache, id: mycelium.schema.EntityId) -> Option<mycelium.api.WorldPos3d> {
+    let p = c.pose(id)?
+    .Some(p.position)
+}
+
+fn observe(mut bank: Vec<PoseSlot>, id: mycelium.schema.EntityId, row: [u8], absolute: bool) {
+    let i = id.table_slot().to_u64()
+    grow_bank(mut bank, i + 1)
+    if bank[i].id.get() != .Some(id) {
+        bank[i] = PoseSlot { id: mycelium.schema.PodEntityId.some(id), dirty: true }
+    }
+    if absolute {
+        let v = mycelium.api.WorldTransform3d.read_bytes(row)
+        if bank[i].world != .Some(v) { bank[i].dirty = true }
+        bank[i].world = .Some(v)
+        bank[i].seen_world = true
+    } else {
+        let v = mycelium.api.Transform3d.read_bytes(row)
+        if bank[i].local != .Some(v) { bank[i].dirty = true }
+        bank[i].local = .Some(v)
+        bank[i].seen_local = true
+    }
+}
+fn quat_from_basis(u0: math.Vec3, u1: math.Vec3, u2: math.Vec3) -> math.Quat {
+    let m00 = u0.x; let m01 = u1.x; let m02 = u2.x
+    let m10 = u0.y; let m11 = u1.y; let m12 = u2.y
+    let m20 = u0.z; let m21 = u1.z; let m22 = u2.z
+    let trace = m00 + m11 + m22
+    if trace > 0.0 {
+        let s = std.f32.sqrt(trace + 1.0) * 2.0
+        math.Quat.from_xyzw((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f32.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        math.Quat.from_xyzw(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+    } else if m11 > m22 {
+        let s = std.f32.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        math.Quat.from_xyzw((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+    } else {
+        let s = std.f32.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        math.Quat.from_xyzw((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+    }
+}
+fn decompose_rot_scale(m: math.Mat4, fallback_rot: math.Quat) -> (math.Quat, math.Vec3) {
+    let c0 = m.mul_vec4(math.Vec3.X.extend(0.0)).truncate()
+    let c1 = m.mul_vec4(math.Vec3.Y.extend(0.0)).truncate()
+    let c2 = m.mul_vec4(math.Vec3.Z.extend(0.0)).truncate()
+    let sx = c0.length()
+    let sy = c1.length()
+    let sz = c2.length()
+    if sx <= 1e-7 || sy <= 1e-7 || sz <= 1e-7 {
+        return (fallback_rot, math.Vec3.new(sx, sy, sz))
+    }
+    if c0.cross(c1).dot(c2) < 0.0 { sx = -sx }
+    let u0 = c0.scale(1.0 / sx)
+    let u1 = c1.scale(1.0 / sy)
+    let u2 = c2.scale(1.0 / sz)
+    let unit = quat_from_basis(u0, u1, u2).try_normalize() ?? fallback_rot
+    (unit, math.Vec3.new(sx, sy, sz))
+}
+fn compose(s: PoseSlot, parent: Option<CachedWorldPose>, size: f32, generation: u32) -> CachedWorldPose {
+    let base = CachedWorldPose {}
+    let t = mycelium.api.Transform3d {}
+    if parent is .Some(p) && s.local is .Some(local) {
+        base = p.clone()
+        t = local
+    } else if s.world is .Some(w) {
+        base.chunk = w.chunk
+        t = w.local
+    } else if s.local is .Some(local) {
+        t = local
+    } else { return CachedWorldPose {} }
+    // Keep shear in the matrix. Carry only the translation across chunk boundaries.
+    let m = base.local_matrix.mul(math.Mat4.from_scale_rotation_translation(t.scale, t.rotation, t.position))
+    let position = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(base.chunk, m.transform_point3(math.Vec3.ZERO), size)
+    let matrix = math.Mat4.from_cols(m.mul_vec4(math.Vec3.X.extend(0.0)), m.mul_vec4(math.Vec3.Y.extend(0.0)),
+        m.mul_vec4(math.Vec3.Z.extend(0.0)), position.local.extend(1.0))
+    let (rotation, scale) = decompose_rot_scale(matrix, base.rotation.mul(t.rotation))
+    CachedWorldPose { chunk: position.chunk, local_matrix: matrix, position, rotation, scale, generation, valid: true }
+}
+
+fn refresh_bank(mut bank: Vec<PoseSlot>, mut roots: Vec<mycelium.schema.EntityId>, mut stack: Vec<mycelium.schema.EntityId>,
+    w: mycelium.ecs.World, size: f32, resized: bool) {
+    roots.clear()
+    for s in mut bank {
+        let .Some(id) = s.id.get() else { continue }
+        if !s.seen_local && !s.seen_world {
+            s = PoseSlot {}
+            // A removed spatial component can still leave a live parent.
+            if w.header(id).is_some() { roots.push(id) }
+            continue
+        }
+        let .Some(h) = w.header(id) else { s = PoseSlot {}; continue }
+        if s.dirty || resized || s.parent != h.parent || s.seen_local != s.local.is_some() || s.seen_world != s.world.is_some() {
+            roots.push(id)
+            s.dirty = true
+        }
+        s.parent = h.parent
+        if !s.seen_local { s.local = .None }
+        if !s.seen_world { s.world = .None }
+        s.seen_local = false
+        s.seen_world = false
+    }
+    // Mark each descendant once, even when several ancestors changed.
+    for root in roots {
+        stack.push(root)
+        while stack.try_pop() is .Some(e) {
+            let .Some(h) = w.header(e) else { continue }
+            let child = h.first_child.get()
+            while child is .Some(id) {
+                let .Some(ch) = w.header(id) else { break }
+                child = ch.next_sibling.get()
+                let i = id.table_slot().to_u64()
+                if i < bank.len() && bank[i].id.get() == .Some(id) && !bank[i].dirty {
+                    bank[i].dirty = true
+                    stack.push(id)
+                }
+            }
+        }
+    }
+    // Resolve dirty ancestors before their children. Clearing dirty on entry
+    // bounds traversal even for malformed cyclic parent chains.
+    for i in 0..bank.len() {
+        if !bank[i].dirty { continue }
+        let cursor = bank[i].id.get()
+        while cursor is .Some(e) {
+            let j = e.table_slot().to_u64()
+            if j >= bank.len() || bank[j].id.get() != cursor || !bank[j].dirty { break }
+            stack.push(e)
+            bank[j].dirty = false
+            bank[j].pose.valid = false
+            cursor = bank[j].parent.get()
+        }
+        while stack.try_pop() is .Some(e) {
+            let j = e.table_slot().to_u64()
+            let parent: Option<CachedWorldPose> = if bank[j].parent.get() is .Some(p) { bank_pose(bank, p) } else { .None }
+            let pose = compose(bank[j], parent, size, e.generation())
+            bank[j].pose = pose
+        }
+    }
+}
+pub fn HierarchyTransformCache.update(mut c: HierarchyTransformCache, mut w: mycelium.ecs.World, chunk_size: f32) {
+    w.visit({ mut v, _ =>
+        for absolute in [true, false] {
+            let slug = if absolute { "world_transform3d" } else { "transform3d" }
+            let width = if absolute { mycelium.api.WorldTransform3d.ROW_SIZE } else { mycelium.api.Transform3d.ROW_SIZE }
+            let .Some(cid) = v.component_id(slug) else { continue }
+            v.read_pages(cid, { ids, rows =>
+                for i in 0..ids.len() {
+                    let row = rows[i * width..(i + 1) * width]
+                    if ids[i].is_local() { observe(mut c.local, ids[i], row, absolute) }
+                    else { observe(mut c.authority, ids[i], row, absolute) }
+                }
+            })
+        }
+    })
+    refresh_bank(mut c.authority, mut c.dirty_roots, mut c.stack, w, chunk_size, c.size != chunk_size)
+    refresh_bank(mut c.local, mut c.dirty_roots, mut c.stack, w, chunk_size, c.size != chunk_size)
+    c.size = chunk_size
+}

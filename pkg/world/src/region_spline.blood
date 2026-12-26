@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+struct Cubic { a: StampPoint,b: StampPoint,c: StampPoint,d: StampPoint }
+fn segment(points: [mycelium.api.WorldPos3d],i: u64,p: mycelium.api.WorldPos3d,size: f32) -> Cubic {
+    let start = relative(points[i],p,size)
+    let m = relative(points[i+1],points[if i == 0 { 0 } else { i-1 }],size).scale(0.5)
+    let n = relative(points[std.num.min(i+2,points.len()-1)],points[i],size).scale(0.5)
+    let delta = relative(points[i+1],points[i],size)
+    Cubic { a: m.add(n).sub(delta.scale(2.0)), b: delta.scale(3.0).sub(m.scale(2.0)).sub(n), c: m, d: start }
+}
+fn Cubic.at(s: Cubic,t: f64) -> StampPoint { s.a.scale(t).add(s.b).scale(t).add(s.c).scale(t).add(s.d) }
+fn extrema(a: f64,b: f64,c: f64,d: f64, mut lo: f64,mut hi: f64) {
+    let disc = b*b-3.0*a*c
+    if disc < 0.0 { return }
+    let q = if b >= 0.0 { -b-std.f64.sqrt(disc) } else { -b+std.f64.sqrt(disc) }
+    let first = if a == 0.0 { 0.0 } else { q/(3.0*a) }
+    let second = if q == 0.0 { 0.0 } else { c/q }
+    for t in [first,second] {
+        if t > 0.0 && t < 1.0 {
+            let v = ((a*t+b)*t+c)*t+d
+            lo = std.num.min(lo,v)
+            hi = std.num.max(hi,v)
+        }
+    }
+}
+fn spline_bounds(points: [mycelium.api.WorldPos3d],pad: f64,size: f32) -> (StampPoint,StampPoint) {
+    let origin = mycelium.api.WorldPos3d {}
+    let lo = relative(points[0],origin,size)
+    let hi = lo
+    for v in points {
+        let p = relative(v,origin,size)
+        lo = StampPoint.new(std.num.min(lo.x,p.x),std.num.min(lo.y,p.y),std.num.min(lo.z,p.z))
+        hi = StampPoint.new(std.num.max(hi.x,p.x),std.num.max(hi.y,p.y),std.num.max(hi.z,p.z))
+    }
+    for i in 0..points.len()-1 {
+        let s = segment(points,i,origin,size)
+        extrema(s.a.x,s.b.x,s.c.x,s.d.x,mut lo.x,mut hi.x)
+        extrema(s.a.y,s.b.y,s.c.y,s.d.y,mut lo.y,mut hi.y)
+        extrema(s.a.z,s.b.z,s.c.z,s.d.z,mut lo.z,mut hi.z)
+    }
+    let e = StampPoint.new(pad,pad,pad)
+    (lo.sub(e),hi.add(e))
+}
+fn objective(q: StampPoint,horizontal: bool,radius: f64,side: f64) -> f64 {
+    let r2 = q.x*q.x+q.z*q.z
+    if side == 0.0 { return if horizontal { r2 } else { r2+q.y*q.y } }
+    if r2 > radius*radius { return std.f64.MAX }
+    side*q.y-std.f64.sqrt(radius*radius-r2)
+}
+// Derivative roots partition [0,1] into monotone intervals. Keep the
+// partition points too: repeated roots need not bracket a sign change.
+// At degree five there are at most 1+2+3+4+5 interior candidates.
+struct Roots { values: [f64;17] = [0.0;17], count: u64 = 1 }
+fn polynomial(coeff: [f64],degree: u64,t: f64) -> f64 {
+    let value = coeff[degree]
+    for j in 0..degree { value = value*t+coeff[degree-1-j] }
+    value
+}
+fn isolate(coeff: [f64],degree: u64) -> Roots {
+    let roots = Roots {}
+    if degree == 0 {
+        roots.values[1] = 1.0
+        roots.count = 2
+        return roots
+    }
+    if coeff[degree] == 0.0 { return isolate(coeff,degree-1) }
+    let derivative = [0.0f64;6]
+    for i in 1..=degree { derivative[i-1] = i.to_f64()*coeff[i] }
+    let cuts = isolate(derivative,degree-1)
+    for i in 1..cuts.count {
+        let a = cuts.values[i-1]
+        let b = cuts.values[i]
+        let left = polynomial(coeff,degree,a)
+        let right = polynomial(coeff,degree,b)
+        if left != 0.0 && right != 0.0 && (left < 0.0) != (right < 0.0) {
+            for _ in 0..64 {
+                let t = (a+b)*0.5
+                let v = polynomial(coeff,degree,t)
+                if v == 0.0 || t == a || t == b { a = t; b = t; break }
+                if (v < 0.0) == (left < 0.0) { a = t } else { b = t }
+            }
+            roots.values[roots.count] = (a+b)*0.5
+            roots.count += 1
+        }
+        roots.values[roots.count] = cuts.values[i]
+        roots.count += 1
+    }
+    roots
+}
+fn stationary(s: Cubic,horizontal: bool) -> Roots {
+    let v = [s.d,s.c,s.b,s.a]
+    let coeff = [0.0f64;6]
+    for i in 0..4 {
+        for j in 1..4 {
+            let dot = v[i].x*v[j].x+v[i].z*v[j].z
+            if !horizontal { dot += v[i].y*v[j].y }
+            coeff[i+j-1] += j.to_f64()*dot
+        }
+    }
+    isolate(coeff,5)
+}
+fn refine(s: Cubic,low: f64,high: f64,horizontal: bool,radius: f64,side: f64) -> f64 {
+    let a = low
+    let b = high
+    for _ in 0..56 {
+        let x = a+(b-a)*0.3819660112501051
+        let y = b-(b-a)*0.3819660112501051
+        if objective(s.at(x),horizontal,radius,side) <= objective(s.at(y),horizontal,radius,side) { b = y }
+        else { a = x }
+    }
+    (a+b)*0.5
+}
+fn minimum(points: [mycelium.api.WorldPos3d],p: mycelium.api.WorldPos3d,horizontal: bool,radius: f64,side: f64,size: f32) -> f64 {
+    if points.is_empty() { return std.f64.MAX }
+    let best = objective(relative(points[0],p,size),horizontal,radius,side)
+    for i in 0..points.len()-1 {
+        let s = segment(points,i,p,size)
+        let roots = stationary(s,horizontal)
+        for j in 0..roots.count {
+            let t = roots.values[j]
+            let v = objective(s.at(t),horizontal,radius,side)
+            best = std.num.min(best,v)
+            if side == 0.0 || v == std.f64.MAX { continue }
+            // Sweep both sides from each feasible horizontal minimum.
+            for k in [if j == 0 { j } else { j-1 },j+1] {
+                if k == j || k >= roots.count { continue }
+                let u = refine(s,t,roots.values[k],true,radius,side)
+                best = std.num.min(best,objective(s.at(u),true,radius,side))
+            }
+        }
+    }
+    best
+}
+fn spline_distance(points: [mycelium.api.WorldPos3d],p: mycelium.api.WorldPos3d,horizontal: bool,size: f32) -> f64 {
+    std.f64.sqrt(minimum(points,p,horizontal,0.0,0.0,size))
+}
+fn spline_column(points: [mycelium.api.WorldPos3d],p: mycelium.api.WorldPos3d,radius: f64,size: f32) -> Option<(f64,f64)> {
+    let lo = minimum(points,p,true,radius,1.0,size)
+    if lo == std.f64.MAX { return .None }
+    .Some((lo,-minimum(points,p,true,radius,-1.0,size)))
+}

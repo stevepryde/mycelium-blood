@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+test "shape distances are signed in three dimensions and spline falloff is smooth" {
+    let r = RegionRegistry.new()
+    let text = r#"(slug:"shapes",stamps:[
+        (key:"sphere",shape:Sphere(center:(1,1,1),radius:1),op:SdfUnion(strength:1)),
+        (key:"box",shape:Box3d(center:(1,1,1),half_extents:(1,1,1)),op:SdfCarve(strength:1)),
+        (key:"column",shape:Cylinder(center:(1,1,1),radius:1,half_height:1),op:RunGenerator(stage_slug:"demo")),
+        (key:"poly",shape:Polygon2dExtruded(points:[(0,0),(2,0),(2,2),(0,2)],min_y:0,max_y:2),op:PaintMaterial(material_id:3)),
+        (key:"path",priority:-2,shape:CatmullRomSpline3d(control_points:[(0,1,1),(2,1,1)],width:1,falloff:1),op:AddHeight(delta_y:2))
+    ])"#
+    let _ = r.load_region_ron("shape",text,32.0)?
+    let stamps = r.stamps_for_chunk(mycelium.schema.ChunkCoord.ZERO)
+    assert stamps.len() == 5 && stamps[0].stamp.key == "path" && stamps[1].stamp.key == "box"
+    assert stamps[0].stamp.shape.weight(math.Vec3.new(1.0,2.0,1.0)) == 0.5
+    for s in stamps {
+        let shape = s.stamp.shape
+        let (lo,hi) = shape.world_aabb(32.0)
+        assert lo.x <= 0.0 && hi.x >= 2.0
+        assert shape.signed_distance(math.Vec3.ONE) < 0.0
+        assert shape.signed_distance(math.Vec3.new(1.0,3.0,1.0)) > 0.0
+    }
+}
+test "terrain edits invalidate shared borders and preserve previous state on failure" {
+    let r = RegionRegistry.new()
+    let initial = r#"(slug:"town",stamps:[
+        (key:"square",shape:Box3d(center:(32,16,32),half_extents:(32,16,32)),op:Flatten(target_y:1)),
+        (key:"distant",shape:Sphere(center:(210,16,16),radius:1),op:PaintMaterial(material_id:4))])"#
+    let _ = r.load_region_ron("town",initial,32.0)?
+    let edit = initial.replace("target_y:1","target_y:2")
+    let changed = r.load_region_ron("town",edit,32.0)?
+    assert changed.len() == 16
+    for z in 0..2 { for x in 0..2 { assert changed.contains(mycelium.schema.ChunkCoord.new(x.to_i32(),0,z.to_i32())) } }
+    assert r.load_region_ron("town",edit,32.0)?.is_empty()
+    let shifted = edit.replace("center:(32,16,32)","center:(64,16,32)")
+    let moved = r.load_region_ron("town",shifted,32.0)?
+    assert moved.len() == 20 && moved.contains(mycelium.schema.ChunkCoord.ZERO) && moved.contains(mycelium.schema.ChunkCoord.new(2,0,1))
+    let bad = shifted.replace("distant","square")
+    assert (try r.load_region_ron("town",bad,32.0)).is_err()
+    assert r.load_region_ron("town",shifted,32.0)?.is_empty()
+    let range = ChunkRange.from_world_aabb(math.Vec3.splat(-1e30),math.Vec3.splat(1e30),16.0)
+    let scratch = Vec.new<mycelium.schema.ChunkCoord>()
+    assert !range.collect_chunks(mut scratch) && scratch.is_empty()
+    let point = ChunkRange.from_world_aabb(math.Vec3.splat(1e30),math.Vec3.splat(1e30),16.0)
+    assert point.collect_chunks(mut scratch) && scratch.len() == 1 && scratch[0].x == std.i32.MAX
+}
+
+test "shared x and z borders include the closed edge and invalidate both samples" {
+    let r = RegionRegistry.new()
+    let t = LineageTable.new()
+    let text = r#"(slug:"land",stamps:[(key:"raise",shape:Box3d(center:(16,2,16),half_extents:(16,2,16)),op:AddHeight(delta_y:2))])"#
+    let changed = r.load_region_ron("land",text,32.0)?
+    let east = mycelium.schema.ChunkCoord.new(1,0,0)
+    let south = mycelium.schema.ChunkCoord.new(0,0,1)
+    assert changed.contains(east) && changed.contains(south)
+    let a = evaluate_chunk(1,mycelium.schema.ChunkCoord.ZERO,32.0,1,Landscape {},r,mut t)?
+    let b = evaluate_chunk(1,east,32.0,1,Landscape {},r,mut t)?
+    let c = evaluate_chunk(1,south,32.0,1,Landscape {},r,mut t)?
+    for i in 0..3 {
+        assert a.terrain_heights[3*i+2] == 4.0 && a.terrain_heights[3*i+2].to_bits() == b.terrain_heights[3*i].to_bits()
+        assert a.terrain_heights[6+i].to_bits() == c.terrain_heights[i].to_bits()
+    }
+    assert b.terrain_heights[4] == 2.0
+}
+test "sub-centimetre offsets survive far stamp parsing and sphere edits use the intersecting column" {
+    let r = RegionRegistry.new()
+    let t = LineageTable.new()
+    let text = r#"(slug:"land",stamps:[
+        (key:"hit",shape:Sphere(center:(16.01,2,16),radius:0.015),op:AddHeight(delta_y:1)),
+        (key:"miss",shape:Sphere(center:(16.02,2,16),radius:0.015),op:AddHeight(delta_y:8))])"#
+    let _ = r.load_region_ron("land",text,32.0)?
+    let near = evaluate_chunk(1,mycelium.schema.ChunkCoord.ZERO,32.0,1,Landscape {},r,mut t)?
+    let far = text.replace("(16.","(960016.").replace(",2,16)",",2,-959984)")
+    let _ = r.load_region_ron("land",far,32.0)?
+    let other = evaluate_chunk(1,mycelium.schema.ChunkCoord.new(30000,0,-30000),32.0,1,Landscape {},r,mut t)?
+    assert near.terrain_heights[4] == 3.0 && near.terrain_heights == other.terrain_heights
+    let sphere = r#"(slug:"land",stamps:[(key:"ball",shape:Sphere(center:(13,2,16),radius:5),op:SdfUnion(strength:1))])"#
+    let _ = r.load_region_ron("land",sphere,32.0)?
+    assert evaluate_chunk(1,mycelium.schema.ChunkCoord.ZERO,32.0,1,Landscape {},r,mut t)?.terrain_heights[4] == 6.0
+    let _ = r.load_region_ron("land",sphere.replace("SdfUnion","SdfCarve"),32.0)?
+    assert evaluate_chunk(1,mycelium.schema.ChunkCoord.ZERO,32.0,1,Landscape {},r,mut t)?.terrain_heights[4] == -2.0
+}
+test "spline overshoot crosses the chunk edge and empty shapes are safe" {
+    let r = RegionRegistry.new()
+    let text = r#"(slug:"path",stamps:[(key:"line",shape:CatmullRomSpline3d(control_points:[
+        (31,2,4),(31,2,8),(31,2,12),(17.5,2,16)],width:0.0002),op:AddHeight(delta_y:1))])"#
+    let changed = r.load_region_ron("path",text,32.0)?
+    let east = mycelium.schema.ChunkCoord.new(1,0,0)
+    assert changed.contains(east)
+    let stamps = r.stamps_for_chunk(east)
+    let shape = stamps[0].stamp.shape
+    let (_,hi) = shape.world_aabb(32.0)
+    assert (hi.x-32.0001).abs() < 1e-9
+    assert shape.signed_distance(math.Vec3.new(32.0,2.0,8.0+8.0/3.0)) < 0.0
+    for empty in [StampShape.Polygon2dExtruded { points: [],min_y: 0.0,max_y: 1.0 },
+        StampShape.CatmullRomSpline3d { control_points: [],width: 1.0,falloff: 0.0 }] {
+        let _ = empty.world_aabb(32.0)
+        assert empty.signed_distance(math.Vec3.ZERO) > 0.0
+    }
+    let bad = text.replace("AddHeight(delta_y:1)",r#"OverrideDensity(tag:"tree",multiplier:1.01)"#)
+    assert (try r.load_region_ron("path",bad,32.0)).is_err()
+}
+
+test "region reload reconciles resident stamped prefab roots transactionally and preserves gameplay overrides" {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let regions = RegionRegistry.new()
+    let r = PrefabRegistry.new()
+    let symbols = mycelium.schema.SymbolTable.new()
+    let ds = mycelium.api.builtin_component_descriptors()
+    let t = LineageTable.new()
+    r.load_prefab_ron("a",r#"(slug:"hut",children:[(key:"door")])"#,ds,mut symbols)?
+    let text = r#"(slug:"town",stamps:[
+        (key:"home",shape:Sphere(center:(4,1,4),radius:1),op:SpawnPrefab(prefab:"hut")),
+        (key:"old",shape:Sphere(center:(12,1,4),radius:1),op:SpawnPrefab(prefab:"hut"))])"#
+    let _ = regions.load_region_ron("town",text,32.0)?
+    regions.admit_stamped_prefabs(mycelium.schema.ChunkCoord.ZERO,mut r,mut w,mut t)?
+    assert r.instances().len() == 2
+    let home = r.instances()[0].root
+    let door = r.instances()[0].node("door").get()?.entity
+    let old = r.instances()[1].root
+    assert t.origin(w.header(home).get()?.lineage) is .Some(.RegionStamp { stamp_key, .. }) && stamp_key == "home"
+    let moved = text.replace("4,1,4","6,1,4").replace("old","new")
+    let _ = regions.reload_region_ron("town",moved,32.0,mut r,mut w,mut t)?
+    assert w.header(old).is_none() && r.instances().len() == 2 && r.instances()[0].root == home
+    assert w.header(door).get()?.parent.get() == .Some(home)
+    let cid = w.resolve_id("world_transform3d").get()?
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    assert w.read_raw(home,cid,mut row.view_of_mut())
+    let pose = mycelium.api.WorldTransform3d.read_bytes(row)
+    assert pose.local.position.x == 6.0
+    pose.local.position.x = 14.0
+    pose.write_bytes(mut row.view_of_mut())
+    assert w.insert_raw(home,cid,row)
+    let next = moved.replace("6,1,4","7,1,4")
+    let _ = regions.reload_region_ron("town",next,32.0,mut r,mut w,mut t)?
+    assert w.read_raw(home,cid,mut row.view_of_mut()) && mycelium.api.WorldTransform3d.read_bytes(row).local.position.x == 14.0
+    let digest = w.state_digest()
+    assert (try regions.reload_region_ron("town",next.replace("hut","missing"),32.0,mut r,mut w,mut t)).is_err()
+    assert w.state_digest() == digest && regions.reload_region_ron("town",next,32.0,mut r,mut w,mut t)?.is_empty()
+    let _ = regions.reload_region_ron("town",r#"(slug:"town",stamps:[])"#,32.0,mut r,mut w,mut t)?
+    assert r.instances().is_empty() && w.header(home).is_none() && w.header(door).is_none()
+}
+
+test "anchored sphere includes the exact same boundary sample at chunk 30000" {
+    let r = RegionRegistry.new()
+    let text = r#"(slug:"edge",stamps:[
+        (key:"near",shape:Sphere(center:(16.02,0,0),radius:0.02),op:AddHeight(delta_y:1)),
+        (key:"far",shape:Sphere(center:(chunk:(30000,0,0),local:(16.02,0,0)),radius:0.02),op:AddHeight(delta_y:1))])"#
+    let _ = r.load_region_ron("edge",text,32.0)?
+    let far = mycelium.schema.ChunkCoord.new(30000,0,0)
+    let near = mycelium.schema.ChunkCoord.ZERO
+    let local = math.Vec3.new(16.0,0.0,0.0)
+    let a = r.stamps_for_chunk(near)[0].stamp.shape.distance_at(mycelium.api.WorldPos3d { chunk: near,local },32.0)
+    let b = r.stamps_for_chunk(far)[0].stamp.shape.distance_at(mycelium.api.WorldPos3d { chunk: far,local },32.0)
+    assert a <= 0.0 && a.to_bits() == b.to_bits()
+    let table = LineageTable.new()
+    let out = evaluate_chunk(1,far,32.0,1,Landscape {},r,mut table)?
+    assert out.terrain_heights[1] == 3.0
+}
+test "nearby spline minima on a hairpin include the narrow return branch" {
+    let r = RegionRegistry.new()
+    let text = r#"(slug:"bend",stamps:[(key:"path",shape:CatmullRomSpline3d(control_points:[
+        (225.6004,0,-0.1),(25.2004,0,0),(24.8004,0,0.1),(224.4004,0,0.2)],width:0.001),op:AddHeight(delta_y:1))])"#
+    let _ = r.load_region_ron("bend",text,32.0)?
+    let stamps = r.stamps_for_chunk(mycelium.schema.ChunkCoord.ZERO)
+    let p = mycelium.api.WorldPos3d { local: math.Vec3.new(0.0025,0.0,0.0507) }
+    assert shape_distance(stamps[0].stamp.shape,p,32.0,true) < 0.0
+    assert stamps[0].stamp.shape.distance_at(p,32.0) < 0.0
+}
+test "stamp moving between admitted chunks keeps its entity and overrides" {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let regions = RegionRegistry.new()
+    let r = PrefabRegistry.new()
+    let symbols = mycelium.schema.SymbolTable.new()
+    let t = LineageTable.new()
+    r.load_prefab_ron("hut",r#"(slug:"hut")"#,mycelium.api.builtin_component_descriptors(),mut symbols)?
+    let text = r#"(slug:"town",stamps:[(key:"home",shape:Sphere(center:(31,1,4),radius:1),op:SpawnPrefab(prefab:"hut"))])"#
+    let _ = regions.load_region_ron("town",text,32.0)?
+    let east = mycelium.schema.ChunkCoord.new(1,0,0)
+    for c in [mycelium.schema.ChunkCoord.ZERO,east] { regions.admit_stamped_prefabs(c,mut r,mut w,mut t)? }
+    let home = r.instances()[0].root
+    let name = w.intern_symbol("custom")
+    assert w.set_name(home,name)
+    let _ = regions.reload_region_ron("town",text.replace("31,1","33,1"),32.0,mut r,mut w,mut t)?
+    assert r.instances().len() == 1 && r.instances()[0].root == home && w.header(home).get()?.name == name
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    assert w.read_raw(home,w.resolve_id("world_transform3d").get()?,mut row.view_of_mut())
+    let pose = mycelium.api.WorldTransform3d.read_bytes(row)
+    assert pose.chunk == east && pose.local.position == math.Vec3.new(1.0,1.0,4.0)
+}
+
+test "sphere touching border via half-ulp indexes eastern chunk and authored chunk_size applies to signed_distance" {
+    let r = RegionRegistry.new()
+    let _ = r.load_region_ron("edge",
+        r#"(slug:"edge",stamps:[(key:"s",shape:Sphere(center:(31.9,2,16),radius:0.1),op:AddHeight(delta_y:2))])"#,32.0)?
+    let east = mycelium.schema.ChunkCoord.new(1,0,0)
+    assert !r.stamps_for_chunk(mycelium.schema.ChunkCoord.ZERO).is_empty()
+    assert !r.stamps_for_chunk(east).is_empty()
+    let r16 = RegionRegistry.new()
+    let _ = r16.load_region_ron("small",
+        r#"(slug:"small",stamps:[(key:"s",shape:Sphere(center:(17,0,0),radius:1),op:AddHeight(delta_y:1))])"#,16.0)?
+    let stamp = r16.stamps_for_chunk(east)[0].stamp.shape
+    assert stamp.signed_distance(math.Vec3.new(17.0,0.0,0.0)) < -0.5
+    assert stamp.weight(math.Vec3.new(17.0,0.0,0.0)) == 1.0
+    assert stamp.signed_distance(math.Vec3.new(33.0,0.0,0.0)) > 10.0
+}
+
+test "concave polygon rejects boxes and triangles crossing its excluded notch" {
+    let r = RegionRegistry.new()
+    // U-shape: arms on X=[0..2] and X=[6..8], bridge on Z=[0..2], notch on X=(2..6), Z=(2..8).
+    let _ = r.load_region_ron("u",r#"(slug:"u",stamps:[(key:"u",shape:Polygon2dExtruded(
+        points:[(0,0),(8,0),(8,8),(6,8),(6,2),(2,2),(2,8),(0,8)],min_y:-2,max_y:4),op:AddHeight(delta_y:1))])"#,32.0)?
+    let shape = r.stamps_for_chunk(mycelium.schema.ChunkCoord.ZERO)[0].stamp.shape
+    let bridge_box = sgl.physics.Collider.new<math.Vec3>(1,sgl.physics.Shape.Box(math.Vec3.new(3.0,1.0,1.0)),math.Vec3.new(4.0,1.0,5.0))
+    assert !contains_collider(shape,mycelium.schema.ChunkCoord.ZERO,bridge_box,32.0)
+    let arm_box = sgl.physics.Collider.new<math.Vec3>(2,sgl.physics.Shape.Box(math.Vec3.new(0.4,1.0,0.4)),math.Vec3.new(1.0,1.0,5.0))
+    assert contains_collider(shape,mycelium.schema.ChunkCoord.ZERO,arm_box,32.0)
+    let mesh = mycelium.api.ChunkVisualMesh {
+        chunk: mycelium.schema.ChunkCoord.ZERO,
+        positions: [math.Vec3.new(1.0,1.0,6.0),math.Vec3.new(7.0,1.0,6.0),math.Vec3.new(1.0,1.0,7.0)],
+        indices: [0,1,2],
+    }
+    retain_triangles(mut mesh,shape,32.0)
+    assert mesh.indices.is_empty()
+}
+
+test "coupled world position prevents cross-chunk teleport and collision remaps update ECS headers" {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let regions = RegionRegistry.new()
+    let r = PrefabRegistry.new()
+    let symbols = mycelium.schema.SymbolTable.new()
+    let t = LineageTable.new()
+    r.load_prefab_ron("a",r#"(slug:"hut",children:[(key:"100857"),(key:"41415")])"#,
+        mycelium.api.builtin_component_descriptors(),mut symbols)?
+    let inst = r.instantiate("hut",mut w,mut t,.None,.None)?
+    let c1 = inst.node("100857").get()?.entity
+    let c2 = inst.node("41415").get()?.entity
+    let h1 = w.header(c1).get()?.lineage
+    let h2 = w.header(c2).get()?.lineage
+    assert h1 != h2
+    assert t.origin(h1) is .Some(.Prefab { key_path: "100857", .. })
+    assert t.origin(h2) is .Some(.Prefab { key_path: "41415", .. })
+
+    let text = r#"(slug:"town",stamps:[(key:"home",shape:Sphere(center:(31,1,4),radius:1),op:SpawnPrefab(prefab:"hut"))])"#
+    let _ = regions.load_region_ron("town",text,32.0)?
+    let east = mycelium.schema.ChunkCoord.new(1,0,0)
+    for c in [mycelium.schema.ChunkCoord.ZERO,east] { regions.admit_stamped_prefabs(c,mut r,mut w,mut t)? }
+    let home = r.instances()[1].root
+    let cid = w.resolve_id("world_transform3d").get()?
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    assert w.read_raw(home,cid,mut row.view_of_mut())
+    let moved = mycelium.api.WorldTransform3d.read_bytes(row)
+    moved.local.position.x = 30.0
+    moved.write_bytes(mut row.view_of_mut())
+    assert w.insert_raw(home,cid,row)
+    let _ = regions.reload_region_ron("town",text.replace("31,1","33,1"),32.0,mut r,mut w,mut t)?
+    assert w.read_raw(home,cid,mut row.view_of_mut())
+    let after = mycelium.api.WorldTransform3d.read_bytes(row)
+    assert after.chunk == mycelium.schema.ChunkCoord.ZERO && after.local.position.x == 30.0
+}
+
+test "nonuniform parent scale and rotated child preserve grandchild world position after detach" {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let wt_id = w.resolve_id("world_transform3d").get()?
+    let lt_id = w.resolve_id("transform3d").get()?
+    let parent = w.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    let child = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let grand = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.set_parent(child,.Some(parent)) && w.set_parent(grand,.Some(child))
+    let p_wt = mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d { scale: math.Vec3.new(2.0,1.0,1.0) } }
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    p_wt.write_bytes(mut row.view_of_mut())
+    assert w.insert_raw(parent,wt_id,row)
+    let c_lt = mycelium.api.Transform3d { rotation: math.Quat.from_rotation_z(1.57079632679) }
+    let lrow = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    c_lt.write_bytes(mut lrow.view_of_mut())
+    assert w.insert_raw(child,lt_id,lrow)
+    let g_lt = mycelium.api.Transform3d { position: math.Vec3.new(1.0,0.0,0.0) }
+    g_lt.write_bytes(mut lrow.view_of_mut())
+    assert w.insert_raw(grand,lt_id,lrow)
+    let cache = HierarchyTransformCache.new()
+    cache.update(mut w,32.0)
+    let before = cache.pose(grand).get()?.position.local
+    assert (before.x).abs() < 1e-4 && (before.y - 1.0).abs() < 1e-4
+    let delta = ChunkDeltaStore {}
+    evict_chunk_entities(mycelium.schema.ChunkCoord.ZERO,mut w,LineageTable.new(),mut delta)
+    let restored = restore_chunk_deltas(mycelium.schema.ChunkCoord.ZERO,mut w,mut delta)?
+    assert restored.len() == 2
+    cache.update(mut w,32.0)
+    let after = cache.pose(restored[1]).get()?.position.local
+    assert (after.x).abs() < 1e-4 && (after.y - 1.0).abs() < 1e-4
+}

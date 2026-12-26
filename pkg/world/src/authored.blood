@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@derive(Show)
+pub struct Error { pub path: str, pub line: u32, pub col: u32, pub message: str }
+fn problem(span: mycelium.ron.Span, message: str) -> Error {
+    Error { path: "", line: span.line, col: span.col, message: message.clone() }
+}
+fn document(file: str, text: str) -> mycelium.ron.Document fails { Error } {
+    try { mycelium.ron.parse(text)? } catch { e =>
+        fail Error { path: file.clone(), line: e.span.line, col: e.span.col, message: e.message.clone() }
+    }
+}
+fn fields(n: mycelium.ron.Node, allowed: [str]) fails { Error } {
+    let .Some(items) = n.as_struct_fields() else { fail problem(n.span, "expected record") }
+    for f in items {
+        if !allowed.any({ key => key == f.name }) { fail problem(f.span, "unknown field ${f.name}") }
+    }
+}
+fn required(n: mycelium.ron.Node, key: str) -> view mycelium.ron.Node from { n } fails { Error } {
+    let .Some(v) = n.field(key) else { fail problem(n.span, "missing $key") }
+    v
+}
+fn text_value(n: mycelium.ron.Node) -> str fails { Error } {
+    let .Some(s) = n.as_str() else { fail problem(n.span, "expected string") }
+    if s.is_empty() { fail problem(n.span, "empty string") }
+    s.clone()
+}
+fn slug_value(n: mycelium.ron.Node) -> str fails { Error } {
+    let s = text_value(n)?
+    let valid = s.byte(0) >= 'a' && s.byte(0) <= 'z' && !s.ends_with("_") && !s.contains("__")
+    for c in s.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') { valid = false }
+    }
+    if !valid { fail problem(n.span, "invalid slug $s") }
+    s
+}
+fn list(n: mycelium.ron.Node) -> [mycelium.ron.Node] fails { Error } {
+    let .Some(items) = n.as_list() else { fail problem(n.span, "expected list") }
+    items
+}
+fn number(n: mycelium.ron.Node) -> f32 fails { Error } {
+    precise(n)?.to_f32()
+}
+fn scalar(n: mycelium.ron.Node, key: str) -> f32 fails { Error } { number(required(n, key)?)? }
+fn positive(n: mycelium.ron.Node, key: str) -> f32 fails { Error } {
+    let v = scalar(n, key)?
+    if v <= 0.0 { fail problem(required(n, key)?.span, "expected positive $key") }
+    v
+}
+fn vector(n: mycelium.ron.Node, len: u64) -> [mycelium.ron.Node] fails { Error } {
+    if n.as_tuple() is .Some(v) && v.len() == len { return v }
+    if n.as_list() is .Some(v) && v.len() == len { return v }
+    fail problem(n.span, "expected $len coordinates")
+}
+fn precise(n: mycelium.ron.Node) -> f64 fails { Error } {
+    if n.as_finite_f64() is .Some(v) && v.to_f32().is_finite() { return v }
+    fail problem(n.span,"expected finite number")
+}
+fn vec3(n: mycelium.ron.Node) -> StampPoint fails { Error } {
+    let v = vector(n, 3)?
+    StampPoint.new(precise(v[0])?,precise(v[1])?,precise(v[2])?)
+}
+fn extent(n: mycelium.ron.Node, key: str) -> f64 fails { Error } {
+    let v = precise(required(n,key)?)?
+    if v <= 0.0 { fail problem(n.span,"expected positive extent") }
+    v
+}
+
+fn chunk_axis(n: mycelium.ron.Node) -> i32 fails { Error } {
+    if n.as_i64() is .Some(i) && i >= std.i32.MIN.to_i64() && i <= std.i32.MAX.to_i64() { return i.to_i32() }
+    fail problem(n.span,"expected i32 chunk coordinate")
+}
+fn anchor_point(p: StampPoint,size: f32) -> mycelium.api.WorldPos3d {
+    // Split before narrowing the residual to f32.
+    let chunk = stamp_range(p,p,size,false).min
+    mycelium.api.WorldPos3d.from_chunk_and_local_normalized(chunk,p.sub(chunk_origin(chunk,size)).local(),size)
+}
+fn position(n: mycelium.ron.Node,size: f32) -> mycelium.api.WorldPos3d fails { Error } {
+    if n.as_struct_fields().is_some() {
+        fields(n,["chunk","local"])?
+        let c = vector(required(n,"chunk")?,3)?
+        let chunk = mycelium.schema.ChunkCoord.new(chunk_axis(c[0])?,chunk_axis(c[1])?,chunk_axis(c[2])?)
+        return mycelium.api.WorldPos3d.from_chunk_and_local_normalized(chunk,vec3(required(n,"local")?)?.local(),size)
+    }
+    anchor_point(vec3(n)?,size)
+}

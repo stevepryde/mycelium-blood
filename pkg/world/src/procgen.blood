@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+/// Match ChunkGenCtx.new, including the signed-coordinate bit patterns.
+pub fn chunk_seed_components(chunk: mycelium.schema.ChunkCoord) -> (u32,u64) {
+    (chunk.y.to_u32(), (chunk.x.to_u32().to_u64() << 32) | chunk.z.to_u32().to_u64())
+}
+pub fn derive_chunk_stage_seed(world_seed: u64, stage_slug: str, chunk: mycelium.schema.ChunkCoord) -> u64 {
+    let (a,b) = chunk_seed_components(chunk)
+    sgl.core.derive_stream_seed(world_seed,mycelium.schema.fnv1a_64(stage_slug),a,b)
+}
+pub struct EvaluatedScatter { pub placement: mycelium.api.ScatterPlacement, pub lineage: mycelium.schema.LineageId }
+pub struct StampedPrefabRequest {
+    pub prefab: str, pub local_position: math.Vec3, pub rotation: math.Quat, pub lineage: mycelium.schema.LineageId,
+}
+pub struct EvaluatedChunk {
+    pub chunk: mycelium.schema.ChunkCoord, pub generation: u64,
+    pub terrain_resolution: u32 = 0, pub terrain_heights: Vec<f32> = [], pub terrain_materials: Vec<u16> = [],
+    pub terrain_lineage: mycelium.schema.LineageId = mycelium.schema.LineageId.DYNAMIC,
+    pub terrain_field: Option<sgl.physics.HeightField> = .None,
+    pub static_mesh: Option<sgl.physics.TriangleSet> = .None,
+    pub static_colliders: Vec<(sgl.physics.Collider<math.Vec3>,mycelium.schema.LineageId)> = [],
+    pub visual_meshes: Vec<mycelium.api.ChunkVisualMesh> = [],
+    pub scatter: Vec<EvaluatedScatter> = [], pub prefab_spawns: Vec<StampedPrefabRequest> = [],
+}
+struct Surfaces { positions: Vec<math.Vec3> = [], indices: Vec<u32> = [], ids: Vec<u64> = [] }
+fn Surfaces.add(mut s: Surfaces, m: mycelium.api.ChunkVisualMesh) fails { sgl.physics.SurfaceError } {
+    if s.ids.len() + m.indices.len()/3 >= sgl.physics.MAX_TRIANGLES { fail .TooMany }
+    let base = s.positions.len()
+    if base + m.positions.len() > std.u32.MAX_U64 { fail .TooMany }
+    s.positions.append_copy(m.positions)
+    for i in m.indices { s.indices.push(base.to_u32()+i) }
+    for _ in 0..m.indices.len()/3 { s.ids.push(m.lineage.value.to_u64()) }
+}
+fn generated(slug: str, chunk: mycelium.schema.ChunkCoord, tag: str, seed: u64) -> OriginKind {
+    .ProcGen { stage_slug: slug.clone(), chunk, rule_tag: tag.clone(), instance_seed: seed }
+}
+fn run_stage<T: mycelium.api.LogicModule>(mut out: EvaluatedChunk, mut surfaces: Surfaces, mut lineage: LineageTable,
+    module: T, index: u64, slug: str, world_seed: u64, size: f32, stamp: Option<view IndexedStamp>) fails { sgl.physics.SurfaceError, LineageOverflow } {
+    let chunk = out.chunk
+    let seed = derive_chunk_stage_seed(world_seed,slug,chunk)
+    let stamp_id: Option<mycelium.schema.LineageId> = .None
+    if stamp is .Some(s) {
+        let key = sgl.core.StateHasher.new()
+        key.bytes(s.region_slug); key.bytes(s.stamp.key); key.bytes(slug)
+        let (a,b) = chunk_seed_components(chunk)
+        seed = sgl.core.derive_stream_seed(world_seed,std.bytes.load_u64_le(key.finish().bytes,0),a,b)
+        stamp_id = .Some(lineage.register(stamp_origin(s,slug))?)
+    }
+    let ctx = mycelium.api.ChunkGenCtx { world_seed, chunk, chunk_size: size, rng: sgl.core.Rng.from_seed(seed) }
+    let data = mycelium.api.ChunkGenOutput {}
+    module.generate(index,mut ctx,mut data)
+    let n = data.height_grid_resolution.to_u64()
+    if n > 0 || !data.height_samples.is_empty() {
+        if n < 2 || n*n != data.height_samples.len() { fail .Grid }
+        if n*n > sgl.physics.MAX_HEIGHT_SAMPLES { fail .TooMany }
+        if stamp is .Some(s) && stamp_id is .Some(id) {
+            let res = if out.terrain_resolution == 0 { n } else { out.terrain_resolution.to_u64() }
+            for i in 0..res*res {
+                let x = (i%res).to_f64()/(res-1).to_f64()
+                let z = (i/res).to_f64()/(res-1).to_f64()
+                let sample = data.height_samples[std.f64.round(z*(n-1).to_f64()).to_u64()*n+std.f64.round(x*(n-1).to_f64()).to_u64()]
+                let p = mycelium.api.WorldPos3d { chunk,local: math.Vec3.new(x.to_f32()*size,sample.height,z.to_f32()*size) }
+                if s.stamp.shape.distance_at(p,size) > 0.0 { continue }
+                if out.terrain_resolution == 0 {
+                    out.terrain_resolution = data.height_grid_resolution
+                    out.terrain_heights = Vec.filled<f32>(n*n,0.0)
+                    out.terrain_materials = Vec.filled<u16>(n*n,0)
+                }
+                out.terrain_heights[i] = sample.height
+                out.terrain_materials[i] = sample.material_id
+                out.terrain_lineage = id
+            }
+        } else {
+            out.terrain_resolution = data.height_grid_resolution
+            out.terrain_lineage = lineage.register(generated(slug,chunk,"terrain",seed))?
+            out.terrain_heights.clear()
+            out.terrain_materials.clear()
+            for v in data.height_samples {
+                out.terrain_heights.push(v.height)
+                out.terrain_materials.push(v.material_id)
+            }
+        }
+    }
+    for p in move data.scatter {
+        if stamp is .Some(s) && s.stamp.shape.distance_at(mycelium.api.WorldPos3d { chunk,local: p.local_position },size) > 0.0 { continue }
+        let id = if stamp_id is .Some(value) { value } else { lineage.register(generated(slug,chunk,p.tag,p.instance_seed))? }
+        out.scatter.push(EvaluatedScatter { placement: move p, lineage: id })
+    }
+    for m in move data.meshes {
+        let mesh = move m.mesh
+        mesh.lineage = if stamp_id is .Some(value) { value } else { lineage.register(generated(slug,chunk,m.tag,seed))? }
+        mesh.chunk = chunk
+        mesh.generation = out.generation
+        if mesh.indices.len()%3 != 0 || mesh.indices.any({ i => i.to_u64() >= mesh.positions.len() }) { fail .Indices }
+        if mesh.positions.any({ p => !p.is_finite() }) { fail .NotFinite }
+        if stamp is .Some(s) {
+            retain_triangles(mut mesh,s.stamp.shape,size)
+            if mesh.indices.is_empty() { continue }
+        }
+        regenerate_tangents(mut mesh)
+        if m.walkable_collider { surfaces.add(mesh)? }
+        out.visual_meshes.push(move mesh)
+    }
+    for c in move data.static_colliders {
+        if stamp is .Some(s) && !contains_collider(s.stamp.shape,chunk,c,size) { continue }
+        let id = if stamp_id is .Some(value) { value } else { lineage.register(generated(slug,chunk,"collider",c.id))? }
+        if stamp_id.is_some() {
+            c.id = sgl.core.derive_stream_seed(seed,c.id,0,0)
+            while out.static_colliders.any({ pair => pair.0.id == c.id }) { c.id = std.u64.wrapping_add(c.id,1) }
+        }
+        out.static_colliders.push((move c,id))
+    }
+}
+fn stamp_owner(shape: StampShape,size: f32) -> mycelium.api.WorldPos3d {
+    match shape {
+        .Box3d { center,.. } | .Sphere { center,.. } | .Cylinder { center,.. } => return center,
+        _ => {},
+    }
+    let (lo,hi) = shape.world_aabb(size)
+    anchor_point(lo.add(hi).scale(0.5),size)
+}
+fn stamp_origin(s: IndexedStamp, target: str) -> OriginKind {
+    .RegionStamp { file: s.file.clone(), region_slug: s.region_slug.clone(), stamp_key: s.stamp.key.clone(), target: target.clone() }
+}
+fn terrain_stamp(mut out: EvaluatedChunk, s: IndexedStamp, size: f32,
+    mut lineage: LineageTable) fails { LineageOverflow } {
+    let empty = out.terrain_resolution == 0
+    if empty && out.chunk.y != 0 { return }
+    let n = if empty { 17u64 } else { out.terrain_resolution.to_u64() }
+    let cell = size.to_f64()/(n-1).to_f64()
+    let changed = false
+    for i in 0..n*n {
+        let h = if empty { 0.0 } else { out.terrain_heights[i] }
+        let x = if i%n == n-1 { size.to_f64() } else { (i%n).to_f64()*cell }
+        let z = if i/n == n-1 { size.to_f64() } else { (i/n).to_f64()*cell }
+        let p = mycelium.api.WorldPos3d { chunk: out.chunk,local: math.Vec3.new(x.to_f32(),h,z.to_f32()) }
+        let weight = influence(s.stamp.shape,shape_distance(s.stamp.shape,p,size,true))
+        if weight <= 0.0 { continue }
+        let height = h.to_f64()
+        let material: Option<u16> = .None
+        match s.stamp.op {
+            .Flatten { target_y, blend } => height += y_delta(target_y,p,size)*weight*blend.to_f64(),
+            .AddHeight { delta_y, blend } => height += delta_y.to_f64()*weight*blend.to_f64(),
+            .PaintMaterial(id) => material = .Some(id),
+            // Project the lower/upper surface onto the single-valued grid.
+            .SdfCarve(strength) => {
+                let .Some((lo,hi)) = column(s.stamp.shape,p,size) else { continue }
+                if lo >= 0.0 || hi < 0.0 { continue }
+                height += lo*std.num.min(1.0,strength.to_f64())
+            },
+            .SdfUnion(strength) => {
+                let .Some((_,hi)) = column(s.stamp.shape,p,size) else { continue }
+                if hi <= 0.0 { continue }
+                height += hi*std.num.min(1.0,strength.to_f64())*weight
+            },
+            .Ramp { start, end, width } => {
+                let d = relative(end,start,size)
+                let q = relative(p,start,size)
+                let t = std.f64.clamp((q.x*d.x+q.z*d.z)/(d.x*d.x+d.z*d.z),0.0,1.0)
+                if length2(q.x-d.x*t,q.z-d.z*t) > width*0.5 { continue }
+                height += (d.y*t-q.y)*weight
+            },
+            _ => continue,
+        }
+        if empty && !changed {
+            out.terrain_resolution = n.to_u32()
+            out.terrain_heights = Vec.filled<f32>(n*n,0.0)
+            out.terrain_materials = Vec.filled<u16>(n*n,0)
+        }
+        if material is .Some(id) { out.terrain_materials[i] = id }
+        out.terrain_heights[i] = height.to_f32()
+        changed = true
+    }
+    if changed { out.terrain_lineage = lineage.register(stamp_origin(s,"terrain"))? }
+}
+fn finish_terrain(mut out: EvaluatedChunk, size: f32) fails { sgl.physics.SurfaceError } {
+    let n = out.terrain_resolution.to_u64()
+    if n == 0 { return }
+    let mesh = triangulate_height_grid(out.terrain_resolution,out.terrain_heights,out.terrain_materials,size)?
+    mesh.lineage = out.terrain_lineage
+    mesh.chunk = out.chunk
+    mesh.generation = out.generation
+    out.visual_meshes.push(move mesh)
+    out.terrain_field = .Some(sgl.physics.HeightField.new(out.terrain_heights,n,n,size/(n-1).to_f32(),
+        math.Vec3.ZERO,[out.terrain_lineage.value.to_u64()])?)
+}
+/// The module supplies both the stage descriptors and their declaration-index dispatch.
+pub fn evaluate_chunk<T: mycelium.api.LogicModule>(world_seed: u64, chunk: mycelium.schema.ChunkCoord, chunk_size: f32, generation: u64,
+    stages: T, regions: RegionRegistry, mut lineage: LineageTable) -> EvaluatedChunk fails { sgl.physics.SurfaceError, LineageOverflow } {
+    if !chunk_size.is_finite() || chunk_size <= 0.0 { fail .Grid }
+    let count = lineage.len()
+    errdefer lineage.rollback(count)
+    let manifest = stages.manifest()
+    let descriptors = manifest.procgen_stages
+    let order = Vec.with_capacity<u64>(descriptors.len())
+    for i in 0..descriptors.len() { order.push(i) }
+    order.sort_by { i,j =>
+        let a = descriptors[i]
+        let b = descriptors[j]
+        if a.priority == b.priority { a.slug.cmp(b.slug) } else { a.priority.cmp(b.priority) }
+    }
+    let out = EvaluatedChunk { chunk, generation }
+    let surfaces = Surfaces {}
+    for i in order {
+        run_stage(mut out,mut surfaces,mut lineage,stages,i,descriptors[i].slug,world_seed,chunk_size,.None)?
+    }
+    for s in regions.stamps_for_chunk(chunk) {
+        match s.stamp.op {
+            .ClearScatter(filter) => out.scatter.retain({ e =>
+                if filter is .Some(tag) && tag != e.placement.tag { return true }
+                influence(s.stamp.shape,s.stamp.shape.distance_at(mycelium.api.WorldPos3d { chunk,local: e.placement.local_position },chunk_size)) == 0.0
+            }),
+            .OverrideDensity { tag, multiplier } => out.scatter.retain({ e =>
+                if tag != e.placement.tag || influence(s.stamp.shape,s.stamp.shape.distance_at(mycelium.api.WorldPos3d { chunk,local: e.placement.local_position },chunk_size)) == 0.0 { return true }
+                let rng = sgl.core.Rng.from_seed(e.placement.instance_seed)
+                rng.f32() < multiplier
+            }),
+            .SpawnPrefab { prefab, rotation } => {
+                let owner = stamp_owner(s.stamp.shape,chunk_size)
+                if owner.chunk == chunk {
+                    let id = lineage.register(stamp_origin(s,prefab))?
+                    out.prefab_spawns.push(StampedPrefabRequest { prefab: prefab.clone(), local_position: owner.local, rotation, lineage: id })
+                }
+            },
+            .RunGenerator(slug) => {
+                for i in order {
+                    if descriptors[i].slug == slug { run_stage(mut out,mut surfaces,mut lineage,stages,i,slug,world_seed,chunk_size,.Some(s))? }
+                }
+            },
+            _ => terrain_stamp(mut out,s,chunk_size,mut lineage)?,
+        }
+    }
+    finish_terrain(mut out,chunk_size)?
+    if !surfaces.indices.is_empty() {
+        out.static_mesh = .Some(sgl.physics.TriangleSet.new(surfaces.positions,surfaces.indices,surfaces.ids)?)
+    }
+    out
+}

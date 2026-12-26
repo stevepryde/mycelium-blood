@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+// Schema symbol IDs are scoped to the authoring table. The destination ECS
+// may already have interned names in a different order.
+@derive(Eq)
+struct Binding { offset: Option<u64>, text: str }
+fn collect_bindings(k: mycelium.schema.FieldKind, bytes: [u8], at: u64, symbols: mycelium.schema.SymbolTable, mut out: Vec<Binding>) {
+    match k {
+        .SymbolId => {
+            let id = mycelium.schema.SymbolId { value: std.bytes.load_u32_le(bytes,at) }
+            if id != mycelium.schema.SymbolId.EMPTY && symbols.resolve_symbol(id) is .Some(text) {
+                out.push(Binding { offset: .Some(at), text: text.to_owned() })
+            }
+        },
+        .AssetId => {
+            let id = mycelium.schema.AssetId { value: std.bytes.load_u64_le(bytes,at) }
+            if symbols.resolve_asset_path(id) is .Some(path) {
+                out.push(Binding { offset: .None, text: path.to_owned() })
+            }
+        },
+        .Record { fields, .. } => {
+            for f in fields { collect_bindings(f.kind,bytes,at+f.offset,symbols,mut out) }
+        },
+        .Array { elem, len, stride } => {
+            for i in 0..len { collect_bindings(elem.view(),bytes,at+i*stride,symbols,mut out) }
+        },
+        .Enum { variants, .. } => {
+            let tag = std.bytes.load_u32_le(bytes,at)
+            for v in variants {
+                if v.discriminant == tag {
+                    for f in v.fields { collect_bindings(f.kind,bytes,at+f.offset,symbols,mut out) }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+fn write_symbol(mut dst: [u8], at: u64, id: mycelium.schema.SymbolId) {
+    std.bytes.store_u32_le_slice(mut dst,at,id.value)
+}
+fn bound_rows(n: ResolvedNode, mut w: mycelium.ecs.World) -> Vec<ComponentRow> {
+    let rows = n.rows.clone()
+    for row in mut rows {
+        let bindings = std.mem.take(mut row.bindings)
+        for b in bindings {
+            let id = w.intern_symbol(b.text)
+            if b.offset is .Some(at) { write_symbol(mut row.bytes.view_of_mut(),at,id) }
+        }
+    }
+    rows
+}

@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+fn cross2(ax: f64,az: f64,bx: f64,bz: f64,cx: f64,cz: f64) -> f64 {
+    (bx-ax)*(cz-az)-(bz-az)*(cx-ax)
+}
+fn proper_cross(ax: f64,az: f64,bx: f64,bz: f64,cx: f64,cz: f64,dx: f64,dz: f64) -> bool {
+    let d1 = cross2(ax,az,bx,bz,cx,cz)
+    let d2 = cross2(ax,az,bx,bz,dx,dz)
+    let d3 = cross2(cx,cz,dx,dz,ax,az)
+    let d4 = cross2(cx,cz,dx,dz,bx,bz)
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) &&
+        ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+fn segment_in_shape(shape: StampShape,chunk: mycelium.schema.ChunkCoord,a: math.Vec3,b: math.Vec3,size: f32) -> bool {
+    let mid = a.add(b).scale(0.5)
+    if shape.distance_at(mycelium.api.WorldPos3d { chunk,local: mid },size) > 0.0 { return false }
+    match shape {
+        .Polygon2dExtruded { points, .. } => {
+            if points.len() < 3 { return false }
+            let pa = mycelium.api.WorldPos3d { chunk,local: a }
+            let pb = mycelium.api.WorldPos3d { chunk,local: b }
+            let origin = mycelium.api.WorldPos3d { chunk }
+            let qa = relative(pa,origin,size)
+            let qb = relative(pb,origin,size)
+            let prev = relative(points[points.len()-1],origin,size)
+            for vertex in points {
+                let curr = relative(vertex,origin,size)
+                if proper_cross(qa.x,qa.z,qb.x,qb.z,prev.x,prev.z,curr.x,curr.z) { return false }
+                prev = curr
+            }
+            true
+        },
+        .CatmullRomSpline3d { width, .. } => {
+            let step = std.num.max(0.05f64,width*0.25)
+            let len = b.sub(a).length().to_f64()
+            let n = std.num.min(64u64,std.num.max(2u64,(len/step).to_u64()+1))
+            for i in 1..n {
+                let t = i.to_f32()/n.to_f32()
+                let p = a.add(b.sub(a).scale(t))
+                if shape.distance_at(mycelium.api.WorldPos3d { chunk,local: p },size) > 0.0 { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+fn contains_collider(shape: StampShape,chunk: mycelium.schema.ChunkCoord,c: sgl.physics.Collider<math.Vec3>,size: f32) -> bool {
+    let e = c.shape.half_extents()
+    let a = c.position.sub(e)
+    let b = c.position.add(e)
+    for x in [a.x,b.x] {
+        for y in [a.y,b.y] {
+            for z in [a.z,b.z] {
+                if shape.distance_at(mycelium.api.WorldPos3d { chunk,local: math.Vec3.new(x,y,z) },size) > 0.0 { return false }
+            }
+        }
+    }
+    if shape is .Polygon2dExtruded { points, .. } {
+        let origin = mycelium.api.WorldPos3d { chunk }
+        for vertex in points {
+            let q = relative(vertex,origin,size)
+            if q.x > a.x.to_f64() && q.x < b.x.to_f64() && q.z > a.z.to_f64() && q.z < b.z.to_f64() { return false }
+        }
+    }
+    if shape is .Polygon2dExtruded { .. } || shape is .CatmullRomSpline3d { .. } {
+        let cy = c.position.y
+        let c0 = math.Vec3.new(a.x,cy,a.z)
+        let c1 = math.Vec3.new(b.x,cy,a.z)
+        let c2 = math.Vec3.new(b.x,cy,b.z)
+        let c3 = math.Vec3.new(a.x,cy,b.z)
+        if !segment_in_shape(shape,chunk,c0,c1,size) || !segment_in_shape(shape,chunk,c1,c2,size)
+            || !segment_in_shape(shape,chunk,c2,c3,size) || !segment_in_shape(shape,chunk,c3,c0,size)
+            || !segment_in_shape(shape,chunk,c0,c2,size) || !segment_in_shape(shape,chunk,c1,c3,size) {
+            return false
+        }
+    }
+    true
+}
+fn tri_in_shape(shape: StampShape,chunk: mycelium.schema.ChunkCoord,p0: math.Vec3,p1: math.Vec3,p2: math.Vec3,size: f32) -> bool {
+    if !(shape is .Polygon2dExtruded { .. } || shape is .CatmullRomSpline3d { .. }) { return true }
+    let centroid = p0.add(p1).add(p2).scale(1.0/3.0)
+    if shape.distance_at(mycelium.api.WorldPos3d { chunk,local: centroid },size) > 0.0 { return false }
+    if !segment_in_shape(shape,chunk,p0,p1,size) || !segment_in_shape(shape,chunk,p1,p2,size)
+        || !segment_in_shape(shape,chunk,p2,p0,size) { return false }
+    if shape is .Polygon2dExtruded { points, .. } {
+        let origin = mycelium.api.WorldPos3d { chunk }
+        let ax = p0.x.to_f64(); let az = p0.z.to_f64()
+        let bx = p1.x.to_f64(); let bz = p1.z.to_f64()
+        let cx = p2.x.to_f64(); let cz = p2.z.to_f64()
+        for vertex in points {
+            let q = relative(vertex,origin,size)
+            let s0 = cross2(ax,az,bx,bz,q.x,q.z)
+            let s1 = cross2(bx,bz,cx,cz,q.x,q.z)
+            let s2 = cross2(cx,cz,ax,az,q.x,q.z)
+            if (s0 > 0.0 && s1 > 0.0 && s2 > 0.0) || (s0 < 0.0 && s1 < 0.0 && s2 < 0.0) { return false }
+        }
+    }
+    true
+}
+// Filter complete triangles before both collision and visual admission.
+fn retain_triangles(mut mesh: mycelium.api.ChunkVisualMesh,shape: StampShape,size: f32) {
+    let count = mesh.positions.len()
+    let chunk = mesh.chunk
+    let inside = Vec.with_capacity<bool>(count)
+    for p in mesh.positions { inside.push(shape.distance_at(mycelium.api.WorldPos3d { chunk,local: p },size) <= 0.0) }
+    let keep = Vec.filled<bool>(count,false)
+    let end: u64 = 0
+    for f in 0..mesh.indices.len()/3 {
+        let at = 3*f
+        if !mesh.indices[at..at+3].all({ i => inside[i.to_u64()] }) { continue }
+        let i0 = mesh.indices[at].to_u64()
+        let i1 = mesh.indices[at+1].to_u64()
+        let i2 = mesh.indices[at+2].to_u64()
+        if !tri_in_shape(shape,chunk,mesh.positions[i0],mesh.positions[i1],mesh.positions[i2],size) { continue }
+        for j in at..at+3 {
+            let index = mesh.indices[j]
+            keep[index.to_u64()] = true
+            mesh.indices[end] = index
+            end += 1
+        }
+    }
+    mesh.indices.truncate(end)
+    let remap = Vec.filled<u32>(count,0)
+    let n: u64 = 0
+    for i in 0..count {
+        if !keep[i] { continue }
+        remap[i] = n.to_u32()
+        mesh.positions[n] = mesh.positions[i]
+        if mesh.normals.len() == count { mesh.normals[n] = mesh.normals[i] }
+        if mesh.uvs.len() == count { mesh.uvs[n] = mesh.uvs[i] }
+        if mesh.colors.len() == count { mesh.colors[n] = mesh.colors[i] }
+        if mesh.tangents.len() == count { mesh.tangents[n] = mesh.tangents[i] }
+        n += 1
+    }
+    mesh.positions.truncate(n)
+    mesh.normals.truncate(if mesh.normals.len() == count { n } else { 0 })
+    mesh.uvs.truncate(if mesh.uvs.len() == count { n } else { 0 })
+    mesh.colors.truncate(if mesh.colors.len() == count { n } else { 0 })
+    mesh.tangents.truncate(if mesh.tangents.len() == count { n } else { 0 })
+    for i in mut mesh.indices { i = remap[i.to_u64()] }
+}
+fn uv_det(a: math.Vec2,b: math.Vec2,c: math.Vec2) -> f32 {
+    (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+}
+fn valid_frames(m: mycelium.api.ChunkVisualMesh) -> bool {
+    if m.tangents.len() != m.positions.len() { return false }
+    for i in 0..m.tangents.len() {
+        let t = m.tangents[i]
+        if !t.is_finite() || (t.truncate().length()-1.0).abs() > 0.001 || t.w.abs() != 1.0 { return false }
+        if t.truncate().dot(vertex_normal(m.normals,i)).abs() > 0.01 { return false }
+    }
+    if m.uvs.len() != m.positions.len() { return true }
+    for f in 0..m.indices.len()/3 {
+        let i = m.indices[3*f].to_u64()
+        let j = m.indices[3*f+1].to_u64()
+        let k = m.indices[3*f+2].to_u64()
+        let det = uv_det(m.uvs[i],m.uvs[j],m.uvs[k])
+        let face = m.positions[j].sub(m.positions[i]).cross(m.positions[k].sub(m.positions[i]))
+        for v in [i,j,k] {
+            if det*face.dot(vertex_normal(m.normals,v))*m.tangents[v].w < 0.0 { return false }
+        }
+    }
+    true
+}
+fn vertex_normal(normals: [math.Vec3],i: u64) -> math.Vec3 {
+    if i < normals.len() { normals[i].try_normalize() ?? math.Vec3.Y } else { math.Vec3.Y }
+}
+fn regenerate_tangents(mut m: mycelium.api.ChunkVisualMesh) {
+    if valid_frames(m) { return }
+    if m.uvs.len() != m.positions.len() {
+        m.tangents = ensure_tangents(m.positions,m.normals,m.uvs,m.indices)
+        return
+    }
+    let groups = connected_corners(m.positions,m.normals,m.uvs,m.indices)
+    // A single source index can belong to several disconnected fans.
+    let first = Vec.filled<u64>(m.positions.len(),std.u64.MAX)
+    let splits = Map.new<(u64,u64),u32>()
+    for j in 0..m.indices.len() {
+        let i = m.indices[j].to_u64()
+        let g = groups[j]
+        if first[i] == std.u64.MAX { first[i] = g }
+        if first[i] == g { continue }
+        if splits.lookup((i,g)) is .Some(k) { m.indices[j] = k; continue }
+        let index = m.positions.len().to_u32()
+        splits.insert((i,g),index)
+        let pos = m.positions[i]
+        if m.normals.len() == m.positions.len() { let normal = m.normals[i]; m.normals.push(normal) }
+        if m.colors.len() == m.positions.len() { let color = m.colors[i]; m.colors.push(color) }
+        if m.uvs.len() == m.positions.len() { let uv = m.uvs[i]; m.uvs.push(uv) }
+        m.positions.push(pos)
+        m.indices[j] = index
+    }
+    m.tangents = tangent_frames(m.positions,m.normals,m.uvs,m.indices,groups)
+}
+fn projected(e: math.Vec3,n: math.Vec3) -> math.Vec3 { e.sub(n.scale(e.dot(n))) }
+@derive(Copy,Eq,Hash)
+struct Corner { x: u32,y: u32,z: u32,nx: u32,ny: u32,nz: u32,u: u32,v: u32,side: u32 }
+fn bits(v: f32) -> u32 { if v == 0.0 { 0 } else { v.to_bits() } }
+fn group_root(mut groups: [u64],i: u64) -> u64 {
+    let g = i
+    while groups[g] != g {
+        groups[g] = groups[groups[g]]
+        g = groups[g]
+    }
+    g
+}
+fn connect(mut groups: [u64],a: u64,b: u64) {
+    let x = group_root(mut groups,a)
+    let y = group_root(mut groups,b)
+    groups[std.num.max(x,y)] = std.num.min(x,y)
+}
+fn connected_corners(positions: [math.Vec3],normals: [math.Vec3],uvs: [math.Vec2],indices: [u32]) -> Vec<u64> {
+    let groups = Vec.with_capacity<u64>(indices.len())
+    for j in 0..indices.len() { groups.push(j) }
+    if uvs.len() != positions.len() { return groups }
+    // Both endpoints of a reversed edge must agree, including orientation.
+    let edges = Map.new<(Corner,Corner),(u64,u64)>()
+    for f in 0..indices.len()/3 {
+        let at = 3*f
+        let tri = indices[at..at+3]
+        if tri.any({ v => v.to_u64() >= positions.len() }) { continue }
+        let det = uv_det(uvs[tri[0].to_u64()],uvs[tri[1].to_u64()],uvs[tri[2].to_u64()])
+        let side: u32 = if det < 0.0 { 1 } else { 0 }
+        for j in 0..3 {
+            let k = (j+1)%3
+            let a = corner_key(positions,normals,uvs,tri[j].to_u64(),side)
+            let b = corner_key(positions,normals,uvs,tri[k].to_u64(),side)
+            if edges.lookup((b,a)) is .Some(pair) {
+                connect(mut groups.view_of_mut(),at+j,pair.1)
+                connect(mut groups.view_of_mut(),at+k,pair.0)
+            }
+            edges.insert((a,b),(at+j,at+k))
+        }
+    }
+    for i in 0..groups.len() {
+        let root = group_root(mut groups.view_of_mut(),i)
+        groups[i] = root
+    }
+    groups
+}
+fn corner_key(positions: [math.Vec3],normals: [math.Vec3],uvs: [math.Vec2],i: u64,side: u32) -> Corner {
+    let p = positions[i]
+    let n = vertex_normal(normals,i)
+    let uv = uvs[i]
+    Corner { x: bits(p.x),y: bits(p.y),z: bits(p.z),nx: bits(n.x),ny: bits(n.y),nz: bits(n.z),u: bits(uv.x),v: bits(uv.y),side }
+}
+/// Input indices must already separate vertices needing multiple frames.
+pub fn ensure_tangents(positions: [math.Vec3], normals: [math.Vec3], uvs: [math.Vec2], indices: [u32]) -> Vec<math.Vec4> {
+    tangent_frames(positions,normals,uvs,indices,connected_corners(positions,normals,uvs,indices))
+}
+fn tangent_frames(positions: [math.Vec3], normals: [math.Vec3], uvs: [math.Vec2], indices: [u32],groups: [u64]) -> Vec<math.Vec4> {
+    let count = positions.len()
+    let ts = Vec.filled<math.Vec3>(indices.len()+1,math.Vec3.ZERO)
+    let bs = Vec.filled<math.Vec3>(indices.len()+1,math.Vec3.ZERO)
+    let owner = Vec.filled<u64>(count,indices.len())
+    if uvs.len() == count {
+        for f in 0..indices.len()/3 {
+            let i = indices[3*f].to_u64()
+            let j = indices[3*f+1].to_u64()
+            let k = indices[3*f+2].to_u64()
+            if i >= count || j >= count || k >= count { continue }
+            let a = positions[j].sub(positions[i])
+            let b = positions[k].sub(positions[i])
+            let u = uvs[j].sub(uvs[i])
+            let v = uvs[k].sub(uvs[i])
+            let det = uv_det(uvs[i],uvs[j],uvs[k])
+            if det == 0.0 || !det.is_finite() { continue }
+            let t = a.scale(v.y).sub(b.scale(u.y)).scale(1.0/det)
+            let bit = b.scale(u.x).sub(a.scale(v.x)).scale(1.0/det)
+            let tri = [i,j,k]
+            for c in 0..3 {
+                let idx = tri[c]
+                let p = positions[idx]
+                let n = vertex_normal(normals,idx)
+                let g = groups[3*f+c]
+                owner[idx] = g
+                let x = projected(positions[tri[(c+1)%3]].sub(p),n).normalize_or_zero()
+                let y = projected(positions[tri[(c+2)%3]].sub(p),n).normalize_or_zero()
+                let angle = std.f32.acos(std.f32.clamp(x.dot(y),-1.0,1.0))
+                ts[g] = ts[g].add(projected(t,n).normalize_or_zero().scale(angle))
+                bs[g] = bs[g].add(projected(bit,n).normalize_or_zero().scale(angle))
+            }
+        }
+    }
+    let result = Vec.with_capacity<math.Vec4>(count)
+    for i in 0..count {
+        let n = vertex_normal(normals,i)
+        let axis = if n.x.abs() < 0.9 { math.Vec3.X } else { math.Vec3.Y }
+        let g = owner[i]
+        let t = projected(ts[g],n).try_normalize() ?? axis.cross(n).normalize_or_zero()
+        let sign: f32 = if n.cross(t).dot(bs[g]) < 0.0 { -1.0 } else { 1.0 }
+        result.push(t.extend(sign))
+    }
+    result
+}
+pub fn triangulate_height_grid(res: u32, heights: [f32], materials: [u16], chunk_size: f32) -> mycelium.api.ChunkVisualMesh fails { sgl.physics.SurfaceError } {
+    let n = res.to_u64()
+    if n < 2 || n*n != heights.len() || heights.len() != materials.len() || !chunk_size.is_finite() || chunk_size <= 0.0 {
+        fail .Grid
+    }
+    if heights.len() > sgl.physics.MAX_HEIGHT_SAMPLES { fail .TooMany }
+    let mesh = mycelium.api.ChunkVisualMesh { normals: Vec.filled<math.Vec3>(n*n,math.Vec3.ZERO) }
+    let cell = chunk_size/(n-1).to_f32()
+    for z in 0..n {
+        for x in 0..n {
+            let i = z*n+x
+            if !heights[i].is_finite() { fail .NotFinite }
+            let px = if x+1 == n { chunk_size } else { x.to_f32()*cell }
+            let pz = if z+1 == n { chunk_size } else { z.to_f32()*cell }
+            mesh.positions.push(math.Vec3.new(px,heights[i],pz))
+            mesh.uvs.push(math.Vec2.new(x.to_f32(),z.to_f32()).scale(1.0/(n-1).to_f32()))
+            let id = materials[i]
+            mesh.colors.push([id.to_u8(),(id >> 8).to_u8(),0u8,255u8])
+            if x+1 < n && z+1 < n {
+                for k in [i,i+n,i+1,i+n+1,i+1,i+n] { mesh.indices.push(k.to_u32()) }
+            }
+        }
+    }
+    for f in 0..mesh.indices.len()/3 {
+        let i = mesh.indices[3*f].to_u64()
+        let j = mesh.indices[3*f+1].to_u64()
+        let k = mesh.indices[3*f+2].to_u64()
+        let a = mesh.positions[i]
+        let normal = mesh.positions[j].sub(a).cross(mesh.positions[k].sub(a))
+        for v in [i,j,k] { mesh.normals[v] = mesh.normals[v].add(normal) }
+    }
+    for v in mut mesh.normals { v = v.try_normalize() ?? math.Vec3.Y }
+    mesh.tangents = ensure_tangents(mesh.positions,mesh.normals,mesh.uvs,mesh.indices)
+    mesh
+}

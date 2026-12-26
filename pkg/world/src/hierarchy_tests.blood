@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+test "lineage interns exact origins and resets dynamic provenance" {
+    let t = LineageTable.new()
+    let a = OriginKind.Prefab { file: "x", prefab_slug: "oak", key_path: "trunk" }
+    let id = t.register(a.clone())?
+    assert id != mycelium.schema.LineageId.DYNAMIC && t.register(a.clone())? == id
+    assert t.origin(id).get()? == a
+    t.clear()
+    assert t.get(id).is_none() && t.origin(mycelium.schema.LineageId.DYNAMIC) is .Some(.Dynamic)
+}
+
+@budget(max_heap_allocs: 0)
+fn warmed_poses(mut c: HierarchyTransformCache, mut w: mycelium.ecs.World) {
+    c.update(mut w, 32.0)
+}
+test "dirty multi-level transforms preserve far precision and isolate local slots" {
+    let w = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let absolute = w.resolve_id("world_transform3d").get()?
+    let relative = w.resolve_id("transform3d").get()?
+    let c = HierarchyTransformCache.new()
+    c.prewarm(6, 3)
+    let leaves = Vec.new<mycelium.schema.EntityId>()
+    for far in [false, true] {
+        let flags = mycelium.schema.EntityFlags.DEFAULT_ACTOR.with(mycelium.schema.EntityFlags.LOCAL_ONLY, far)
+        let a = w.spawn(flags)
+        let b = w.spawn(flags)
+        let d = w.spawn(flags)
+        let chunk = if far { mycelium.schema.ChunkCoord.new(30000, 0, -30000) } else { mycelium.schema.ChunkCoord.ZERO }
+        let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+        let local = mycelium.api.Transform3d { position: math.Vec3.new(31.75, 2.0, 0.125), scale: math.Vec3.splat(2.0) }
+        mycelium.api.WorldTransform3d { chunk, local }.write_bytes(mut row.view_of_mut())
+        assert w.insert_raw(a, absolute, row)
+        let offset = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+        mycelium.api.Transform3d { position: math.Vec3.new(0.125, 0.001, -0.041) }.write_bytes(mut offset.view_of_mut())
+        assert w.insert_raw(b, relative, offset) && w.insert_raw(d, relative, offset)
+        assert w.set_parent(b, .Some(a)) && w.set_parent(d, .Some(b))
+        assert !w.set_parent(a, .Some(d))
+        leaves.push(d)
+    }
+    c.update(mut w, 32.0)
+    let near = c.world_pos(leaves[0]).get()?
+    let distant = c.world_pos(leaves[1]).get()?
+    assert near.local == distant.local && near.local.x == 0.25
+    assert distant.chunk == mycelium.schema.ChunkCoord.new(30001, 0, -30001)
+    let b = w.header(leaves[0]).get()?.parent.get().get()?
+    assert w.set_parent(b, .None)
+    let before = std.perf.heap_allocs()
+    warmed_poses(mut c, mut w)
+    warmed_poses(mut c, mut w)
+    assert std.perf.heap_allocs() == before
+    assert c.world_pos(leaves[0]).get()?.local.y == 0.002
+    assert w.remove(b, relative)
+    c.update(mut w, 32.0)
+    assert c.pose(b).is_none() && c.world_pos(leaves[0]).get()?.local.y == 0.001
+    assert w.despawn(b)
+    c.update(mut w, 32.0)
+    assert c.pose(leaves[0]).is_none() && c.pose(leaves[1]).is_some()
+}

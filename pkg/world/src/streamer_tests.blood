@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+@budget(max_heap_allocs: 0)
+fn warmed_anchors(mut s: ChunkStreamer, anchors: [mycelium.schema.ChunkCoord]) {
+    s.update_anchors(anchors)
+}
+test "nearest queue, stale generation rejection, hysteresis and delta re-entry" {
+    let s = ChunkStreamer.new(StreamConfig { render_radius: 1 })
+    let c = mycelium.schema.ChunkCoord.ZERO
+    let near = mycelium.schema.ChunkCoord.new(1, 0, 0)
+    let anchors = [c]
+    s.update_anchors(anchors)
+    let before = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    for _ in 0..32 { warmed_anchors(mut s, anchors) }
+    assert std.perf.heap_allocs() == before && std.perf.heap_bytes() == bytes
+    let old = s.pop_next_queued().get()?
+    assert old.chunk == c && s.mark_generating(old)
+    let untouched = s.generation(near)
+    s.invalidate_chunks([c, c])
+    assert !s.mark_meshing(old) && s.generation(near) == untouched
+    let job = s.pop_next_queued().get()?
+    assert job.chunk == c && job.generation == old.generation + 1
+    assert s.mark_generating(job) && s.mark_meshing(job) && s.mark_admitting(job)
+    assert s.admit_chunk(job) && s.simulates(c)
+    s.update_anchors([mycelium.schema.ChunkCoord.new(2, 0, 0)])
+    assert s.state(c) == .Resident && !s.simulates(c)
+    s.update_anchors([mycelium.schema.ChunkCoord.new(3, 0, 0)])
+    assert s.state(c) == .Evicting
+    let actor = PersistedEntityDelta { dirty: true, flags: mycelium.schema.EntityFlags.DEFAULT_ACTOR,
+        origin: .Dynamic, components: [("health", [12u8])] }
+    s.deltas.save_chunk_deltas(c, [
+        PersistedEntityDelta { dirty: false, origin: .ProcGen { stage_slug: "forest", chunk: c, rule_tag: "tree", instance_seed: 0 }, ..actor.clone() },
+        PersistedEntityDelta { dirty: false, origin: .RegionStamp { file: "x", region_slug: "r", stamp_key: "a", target: "tree" }, ..actor.clone() },
+        PersistedEntityDelta { dirty: false, ..actor.clone() }, move actor])
+    assert s.finish_eviction(c) && s.state(c) == .Unloaded
+    s.update_anchors(anchors)
+    let next = s.pop_next_queued().get()?
+    assert next.chunk == c && s.mark_generating(next) && s.mark_meshing(next)
+    assert s.mark_admitting(next) && s.admit_chunk(next)
+    let saved = s.deltas.take_chunk_deltas(c)
+    assert saved.len() == 1 && saved[0].components[0].1[0] == 12
+    assert !s.deltas.has_chunk(c)
+    s.invalidate_chunks([c])
+    assert s.state(c) == .Queued && s.state(near) != .Unloaded
+}
+
+test "eviction captures changed runtime rows and relative children, consumes once and protects adjacent roots" {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let store = ChunkDeltaStore {}
+    let t = LineageTable.new()
+    let c = mycelium.schema.ChunkCoord.ZERO
+    let flags = mycelium.schema.EntityFlags.DEFAULT_ACTOR
+    let parent = w.spawn(flags)
+    let child = w.spawn(flags)
+    let clean = w.spawn(flags)
+    let base = w.spawn(flags)
+    let stamp = w.spawn(flags)
+    let neighbor = w.spawn(flags)
+    let cid = w.resolve_id("world_transform3d").get()?
+    let bytes = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    mycelium.api.WorldTransform3d {}.write_bytes(mut bytes.view_of_mut())
+    for id in [parent,clean,base,stamp] { assert w.insert_raw(id,cid,bytes) }
+    mycelium.api.WorldTransform3d { chunk: mycelium.schema.ChunkCoord.new(1,0,0) }.write_bytes(mut bytes.view_of_mut())
+    assert w.insert_raw(neighbor,cid,bytes) && w.set_parent(neighbor,.Some(parent))
+    assert w.set_parent(child,.Some(parent))
+    assert w.set_lineage(base,t.register(generated("land",c,"stone",4))?)
+    assert w.set_lineage(stamp,t.register(.RegionStamp { file: "a",region_slug: "r",stamp_key: "s",target: "tree" })?)
+    store.mark_clean(clean,mut w)
+    store.mark_clean(parent,mut w)
+    let name = w.intern_symbol("changed")
+    assert w.set_name(parent,name)
+    let hidden = flags.with(mycelium.schema.EntityFlags.VISIBLE,false)
+    assert w.set_flags(child,hidden)
+    let local = w.resolve_id("transform3d").get()?
+    let row = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    mycelium.api.Transform3d { position: math.Vec3.X }.write_bytes(mut row.view_of_mut())
+    assert w.insert_raw(child,local,row)
+    evict_chunk_entities(c,mut w,t,mut store)
+    for id in [parent,child,clean,base,stamp] { assert w.header(id).is_none() }
+    assert w.header(neighbor).get()?.parent.is_none()
+    let ids = restore_chunk_deltas(c,mut w,mut store)?
+    assert ids.len() == 2 && !ids.contains(parent) && !ids.contains(child)
+    let root = if w.header(ids[0]).get()?.parent.is_none() { ids[0] } else { ids[1] }
+    let kid = w.header(root).get()?.first_child.get().get()?
+    assert w.header(root).get()?.name == name && w.header(kid).get()?.flags == hidden
+    assert w.header(kid).get()?.parent.get() == .Some(root)
+    assert w.read_raw(kid,local,mut row.view_of_mut()) && mycelium.api.Transform3d.read_bytes(row).position == math.Vec3.X
+    let digest = w.state_digest()
+    assert restore_chunk_deltas(c,mut w,mut store)?.is_empty() && w.state_digest() == digest
+}
+
+test "stage invalidation supersedes subscribed jobs and queues nearest resident first" {
+    let s = ChunkStreamer.new(StreamConfig { render_radius: 1 })
+    let c = mycelium.schema.ChunkCoord.ZERO
+    s.update_anchors([c])
+    let center = s.pop_next_queued().get()?
+    assert s.subscribe_stage(center,"forest") && s.mark_generating(center)
+    assert s.mark_meshing(center) && s.mark_admitting(center) && s.admit_chunk(center)
+    let other = s.pop_next_queued().get()?
+    assert s.subscribe_stage(other,"rock") && s.mark_generating(other)
+    let edge = s.pop_next_queued().get()?
+    assert s.subscribe_stage(edge,"forest") && s.mark_generating(edge)
+    s.invalidate_stage("forest")
+    assert s.mark_meshing(other) && !s.mark_meshing(edge)
+    assert s.pop_next_queued().get()?.chunk == c && s.pop_next_queued().get()?.chunk == edge.chunk
+}
+
+test "regeneration replaces subscriptions and ignores obsolete stage changes" {
+    let s = ChunkStreamer.new(StreamConfig {})
+    let c = mycelium.schema.ChunkCoord.ZERO
+    s.update_anchors([c])
+    let first = s.pop_next_queued().get()?
+    assert s.subscribe_stage(first,"forest")
+    s.invalidate_stage("forest")
+    let job = s.pop_next_queued().get()?
+    assert s.mark_generating(job) && s.set_chunk_stages(job,["forest","rock"])
+    assert s.set_chunk_stages(job,["rock"]) && !s.subscribe_stage(first,"forest")
+    assert s.mark_meshing(job) && s.mark_admitting(job) && s.admit_chunk(job)
+    s.invalidate_stage("forest")
+    assert s.state(c) == .Resident
+    s.invalidate_stage("rock")
+    assert s.state(c) == .Queued
+}
+
+test "dirty relative child of clean parent restores at its resolved world pose" {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let store = ChunkDeltaStore {}
+    let c = mycelium.schema.ChunkCoord.new(30000,0,0)
+    let parent = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let child = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let cid = w.resolve_id("world_transform3d").get()?
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    let pose = mycelium.api.WorldTransform3d { chunk: c }
+    pose.local.position = math.Vec3.splat(8.0)
+    pose.local.scale = math.Vec3.splat(2.0)
+    pose.write_bytes(mut row.view_of_mut())
+    assert w.insert_raw(parent,cid,row) && w.set_parent(child,.Some(parent))
+    store.mark_clean(parent,mut w)
+    let local = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    mycelium.api.Transform3d { position: math.Vec3.X }.write_bytes(mut local.view_of_mut())
+    assert w.insert_raw(child,w.resolve_id("transform3d").get()?,local)
+    evict_chunk_entities(c,mut w,LineageTable.new(),mut store)
+    let ids = restore_chunk_deltas(c,mut w,mut store)?
+    assert ids.len() == 1 && w.header(ids[0]).get()?.parent.is_none()
+    assert w.read_raw(ids[0],cid,mut row.view_of_mut())
+    let restored = mycelium.api.WorldTransform3d.read_bytes(row)
+    assert restored.chunk == c && restored.local.position == math.Vec3.new(10.0,8.0,8.0)
+    assert restored.local.scale == pose.local.scale
+}
+
+test "restore remaps forward floor references and clears discarded floors" {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer mycelium.ecs.World.release(move w)
+    let store = ChunkDeltaStore {}
+    let c = mycelium.schema.ChunkCoord.ZERO
+    let a = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let b = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let clean = w.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    let cid = w.resolve_id("world_transform3d").get()?
+    let mid = w.resolve_id("mover3d").get()?
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    mycelium.api.WorldTransform3d {}.write_bytes(mut row.view_of_mut())
+    for id in [a,b,clean] { assert w.insert_raw(id,cid,row) }
+    let mover = Vec.zeroed_u8(mycelium.api.Mover3d.ROW_SIZE)
+    for pair in [(a,b),(b,clean)] {
+        mycelium.api.Mover3d { floor_entity: mycelium.schema.PodEntityId.some(pair.1) }.write_bytes(mut mover.view_of_mut())
+        assert w.insert_raw(pair.0,mid,mover)
+    }
+    evict_chunk_entities(c,mut w,LineageTable.new(),mut store)
+    let ids = restore_chunk_deltas(c,mut w,mut store)?
+    assert ids.len() == 2 && ids[1] != b
+    assert w.read_raw(ids[0],mid,mut mover.view_of_mut())
+    assert mycelium.api.Mover3d.read_bytes(mover).floor_entity.get() == .Some(ids[1])
+    assert w.read_raw(ids[1],mid,mut mover.view_of_mut())
+    assert mycelium.api.Mover3d.read_bytes(mover).floor_entity.is_none()
+}
