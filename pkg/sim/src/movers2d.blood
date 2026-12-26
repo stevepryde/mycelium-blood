@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+/// The current API registry supplies Transform2d and Mover2d. Register
+/// collider2d alongside the game's components until it joins that registry.
+@derive(Copy)
+pub struct Collider2d {
+    pub half_extents: math.Vec2 = math.Vec2.ONE, pub radius: f32 = 0.0,
+    pub layers: u32 = mycelium.api.LAYER_WORLD_SOLID, pub active: bool = true,
+}
+pub const Collider2d.ROW_SIZE: u64 = 20
+pub fn Collider2d.write_bytes(c: Collider2d, mut row: [u8]) requires row.len() == Collider2d.ROW_SIZE {
+    std.bytes.store_u32_le_slice(mut row, 0, c.half_extents.x.to_bits())
+    std.bytes.store_u32_le_slice(mut row, 4, c.half_extents.y.to_bits())
+    std.bytes.store_u32_le_slice(mut row, 8, c.radius.to_bits())
+    std.bytes.store_u32_le_slice(mut row, 12, c.layers)
+    row[16] = if c.active { 1 } else { 0 }
+    std.slice.fill(mut row[17..], 0u8)
+}
+pub fn Collider2d.read_bytes(row: [u8]) -> Collider2d requires row.len() == Collider2d.ROW_SIZE {
+    Collider2d {
+        half_extents: math.Vec2.new(std.f32.from_bits(std.bytes.load_u32_le(row, 0)), std.f32.from_bits(std.bytes.load_u32_le(row, 4))),
+        radius: std.f32.from_bits(std.bytes.load_u32_le(row, 8)), layers: std.bytes.load_u32_le(row, 12), active: row[16] != 0,
+    }
+}
+pub fn Collider2d.schema() -> mycelium.schema.Descriptor {
+    let row = Vec.zeroed_u8(Collider2d.ROW_SIZE)
+    let c = Collider2d {}
+    c.write_bytes(mut row.view_of_mut())
+    mycelium.schema.Descriptor.new("collider2d", 4, [
+        mycelium.schema.FieldDescriptor.new("half_extents", .Vec2, 0),
+        mycelium.schema.FieldDescriptor.new("radius", .F32, 8),
+        mycelium.schema.FieldDescriptor.new("layers", .U32, 12),
+        mycelium.schema.FieldDescriptor.new("active", .Bool, 16),
+    ], move row)
+}
+fn Collider2d.try_shape(c: Collider2d, t: mycelium.api.Transform2d) -> Option<sgl.physics.Shape<math.Vec2>> {
+    if !c.radius.is_finite() || !c.half_extents.is_finite() || !t.scale.is_finite() || !t.rotation.is_finite() { return .None }
+    let scale = t.scale.abs()
+    if c.radius < 0.0 { return .None }
+    if c.radius > 0.0 {
+        let r = c.radius * std.f32.max(scale.x, scale.y)
+        if !r.is_finite() || r <= 0.0 { return .None }
+        return .Some(.Ball(r))
+    }
+    let h = c.half_extents.mul(scale)
+    if !h.is_finite() || h.x < 0.0 || h.y < 0.0 { return .None }
+    if t.rotation == 0.0 { return .Some(.Box(h)) }
+    if h.x == 0.0 || h.y == 0.0 { return .None }
+    let (sn, cs) = std.f32.sin_cos(t.rotation)
+    .Some(.Convex(sgl.physics.Convex.polygon([h, math.Vec2.new(-h.x, h.y), h.scale(-1.0), math.Vec2.new(h.x, -h.y)], cs, sn)))
+}
+@derive(Copy, Eq, Hash)
+struct Cell2 { x: i32, y: i32 }
+fn cell2(p: math.Vec2) -> Cell2 {
+    let v = p.scale(1.0 / 32.0).floor()
+    Cell2 { x: v.x.to_i32(), y: v.y.to_i32() }
+}
+struct Body2 { collider: sgl.physics.Collider<math.Vec2>, next: u64 }
+struct Planar {
+    soft: Vec<sgl.physics.Collider<math.Vec2>> = [],
+    heads: Map<Cell2, u64> = Map.new<Cell2, u64>(), bodies: Vec<Body2> = [],
+    padding: math.Vec2 = math.Vec2.ZERO, ignore: u64 = 0,
+}
+// Use SGL's slice adapter to encode two-axis shapes at its three-lane visitor boundary.
+fn Planar.visit_body(p: Planar, index: u64, lo: math.Vec3, hi: math.Vec3,
+    visit: sgl.physics.Collider<math.Vec3> -> ()) fails { sgl.physics.Unanswered } {
+    let c = p.bodies[index].collider
+    if c.id == p.ignore { return }
+    let single = [c]
+    single[0..1].colliders_near(lo, hi, visit)?
+}
+impl sgl.physics.World for Planar {
+    fn world_axes(p: Planar) -> u64 { 2 }
+    fn colliders_near(p: Planar, lo: math.Vec3, hi: math.Vec3,
+        visit: sgl.physics.Collider<math.Vec3> -> ()) fails { sgl.physics.Unanswered } {
+        let a = cell2(lo.truncate().sub(p.padding))
+        let b = cell2(hi.truncate().add(p.padding))
+        if (b.x.to_f64() - a.x.to_f64() + 1.0) * (b.y.to_f64() - a.y.to_f64() + 1.0) > p.bodies.len().to_f64() {
+            for i in 0..p.bodies.len() { p.visit_body(i, lo, hi, visit)? }
+            return
+        }
+        for y in a.y..=b.y {
+            for x in a.x..=b.x {
+                let link = p.heads.lookup(Cell2 { x, y }) ?? 0
+                while link != 0 {
+                    p.visit_body(link - 1, lo, hi, visit)?
+                    link = p.bodies[link - 1].next
+                }
+            }
+        }
+    }
+    fn colliders_along(p: Planar, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3,
+        visit: sgl.physics.Collider<math.Vec3> -> ()) fails { sgl.physics.Unanswered } {
+        p.colliders_near(lo.min(lo.add(delta)), hi.max(hi.add(delta)), visit)?
+    }
+}
+fn snapshot_planar(mut w: mycelium.ecs.World, mut scratch: Scratch) {
+    scratch.previous.clear()
+    let .Some(tid) = w.resolve_id("transform2d") else { return }
+    collect(mut w, "collider2d", mut scratch.ids)
+    let row = [0u8; 24]
+    for id in scratch.ids {
+        if w.read_raw(id, tid, mut row) { scratch.previous.insert(id.raw(), mycelium.api.Transform2d.read_bytes(row).position) }
+    }
+}
+fn sync_planar(mut w: mycelium.ecs.World, mut scratch: Scratch, transform: mycelium.schema.ComponentId,
+    mid: mycelium.schema.ComponentId, dt: f32) -> bool {
+    scratch.planar.soft.clear()
+    scratch.planar.heads.clear()
+    scratch.planar.bodies.clear()
+    scratch.planar.padding = math.Vec2.ZERO
+    let .Some(cid) = w.resolve_id("collider2d") else { return true }
+    collect(mut w, "collider2d", mut scratch.ids)
+    let row = [0u8; 20]
+    let pose = [0u8; 24]
+    let mover = [0u8; 56]
+    for id in scratch.ids {
+        if !w.read_raw(id, cid, mut row) || !w.read_raw(id, transform, mut pose) { continue }
+        let c = Collider2d.read_bytes(row)
+        if !c.active { continue }
+        let t = mycelium.api.Transform2d.read_bytes(pose)
+        let .Some(shape) = c.try_shape(t) else { return false }
+        let collider = sgl.physics.Collider.new(id.raw(), shape, t.position).with_layers(c.layers)
+        if w.read_raw(id, mid, mut mover) {
+            let m = mycelium.api.Mover2d.read_bytes(mover)
+            collider = collider.with_push(m.push()).with_velocity(m.velocity)
+        } else if scratch.previous.lookup(id.raw()) is .Some(old) {
+            collider = collider.with_velocity(t.position.sub(old).scale(1.0 / dt))
+        }
+        if collider.push is .Soft(_) { scratch.planar.soft.push(collider); continue }
+        let key = cell2(t.position)
+        let next = scratch.planar.heads.lookup(key) ?? 0
+        scratch.planar.padding = scratch.planar.padding.max(collider.shape.half_extents())
+        scratch.planar.bodies.push(Body2 { collider, next })
+        scratch.planar.heads.insert(key, scratch.planar.bodies.len())
+    }
+    true
+}
+fn step_movers_2d(mut w: mycelium.ecs.World, mut scratch: Scratch, dt: f32) -> bool {
+    let .Some(mid) = w.resolve_id("mover2d") else { return false }
+    let .Some(tid) = w.resolve_id("transform2d") else { return false }
+    if !sync_planar(mut w, mut scratch, tid, mid, dt) { return false }
+    collect(mut w, "mover2d", mut scratch.ids)
+    scratch.pending2.clear()
+    for id in scratch.ids {
+        let row = [0u8; 56]
+        let pose = [0u8; 24]
+        if !w.read_raw(id, mid, mut row) || !w.read_raw(id, tid, mut pose) { continue }
+        let m = mycelium.api.Mover2d.read_bytes(row)
+        let t = mycelium.api.Transform2d.read_bytes(pose)
+        let up = math.Vec2.NEG_Y
+        let state = m.state(t.position, .Some(sgl.physics.Floor { normal: up, id: m.floor_entity.value }))
+        let settings = m.settings(up, 0.7, 0.00001)
+        if m.grounded { settings.snap_distance = std.f32.max(m.snap_distance, std.f32.max(m.skin * 2.0, 0.001)) }
+        let config = sgl.physics.MoverConfig.new(settings)
+        scratch.planar.ignore = id.raw()
+        if (try sgl.physics.move_and_slide(mut state, m.body(), dt, scratch.planar, config, m.options())).is_err() { return false }
+        for c in scratch.planar.soft {
+            if c.id == id.raw() { continue }
+            let .Some(d) = soft_nudge(m.body(), state.position, c, m.collision_mask, m.skin) else { continue }
+            let sweep = try sgl.physics.move_and_collide(m.body(), state.position, d, scratch.planar, m.collision_mask, config)
+            let .Ok((offset, _)) = sweep else { return false }
+            state.position = state.position.add(offset)
+        }
+        t.position = state.position
+        m.velocity = state.velocity
+        m.grounded = state.floor.is_some()
+        m.floor_entity = mycelium.schema.PodEntityId.NONE
+        if state.floor is .Some(f) {
+            m.floor_entity = mycelium.schema.PodEntityId { value: f.id }
+            scratch.pending2.insert(id, f.normal)
+        }
+        t.write_bytes(mut pose)
+        m.write_bytes(mut row)
+        if !w.insert_raw(id, tid, pose) || !w.insert_raw(id, mid, row) { return false }
+    }
+    true
+}

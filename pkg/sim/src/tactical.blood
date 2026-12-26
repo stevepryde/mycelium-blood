@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+pub enum TacticalStep {
+    MoveTo { player: u32, entity: mycelium.schema.EntityId, target: mycelium.api.WorldPos3d,
+        tolerance: f32, max_ticks: u64, move_action: str },
+    LookAt { player: u32, entity: mycelium.schema.EntityId, target: mycelium.api.WorldPos3d },
+    HoldAction { player: u32, action: str, value: f32, ticks: u64 },
+    TapAction { player: u32, action: str, value: f32 },
+    Interact { player: u32, action: str, ticks: u64 },
+    WaitTicks { ticks: u64 },
+    WaitUntil { predicate: WatchpointKind, max_ticks: u64 },
+    Assert { predicate: WatchpointKind, message: str },
+}
+pub struct SequenceReport {
+    pub passed: bool, pub step_index: u64, pub ticks_run: u64, pub final_tick: u64,
+    pub matched_watchpoint: Option<u64>, pub digest: sgl.core.Digest, pub message: str,
+}
+fn report(s: Simulation, start: u64, index: u64, passed: bool, matched: Option<u64>, message: str) -> SequenceReport {
+    SequenceReport { passed, step_index: index, ticks_run: s.world.tick() - start, final_tick: s.world.tick(),
+        matched_watchpoint: matched, digest: s.world.state_digest(), message: message.clone() }
+}
+fn face(mut w: mycelium.ecs.World, player: u32, direction: math.Vec3) {
+    if direction == math.Vec3.ZERO { return }
+    let length = std.f32.sqrt(direction.x * direction.x + direction.z * direction.z)
+    let old = mycelium.api.PlayerAim {}
+    w.visit({ mut v, _ => old = v.player_aim(player) })
+    let yaw = if length == 0.0 { old.yaw } else { mycelium.api.PlayerAim.canonical_yaw(std.f32.atan2(-direction.x, -direction.z)) }
+    let pitch = mycelium.api.PlayerAim.clamp_pitch(std.f32.atan2(direction.y, length))
+    w.set_aim(player, mycelium.api.PlayerAim { yaw, pitch,
+        delta_yaw: mycelium.api.PlayerAim.wrap_angle_pi(yaw - old.yaw), delta_pitch: pitch - old.pitch })
+}
+fn action(mut w: mycelium.ecs.World, player: u32, slug: str, value: f32, held: bool) {
+    w.set_action(player, mycelium.ecs.Action { hash: mycelium.schema.fnv1a_64(slug), value, held })
+}
+fn release_action(mut w: mycelium.ecs.World, step: TacticalStep) {
+    match step {
+        .MoveTo { player, move_action, .. } => action(mut w, player, move_action, 0.0, false),
+        .TapAction { player, action: slug, .. } | .HoldAction { player, action: slug, .. } | .Interact { player, action: slug, .. } => action(mut w, player, slug, 0.0, false),
+        _ => {},
+    }
+}
+fn waypoint(nav: mycelium.world.NavMeshWorld, mut search: mycelium.world.NavSearchScratch,
+    pos: mycelium.api.WorldPos3d, goal: mycelium.api.WorldPos3d) -> Option<mycelium.api.WorldPos3d> {
+    let points = [mycelium.api.WorldPos3d {}; 256]
+    let count = nav.find_path(pos, goal, mut search, mut points)
+    if count == 0 {
+        if nav.tile_index(pos.chunk).is_some() || nav.tile_index(goal.chunk).is_some() { return .None }
+        return .Some(goal)
+    }
+    for i in 1..count {
+        let delta = pos.delta_to(points[i], nav.chunk_size)
+        if delta.x * delta.x + delta.z * delta.z > 0.0001 { return .Some(points[i]) }
+    }
+    .Some(goal)
+}
+enum Decision { Done, Tick, Failed(str) }
+fn prepare_step(mut s: Simulation, step: TacticalStep, elapsed: u64, mut search: mycelium.world.NavSearchScratch) -> Decision {
+    match step {
+        .MoveTo { player, entity, target, tolerance, max_ticks, move_action } => {
+            let .Some(pos) = s.hierarchy.world_pos(entity) else { return .Failed("missing actor") }
+            if pos.distance_squared_to(target, s.physics.chunk_size) <= tolerance * tolerance { return .Done }
+            if elapsed >= max_ticks { return .Failed("MoveTo timed out") }
+            let .Some(next) = waypoint(s.nav, mut search, pos, target) else { return .Failed("no navigation path") }
+            face(mut s.world, player, pos.delta_to(next, s.physics.chunk_size))
+            action(mut s.world, player, move_action, 1.0, true)
+            .Tick
+        },
+        .LookAt { player, entity, target } => {
+            let .Some(pos) = s.hierarchy.world_pos(entity) else { return .Failed("missing actor") }
+            face(mut s.world, player, pos.delta_to(target, s.physics.chunk_size))
+            .Done
+        },
+        .HoldAction { player, action: slug, value, ticks } => {
+            if elapsed >= ticks { return .Done }
+            action(mut s.world, player, slug, value, true)
+            .Tick
+        },
+        .Interact { player, action: slug, ticks } => {
+            if elapsed >= ticks { return .Done }
+            action(mut s.world, player, slug, 1.0, true)
+            .Tick
+        },
+        .TapAction { player, action: slug, value } => {
+            if elapsed > 0 { return .Done }
+            action(mut s.world, player, slug, value, true)
+            .Tick
+        },
+        .WaitTicks { ticks } => if elapsed >= ticks { .Done } else { .Tick },
+        .WaitUntil { predicate, max_ticks } => {
+            if s.matches(predicate) { return .Done }
+            if elapsed >= max_ticks { .Failed("WaitUntil timed out") } else { .Tick }
+        },
+        .Assert { predicate, message } => if s.matches(predicate) { .Done } else { .Failed(message.clone()) },
+    }
+}
+fn valid_predicate(p: WatchpointKind) -> bool {
+    match p {
+        .ComponentField { value: .F64(x), .. } => x.is_finite(),
+        .EntityNear { radius, .. } => radius.is_finite() && radius >= 0.0,
+        _ => true,
+    }
+}
+/// Zero-based step indices. Successful completion points one past the last step.
+/// A global watchpoint interrupts the sequence before another input is applied.
+pub fn run_sequence(mut s: Simulation, steps: [TacticalStep], watchpoints: [WatchpointKind],
+    run_game_system: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> SequenceReport {
+    let start = s.world.tick()
+    if s.world.tick_hz() != 60 { return report(s, start, 0, false, .None, "sequence requires 60 Hz") }
+    for wp in watchpoints {
+        if !valid_predicate(wp) { return report(s, start, 0, false, .None, "non-finite watchpoint threshold") }
+    }
+    for i in 0..steps.len() {
+        match steps[i] {
+            .WaitUntil { predicate, .. } | .Assert { predicate, .. } if !valid_predicate(predicate) => {
+                return report(s, start, i, false, .None, "non-finite predicate threshold")
+            },
+            _ => {},
+        }
+    }
+    s.hierarchy.update(mut s.world, s.physics.chunk_size)
+    let search = mycelium.world.NavSearchScratch.new(s.nav)
+    for i in 0..steps.len() {
+        let since = s.world.tick()
+        loop {
+            let elapsed = s.world.tick() - since
+            match prepare_step(mut s, steps[i], elapsed, mut search) {
+                .Done => { if elapsed != 0 { release_action(mut s.world, steps[i]) }; break },
+                .Failed(reason) => {
+                    if elapsed != 0 { release_action(mut s.world, steps[i]) }
+                    return report(s, start, i, false, .None, reason)
+                },
+                .Tick => {},
+            }
+            s.step_tick(run_game_system)
+            let matched = s.first_match(watchpoints)
+            if matched.is_some() || s.faulted {
+                release_action(mut s.world, steps[i])
+                return report(s, start, i, false, matched, if s.faulted { "system fault" } else { "watchpoint" })
+            }
+        }
+    }
+    report(s, start, steps.len(), true, .None, "")
+}

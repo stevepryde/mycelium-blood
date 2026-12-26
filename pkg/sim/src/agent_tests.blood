@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+test "step_until stops at the first matching field, proximity and collision tick" {
+    let s = basic()
+    defer Simulation.release(move s)
+    let id = actor(mut s.world, math.Vec3.new(1.0, 2.0, 2.0), math.Vec3.X.scale(60.0))
+    let _ = solid(mut s.world, math.Vec3.new(7.0, 2.0, 2.0), math.Vec3.new(0.5, 2.0, 2.0))
+    let goal = mycelium.api.WorldPos3d { local: math.Vec3.new(4.0, 2.0, 2.0) }
+    let near = s.step_until(10, [
+        .EntityCount { component: "mover3d", op: .Gt, value: 1 },
+        .EntityNear { entity: id, target: goal, radius: 0.01 },
+    ], { _, _, _, _, _ => })?
+    assert near.ticks_run == 3 && near.final_tick == 3 && near.matched_watchpoint == .Some(1)
+    let hit = s.step_until(10, [.EventEmitted("collision3d")], { _, _, _, _, _ => })?
+    assert hit.ticks_run == 3 && hit.final_tick == 6 && hit.matched_watchpoint == .Some(0)
+    assert hit.digest == s.world.state_digest() && !s.world.trace.enabled
+    let other = actor(mut s.world, math.Vec3.new(10.0, 3.5, 2.0), math.Vec3.NEG_Y.scale(60.0))
+    let _ = solid(mut s.world, math.Vec3.new(10.0, 0.5, 2.0), math.Vec3.new(2.0, 0.5, 2.0))
+    let landed = s.step_until(10, [
+        .ComponentField { entity: .Some(id), component: "mover3d", field: "grounded", op: .Eq, value: .Bool(true) },
+        .ComponentField { entity: .None, component: "mover3d", field: "grounded", op: .Ne, value: .Bool(false) },
+    ], { _, _, _, _, _ => })?
+    assert landed.ticks_run == 2 && landed.final_tick == 8 && landed.matched_watchpoint == .Some(1)
+    assert mover_of(s.world, other).grounded
+}
+test "game event watchpoints survive phase expiry and rejected writes halt on rollback" {
+    let s = basic()
+    defer Simulation.release(move s)
+    gameplay(mut s)
+    let id = place(mut s.world, math.Vec3.ONE)
+    let result = s.step_until(5, [.EventEmitted("collision3d")], { _, frame, _, _, mut q =>
+        if frame.tick == 3 {
+            let row = [0u8; 32]
+            mycelium.api.CollisionEvent3d { entity_a: mycelium.schema.PodEntityId.some(id) }.write_bytes(mut row)
+            q.emit_event(mycelium.schema.fnv1a_64("collision3d"), row)
+        }
+    })?
+    assert result.final_tick == 3 && result.matched_watchpoint == .Some(0)
+    let fault = s.step_until(5, [.SystemFault], { _, _, _, mut v, _ =>
+        if v.component_id("world_transform3d") is .Some(cid) {
+            v.write_pages(cid, { _, mut row => std.bytes.store_u32_le_slice(mut row, 28, 0x7fc00000) })
+        }
+    })?
+    assert fault.faulted && fault.matched_watchpoint == .Some(0) && fault.final_tick == 3
+    assert fault.digest == result.digest
+}
+test "sequence steers through player input, releases actions and reports exact interruptions" {
+    let s = basic()
+    defer Simulation.release(move s)
+    gameplay(mut s)
+    let id = place(mut s.world, math.Vec3.new(1.0, 2.0, 3.0))
+    let goal = mycelium.api.WorldPos3d { local: math.Vec3.new(5.0, 2.0, 3.0) }
+    let look = goal.add_offset(math.Vec3.Z, 16.0)
+    let held = 0u64
+    let taps = 0u64
+    let result = run_sequence(mut s, [
+        .MoveTo { player: 2, entity: id, target: goal, tolerance: 0.01, max_ticks: 6, move_action: "walk" },
+        .LookAt { player: 2, entity: id, target: look },
+        .HoldAction { player: 2, action: "guard", value: 0.5, ticks: 3 },
+        .TapAction { player: 2, action: "use", value: 1.0 },
+        .WaitUntil { predicate: .EntityCount { component: "world_transform3d", op: .Ge, value: 2 }, max_ticks: 4 },
+        .Assert { predicate: .EntityNear { entity: id, target: goal, radius: 0.01 }, message: "missed goal" },
+    ], [], { _, frame, _, mut v, mut q =>
+        if v.action_held(2, mycelium.schema.fnv1a_64("walk")) {
+            let direction = v.player_aim(2).flat_forward()
+            change_pose(mut v, mut q, id, direction, math.Quat.IDENTITY)
+        }
+        if v.action_value(2, mycelium.schema.fnv1a_64("guard")) == 0.5 {
+            assert v.player_aim(2).forward().z > 0.999
+            held += 1
+        }
+        if v.action_held(2, mycelium.schema.fnv1a_64("use")) { taps += 1 }
+        if frame.tick == 10 && v.component_id("world_transform3d") is .Some(cid) {
+            let next = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            let row = [0u8; 52]
+            mycelium.api.WorldTransform3d {}.write_bytes(mut row)
+            q.insert(next, cid, row)
+        }
+    })
+    assert result.passed && result.ticks_run == 10 && held == 3 && taps == 1
+    let failed = run_sequence(mut s, [
+        .WaitTicks(2),
+        .Assert { predicate: .EntityCount { component: "world_transform3d", op: .Lt, value: 2 }, message: "too many" },
+    ], [], { _, _, _, _, _ => })
+    assert !failed.passed && failed.step_index == 1 && failed.final_tick == 12 && failed.message == "too many"
+    let timeout = run_sequence(mut s, [
+        .MoveTo { player: 2, entity: id, target: look, tolerance: 0.1, max_ticks: 3, move_action: "walk" },
+    ], [], { _, _, _, _, _ => })
+    assert !timeout.passed && timeout.step_index == 0 && timeout.final_tick == 15
+    assert !s.world.input().action(2, mycelium.schema.fnv1a_64("walk")).held
+    let halt = run_sequence(mut s, [.WaitTicks(8)], [.EntityCount { component: "world_transform3d", op: .Le, value: 2 }], { _, _, _, _, _ => })
+    assert halt.matched_watchpoint == .Some(0) && halt.final_tick == 16
+}
+test "detached fork runs 100 ticks and probe writes cannot leak into the live world" {
+    let s = basic()
+    defer Simulation.release(move s)
+    let id = actor(mut s.world, math.Vec3.ONE, math.Vec3.X.scale(3.0))
+    idle(mut s)
+    let digest = s.world.state_digest()
+    let fork = s.fork()
+    defer Simulation.release(move fork)
+    fork.physics.evict_chunk(mycelium.schema.ChunkCoord.ZERO)
+    for _ in 0..100 { idle(mut fork) }
+    assert fork.world.tick() == 101 && pose_of(fork.world, id).local.position.x > 6.0
+    let result = run_probe(mut s, 5, { _, _, _, _, _ => }, { mut detached, n =>
+        if n == 2 {
+            let ok = detached.world.despawn(id)
+            return .Some(mycelium.api.ProbeOutcome { passed: ok, ticks_run: n })
+        }
+        .None
+    })
+    assert result.passed && result.ticks_run == 2 && result.digest != digest
+    assert s.world.tick() == 1 && s.world.state_digest() == digest && s.physics.has_chunk(mycelium.schema.ChunkCoord.ZERO)
+}
+fn sweep() -> BatchReport {
+    run_probe_batch([7u64, 2, 9, 7], 60, 16.0, 4, { mut s =>
+        gameplay(mut s)
+        let _ = actor(mut s.world, math.Vec3.ONE, math.Vec3.X.scale(s.seed.to_f32()))
+    }, { _, _, _, mut v, _ => let _ = v.random_u64() }, { mut s, n =>
+        if n == 3 && s.seed != 2 { return .Some(mycelium.api.ProbeOutcome { passed: true, ticks_run: n }) }
+        .None
+    })
+}
+test "seed batch preserves order, repeats digests, and counts probe timeouts" {
+    let a = sweep()
+    let b = sweep()
+    assert a.passed == 3 && a.failed == 1 && a.results.len() == 4
+    assert a.results[1].seed == 2 && !a.results[1].passed && a.results[1].ticks_run == 4
+    assert a.results[0].digest == a.results[3].digest && a.results[0].digest != a.results[2].digest
+    for i in 0..4 { assert a.results[i].digest == b.results[i].digest }
+}
+test "fixed clock preserves partial time and drops excess catch-up" {
+    let s = basic()
+    defer Simulation.release(move s)
+    assert s.advance(1.0 / 120.0, { _, _, _, _, _ => }) == 0
+    assert (s.clock.alpha - 0.5).abs() < 0.001
+    assert s.advance(1.0 / 60.0, { _, _, _, _, _ => }) == 1
+    assert s.advance(1.0, { _, _, _, _, _ => }) == 8
+    assert s.world.tick() == 9 && (s.clock.alpha - 0.5).abs() < 0.001
+    assert s.advance(1.0 / 120.0, { _, _, _, _, _ => }) == 1 && s.clock.alpha == 0.0
+    let other = basic()
+    defer Simulation.release(move other)
+    for _ in 0..5 { let _ = other.advance(1.0 / 30.0, { _, _, _, _, _ => }) }
+    assert s.world.state_digest() == other.world.state_digest()
+}
+
+test "MoveTo steers around a resident navigation blocker" {
+    let s = basic()
+    defer Simulation.release(move s)
+    gameplay(mut s)
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let d = mycelium.world.ChunkPhysicsData.new(chunk)
+    let _ = d.static_primitives.insert(sgl.physics.Collider.new(1, sgl.physics.Shape.Box(math.Vec3.new(8.0, 0.5, 8.0)),
+        math.Vec3.new(8.0, 0.5, 8.0)))
+    s.nav.admit_tile(mycelium.world.bake_chunk_nav_tile(chunk, 16.0, d, s.nav.profile)?)
+    s.nav.set_dynamic_obstacle(1, chunk, math.Vec3.new(4.0, 0.0, 0.0), math.Vec3.new(5.0, 3.0, 4.0))
+    let id = place(mut s.world, math.Vec3.new(2.25, 1.0, 2.25))
+    let target = mycelium.api.WorldPos3d { local: math.Vec3.new(7.25, 1.0, 2.25) }
+    let high = 0.0f32
+    let result = run_sequence(mut s, [
+        .MoveTo { player: 0, entity: id, target, tolerance: 0.15, max_ticks: 150, move_action: "walk" },
+    ], [], { _, _, _, mut v, mut q =>
+        let row = [0u8; 52]
+        assert v.component_id("world_transform3d") is .Some(cid) && v.read_component(id, cid, mut row)
+        let pos = mycelium.api.WorldTransform3d.read_bytes(row).local.position
+        high = std.f32.max(high, pos.z)
+        let delta = v.player_aim(0).flat_forward().scale(0.1)
+        change_pose(mut v, mut q, id, delta, math.Quat.IDENTITY)
+    })
+    assert result.passed && high > 4.0
+}
+test "numeric field reflection follows a registered game descriptor" {
+    let s = basic()
+    defer Simulation.release(move s)
+    let d = mycelium.schema.Descriptor.new("stats", 4, [
+        mycelium.schema.FieldDescriptor.new("health", .I32, 0),
+        mycelium.schema.FieldDescriptor.new("stamina", .F32, 4),
+    ], Vec.zeroed_u8(8))
+    let _ = s.apply_module_manifest(mycelium.api.ModuleManifest {
+        components: [move d], systems: [mycelium.api.SystemDescriptor { slug: "drain" }],
+    })?
+    let id = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    store(mut s.world, id, "stats", [0u8; 8])
+    let result = s.step_until(10, [
+        .ComponentField { entity: .Some(id), component: "stats", field: "stamina", op: .Gt, value: .F64(1.5) },
+    ], { _, frame, _, mut v, _ =>
+        if v.component_id("stats") is .Some(cid) {
+            v.write_pages(cid, { _, mut row => std.bytes.store_u32_le_slice(mut row, 4, (frame.tick.to_f32() * 0.5).to_bits()) })
+        }
+    })?
+    assert result.final_tick == 4 && result.matched_watchpoint == .Some(0)
+}
+
+test "invalid skin faults before PostSim and rolls back gameplay and events in both dimensions" {
+    for planar in [false, true] {
+        let s = basic()
+        defer Simulation.release(move s)
+        listeners(mut s)
+        let id = actor(mut s.world, math.Vec3.ONE, math.Vec3.X)
+        let box = at2(mut s.world, math.Vec2.ONE)
+        let before = s.world.state_digest()
+        let post = false
+        let result = s.step_until(2, [.EventEmitted("collision3d"), .SystemFault], { _, frame, _, mut v, mut q =>
+            if frame.phase == .PostSim { post = true; return }
+            change_pose(mut v, mut q, id, math.Vec3.X, math.Quat.IDENTITY)
+            q.emit_event(mycelium.schema.fnv1a_64("collision3d"), [0u8; 32])
+            if planar {
+                let row = [0u8; 56]
+                mycelium.api.Mover2d { skin: -0.1 }.write_bytes(mut row)
+                if v.component_id("mover2d") is .Some(mid) { q.insert(box, mid, row) }
+            } else {
+                let row = [0u8; 64]
+                mycelium.api.Mover3d { skin: -0.1 }.write_bytes(mut row)
+                if v.component_id("mover3d") is .Some(mid) { q.insert(id, mid, row) }
+            }
+        })?
+        assert !post && result.faulted && result.matched_watchpoint == .Some(1)
+        assert result.ticks_run == 0 && result.digest == before && s.world.committed_event_hashes().is_empty()
+    }
+}
+test "PostSim rollback discards contacts even when event is the first watchpoint" {
+    let s = basic()
+    defer Simulation.release(move s)
+    listeners(mut s)
+    floor_chunk(mut s, mycelium.schema.ChunkCoord.ZERO)
+    let id = actor(mut s.world, math.Vec3.new(3.0, 2.0, 3.0), math.Vec3.NEG_Y.scale(20.0))
+    let before = s.world.state_digest()
+    let seen = false
+    let result = s.step_until(1, [.EventEmitted("collision3d"), .SystemFault], { _, frame, _, mut v, _ =>
+        if frame.phase != .PostSim { return }
+        v.read_events(mycelium.schema.fnv1a_64("collision3d"), { _ => seen = true })
+        if v.component_id("world_transform3d") is .Some(cid) {
+            v.write_pages(cid, { _, mut row => std.bytes.store_u32_le_slice(mut row, 28, 0x7fc00000) })
+        }
+    })?
+    assert seen && result.faulted && result.matched_watchpoint == .Some(1)
+    assert result.digest == before && s.world.committed_event_hashes().is_empty() && s.floor_normal_3d(id).is_none()
+}
+test "committed event outlives 8193 later mutations in the diagnostic trace" {
+    let s = basic()
+    defer Simulation.release(move s)
+    gameplay(mut s)
+    let id = place(mut s.world, math.Vec3.ONE)
+    s.world.trace.enabled = true
+    let result = s.step_until(1, [.EventEmitted("collision3d")], { _, _, _, mut v, mut q =>
+        q.emit_event(mycelium.schema.fnv1a_64("collision3d"), [0u8; 32])
+        if v.component_id("gameplay_pause") is .Some(cid) {
+            for i in 0..8193 { q.insert(id, cid, [(i % 2).to_u8()]) }
+        }
+    })?
+    assert result.matched_watchpoint == .Some(0)
+    assert s.world.trace.query(mycelium.ecs.TraceFilter { kind: .Some(.EventEmitted) }).is_empty()
+}
+test "watchpoints distinguish adjacent large integers and read nested transform axes" {
+    let s = basic()
+    defer Simulation.release(move s)
+    let d = mycelium.schema.Descriptor.new("score", 8, [
+        mycelium.schema.FieldDescriptor.new("points", .U64, 0),
+        mycelium.schema.FieldDescriptor.new("balance", .I64, 8),
+    ], Vec.zeroed_u8(16))
+    let _ = s.apply_module_manifest(mycelium.api.ModuleManifest { components: [move d] })?
+    let id = place(mut s.world, math.Vec3.new(3.5, 1.0, 2.0))
+    let row = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut row, 0, 9007199254740993)
+    std.bytes.store_u64_le_slice(mut row, 8, (-9007199254740993i64).to_u64())
+    store(mut s.world, id, "score", row)
+    let positive = s.step_until(1, [
+        .ComponentField { entity: .Some(id), component: "score", field: "points", op: .Gt, value: .U64(9007199254740992) },
+    ], { _, _, _, _, _ => })?
+    assert positive.matched_watchpoint == .Some(0)
+    assert s.matches(.ComponentField { entity: .Some(id), component: "score", field: "balance", op: .Lt, value: .I64(-9007199254740992) })
+    assert s.matches(.ComponentField { entity: .Some(id), component: "world_transform3d", field: "local.position.x", op: .Eq, value: .F64(3.5) })
+}
+test "nonfinite comparisons and invalid tick limits fail without advancing" {
+    let s = basic()
+    defer Simulation.release(move s)
+    let id = place(mut s.world, math.Vec3.ONE)
+    let p = WatchpointKind.ComponentField { entity: .Some(id), component: "world_transform3d", field: "local.position.x",
+        op: .Ne, value: .F64(std.f64.from_bits(0x7ff8000000000000)) }
+    assert !s.matches(p)
+    assert (try s.step_until(1, [p], { _, _, _, _, _ => })) is .Err(.NonFiniteThreshold)
+    for n in [0u64, 100001] {
+        assert (try s.step_until(n, [], { _, _, _, _, _ => })) is .Err(.InvalidTickLimit)
+    }
+    assert s.world.tick() == 0
+}
+test "LookAt deltas last one tick while aim persists and Interact releases" {
+    let s = basic()
+    defer Simulation.release(move s)
+    gameplay(mut s)
+    let id = place(mut s.world, math.Vec3.ONE)
+    let target = mycelium.api.WorldPos3d { local: math.Vec3.new(3.0, 2.0, 1.0) }
+    let held = 0u64
+    let result = run_sequence(mut s, [
+        .LookAt { player: 3, entity: id, target },
+        .WaitTicks(3),
+        .Interact { player: 3, action: "talk", ticks: 2 },
+        .WaitTicks(1),
+    ], [], { _, frame, _, mut v, _ =>
+        let aim = v.player_aim(3)
+        assert aim.flat_forward().x > 0.999 && aim.pitch > 0.1
+        if frame.tick == 1 { assert aim.delta_yaw.abs() > 1.0 && aim.delta_pitch > 0.1 }
+        else { assert aim.delta_yaw == 0.0 && aim.delta_pitch == 0.0 }
+        if v.action_held(3, mycelium.schema.fnv1a_64("talk")) {
+            assert frame.tick == 4 || frame.tick == 5
+            held += 1
+        }
+    })
+    assert result.passed && result.ticks_run == 6 && held == 2
+}
+test "PostSim aim deltas survive into next tick and run_sequence rejects nonfinite predicates" {
+    let s = basic()
+    defer Simulation.release(move s)
+    listeners(mut s)
+    let seen = 0.0f32
+    s.step_tick({ _, frame, _, mut _v, mut q =>
+        if frame.phase == .PostSim {
+            q.set_bot_aim(7, mycelium.api.PlayerAim { yaw: 0.5, pitch: 0.0, delta_yaw: 0.25, delta_pitch: 0.0 })
+        }
+    })
+    s.step_tick({ _, frame, _, mut v, _ =>
+        if frame.phase == .Gameplay { seen = v.player_aim(7).delta_yaw }
+    })
+    assert (seen - 0.25).abs() < 0.0001
+    let id = place(mut s.world, math.Vec3.ONE)
+    let bad = WatchpointKind.ComponentField { entity: .Some(id), component: "world_transform3d", field: "local.position.x",
+        op: .Ne, value: .F64(std.f64.from_bits(0x7ff8000000000000)) }
+    let r1 = run_sequence(mut s, [.WaitTicks(2)], [bad.clone()], { _, _, _, _, _ => })
+    assert !r1.passed && r1.ticks_run == 0
+    let r2 = run_sequence(mut s, [.WaitUntil { predicate: bad, max_ticks: 5 }], [], { _, _, _, _, _ => })
+    assert !r2.passed && r2.ticks_run == 0
+}
+test "MoveTo stops without input when a resident wall divides the tile" {
+    let s = basic()
+    defer Simulation.release(move s)
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let d = mycelium.world.ChunkPhysicsData.new(chunk)
+    let _ = d.static_primitives.insert(sgl.physics.Collider.new(1, sgl.physics.Shape.Box(math.Vec3.new(8.0, 0.5, 8.0)),
+        math.Vec3.new(8.0, 0.5, 8.0)))
+    s.nav.admit_tile(mycelium.world.bake_chunk_nav_tile(chunk, 16.0, d, s.nav.profile)?)
+    s.nav.set_dynamic_obstacle(1, chunk, math.Vec3.new(4.0, 0.0, 0.0), math.Vec3.new(5.0, 3.0, 16.0))
+    let id = place(mut s.world, math.Vec3.new(2.25, 1.0, 2.25))
+    let target = mycelium.api.WorldPos3d { local: math.Vec3.new(7.25, 1.0, 2.25) }
+    let result = run_sequence(mut s, [
+        .MoveTo { player: 0, entity: id, target, tolerance: 0.15, max_ticks: 3, move_action: "walk" },
+    ], [], { _, _, _, _, _ => })
+    assert !result.passed && result.ticks_run == 0 && result.message == "no navigation path"
+}

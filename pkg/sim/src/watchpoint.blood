@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+@derive(Copy, Eq)
+pub enum CompareOp { Eq, Ne, Lt, Le, Gt, Ge }
+@derive(Copy)
+pub enum WatchValue { U64(u64), I64(i64), F64(f64), Bool(bool) }
+@derive(Copy, Show)
+pub enum StepError { InvalidTickLimit, NonFiniteThreshold }
+pub enum WatchpointKind {
+    ComponentField { entity: Option<mycelium.schema.EntityId>, component: str, field: str, op: CompareOp, value: WatchValue },
+    EntityCount { component: str, op: CompareOp, value: u64 },
+    EntityNear { entity: mycelium.schema.EntityId, target: mycelium.api.WorldPos3d, radius: f32 },
+    EventEmitted { event_slug: str },
+    SystemFault,
+}
+pub struct StepReport {
+    pub ticks_run: u64, pub final_tick: u64, pub matched_watchpoint: Option<u64>,
+    pub digest: sgl.core.Digest, pub faulted: bool,
+}
+priv fn compare(less: bool, equal: bool, op: CompareOp) -> bool {
+    match op {
+        .Eq => equal, .Ne => !equal, .Lt => less, .Le => less || equal, .Gt => !less && !equal, .Ge => !less,
+    }
+}
+fn matches_value(a: WatchValue, op: CompareOp, b: WatchValue) -> bool {
+    match (a, b) {
+        (.U64(x), .U64(y)) => compare(x < y, x == y, op),
+        (.I64(x), .I64(y)) => compare(x < y, x == y, op),
+        (.U64(x), .I64(y)) => if y < 0 { compare(false, false, op) } else { compare(x < y.to_u64(), x == y.to_u64(), op) },
+        (.I64(x), .U64(y)) => if x < 0 { compare(true, false, op) } else { compare(x.to_u64() < y, x.to_u64() == y, op) },
+        (.Bool(x), .Bool(y)) => compare(!x && y, x == y, op),
+        (.F64(x), .F64(y)) => x.is_finite() && y.is_finite() && compare(x < y, x == y, op),
+        _ => false,
+    }
+}
+fn scalar(k: mycelium.schema.FieldKind, b: [u8]) -> Option<WatchValue> {
+    match k {
+        .Bool => .Some(.Bool(b[0] != 0)),
+        .U8 => .Some(.U64(b[0].to_u64())),
+        .I8 => .Some(.I64(b[0].to_i8().to_i64())),
+        .U16 => .Some(.U64(std.bytes.load_u16_le(b, 0).to_u64())),
+        .I16 => .Some(.I64(std.bytes.load_i16_le(b, 0).to_i64())),
+        .U32 => .Some(.U64(std.bytes.load_u32_le(b, 0).to_u64())),
+        .I32 => .Some(.I64(std.bytes.load_i32_le(b, 0).to_i64())),
+        .U64 => .Some(.U64(std.bytes.load_u64_le(b, 0))),
+        .I64 => .Some(.I64(std.bytes.load_i64_le(b, 0))),
+        .F32 => .Some(.F64(std.f32.from_bits(std.bytes.load_u32_le(b, 0)).to_f64())),
+        .F64 => .Some(.F64(std.f64.from_bits(std.bytes.load_u64_le(b, 0)))),
+        _ => .None,
+    }
+}
+fn read_field(fields: [mycelium.schema.FieldDescriptor], path: [str], bytes: [u8]) -> Option<WatchValue> {
+    for f in fields {
+        if path[0] != f.name { continue }
+        let row = bytes[f.offset..f.offset + f.size]
+        if path.len() == 1 { return scalar(f.kind, row) }
+        if f.kind is .Record { fields: nested, .. } { return read_field(nested, path[1..], row) }
+        if path.len() != 2 { return .None }
+        let at = match path[1] { "x" => 0u64, "y" => 4, "z" => 8, "w" => 12, _ => return .None }
+        if at >= row.len() { return .None }
+        return match f.kind {
+            .Vec2 | .Vec3 | .Vec4 | .Quat => scalar(.F32, row[at..]),
+            .IVec2 | .IVec3 | .ChunkCoord => scalar(.I32, row[at..]),
+            _ => .None,
+        }
+    }
+    .None
+}
+fn field_matches(mut w: mycelium.ecs.World, d: mycelium.schema.Descriptor, entity: Option<mycelium.schema.EntityId>,
+    name: str, op: CompareOp, value: WatchValue) -> bool {
+    let path = name.split(".")
+    let .Some(cid) = w.resolve_id(d.slug) else { return false }
+    let found = false
+    w.visit({ mut v, _ =>
+        v.read_pages(cid, { ids, rows =>
+            for i in 0..ids.len() {
+                if entity.is_some() && entity != .Some(ids[i]) { continue }
+                let at = i * d.size
+                if read_field(d.fields, path, rows[at..at + d.size]) is .Some(n) && matches_value(n, op, value) { found = true; break }
+            }
+        })
+    })
+    found
+}
+fn Simulation.matches(mut s: Simulation, predicate: WatchpointKind) -> bool {
+    match predicate {
+        .ComponentField { entity, component, field, op, value } => {
+            for d in s.descriptors {
+                if d.slug == component { return field_matches(mut s.world, d, entity, field, op, value) }
+            }
+            false
+        },
+        .EntityCount { component, op, value } => {
+            let .Some(cid) = s.world.resolve_id(component) else { return false }
+            let count = 0u64
+            s.world.visit({ mut v, _ => v.read_pages(cid, { ids, _ => count += ids.len() }) })
+            compare(count < value, count == value, op)
+        },
+        .EntityNear { entity, target, radius } => {
+            let .Some(pos) = s.hierarchy.world_pos(entity) else { return false }
+            radius >= 0.0 && pos.distance_squared_to(target, s.physics.chunk_size) <= radius * radius
+        },
+        .EventEmitted { event_slug } => s.world.committed_event_hashes().any({ h => h == mycelium.schema.fnv1a_64(event_slug) }),
+        .SystemFault => s.faulted,
+    }
+}
+fn Simulation.first_match(mut s: Simulation, watchpoints: [WatchpointKind]) -> Option<u64> {
+    for i in 0..watchpoints.len() {
+        if s.faulted && !(watchpoints[i] is .SystemFault) { continue }
+        if s.matches(watchpoints[i]) { return .Some(i) }
+    }
+    .None
+}
+pub fn Simulation.step_until(mut s: Simulation, max_ticks: u64, watchpoints: [WatchpointKind],
+    run_game_system: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> StepReport fails { StepError } {
+    if max_ticks == 0 || max_ticks > 100000 { fail .InvalidTickLimit }
+    for p in watchpoints {
+        if p is .ComponentField { value: .F64(x), .. } && !x.is_finite() { fail .NonFiniteThreshold }
+    }
+    let start = s.world.tick()
+    let matched: Option<u64> = .None
+    for _ in 0..max_ticks {
+        s.step_tick(run_game_system)
+        matched = s.first_match(watchpoints)
+        if matched.is_some() || s.faulted { break }
+    }
+    StepReport { ticks_run: s.world.tick() - start, final_tick: s.world.tick(), matched_watchpoint: matched,
+        digest: s.world.state_digest(), faulted: s.faulted }
+}

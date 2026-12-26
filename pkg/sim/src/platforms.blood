@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+struct Platform {
+    id: mycelium.schema.EntityId, pivot: mycelium.api.WorldPos3d, rotation: math.Quat,
+    layers: u32 = 0,
+    delta: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY,
+    collider: Option<sgl.physics.Collider<math.Vec3>> = .None, chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+}
+fn platform_body(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> Option<mycelium.api.Collider3d> {
+    let h = w.header(id)?
+    if h.flags.contains(mycelium.schema.EntityFlags.STATIC) || !h.flags.contains(mycelium.schema.EntityFlags.ENABLED) { return .None }
+    let row = [0u8; 64]
+    if w.read_raw(id, w.resolve_id("mover3d")?, mut row) || !w.read_raw(id, w.resolve_id("collider3d")?, mut row) { return .None }
+    let c = mycelium.api.Collider3d.read_bytes(row)
+    if c.active && !c.is_sensor { .Some(c) } else { .None }
+}
+fn Simulation.snapshot_platforms(mut s: Simulation) {
+    s.scratch.platforms.clear()
+    collect(mut s.world, "collider3d", mut s.scratch.ids)
+    for id in s.scratch.ids {
+        if platform_body(s.world, id).is_none() { continue }
+        let .Some(p) = s.hierarchy.pose(id) else { continue }
+        s.scratch.platforms.push(Platform { id, pivot: p.position, rotation: p.rotation })
+    }
+}
+fn update_platforms(w: mycelium.ecs.World, hierarchy: mycelium.world.HierarchyTransformCache,
+    mut physics: mycelium.world.PhysicsPartition, mut scratch: Scratch, clamp: f32, dt: f32) {
+    let size = physics.chunk_size
+    for p in mut scratch.platforms {
+        let .Some(c) = platform_body(w, p.id) else { continue }
+        let .Some(h) = w.header(p.id) else { continue }
+        let .Some(now) = hierarchy.pose(p.id) else { continue }
+        let slot = mycelium.world.PoseSlot { id: mycelium.schema.PodEntityId.some(p.id), pose: now.clone() }
+        let .Some(body) = mycelium.world.entity_body(w, slot, size) else { continue }
+        if !physics.has_chunk(body.chunk) { continue }
+        let delta = p.pivot.delta_to(now.position, size)
+        if delta.length() > clamp { continue }
+        p.layers = c.layers
+        p.turn = now.rotation.mul(p.rotation.inverse()).normalize_or_identity()
+        p.delta = delta
+        if delta == math.Vec3.ZERO { continue }
+        let col = body.collider.with_velocity(delta.scale(1.0 / dt))
+        physics.upsert_dynamic(body.chunk, col, p.id, h.lineage)
+        p.collider = .Some(col)
+        p.chunk = body.chunk
+    }
+}
+// The partition normally synthesizes a rigid actor capsule. Override only
+// movers requesting soft contact, preserving authored shapes and layers.
+fn sync_soft_bodies(w: mycelium.ecs.World, mut physics: mycelium.world.PhysicsPartition,
+    hierarchy: mycelium.world.HierarchyTransformCache, ids: [mycelium.schema.EntityId], mid: mycelium.schema.ComponentId) {
+    let row = [0u8; 64]
+    for id in ids {
+        if !w.read_raw(id, mid, mut row) { continue }
+        let m = mycelium.api.Mover3d.read_bytes(row)
+        if !m.soft_push_limit.is_finite() || m.soft_push_limit <= 0.0 { continue }
+        let .Some(h) = w.header(id) else { continue }
+        if h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
+        let .Some(pose) = hierarchy.pose(id) else { continue }
+        let slot = mycelium.world.PoseSlot { id: mycelium.schema.PodEntityId.some(id), pose }
+        let .Some(body) = mycelium.world.entity_body(w, slot, physics.chunk_size) else { continue }
+        if !physics.has_chunk(body.chunk) || body.collider.kind == .Sensor { continue }
+        physics.upsert_dynamic(body.chunk, body.collider.with_push(m.push()), id, h.lineage)
+    }
+}
+fn twist(q: math.Quat) -> math.Quat {
+    if q.y * q.y + q.w * q.w <= 1e-8 { return math.Quat.IDENTITY }
+    math.Quat.from_xyzw(0.0, q.y, 0.0, q.w).normalize_or_identity()
+}
+// Return true if the rotation already swept the forced displacement.
+fn apply_carry(physics: mycelium.world.PhysicsPartition, platforms: [Platform], mut events: Vec<mycelium.api.CollisionEvent3d>,
+    id: mycelium.schema.EntityId, mut m: mycelium.api.Mover3d, mut t: mycelium.api.WorldTransform3d, dt: f32) -> bool fails { sgl.physics.Unanswered } {
+    if !m.grounded || m.floor_entity.is_none() { return false }
+    for p in platforms {
+        if p.id.raw() != m.floor_entity.value { continue }
+        if (p.layers & m.collision_mask) == 0 {
+            m.grounded = false
+            m.floor_entity = mycelium.schema.PodEntityId.NONE
+            return false
+        }
+        if p.turn == math.Quat.IDENTITY {
+            t.local.position = t.local.position.add(p.delta)
+            return false
+        }
+        // The platform already occupies its final pose. It cannot obstruct
+        // its own rider at intermediate points along the turn.
+        let world = ContactWorld { local: mycelium.world.LocalWorld {
+            p: physics, base: t.chunk, ignore_a: .Some(id), ignore_b: .Some(p.id),
+        } }
+        let pos = mycelium.api.WorldPos3d { chunk: t.chunk, local: t.local.position }
+        let arm = p.pivot.delta_to(pos, physics.chunk_size)
+        let angle = 2.0 * std.f32.acos(std.f32.min(1.0, p.turn.w.abs()))
+        // Sagitta <= arm_length * step_angle^2 / 8.
+        let limit = std.f32.min(0.15, std.f32.sqrt(2.0 * m.radius / std.f32.max(m.radius, arm.length())))
+        let steps = std.f32.max(1.0, std.f32.min(256.0, std.f32.ceil(angle / limit))).to_u64()
+        let cfg = sgl.physics.MoverConfig.new(m.settings(0.00001))
+        let interval = dt / steps.to_f32()
+        for i in 1..=steps {
+            let fraction = i.to_f32() / steps.to_f32()
+            let turn = math.Quat.IDENTITY.slerp(p.turn, fraction)
+            let target = pos.local.add(turn.mul_vec3(arm).sub(arm)).add(p.delta.scale(fraction))
+            let state = sgl.physics.MoverState { position: t.local.position, velocity: target.sub(t.local.position).scale(1.0 / interval), floor: .None }
+            let hits = sgl.physics.move_and_slide(mut state, m.body(), interval, world, cfg, m.options())?
+            t.local.position = state.position
+            if hits.last_wall_id is .Some(raw) {
+                collision(mut events, id, mycelium.schema.PodEntityId { value: raw }, hits.last_wall_normal)
+                break
+            }
+            if hits.stuck || hits.crushed || hits.ceiling { break }
+        }
+        t.local.rotation = twist(p.turn).mul(t.local.rotation).normalize_or_identity()
+        return true
+    }
+    false
+}

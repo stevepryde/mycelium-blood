@@ -145,7 +145,7 @@ fn State.paused(s: State, p: Pools) -> bool {
 }
 
 priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, paused: bool,
-    scheduled: bool, run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> ()) -> Option<u64> {
+    scheduled: bool, clear_aim: bool, run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> ()) -> Option<u64> {
     let fault: Option<u64> = .None
     let reservations = std.mem.replace(mut p.reservations, Pool<Reservations> {})
     let list = std.mem.replace(mut p.commands, CommandList {})
@@ -199,8 +199,25 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
     p.generations.entries[s.generation].data.ids = move bindings
     p.reservations = move sources
     s.reservations = ids
-    if fault.is_none() { s.flush(mut p, mut pending, mut trace, phase, schedule) }
-    else { pending.clear() }
+    if fault.is_none() {
+        if clear_aim && phase == .PostSim {
+            let dirty = false
+            let n = p.inputs.entries[s.inputs].data.ids.len()
+            for idx in 0..n {
+                let aim = p.inputs.entries[s.inputs].data.frames[idx].aim
+                if aim.delta_yaw != 0.0 || aim.delta_pitch != 0.0 { dirty = true; break }
+            }
+            if dirty {
+                s.inputs = detach_input(mut p.inputs, s.inputs)
+                let m = p.inputs.entries[s.inputs].data.ids.len()
+                for idx in 0..m {
+                    p.inputs.entries[s.inputs].data.frames[idx].aim.delta_yaw = 0.0
+                    p.inputs.entries[s.inputs].data.frames[idx].aim.delta_pitch = 0.0
+                }
+            }
+        }
+        s.flush(mut p, mut pending, mut trace, phase, schedule)
+    } else { pending.clear() }
     p.generations.entries[s.generation].data.schedule = move schedule
     p.commands = move pending
     fault
@@ -209,14 +226,31 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
 /// Borrow the adapters for one barrier. Use only the supplied view inside
 /// dispatch, as sibling forks share the pool until this call returns.
 pub fn World.visit(mut w: World, visit: (mut SystemView, mut CommandBuffer) -> ()) {
+    let phase = w.visit_phase
     w.edit({ mut p, mut s, mut trace =>
-        let _ = s.dispatch(mut p, mut trace, .PreSim, false, false, { _, _, _, mut v, mut q => visit(mut v, mut q) })
+        let _ = s.dispatch(mut p, mut trace, phase, false, false, false, { _, _, _, mut v, mut q => visit(mut v, mut q) })
     })
 }
 /// Static adapters that own their world and queue can move the two arguments
 /// into their game, dispatch run_system, then move both fields back.
 pub fn World.step_with(mut w: World,
     run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> ()) {
+    w.step_with_hooks(run, { _ => true }, { _ => true }, false)
+}
+/// Called after scheduled Physics commands flush and before PostSim. Returning
+/// false rolls back the same snapshot as a rejected game-system write.
+pub fn World.step_with_physics_hook(mut w: World,
+    run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> (),
+    physics: (mut World) -> bool) {
+    w.step_with_hooks(run, physics, { _ => true }, false)
+}
+/// Full simulation tick transaction: runs `physics` at the Physics barrier,
+/// optionally clears consumed aim deltas before PostSim commands flush, and
+/// validates post-PostSim state inside the same rollback transaction.
+pub fn World.step_with_hooks(mut w: World,
+    run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> (),
+    physics: (mut World) -> bool, post_validate: (mut World) -> bool, clear_aim: bool) {
+    w.committed.clear()
     let fault: Option<u64> = .None
     {
         let p = checkout(w.host)
@@ -230,16 +264,41 @@ pub fn World.step_with(mut w: World,
         }
         let paused = w.state.paused(p)
         for phase in PHASES {
-            let failed = w.state.dispatch(mut p, mut w.trace, phase, paused, true, { index, frame, ids, mut v, mut q =>
+            let failed = w.state.dispatch(mut p, mut w.trace, phase, paused, true, clear_aim, { index, frame, ids, mut v, mut q =>
                 run(index, frame, ids, mut v, mut q)
             })
+            if phase == .Physics && !paused && failed.is_none() {
+                // Return the pool while the hook uses ordinary World operations.
+                checkin(w.host, std.mem.replace(mut p, Pools {}))
+                w.visit_phase = .Physics
+                let success = physics(mut w)
+                w.visit_phase = .PreSim
+                p = checkout(w.host)
+                if !success { failed = .Some(std.u64.MAX) }
+            }
+            if phase == .PostSim && failed.is_none() {
+                checkin(w.host, std.mem.replace(mut p, Pools {}))
+                w.visit_phase = .PostSim
+                let ok = post_validate(mut w)
+                w.visit_phase = .PreSim
+                p = checkout(w.host)
+                if !ok { failed = .Some(std.u64.MAX) }
+            }
             if failed.is_some() {
+                w.committed.clear()
                 std.mem.swap(mut w.state, mut before)
                 w.state.rejected_pages = before.rejected_pages
                 fault = failed
                 break
             }
-            if p.events.entries[w.state.events].data.emitted > 0 { p.events.entries[w.state.events].data.advance_phase(phase) }
+            if p.events.entries[w.state.events].data.emitted > 0 {
+                for stream in p.events.entries[w.state.events].data.streams {
+                    if stream.count > 0 && !w.committed.contains(stream.schema.slug_hash) {
+                        w.committed.push(stream.schema.slug_hash)
+                    }
+                }
+                p.events.entries[w.state.events].data.advance_phase(phase)
+            }
         }
         if fault.is_none() {
             if p.intents.entries[w.state.intents].data.streams.any({ stream => !stream.players.is_empty() }) {
@@ -250,7 +309,7 @@ pub fn World.step_with(mut w: World,
         before.references(mut p, false)
         w.rollback = .Some(move before)
     }
-    if fault is .Some(index) { w.fault(index, "invalid component write") }
+    if fault is .Some(index) { w.fault(index, if index == std.u64.MAX { "physics fault" } else { "invalid component write" }) }
 }
 /// Indexed dispatch for modules with an existing host binding. LogicModule
 /// itself has no host injection operation. Use step_with for owned adapters.
@@ -270,7 +329,9 @@ pub fn World.fault(mut w: World, index: u64, message: str) {
     if w.trace.enabled {
         w.edit({ mut p, mut s, mut trace =>
             let systems = p.generations.entries[s.generation].data.schedule.systems
-            if index < systems.len() {
+            if index == std.u64.MAX {
+                trace.record(s.tick, .Physics, "movers", .SystemPanicked, .None, "", [], message)
+            } else if index < systems.len() {
                 trace.record(s.tick, systems[index].phase, systems[index].slug, .SystemPanicked, .None, "", [], message)
             }
         })
