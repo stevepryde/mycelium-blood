@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+const CONTROL: str = r#"namespace client_dev
+
+fn invalid(message: str) -> std.sys.IoError { std.sys.io(.Invalid, message) }
+
+fn host_compiler() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Env.var("MYCELIUM_HOST_COMPILER") is .Some(version) { return version.clone() }
+    let workspace = std.sys.Fs.read_text("workspace.blood") ?? fail invalid("workspace.blood")
+    for line in workspace.lines() {
+        let field = line.trim()
+        if field.starts_with("toolchain:") {
+            let parts = field.split("\"")
+            if parts.len() >= 3 { return parts[1].clone() }
+        }
+    }
+    fail invalid("missing workspace toolchain")
+}
+
+fn mask() -> [u8; 4] needs { std.sys.Random } fails { std.sys.IoError } {
+    let b = std.sys.Random.bytes(4) ?? fail invalid("random mask")
+    [b[0], b[1], b[2], b[3]]
+}
+
+fn send(mut ws: http.WsClient, msg: mycelium.protocol.GameMessage)
+    needs { std.sys.Random } fails { std.sys.IoError } {
+    let text = msg.to_json() ?? fail invalid("encoding control message")
+    ws.send_text(text, mask()?) ?? fail invalid("sending control message")
+}
+
+fn step(mut rt: mycelium.engine.Runtime, mut loader: mycelium.loader.LogicLoader)
+    -> Option<mycelium.protocol.GameMessage> needs { mycelium.loader.Native } {
+    if loader.is_loaded() {
+        let status = loader.step_world_loaded(mut rt.world)
+        if status != .Ok {
+            let (slug, message) = match loader.last_fault() {
+                .Some(f) => (f.slug.clone(), f.message.clone()),
+                .None => ("hot_logic", "hot system fault ($status)"),
+            }
+            return .Some(.SystemPanicked {
+                tick: rt.tick(), system_slug: slug, message, rolled_back: true,
+            })
+        }
+    } else { rt.step_once({ i, frame, ids, mut v, mut q => game_logic.run_system(i, frame, ids, mut v, mut q) }) }
+    .None
+}
+
+fn swap_logic(mut rt: mycelium.engine.Runtime, mut loader: mycelium.loader.LogicLoader,
+    generation: u64, path: str) -> mycelium.protocol.GameMessage needs { mycelium.loader.Native } {
+    match try loader.swap_and_migrate(mut rt.world, generation, path) {
+        .Ok(report) => .LogicSwapped { generation, tick: rt.tick(),
+            migrated_components: [], notices: report.notices.clone() },
+        .Err(e) => .Log { level: .Error, message: "logic swap failed for generation $generation: $e" },
+    }
+}
+
+fn request(tool: str, args: std.json.Value, mut rt: mycelium.engine.Runtime, mut loader: mycelium.loader.LogicLoader,
+    mut ws: http.WsClient) -> mycelium.protocol.ToolOutcome needs { mycelium.loader.Native, std.sys.Random } fails { std.sys.IoError } {
+    if tool == "describe_schemas" { return .Ok([.Text(loader.manifest_json() ?? game_logic.manifest().to_json().encode())]) }
+    if tool != "step_sim" { return .NotImplemented }
+    let ticks = (args.get("ticks") ?? std.json.Value.from_u64(1)).as_u64() ?? 0
+    if ticks < 1 || ticks > 100000 { return .Error("invalid ticks") }
+    let before = rt.tick()
+    for _ in 0..ticks {
+        if step(mut rt, mut loader) is .Some(fault) {
+            send(mut ws, fault)?
+            return .Error("hot system trapped and rolled back")
+        }
+    }
+    .Ok([.Text("{\"start_tick\":$before,\"tick\":${rt.tick()}}")])
+}
+
+fn control(url: str, process_id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Random, std.sys.Stdio, mycelium.loader.Native } fails { std.sys.IoError } {
+    if !url.starts_with("ws://") { fail invalid("expected loopback WebSocket") }
+    let addr = url[5..url.len()]
+    let socket = std.sys.SocketAddr.parse(addr) ?? fail invalid("invalid control address")
+    if socket != std.sys.SocketAddr.localhost(socket.port()) { fail invalid("expected loopback") }
+    let text = std.sys.Fs.read_text("engine.ron") ?? fail invalid("engine.ron")
+    let cfg = mycelium.engine.RuntimeManifest.from_ron_str(text) ?? fail invalid("engine.ron")
+    let period = if cfg.tick_hz > 1000000000 { 1u64 } else { 1000000000 / cfg.tick_hz.to_u64() }
+    let title = cfg.title.clone()
+    let game = game_logic.manifest()
+    game.header = mycelium.api.LogicModuleHeader.for_compiler(host_compiler()?)
+    let rt = mycelium.engine.Runtime.with_header(.Standalone, move cfg, game.header)
+    defer mycelium.engine.Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game) ?? fail invalid("module registration")
+    let loader = mycelium.loader.LogicLoader.new(game.header)
+    defer mycelium.loader.LogicLoader.release(move loader)
+
+    let fd = std.sys.Net.connect(socket, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let random = std.sys.Random.bytes(16) ?? fail invalid("random nonce")
+    let nonce: [u8; 16] = [0; 16]
+    for i in 0..16 { nonce[i] = random[i] }
+    let ws = http.WsClient.connect(addr, "/", nonce, [], .None, http.WsClientConfig {}) ?? fail invalid("upgrade")
+    let rx = std.bytes.Bytes.new()
+    let events = Vec.new<http.WsEvent>()
+    let ready = false
+    let next = std.sys.Clock.now()
+    loop {
+        if ws.has_pending_reply() { let _ = ws.encode_next_reply(mask()?) }
+        if ws.has_tx() {
+            let sent = try { std.sys.Net.send_vectored2(fd, ws.tx_view(), [])? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                _ => ?,
+            }
+            ws.consume_tx(sent)
+        }
+        let now = std.sys.Clock.now()
+        if ready && now >= next {
+            if step(mut rt, mut loader) is .Some(fault) { send(mut ws, fault)? }
+            next = if now - next > 1000000000 { now + period } else { next + period }
+        }
+        rx.clear()
+        let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue },
+            _ => ?,
+        }
+        if n == 0 { return }
+        events.clear()
+        ws.receive(rx, mut events) ?? fail invalid("invalid WebSocket frame")
+        for event in events {
+            if event is .Opened(_) {
+                send(mut ws, .Hello(mycelium.protocol.Hello {
+                    role: "standalone", process_id: .Some(process_id.clone()), pid: .Some(std.sys.Process.pid()), title: title.clone(),
+                }))?
+                continue
+            }
+            if event is .Closed(_) { return }
+            let .Message(.Text(body)) = event else { continue }
+            let msg = mycelium.protocol.HostMessage.from_json(body) ?? fail invalid("invalid control message")
+            if !ready && !(msg is .Welcome) { fail invalid("expected welcome") }
+            match msg {
+                .Welcome => { ready = true; next = std.sys.Clock.now() + period },
+                .Shutdown | .Restart => return,
+                .HeartbeatPing(seq) => send(mut ws, .HeartbeatPong { seq, tick: rt.tick() })?,
+                .SwapLogic { generation, dylib_path } => {
+                    let reply = swap_logic(mut rt, mut loader, generation, dylib_path)
+                    if (try send(mut ws, reply)) is .Err(e) {
+                        std.sys.Stdio.eprintln("cannot report swap $generation: ${e.path}")
+                    }
+                },
+                .Request { id, tool, args } => {
+                    let outcome = request(tool, args, mut rt, mut loader, mut ws)?
+                    send(mut ws, .Response { id, outcome })?
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, mycelium.loader.Native } {
+        let url = std.sys.Env.var(mycelium.protocol.ENV_CONTROL_URL) ?? return
+        let id = std.sys.Env.var(mycelium.protocol.ENV_PROCESS_ID) ?? return
+        if (try control(url, id)) is .Err(e) {
+            std.sys.Stdio.eprintln("${e.path}: ${e.kind}")
+            std.sys.Process.exit(1)
+        }
+    }
+}
+"#

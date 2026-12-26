@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+fn describe(s: mycelium.dev.SessionInfo) -> str { "PID ${s.pid}  http://${s.mcp_addr}/mcp" }
+
+fn session_command(root: str, stop: bool) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error } {
+    if kind("$root/.mycelium/session.json")?.is_none() { return "No active session" }
+    if !stop {
+        let s = try { mycelium.dev.read_session(root)? } catch { e => fail problem(e.message) }
+        return describe(s)
+    }
+    try { mycelium.dev.shutdown_session(root)? } catch { e => fail problem(e.message) }
+    "Shutdown requested"
+}
+
+fn wait_for_host(mut child: std.sys.IoChild, root: str, log: str) -> mycelium.dev.SessionInfo needs { std.sys.Fs, std.sys.Clock, std.sys.Net } fails { Error } {
+    let start = std.sys.Clock.now()
+    loop {
+        let exit = try { child.try_wait()? } catch { e => fail io(e) }
+        if exit is .Some(status) { fail problem("dev host exited ($status), see $log") }
+        if (try mycelium.dev.read_session(root)) is .Ok(s) { return s }
+        if std.sys.Clock.now() - start > 120000000000 { fail problem("dev host timed out, see $log") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+fn delegate(root: str, o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env } fails { Error } {
+    ensure_lock(root)?
+    let shell = manifest("$root/shells/dev/package.blood")?
+    let entry = if shell.field("entry") is .Some(field) && field.as_str() is .Some(name) {
+        name.to_owned()
+    } else { package_name(shell)? }
+    let cmd = blood_command(root, ["run", entry, "--"])
+    if o.port is .Some(n) { cmd.args.push("--port"); cmd.args.push("$n") }
+    if o.web { cmd.args.push("--web") }
+    if o.no_open { cmd.args.push("--no-open") }
+    if o.host_only { cmd.args.push("--host-only") }
+    let log = "$root/.mycelium/dev.log"
+    try {
+        std.sys.Fs.make_dir_all("$root/.mycelium")?
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .File { path: log.clone() }, stderr: .MergeStdout,
+            own_group: true, reset_sigpipe: true, detached: true,
+        })?
+        let s = try { wait_for_host(mut child, root, log)? } catch {
+            e => { std.sys.IoChild.abort(move child); fail e },
+        }
+        if move std.sys.IoChild.detach(move child) is .Err(e) {
+            let std.sys.IoDetachError { child: failed, error } = move e
+            std.sys.IoChild.abort(move failed)
+            fail io(error)
+        }
+        describe(s)
+    } catch { std.sys.IoError { path, kind } => fail problem("$path: $kind"), _ => ? }
+}
+
+fn develop(root: str, o: Options) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Error } {
+    if kind("$root/shells/dev/package.blood")? != .Some(.File) {
+        fail problem("missing shells/dev/package.blood; restore shells/dev or run myce init")
+    }
+    let dir = "$root/.mycelium"
+    if kind(dir)? is .Some(k) && k != .Dir { fail problem("expected directory at $dir") }
+    if kind("$dir/dev.log")? is .Some(k) && k != .File { fail problem("expected regular file at $dir/dev.log") }
+    if (try mycelium.dev.read_session(root)) is .Ok(s) {
+        if !o.host_only { attach_game(s.mcp_addr, o)? }
+        return describe(s)
+    }
+    delegate(root, o)?
+}
+
+// Executed in the game's workspace, linked only to its pinned dev package.
+const DEV_SHELL: str = r#"namespace dev
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            let root = mycelium.dev.find_project_root(".")?
+            let cfg = mycelium.dev.load_engine_config(root)?
+            for i in 0..args.len() {
+                if args[i] == "--port" {
+                    let port = std.num.parse_u64(args.get(i + 1) ?? "") ?? 65536
+                    if port == 0 || port > 65535 { fail mycelium.dev.Error { message: "invalid port" } }
+                    cfg.mcp_port = port.to_u16()
+                }
+            }
+            let server = mycelium.dev.start_host(root, cfg)?
+            defer mycelium.dev.RunningHost.close(move server)?
+            if !args.contains("--host-only") {
+                let role = if args.contains("--web") { "web" } else { "standalone" }
+                let proc = server.host.start_process(role)?
+                if !args.contains("--no-open") && proc.url is .Some(url) {
+                    let open = std.sys.command(if std.os.target() == .MacOs { "open" } else { "xdg-open" })
+                    open.args = [url.clone()]
+                    let output = std.sys.Process.run_status(open) ?? fail mycelium.dev.Error { message: "cannot open browser" }
+                    if output.status != .Code(0) { fail mycelium.dev.Error { message: "cannot open browser" } }
+                }
+            }
+            server.run()
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln(e.message)
+                std.sys.Process.exit(1)
+            },
+        }
+    }
+}
+"#

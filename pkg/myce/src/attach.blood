@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+// The session has been authenticated by read_session. Tools, including
+// process launches, must execute in that checkout's pinned host.
+fn call_tool(addr: str, name: str, args: std.json.Value) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":${args.encode()}}}"
+    let socket = std.sys.SocketAddr.parse(addr) ?? fail problem("bad MCP address")
+    let timeout = 120000000000u64
+    try {
+        let fd = std.sys.Net.connect(socket, std.sys.poll_timespec(.Some(timeout)))?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "POST /mcp HTTP/1.1\r\nHost: $addr\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let rx = std.bytes.Bytes.new()
+        let start = std.sys.Clock.now()
+        while rx.len() < 16777216 {
+            if std.sys.Clock.now() - start >= timeout { fail problem("MCP $name timed out") }
+            let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(5)); continue },
+                _ => ?,
+            }
+            if n == 0 { break }
+        }
+        let bad = problem("invalid response to MCP $name")
+        let reply = http.parse_reply(rx, false) ?? fail bad
+        if reply.status != 200 { fail bad }
+        let rpc = std.json.Value.parse_bytes(reply.body) ?? fail bad
+        let result = rpc.get("result") ?? fail bad
+        if (result.get("isError") ?? .Bool(true)) != .Bool(false) { fail problem("MCP $name failed: ${result.encode()}") }
+        result
+    } catch { std.sys.IoError { path, kind } => fail problem("$path: $kind"), _ => ? }
+}
+
+fn processes(addr: str) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let reply = call_tool(addr, "list_processes", std.json.object().finish())?
+    let bad = problem("invalid process list")
+    let data = reply.get("structuredContent") ?? fail bad
+    data.get("processes") ?? fail bad
+}
+
+fn attach_game(addr: str, o: Options) needs { std.sys.Net, std.sys.Clock, std.sys.Process } fails { Error } {
+    let list = processes(addr)?
+    let .List(items) = list else { fail problem("invalid process list") }
+    let want_role = if o.web { "web" } else { "standalone" }
+    for p in items.view_of() {
+        if (p.get("state") ?? .Null) == .Str("running") && (p.get("role") ?? .Null) == .Str(want_role.clone()) { return }
+    }
+    let args = std.json.object()
+    args.push("role", .Str(want_role))
+    let reply = call_tool(addr, "start_process", args.finish())?
+    if o.web && !o.no_open {
+        let data = reply.get("structuredContent") ?? fail problem("missing process")
+        let url = data.get("url") ?? .Null
+        let .Str(value) = url else { fail problem("missing web URL") }
+        if !value.starts_with("http://127.0.0.1:") { fail problem("invalid web URL") }
+        let open = std.sys.command(if std.os.target() == .MacOs { "open" } else { "xdg-open" })
+        open.args = [value.clone()]
+        let output = std.sys.Process.run_status(open) ?? fail problem("cannot open browser")
+        if output.status != .Code(0) { fail problem("cannot open browser") }
+    }
+}

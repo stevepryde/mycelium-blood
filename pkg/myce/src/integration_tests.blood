@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+fn verify_callback_abi(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$root/check_abi.c", r#"#include "pkg/loader/loader_shim.c"
+#define MYCELIUM_LOADER_TYPES
+#define HOT_COMPILER "test"
+#include "pkg/game_logic_hot/hot_shim.c"
+void check_abi(Module *m) {
+    m->entry = mycelium_logic_entry;
+    m->manifest = mycelium_logic_manifest;
+    m->bind_ids = mycelium_logic_bind_ids;
+    m->run_system = mycelium_logic_run_system;
+    m->step_probe = mycelium_logic_step_probe;
+    m->generate_chunk = mycelium_logic_generate_chunk;
+}
+"#)?
+    let cmd = std.sys.command("cc")
+    cmd.cwd = root.clone()
+    cmd.args = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-fsyntax-only", "check_abi.c"]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail std.sys.io(.Invalid, result.stderr) }
+}
+
+fn verify_replay(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let path = "$root/tapes/walk.tape.ron"
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    let first_tick = "0832106194c51f315927064b851a2b77ea06bcf82b4e2f2f11b7dfd7d17adf57"
+    let tape = "(name:\"walk\",world_seed:1,tick_hz:60,start_tick:0,total_ticks:1,inputs:[],checkpoints:[(tick:1,blake3_hex:\"$zeros\")])"
+    std.sys.Fs.write_atomic(path, tape.replace(zeros, zeros.replace("0", "Z")))?
+    assert rejection(root, ["test"]).contains("hex digit")
+    std.sys.Fs.write_atomic(path, tape.replace("tick:1,", "tick:2,"))?
+    assert rejection(root, ["test"]).contains("outside tape interval")
+    std.sys.Fs.write_atomic(path, tape)?
+    assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
+    std.sys.Fs.write_atomic(path, tape.replace(zeros, first_tick))?
+    assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
+
+    // Empty snapshots are rejected; structured tick-zero snapshots run the actor system inside replay.
+    std.sys.Fs.write_atomic("$root/tapes/base.ron", "")?
+    let from_zero = tape.replace("world_seed:1", "world_seed:1,base_snapshot:Some(\"tapes/base.ron\")")
+    std.sys.Fs.write_atomic(path, from_zero.replace(zeros, first_tick))?
+    assert rejection(root, ["test", "walk"]).contains("invalid snapshot metadata")
+    std.sys.Fs.write_atomic("$root/tapes/base.ron", "(world_seed:1,tick_hz:60,tick:0)")?
+    assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
+    std.sys.Fs.remove("$root/tapes/base.ron")?
+
+    let snapshot = "(name:\"walk\",base_snapshot:Some(\"tapes/base.ron\"),tick_hz:60,start_tick:1,total_ticks:1,inputs:[],checkpoints:[(tick:2,blake3_hex:\"$zeros\")])"
+    std.sys.Fs.write_atomic(path, snapshot.replace("tapes/base.ron", "../base.ron"))?
+    assert rejection(root, ["test", "walk"]).contains("invalid snapshot path")
+    std.sys.Fs.write_atomic(path, snapshot)?
+    assert rejection(root, ["test", "walk"]).contains("base.ron")
+    std.sys.Fs.write_atomic("$root/tapes/base.ron", "(world_seed:1,tick_hz:60,tick:1)")?
+    assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
+    let tick_two = "0f5457c309e0cc4a1a09ebf1857d6f18ed4c6bd0d462c574731b92648be7bd46"
+    std.sys.Fs.write_atomic(path, snapshot.replace(zeros, tick_two))?
+    assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
+    // A snapshot restoring a damaged actor diverges from the healthy prefix digest.
+    std.sys.Fs.write_atomic("$root/tapes/base.ron", "(world_seed:1,tick_hz:60,tick:1,entities:[(components:{\"sample_actor\":(health:42)})])")?
+    assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
+    let damaged_tape = "(name:\"walk\",base_snapshot:Some(\"tapes/base.ron\"),tick_hz:60,start_tick:1,total_ticks:1,inputs:[],checkpoints:[])"
+    std.sys.Fs.write_atomic(path, damaged_tape)?
+    assert dispatch(root, ["test", "walk"])?.contains("0 checkpoints verified")
+}
+
+// Load the same linked artifact in a fresh process. A heartbeat alone cannot
+// distinguish a working actor system from a callback that just returns Ok.
+const CHECK_HOT_ACTOR: str = r#"namespace client_dev
+
+test "the first hot tick creates a healthy actor and survives a missing generation" {
+    provide { std.sys.Host, mycelium.loader.Native } {
+        let version = std.sys.Fs.read_text(".mycelium/cache/bin/standalone.compiler")?
+        let header = mycelium.api.LogicModuleHeader.for_compiler(version)
+        let rt = mycelium.engine.Runtime.with_header(.Standalone, mycelium.engine.RuntimeManifest {}, header)
+        defer mycelium.engine.Runtime.release(move rt)
+        let loader = mycelium.loader.LogicLoader.new(header)
+        defer mycelium.loader.LogicLoader.release(move loader)
+        let _ = loader.swap_and_migrate(mut rt.world, 1, ARTIFACT)?
+        let missing = swap_logic(mut rt, mut loader, 2, ".mycelium/missing-library")
+        assert missing is .Log { level: .Error, .. }
+        assert step(mut rt, mut loader) is .None
+        let id = rt.world.resolve_id("sample_actor").get()?
+        let actors = 0u64
+        rt.world.visit({ mut v, mut _q =>
+            v.read_pages(id, { entities, rows =>
+                actors += entities.len()
+                assert std.bytes.load_u32_le(rows, 0) == 100
+            })
+        })
+        assert actors == 1
+        assert rt.world.state_digest().to_hex() == "0832106194c51f315927064b851a2b77ea06bcf82b4e2f2f11b7dfd7d17adf57"
+    }
+}
+"#
+
+fn verify_swaps(root: str, addr: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock }
+    fails { Error, std.sys.IoError, std.NotFound } {
+    let empty = std.json.object().finish()
+    let game = "$root/pkg/game_logic/src/game.blood"
+    let extra = "mycelium.schema.Descriptor.new(\"extra_actor\", 4, [mycelium.schema.FieldDescriptor.new(\"count\", .U32, 0)], [0,0,0,0])"
+    std.sys.Fs.write_atomic(game, read(game)?.replace("components: [sample_actor(),", "components: [sample_actor(), $extra,"))?
+    let schemas = call_tool(addr, "describe_schemas", empty)?
+    assert schemas.encode().contains("extra_actor")
+    let active = processes(addr)?.at(0)?
+    let good = call_tool(addr, "build_status", empty)?.get("structuredContent")?
+    assert active.get("generation")? == good.get("generation")?
+
+    let shim = "$root/pkg/game_logic_hot/hot_shim.c"
+    let source = read(shim)?
+    std.sys.Fs.write_atomic(shim, "#ifndef HOT_RUNTIME\n#error broken wrapper\n#endif\n$source")?
+    let failed = call_tool(addr, "build_status", empty)?.get("structuredContent")?
+    assert failed.get("last_build_ok")? == .Bool(false)
+    assert failed.get("diagnostics")?.encode().contains("broken wrapper")
+    assert failed.get("last_dylib_path")? == good.get("last_dylib_path")?
+    assert failed.get("generation")? == good.get("generation")?
+
+    for (prefix, error) in [
+        ("#undef HOT_COMPILER\n#define HOT_COMPILER \"other toolchain\"", "CompilerMismatch"),
+        ("#define mycelium_logic_entry missing_entry", "SymbolNotFound"),
+    ] {
+        std.sys.Fs.write_atomic(shim, "$prefix\n$source")?
+        // The game handles swaps and requests in order on the same socket.
+        assert call_tool(addr, "describe_schemas", empty)?.encode().contains("extra_actor")
+        let args = std.json.object()
+        args.push("errors_only", .Bool(true))
+        let logs = call_tool(addr, "read_logs", args.finish())?.encode()
+        assert logs.contains(error)
+        if error == "CompilerMismatch" { assert logs.contains("AbiMismatch") }
+        let _ = call_tool(addr, "step_sim", empty)?
+        let current = processes(addr)?.at(0)?
+        assert current.get("pid")? == active.get("pid")? && current.get("generation")? == active.get("generation")?
+    }
+    std.sys.Fs.write_atomic(shim, source)?
+}
+
+test "host-only delegation reuses the checkout host and runs a connected standalone until graceful stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = "${t.path()}/live"
+        let _ = dispatch(t.path(), ["new", "live", "--engine", resolve(".")?])?
+        assert rejection(root, ["dev", "--port", "0"]).contains("port out of range")
+        let port = {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.local_port(fd)?
+        }
+        let _ = dispatch(root, ["dev", "--host-only", "--port", "$port"])?
+        errdefer { let _ = try mycelium.dev.shutdown_session(root) }
+        let s = mycelium.dev.read_session(root)?
+        assert s.pid != std.sys.Process.pid() && processes(s.mcp_addr)?.len() == 0
+        let _ = dispatch(root, ["dev", "--no-open"])?
+        let start = std.sys.Clock.now()
+        loop {
+            let list = processes(s.mcp_addr)?
+            let proc = list.at(0)?
+            assert proc.get("state")? == .Str("running")
+            if proc.get("connected")? == .Bool(true) && (proc.get("last_tick")?.as_u64() ?? 0) > 0 &&
+                (proc.get("generation")?.as_u64() ?? 0) > 0 { break }
+            assert std.sys.Clock.now() - start < 10000000000
+        }
+        let empty = std.json.object().finish()
+        let schemas = call_tool(s.mcp_addr, "describe_schemas", empty)?
+        assert schemas.encode().contains("sample_actor") && !schemas.encode().contains("extra_actor")
+        let build = call_tool(s.mcp_addr, "build_status", empty)?.get("structuredContent")?
+        let artifact = build.get("last_dylib_path")?.encode()
+        verify_swaps(root, s.mcp_addr)?
+        let stepped = call_tool(s.mcp_addr, "step_sim", std.json.Value.parse("{\"ticks\":3}")?)?
+        let block = stepped.get("content")?.at(0)?.get("text")?
+        let ticks = std.json.Value.parse(block.as_str() ?? "")?
+        assert (ticks.get("tick")?.as_u64() ?? 0) == (ticks.get("start_tick")?.as_u64() ?? 0) + 3
+        let _ = dispatch(root, ["dev", "--web", "--no-open"])?
+        let both = processes(s.mcp_addr)?
+        assert both.len() == 2
+        let web = both.at(1)?
+        assert web.get("role")? == .Str("web") && web.get("state")? == .Str("running")
+        let stop = call_tool(s.mcp_addr, "stop_process", std.json.Value.parse(r#"{"process":"standalone"}"#)?)?
+        let stopped = stop.get("structuredContent")?
+        assert stopped.get("state")? == .Str("stopped") && stopped.get("exit_status")? == .Str("exit 0")
+        let _ = dispatch(root, ["stop"])?
+        let lock = std.sys.Fs.open("$root/.mycelium/session.lock", .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .Exclusive)?
+        assert !std.sys.Fs.exists("$root/.mycelium/session.json")?
+        std.sys.Fs.write_atomic("$root/shells/client_dev/src/loader_tests.blood", CHECK_HOT_ACTOR.replace("ARTIFACT", artifact))?
+        let _ = blood(root, ["test", "client_dev"])?
+    }
+}

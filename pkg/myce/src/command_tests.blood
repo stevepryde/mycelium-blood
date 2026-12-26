@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+fn rejection(root: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    match try dispatch(root, args) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+test "check rejects capability, FFI and host dependencies before invoking Blood" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/pkg/game_logic")?
+        std.sys.Fs.write_atomic("$root/engine.ron", "(tick_hz: 60)")?
+        std.sys.Fs.write_atomic("$root/workspace.blood", r#"Workspace { members: ["pkg/*", "other/*", "tools/helper"] }"#)?
+        std.sys.Fs.write_atomic("$root/package.lock", "Lock { deps: [] }")?
+        std.sys.Fs.make_dir_all("$root/tools/helper")?
+        std.sys.Fs.write_atomic("$root/tools/helper/package.blood", r#"Package { name: "helper" }"#)?
+        let path = "$root/pkg/game_logic/package.blood"
+        for (body, reason) in [
+            ("// caps: []\n", "caps"), ("caps: [.Net]", "caps"),
+            ("caps: [], ffi: Ffi {}", "ffi"), ("caps: [], allow_ffi: true", "allow_ffi"),
+            ("caps: [], deps: [Dep { name: \"bridge\", allow_ffi: true }]", "allow_ffi"),
+            ("caps: [], test_caps: [.Net]", "test_caps"),
+            ("caps: [], test_deps: [Dep { name: \"mycelium.loader\", allow_ffi: true }]", "allow_ffi"),
+            ("caps: [], test_deps: [Dep { name: \"mycelium.loader\" }]", "mycelium.loader"),
+            ("caps: [], deps: [Dep { name: \"absent\" }]", "unresolved"),
+            ("caps: [], deps: [Dep { name: \"http\" }]", "http"),
+            ("caps: [], deps: [Dep { name: \"sgl.r3d\" }]", "sgl.r3d"),
+        ] {
+            std.sys.Fs.write_atomic(path, "Package { name: \"game_logic\",\n$body }")?
+            let error = rejection(root, ["check"])
+            assert error.contains("ARCH-2") && error.contains(reason)
+        }
+        std.sys.Fs.write_atomic(path, r#"Package { name: "game_logic", caps: [], deps: [Dep { name: "bridge" }] }"#)?
+        std.sys.Fs.write_atomic("$root/package.lock", r#"Lock { deps: [
+            LockedDep { name: "bridge", deps: ["support"] }
+            LockedDep { name: "support", deps: ["mycelium.loader"] }
+        ] }"#)?
+        assert rejection(root, ["check"]).contains("mycelium.loader")
+        std.sys.Fs.make_dir_all("$root/other/evil")?
+        std.sys.Fs.write_atomic(path, r#"Package { name: "game_logic", caps: [], deps: [Dep { name: "helper" }] }"#)?
+        std.sys.Fs.write_atomic("$root/tools/helper/package.blood", r#"Package { name: "helper", test_deps: [Dep { name: "evil" }] }"#)?
+        for (body, reason) in [("ffi: Ffi {}", "ffi"), ("test_caps: [.Net]", "test_caps"),
+            ("test_deps: [Dep { name: \"mycelium.loader\" }]", "mycelium.loader")] {
+            std.sys.Fs.write_atomic("$root/other/evil/package.blood", "Package { name: \"evil\", $body }")?
+            assert rejection(root, ["check"]).contains(reason)
+        }
+    }
+}
+
+test "nested world and tape failures identify the offending project file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron", "(tick_hz: 0)")?
+        assert rejection(root, ["check"]).contains("tick_hz")
+        std.sys.Fs.write_atomic("$root/engine.ron", "(tick_hz: 60)")?
+        std.sys.Fs.make_dir_all("$root/world/tuning/sub")?
+        let path = "$root/world/tuning/sub/physics.ron"
+        std.sys.Fs.write_atomic(path, "(")?
+        assert rejection(root, ["check"]).contains("physics.ron")
+        assert rejection(root, ["export", "web"]).contains("physics.ron")
+        std.sys.Fs.write_atomic(path, "42")?
+        assert rejection(root, ["check"]).contains("RON record")
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all("$root/tapes/replays")?
+        std.sys.Fs.write_atomic("$root/tapes/replays/bad.tape.ron", "(unknown: 42)")?
+        assert rejection(root, ["check"]).contains("bad.tape.ron")
+        assert rejection(root, ["test"]).contains("bad.tape.ron")
+        assert rejection(root, ["audit"]).contains("bad.tape.ron")
+    }
+}
+
+test "status and stop use the live checkout session without a Blood workspace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron", "(mcp_port: 0)")?
+        {
+            let server = mycelium.dev.start_host(root, config(root)?)?
+            defer mycelium.dev.RunningHost.close(move server)?
+            scope {
+                let task = fork { server.run() }
+                defer std.tasks.Task.join_ok(move task)
+                errdefer server.host.shutdown()
+                let status = dispatch(root, ["status"])?
+                assert status.contains("PID ${std.sys.Process.pid()}")
+                assert status.contains("http://${server.session.mcp_addr}/mcp")
+                let _ = dispatch(root, ["stop"])?
+            }
+        }
+        assert dispatch(root, ["status"])? == "No active session"
+    }
+}
+
+test "command syntax and phase boundaries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        for flag in ["help", "-h", "--help"] { assert dispatch(root, [flag.clone()])?.contains("myce new") }
+        assert (try parse_args(["new", "game", "--port", "0"])) is .Err(_)
+        assert (try parse_args(["init", "--port", "0"])) is .Err(_)
+        assert (try parse_args(["dev", "--serve-session"])) is .Err(_)
+        for slug in ["-", "-h"] { assert (try parse_args(["audit", "--region", slug.clone()])) is .Err(_) }
+        assert (try parse_args(["--bogus"])) is .Err(_)
+        assert (try parse_args(["dev", "--host-only", "--web"])) is .Err(_)
+        assert (try parse_args(["new", "game", "--port", "65536"])) is .Err(_)
+        assert (try parse_args(["audit", "--region", ""])) is .Err(_)
+        assert (try parse_args(["export", "android"])) is .Err(_)
+        for bad in ["1,0,0..0,0,0", "0,1,0..0,0,0", "0,0,1..0,0,0", "0,x,0..1,2,3", "1,2,3", "1,2..1,2"] {
+            assert (try parse_args(["audit", "--chunks", bad.clone()])) is .Err(_)
+        }
+        std.sys.Fs.write_atomic("$root/engine.ron", "(tick_hz: 60)")?
+        assert rejection(root, ["audit", "--chunks", "-2,0,1..1,0,5"]).contains("Phase 3")
+        for target in ["native", "macos-app", "web", "server"] {
+            assert rejection(root, ["export", target.clone()]).contains("Phase 4")
+        }
+    }
+}

@@ -93,6 +93,16 @@ fn Compiler.trap(c: Compiler, record: RuntimeTrapRecord) {
     c.status.with { mut s => bounded(mut s.runtime_traps, record.clone(), 32) }
 }
 
+fn compiler_identity(root: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = root.clone()
+    cmd.args = ["--version"]
+    let out = std.sys.Process.run_status(cmd)?
+    let version = "${out.stdout}${out.stderr}".trim()
+    if out.status != .Code(0) || version.is_empty() { fail std.sys.io(.Invalid, "blood --version") }
+    version
+}
+
 fn build(root: str, package: str, generation: u64) -> (u64, str, std.sys.Output) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let dir = "$root/.mycelium/cache/hot"
     std.sys.Fs.make_dir_all(dir)?
@@ -100,10 +110,33 @@ fn build(root: str, package: str, generation: u64) -> (u64, str, std.sys.Output)
     let next = generation + 1
     while std.sys.Fs.exists("$dir/gen_${next}.$ext")? { next += 1 }
     let path = "$dir/gen_${next}.$ext"
+    let shim = "$root/pkg/game_logic_hot/hot_shim.c"
+    let link = package == "game_logic_hot" && std.sys.Fs.exists(shim)?
+    let raw = if link { "$dir/gen_${next}.raw.$ext" } else { path.clone() }
+    let version = if package == "game_logic_hot" { compiler_identity(root)? } else { "" }
     let cmd = std.sys.command("blood")
     cmd.cwd = root.clone()
-    cmd.args = ["build", package.clone(), "--dev", "--emit", "cdylib", "--format=json", "-o", path.clone()]
+    cmd.args = ["build", package.clone(), "--dev", "--emit", "cdylib", "--format=json", "-o", raw.clone()]
     let output = std.sys.Process.run_status(cmd)?
+    if link && output.status == .Code(0) {
+        // The wrapper depends on this generation's raw library for its lifetime.
+        let cc = std.sys.command("cc")
+        cc.cwd = root.clone()
+        cc.args = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-fPIC",
+            "-DHOT_COMPILER=${std.json.encode(version)}", shim.clone(), raw.clone(), "-o", path.clone()]
+        if std.os.target() == .MacOs {
+            cc.args.push("-dynamiclib")
+            cc.args.push("-Wl,-rpath,@loader_path")
+        } else {
+            cc.args.push("-shared")
+            cc.args.push("-Wl,-z,defs")
+            cc.args.push("-Wl,-rpath,$$ORIGIN")
+        }
+        let linked = std.sys.Process.run_status(cc)?
+        if linked.status != .Code(0) {
+            fail std.sys.io(.Invalid, "hot link failed: ${linked.stdout}${linked.stderr}")
+        }
+    }
     (next, path, output)
 }
 
@@ -135,6 +168,9 @@ fn Compiler.compile(c: Compiler, inputs: Inputs) -> CodeSyncResult needs { std.s
 pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     c.inputs.with { mut inputs =>
         let fresh = snapshot(inputs.root)?
+        if inputs.package == "game_logic_hot" {
+            try { scan(inputs.root, "pkg/game_logic_hot/hot_shim.c", ".c", mut fresh.code)? } catch { e => fail io(e) }
+        }
         let paths = changes(inputs.previous.content, fresh.content)
         let files = payloads(inputs.root, paths, fresh)?
         if !paths.is_empty() { c.status.with { mut s => s.last_content_reload_paths = paths.clone() } }

@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+const ENGINE_URL: str = "https://github.com/stevepryde/mycelium-blood.git"
+const DEV_CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]"
+const SGL_REV: str = "bc1f074a2ec9f19f359fa7be2ffc1b4b17e2d3ed"
+
+fn workspace(local: bool) -> str {
+    let http = r#"        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }"#
+    let grants = r#"        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+"#
+    grants.push(http)
+    if !local {
+        let nested = grants.replace("via: [", "via: [\"mycelium.dev\", ")
+        grants = r#"        Grant { via: ["mycelium.dev", "watch"], caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Grant { via: ["mycelium.dev", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+"#
+        grants.push(nested)
+        grants.push("\n$http")
+    }
+    "Workspace {\n    toolchain: \"0.0.22\"\n    members: [\"pkg/*\", \"shells/*\"]\n    grants: [\n$grants\n    ]\n}\n"
+}
+
+// Blood 0.0.22 only resolves .Path to real directories in this workspace.
+// Materialize the selected checkout's runtime sources, without its tests or CLI.
+fn snapshot_engine(mut p: ProjectFiles, engine: str) needs { std.sys.Fs } fails { Error } {
+    for member in ["api", "schema", "ron", "ecs", "engine", "protocol", "dev", "loader"] {
+        let base = "pkg/$member"
+        if kind("${p.root}/$base")?.is_some() { fail problem("engine package already exists: $base") }
+        p.create("$base/package.blood", read("$engine/$base/package.blood")?)?
+        for file in entries("$engine/$base/src")? {
+            if file.kind == .File && file.name.ends_with(".blood") && !file.name.ends_with("_tests.blood") {
+                let path = "$base/src/${file.name}"
+                p.create(path, read("$engine/$path")?)?
+            }
+        }
+    }
+    p.create("pkg/loader/loader_shim.c", read("$engine/pkg/loader/loader_shim.c")?)?
+    p.create("package.lock", read("$engine/package.lock")?)?
+}
+
+fn dependency(url: str, member: str, extra: str = "") -> str {
+    let src = if url.is_empty() {
+        ".Path { path: \"../../pkg/$member\" }"
+    } else {
+        ".Git { url: ${std.json.encode(url)}, branch: \"main\", path: \"pkg/$member\" }"
+    }
+    "Dep { name: \"mycelium.$member\", source: $src$extra }"
+}
+
+fn sgl_dep(member: str) -> str {
+    "Dep { name: \"sgl.$member\", source: .Git { url: \"https://github.com/stevepryde/sgl-blood.git\", rev: \"$SGL_REV\", path: \"pkg/$member\" } }"
+}
+
+fn package_text(name: str, deps: Vec<str>, shell: bool) -> str {
+    let entry = if shell { "\n    entry: \"$name.main\"" } else { "" }
+    let caps = match name {
+        "client" => "[.Env, .Fs, .Process, .Stdio]",
+        "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
+        _ => "[]",
+    }
+    let exports = if name == "game_logic_hot" {
+        r#"
+    ffi: Ffi { symbols: ["hot_*"], common: Link { c_sources: ["hot_shim.c"], c_flags: ["-DHOT_RUNTIME"] } }"#
+    } else { "" }
+    let body = std.text.join(deps, "\n        ")
+    "Package {\n    name: \"$name\"$entry\n    caps: $caps$exports\n    deps: [\n        $body\n    ]\n}\n"
+}
+
+fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sys.Fs } fails { Error } {
+    let engine = o.engine.clone()
+    if engine.is_empty() {
+        engine = if kind("$cwd/pkg/myce/package.blood")?.is_some() && kind("$cwd/pkg/api/package.blood")?.is_some() { cwd.clone() } else { ENGINE_URL }
+    }
+    let local = !engine.contains("://") && !engine.starts_with("git@")
+    if local {
+        snapshot_engine(mut p, resolve(std.path.join(cwd, engine))?)?
+        engine = ""
+    } else if kind("${p.root}/package.lock")?.is_some() { fail problem("package.lock already exists") }
+    p.create("workspace.blood", workspace(local))?
+    let title = std.path.file_name_in(std.path.host_flavor(), p.root) ?? "Mycelium Game"
+    let cfg = mycelium.protocol.EngineConfig { title, mcp_port: port }
+    cfg.roles.insert("standalone", mycelium.protocol.RoleConfig { package: "client_dev.main" })
+    let text = try { cfg.to_ron_pretty()? } catch { e => fail problem(e.message) }
+    p.create("engine.ron", move text)?
+    let api = dependency(engine, "api")
+    let game = "Dep { name: \"game_logic\" }"
+    p.create("pkg/game_logic/package.blood", package_text("game_logic", [
+        api.clone(), dependency(engine, "schema"), sgl_dep("core"), sgl_dep("physics"),
+        "Dep { name: \"math\", source: .Blood }",
+    ], false))?
+    let transform = if o.two_d { "Transform2d" } else { "Transform3d" }
+    let source = GAME.replace("TRANSFORM", transform)
+    p.create("pkg/game_logic/src/game.blood", move source)?
+    p.create("pkg/game_logic_hot/hot_shim.c", ADAPTER.clone())?
+    p.create("pkg/game_logic_hot/package.blood", package_text("game_logic_hot", [game.clone(), api.clone()], false))?
+    p.create("pkg/game_logic_hot/src/hot.blood", HOT.clone())?
+    for name in ["server", "client", "client_dev"] {
+        let deps: Vec<str> = [dependency(engine, "engine"), game.clone()]
+        if name != "server" { deps.push(dependency(engine, "protocol")) }
+        if name == "client" {
+            deps.push(dependency(engine, "ecs"))
+            deps.push(dependency(engine, "ron"))
+            deps.push(dependency(engine, "schema"))
+            deps.push(dependency(engine, "api"))
+        }
+        if name == "client_dev" {
+            deps.push(dependency(engine, "loader", ", allow_ffi: true"))
+            deps.push(dependency(engine, "api"))
+            deps.push(r#"Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }"#)
+        }
+        p.create("shells/$name/package.blood", package_text(name, deps, true))?
+        p.create("shells/$name/src/main.blood", shell_source(name))?
+    }
+    let dev = dependency(engine, "dev", ", allow_ffi: true, caps: $DEV_CAPS")
+    p.create("shells/dev/package.blood", package_text("dev", [dev], true))?
+    p.create("shells/dev/src/main.blood", DEV_SHELL.clone())?
+    let spatial = if o.two_d { "transform2d" } else { "transform3d" }
+    p.create("world/prefabs/sample.prefab.ron", "(components: {\"sample_actor\": (health: 100), \"$spatial\": ()})\n")?
+    p.create("world/regions/start.region.ron", "(stamps: [])\n")?
+    for dir in ["world/tuning", "shaders", "assets", "tapes"] { p.create("$dir/.gitkeep", "")? }
+}
+
+const GAME: str = r#"namespace game_logic
+
+pub fn sample_actor() -> mycelium.schema.Descriptor {
+    mycelium.schema.Descriptor.new("sample_actor", 4, [
+        mycelium.schema.FieldDescriptor.new("health", .U32, 0),
+    ], [100, 0, 0, 0])
+}
+
+pub fn manifest() -> mycelium.api.ModuleManifest {
+    mycelium.api.ModuleManifest {
+        components: [sample_actor(), mycelium.api.TRANSFORM.schema()],
+        systems: [mycelium.api.SystemDescriptor { slug: "tick_actor" }],
+    }
+}
+
+// Spawn once at the first simulation barrier, including in a replay from tick zero.
+pub fn tick_actor(frame: mycelium.api.SystemFrame, spawn: (mycelium.schema.EntityFlags, [u8]) -> ()) {
+    if frame.tick == 1 { spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR, [100, 0, 0, 0]) }
+}
+
+pub fn run_system<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(index: u64,
+    frame: mycelium.api.SystemFrame, ids: [mycelium.schema.ComponentId], mut _view: W, mut q: Q) {
+    if index == 0 {
+        tick_actor(frame, { flags, row =>
+            let actor = q.spawn(flags)
+            q.insert(actor, ids[0], row)
+        })
+    }
+}
+
+test "starter components have valid field layouts and default rows" {
+    let game = manifest()
+    for component in game.components { component.validate()? }
+}
+"#
+
+fn shell_source(name: str) -> str {
+    if name == "client_dev" { return CONTROL.clone() }
+    if name == "client" { return REPLAY.clone() }
+    r#"namespace server
+
+pub fn main() {
+    let runtime = mycelium.engine.Runtime.new(.Server, mycelium.engine.RuntimeManifest {})
+    defer mycelium.engine.Runtime.release(move runtime)
+    assert (try runtime.apply_module_manifest(game_logic.manifest())) is .Ok(_)
+}
+"#
+}
+
+const REPLAY: str = r#"namespace client
+
+fn find_descriptor(m: mycelium.api.ModuleManifest, slug: str) -> Option<mycelium.schema.Descriptor> {
+    for d in m.components { if d.slug == slug { return .Some(d.clone()) } }
+    for d in mycelium.api.builtin_component_descriptors() { if d.slug == slug { return .Some(d.clone()) } }
+    .None
+}
+
+fn load_snapshot_entities(mut rt: mycelium.engine.Runtime, m: mycelium.api.ModuleManifest,
+    node: mycelium.ron.Node, bad: std.sys.IoError) fails { std.sys.IoError } {
+    let items = node.as_list() ?? fail bad.clone()
+    let symbols = mycelium.schema.SymbolTable.new()
+    for item in items {
+        let fields = item.as_struct_fields() ?? fail bad.clone()
+        let flags = mycelium.schema.EntityFlags.DEFAULT_ACTOR
+        let comps: Option<mycelium.ron.Node> = .None
+        for f in fields {
+            match f.name {
+                "flags" => {
+                    let raw = f.value.as_u64() ?? fail bad.clone()
+                    if raw > 65535 { fail bad.clone() }
+                    flags = mycelium.schema.EntityFlags { value: raw.to_u16() }
+                },
+                "components" => comps = .Some(f.value.clone()),
+                _ => fail bad.clone(),
+            }
+        }
+        let e = rt.world.spawn(flags)
+        let .Some(map_node) = comps else { continue }
+        let entries = map_node.as_map() ?? fail bad.clone()
+        for entry in entries {
+            let slug = (entry.key.as_str() ?? fail bad.clone()).to_owned()
+            let desc = find_descriptor(m, slug) ?? fail bad.clone()
+            let id = rt.world.resolve_id(slug) ?? fail bad.clone()
+            let row = desc.default_bytes.clone()
+            try { mycelium.schema.decode_component_ron_patch(desc, entry.value, mut row.view_of_mut(), mut symbols)? }
+            catch { _ => fail bad.clone() }
+            if !rt.world.insert_raw(e, id, row) { fail bad.clone() }
+        }
+    }
+}
+
+fn snapshot_replay(path: str, tape: mycelium.protocol.ReplayTape, text: str,
+    config: mycelium.engine.RuntimeManifest) -> mycelium.engine.TapeReport
+    needs { std.sys.Fs } fails { std.sys.IoError, mycelium.engine.Error } {
+    let flavor = std.path.host_flavor()
+    if path.trim().is_empty() || std.path.is_abs_in(flavor, path) || std.path.has_win_prefix(path) ||
+        path.contains("\\") || path.split("/").contains("..") {
+        fail std.sys.io(.Invalid, "invalid snapshot path $path")
+    }
+    let full = std.sys.Fs.resolve(path)?
+    if !std.path.is_under_in(flavor, full, std.sys.Fs.resolve(".")?) || std.sys.Fs.stat(full)?.kind != .File {
+        fail std.sys.io(.Invalid, "invalid snapshot file $path")
+    }
+    let cfg = config.clone()
+    cfg.tick_hz = tape.tick_hz
+    let record = mycelium.ron.parse(text) ?? fail std.sys.io(.Invalid, "invalid tape")
+    if record.root.field("world_seed").is_some() { cfg.world_seed = tape.world_seed }
+    let data = std.sys.Fs.read_text(full) ?? fail std.sys.io(.Invalid, path)
+    let bad = std.sys.io(.Invalid, "invalid snapshot metadata $path")
+    if data.trim().is_empty() { fail bad }
+    let doc = mycelium.ron.parse(data) ?? fail bad
+    let fields = doc.root.as_struct_fields() ?? fail bad
+    let entities_node: Option<mycelium.ron.Node> = .None
+    let saw_tick = false
+    for field in fields {
+        match field.name {
+            "world_seed" => cfg.world_seed = field.value.as_u64() ?? fail bad,
+            "tick_hz" => if (field.value.as_u64() ?? fail bad) != tape.tick_hz.to_u64() { fail bad },
+            "tick" => {
+                if (field.value.as_u64() ?? fail bad) != tape.start_tick { fail bad }
+                saw_tick = true
+            },
+            "entities" => entities_node = .Some(field.value.clone()),
+            _ => fail bad,
+        }
+    }
+    if !saw_tick { fail bad }
+    if cfg.tick_hz > 2000000000 { fail std.sys.io(.Invalid, "invalid tick rate") }
+    let m = game_logic.manifest()
+    let rt = mycelium.engine.Runtime.new(.Standalone, move cfg)
+    defer mycelium.engine.Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(m)?
+    if entities_node is .Some(list) {
+        for _ in 0..tape.start_tick { rt.step_once({ _, _, _, mut _v, mut _q => () }) }
+        load_snapshot_entities(mut rt, m, list, bad)?
+    } else {
+        for _ in 0..tape.start_tick {
+            rt.step_once({ i, frame, ids, mut v, mut q => game_logic.run_system(i, frame, ids, mut v, mut q) })
+        }
+    }
+    let base = rt.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move base)
+    mycelium.engine.replay_tape_from_snapshot(text, base, config, .Standalone, true,
+        { i, frame, ids, mut v, mut q => game_logic.run_system(i, frame, ids, mut v, mut q) })?
+}
+
+fn replay(dir: str, filter: str, config: mycelium.engine.RuntimeManifest)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        if entry.kind == .Dir {
+            replay(path, filter, config)?
+        } else if entry.kind == .File && entry.name.ends_with(".tape.ron") {
+            let text = std.sys.Fs.read_text(path) ?? fail std.sys.io(.Invalid, path)
+            let tape = mycelium.protocol.ReplayTape.from_ron_str(text) ?? fail std.sys.io(.Invalid, path)
+            if !entry.name.contains(filter) && !tape.name.contains(filter) { continue }
+            let report = try {
+                if tape.base_snapshot is .Some(base) {
+                    snapshot_replay(base, tape, text, config)?
+                } else {
+                    mycelium.engine.replay_tape_with_module_ron(text, config, .Standalone,
+                        game_logic.manifest(), true,
+                        { i, frame, ids, mut v, mut q => game_logic.run_system(i, frame, ids, mut v, mut q) })?
+                }
+            } catch {
+                std.sys.IoError { path: source, kind } => fail std.sys.io(kind, "$path: $source"),
+                e => fail std.sys.io(.Invalid, "$path: $e"),
+            }
+            std.sys.Stdio.write_out("$path: ${report.verified_checkpoints} checkpoints verified\n")?
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "--replay-tapes" {
+            try {
+                let text = std.sys.Fs.read_text("engine.ron") ?? fail std.sys.io(.Invalid, "engine.ron")
+                let cfg = mycelium.engine.RuntimeManifest.from_ron_str(text) ?? fail std.sys.io(.Invalid, "engine.ron")
+                replay("tapes", args.get(1) ?? "", cfg)?
+            } catch { e => { std.sys.Stdio.eprintln(e.path); std.sys.Process.exit(1) } }
+            return
+        }
+        let runtime = mycelium.engine.Runtime.new(.Standalone, mycelium.engine.RuntimeManifest {})
+        defer mycelium.engine.Runtime.release(move runtime)
+        assert (try runtime.apply_module_manifest(game_logic.manifest())) is .Ok(_)
+    }
+}
+"#

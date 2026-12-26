@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+@derive(Show)
+pub struct Error { pub message: str }
+
+fn problem(message: str) -> Error { Error { message: message.clone() } }
+fn io(e: std.sys.IoError) -> Error { problem("${e.path}: ${e.kind}") }
+
+fn read(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail problem("$path: $kind"),
+        std.Malformed { .. } => fail problem("invalid UTF-8 in $path"),
+    }
+}
+
+fn kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { Error } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch {
+        e => if e.kind == .NotFound { .None } else { fail io(e) },
+    }
+}
+
+fn resolve(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.resolve(path)? } catch { e => fail io(e) }
+}
+
+const HELP: str = r#"myce new <dir> [--engine <url|path>] [--port <n>] [--2d]
+myce init [dir] [--engine <url|path>] [--port <n>] [--2d]
+myce [dev] [--web | --host-only] [--port <n>] [--no-open]
+myce status
+myce stop
+myce check
+myce test [filter]
+myce audit [--region <slug> | --chunks <x,y,z..x,y,z>]
+myce export <native|macos-app|web|server>"#
+
+struct Options {
+    command: str,
+    operand: str = "",
+    engine: str = "",
+    port: Option<u16> = .None,
+    two_d: bool = false,
+    host_only: bool = false,
+    web: bool = false,
+    no_open: bool = false,
+}
+
+fn coordinate(s: str) -> i64 fails { Error } {
+    let n = std.num.parse_i64(s) ?? fail problem("expected integer chunk coordinate")
+    if n < -2147483648 || n > 2147483647 { fail problem("chunk coordinate out of range") }
+    n
+}
+
+fn bounds(s: str) fails { Error } {
+    let pair = s.split("..")
+    if pair.len() != 2 { fail problem("expected --chunks x,y,z..x,y,z") }
+    let lo = pair[0].split(",")
+    let hi = pair[1].split(",")
+    if lo.len() != 3 || hi.len() != 3 { fail problem("expected three coordinates per chunk") }
+    for i in 0..3 {
+        if coordinate(lo[i])? > coordinate(hi[i])? { fail problem("chunk minimum exceeds maximum") }
+    }
+}
+
+fn parse_args(args: [str]) -> Options fails { Error } {
+    let i = 0u64
+    let cmd = "dev"
+    if args.len > 0 && (!args[0].starts_with("-") || args[0] == "--help" || args[0] == "-h") {
+        cmd = args[0].clone()
+        i = 1
+    }
+    let create = cmd == "new" || cmd == "init"
+    let dev = cmd == "dev"
+    match cmd {
+        "--help" | "-h" | "help" | "dev" | "new" | "init" | "status" | "stop" | "check" | "test" | "audit" | "export" => (),
+        _ => fail problem("unknown command $cmd"),
+    }
+    let o = Options { command: cmd.clone() }
+    let seen = std.BTreeSet.new<str>()
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        if !arg.starts_with("-") && !arg.trim().is_empty() && o.operand.is_empty() && (create || cmd == "test" || cmd == "export") {
+            o.operand = arg.clone()
+            continue
+        }
+        if !seen.insert(arg.clone()) { fail problem("repeated argument $arg") }
+        match arg {
+            "--2d" if create => o.two_d = true,
+            "--web" if dev => o.web = true,
+            "--host-only" if dev => o.host_only = true,
+            "--no-open" if dev => o.no_open = true,
+            "--engine" | "--port" | "--region" | "--chunks" => {
+                if i == args.len || args[i].trim().is_empty() || args[i].starts_with("--") { fail problem("missing value for $arg") }
+                let value = args[i]
+                i += 1
+                match arg {
+                    "--engine" if create => o.engine = value.clone(),
+                    "--port" if create || dev => {
+                        let n = std.num.parse_u64(value) ?? fail problem("invalid port $value")
+                        if n == 0 || n > 65535 { fail problem("port out of range") }
+                        o.port = .Some(n.to_u16())
+                    },
+                    "--region" if cmd == "audit" => {
+                        if value.starts_with("-") { fail problem("invalid region slug") }
+                        for c in value.chars() {
+                            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+                                fail problem("invalid region slug")
+                            }
+                        }
+                    },
+                    "--chunks" if cmd == "audit" => bounds(value)?,
+                    _ => fail problem("unexpected $arg for $cmd"),
+                }
+            },
+            _ => fail problem("unexpected argument $arg for $cmd"),
+        }
+    }
+    if o.web && o.host_only { fail problem("choose --web or --host-only") }
+    if seen.contains("--region") && seen.contains("--chunks") { fail problem("choose --region or --chunks") }
+    if cmd == "new" && o.operand.is_empty() { fail problem("new requires a directory") }
+    if cmd == "export" {
+        match o.operand {
+            "native" | "macos-app" | "web" | "server" => (),
+            _ => fail problem("expected native, macos-app, web or server"),
+        }
+    }
+    o
+}
+
+pub fn dispatch(cwd: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Error } {
+    let o = parse_args(args)?
+    match o.command {
+        "help" | "--help" | "-h" => return HELP,
+        "new" | "init" => return initialize(resolve(cwd)?, o)?,
+        _ => (),
+    }
+    let root = try { mycelium.dev.find_project_root(cwd)? } catch { e => fail problem(e.message) }
+    match o.command {
+        "dev" => develop(root, o)?,
+        "stop" | "status" => session_command(root, o.command == "stop")?,
+        "test" => test_game(root, o.operand)?,
+        "check" => check_game(root)?,
+        _ => {
+            validate_project(root)?
+            if o.command == "audit" { fail problem("audit requires the Phase 3 headless audit pipeline") }
+            fail problem("export requires the Phase 4 release pipeline")
+        },
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        match try dispatch(".", std.os.args()) {
+            .Ok(output) => {
+                if (try std.sys.Stdio.write_out("$output\n")) is .Err(_) { std.sys.Process.exit(1) }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("myce: ${e.message}")
+                std.sys.Process.exit(1)
+            },
+        }
+    }
+}
