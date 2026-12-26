@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+@derive(Copy)
+pub enum ImageError { InvalidDimensions, InvalidBuffer, Encoding, GpuAllocation }
+
+fn frame_bytes(w:u32,h:u32) -> u64 fails { ImageError } {
+    let n = w.to_u64()*h.to_u64()
+    if n == 0 || n > std.i64.MAX.to_u64()/4 { fail .InvalidDimensions }
+    n*4
+}
+
+pub fn turntable_4_cameras(target:mycelium.api.WorldPos3d,radius:f32,elevation_deg:f32,fov_y_deg:f32) -> [Camera3d;4] {
+    let out = [Camera3d {},Camera3d {},Camera3d {},Camera3d {}]
+    let pitch = math.Quat.from_rotation_x(-elevation_deg*std.f32.PI/180.0)
+    for i in 0..4 {
+        let rot = math.Quat.from_rotation_y(i.to_f32()*std.f32.PI*0.5).mul(pitch)
+        out[i].pose.chunk = target.chunk
+        out[i].pose.local.rotation = rot
+        out[i].pose.local.position = target.local.add(rot.mul_vec3(math.Vec3.Z).scale(radius))
+        out[i].lens.fov_y_degrees = fov_y_deg
+    }
+    out
+}
+
+pub fn ortho_top_map_camera(center:mycelium.api.WorldPos3d,span_metres:f32,altitude:f32) -> Camera3d {
+    let c = Camera3d {}
+    c.pose.chunk = center.chunk
+    c.pose.local.position = center.local.add(math.Vec3.Y.scale(altitude))
+    c.pose.local.rotation = math.Quat.from_rotation_x(-std.f32.PI*0.5)
+    c.lens.orthographic = true
+    c.lens.ortho_height = span_metres
+    c.lens.far = std.num.max(c.lens.far,altitude+span_metres)
+    c
+}
+
+pub struct CompositeSheet { pub width:u32, pub height:u32, pub rgba:Vec<u8> }
+
+pub fn composite_grid(tiles:[Vec<u8>],tile_w:u32,tile_h:u32,cols:u32,labels:[str]) -> CompositeSheet fails { ImageError } {
+    if tiles.len() == 0 || cols == 0 { fail .InvalidDimensions }
+    let bytes = frame_bytes(tile_w,tile_h)?
+    for tile in tiles { if tile.len() != bytes { fail .InvalidBuffer } }
+    let columns = cols.to_u64()
+    let rows = (tiles.len()-1)/columns+1
+    if tile_w > std.u32.MAX/cols || rows > (std.u32.MAX/tile_h).to_u64() { fail .InvalidDimensions }
+    let width = tile_w*cols
+    let height = tile_h*rows.to_u32()
+    let rgba = Vec.zeroed_u8(frame_bytes(width,height)?)
+    let stride = tile_w.to_u64()*4
+    for i in 0..tiles.len() {
+        let x = (i%columns)*tile_w.to_u64()
+        let y = (i/columns)*tile_h.to_u64()
+        for row in 0..tile_h.to_u64() {
+            rgba.copy_from_slice(((y+row)*width.to_u64()+x)*4,tiles[i],row*stride,stride)
+        }
+        if i < labels.len() && !labels[i].is_empty() && tile_h >= 13 {
+            badge(mut rgba,width,height,x.to_i64()+2,y.to_i64()+2,tile_w.to_i64()-2,labels[i])
+        }
+    }
+    CompositeSheet {width,height,rgba:move rgba}
+}
+
+pub fn encode_png(rgba:[u8],width:u32,height:u32) -> Vec<u8> fails { ImageError } {
+    if rgba.len() != frame_bytes(width,height)? { fail .InvalidBuffer }
+    let pixels = std.slice.to_vec<u8>(rgba)
+    let .Ok(bytes) = try image.png_encode(image.Image {w:width,h:height,pixels:move pixels}) else { fail .Encoding }
+    move bytes
+}
+
+pub fn CompositeSheet.png(sheet:CompositeSheet) -> Vec<u8> fails { ImageError } {
+    encode_png(sheet.rgba,sheet.width,sheet.height)?
+}
+
+pub fn capture_turntable_4(target:mycelium.api.WorldPos3d,radius:f32,elevation_deg:f32,fov_y_deg:f32,
+    tile_w:u32,tile_h:u32,render_view:Camera3d -> Vec<u8> fails E) -> CompositeSheet fails { mycelium.render.CaptureError, E } {
+    let tiles = Vec.with_capacity<Vec<u8>>(4)
+    for camera in turntable_4_cameras(target,radius,elevation_deg,fov_y_deg) {
+        tiles.push(render_view(camera)?)
+    }
+    try { composite_grid(tiles,tile_w,tile_h,2,["0°","90°","180°","270°"])? } catch { e => fail .Image(e) }
+}
+
+pub fn capture_ortho_top_map(center:mycelium.api.WorldPos3d,span_metres:f32,altitude:f32,
+    width:u32,height:u32,render_view:Camera3d -> Vec<u8> fails E) -> CompositeSheet fails { mycelium.render.CaptureError, E } {
+    let bytes = try { frame_bytes(width,height)? } catch { e => fail .Image(e) }
+    let rgba = render_view(ortho_top_map_camera(center,span_metres,altitude))?
+    if rgba.len() != bytes { fail .InvalidFrame }
+    CompositeSheet {width,height,rgba:move rgba}
+}
+
+pub fn capture_before_after(before_rgba:[u8],after_rgba:[u8],tile_w:u32,tile_h:u32,before_label:str,after_label:str)
+    -> CompositeSheet fails { ImageError } {
+    composite_grid([std.slice.to_vec<u8>(before_rgba),std.slice.to_vec<u8>(after_rgba)],tile_w,tile_h,2,[before_label.clone(),after_label.clone()])?
+}

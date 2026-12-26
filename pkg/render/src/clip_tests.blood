@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render
+
+test "capture PCM levels, exact silence boundaries and signed WAV samples" {
+    let b = AudioBounce.new(60)
+    b.stereo = [1.0,0.0,-1.0,0.0]
+    let levels = b.finish()
+    assert levels.peak_dbfs.abs() < 0.00001 && (levels.integrated_rms_dbfs+3.0103).abs() < 0.0001
+    assert levels.stereo_balance == -1.0 && levels.clipping_samples == 2
+    for _ in 0..4800 { b.stereo.push(0.0); b.stereo.push(0.0) }
+    b.stereo.push(0.5)
+    b.stereo.push(0.5)
+    let t = b.finish()
+    assert t.silent_stretches.len() == 1
+    let quiet = t.silent_stretches[0]
+    assert (quiet.end_ms-quiet.start_ms-100.0).abs() < 0.000001 && quiet.start_ms > 0.0
+    let bytes = encode_wav_pcm16([-2.0,2.0,std.f32.NAN,std.f32.INFINITY],48000)
+    assert bytes.len() == 52 && std.text.from_utf8_slice(bytes[0..4])? == "RIFF"
+    assert std.text.from_utf8_slice(bytes[8..16])? == "WAVEfmt " && bytes[4] == 44
+    assert bytes[20] == 1 && bytes[22] == 2 && bytes[24] == 128 && bytes[25] == 187 && bytes[34] == 16
+    assert std.text.from_utf8_slice(bytes[36..40])? == "data" && bytes[40] == 8
+    assert bytes[44] == 0 && bytes[45] == 128 && bytes[46] == 255 && bytes[47] == 127
+    for i in 48..52 { assert bytes[i] == 0 }
+}
+
+test "capture bounce pans actual PCM, carries fractional frames and coalesces only rapid triggers" {
+    let clip = mycelium.schema.AssetId {value:8}
+    let assets = AssetSource.new()
+    for sign in [-1.0f32,1.0f32] {
+        let audio = AudioBridge.offline()
+        audio.load_pcm(clip,Vec.filled<f32>(600,0.5),.Mono,48000)?
+        let b = AudioBounce.new(59)
+        let cue = mycelium.api.PlaySoundEvent {clip,spatial:true,local_position:math.Vec3.X.scale(sign)}
+        for i in 0..59 {
+            if i < 12 || (i >= 32 && i < 41) { b.advance(mut audio,assets,i,Listener3d {},32.0,[],[cue]) }
+            else { b.advance(mut audio,assets,i,Listener3d {},32.0,[],[]) }
+        }
+        let t = b.finish()
+        assert t.duration_seconds == 1.0 && t.stereo_balance*sign.to_f64() > 0.9
+        assert t.spam_warnings.len() == 2 && t.spam_warnings[0].count == 12 && t.spam_warnings[1].count == 9
+        let v = t.voice_events[0]
+        assert (v.right_gain-v.left_gain)*sign > 0.8
+    }
+    let boundary = AudioBounce.new(40)
+    let mixer = AudioBridge.offline()
+    for i in 0..9 { boundary.advance(mut mixer,assets,i,Listener3d {},32.0,[],[mycelium.api.PlaySoundEvent {clip}]) }
+    let events = boundary.finish()
+    assert events.spam_warnings.len() == 1 && events.spam_warnings[0].window_end_ms == 200.0
+    let slow = AudioBounce.new(10)
+    let audio = AudioBridge.offline()
+    for i in 0..15 { slow.advance(mut audio,assets,i,Listener3d {},32.0,[],[mycelium.api.PlaySoundEvent {clip}]) }
+    assert slow.finish().spam_warnings.is_empty()
+}
+
+fn repeat_sound(_system:u64,_frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],
+    mut _v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+    let bytes = [0u8;48]
+    mycelium.api.PlaySoundEvent {clip:mycelium.schema.AssetId {value:9}}.write_bytes(mut bytes)
+    q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
+}
+
+test "capture FFmpeg multiplexes a 60 Hz sound bug and cleans up failed and successful spools" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?,"clip-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer mycelium.sim.Simulation.release(move sim)
+        let _ = sim.apply_module_manifest(mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"sound"}]})?
+        let audio = AudioBridge.offline()
+        audio.load_pcm(mycelium.schema.AssetId {value:9},Vec.filled<f32>(600,0.5),.Mono,48000)?
+        let path = tmp.join("clip.mp4")?
+        let sheet = tmp.join("strip.png")?
+        let config = ClipConfig {width:64,height:32,fps:30,tick_hz:60,total_ticks:24,output_mp4:path.clone(),
+            filmstrip_png:.Some(sheet.clone()),max_filmstrip_frames:8}
+        let calls = 0u64
+        let report = capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ frame,s,mut pixels =>
+            assert s.world.tick() == frame*2+1
+            calls += 1
+            for v in mut pixels { v = (frame+10).to_u8() }
+            .Some(GpuTelemetry {gpu_ms:.Some(1.5),draws:4,triangles:20,instances:3,chunks:2})
+        })?
+        assert calls == 12 && report.frames == 12 && report.tick_digests.len() == 24
+        assert report.tick_digests[23] == sim.world.state_digest()
+        assert report.audio.spam_warnings.len() == 1 && report.audio.peak_dbfs > -10.0
+        let json = report.to_json()
+        let doc = std.json.Cursor.new(json)
+        assert doc.field("filmstrip_path")?.as_str()? == sheet
+        let gpu = doc.field("gpu_telemetry")?.index(11)?
+        assert gpu.field("tick")?.as_u64()? == 23 && gpu.field("frame")?.as_u64()? == 11
+        assert gpu.field("gpu_ms")?.as_f64()? == 1.5 && gpu.field("triangles")?.as_u64()? == 20
+        assert doc.field("tick_digests")?.index(23)?.as_str()? == sim.world.state_digest().to_hex()
+        let sound = doc.field("audio")?
+        assert sound.field("duration_seconds")?.as_f64()? == 0.4
+        assert sound.field("spam_warnings")?.index(0)?.field("count")?.as_u64()? == 24
+        assert sound.field("voice_events")?.index(23)?.field("tick")?.as_u64()? == 24
+        let mp4 = std.sys.Fs.read(path)?
+        assert mp4.len() > 100 && std.text.from_utf8_slice(mp4[4..8])? == "ftyp"
+        // Decode both tracks. A valid container alone can still lack AAC or contain broken frames.
+        let decode = std.sys.command("ffmpeg")
+        decode.args = ["-v","error","-xerror","-i",path.clone(),"-map","0:v:0","-map","0:a:0","-f","null","-"]
+        let _ = std.sys.Process.run(decode)?
+        let decoded = image.decode(std.sys.Fs.read(sheet)?,image.Caps.default())?
+        assert decoded.w == 256 && decoded.h == 64
+        assert decoded.pixels[4*(60*256+250)] == 21 && decoded.pixels.contains(255)
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+        config.output_mp4 = tmp.join("bad.mp4")?
+        config.ffmpeg_program = tmp.join("missing-ffmpeg")?
+        config.total_ticks = 2
+        let bad = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+        assert bad is .Err(.Video(.EncoderNotFound(_)))
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+        config.include_audio = false
+        config.filmstrip_png = .None
+        config.ffmpeg_program = "ffmpeg"
+        config.output_mp4 = tmp.join("silent.mp4")?
+        config.fps = 90
+        let silent = capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })?
+        assert silent.frames == 3 && std.sys.Fs.read(config.output_mp4)?.len() > 100
+        assert std.sys.Fs.list(tmp.path())?.len() == 3
+    }
+}
+
+test "capture rejects aliases before stepping or creating the output directory" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?,"alias-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer mycelium.sim.Simulation.release(move sim)
+        let audio = AudioBridge.offline()
+        let dir = tmp.join("out")?
+        let config = ClipConfig {width:64,height:32,fps:60,tick_hz:60,total_ticks:1,output_mp4:"$dir/alias.mp4"}
+        for name in ["./alias.mp4","nested/../alias.mp4"] {
+            config.filmstrip_png = .Some("$dir/$name")
+            let result = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+            assert result is .Err(.InvalidConfig)
+            assert sim.world.tick() == 0 && std.sys.Fs.list(tmp.path())?.is_empty()
+        }
+        let child = "$dir/child"
+        std.sys.Fs.make_dir_all(child)?
+        let link = tmp.join("redirect")?
+        std.sys.Fs.symlink(child,link)?
+        config.filmstrip_png = .Some("$link/../missing/../alias.mp4")
+        let linked = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+        assert linked is .Err(.InvalidConfig) && sim.world.tick() == 0 && std.sys.Fs.list(dir)?.len() == 1
+        let other = tmp.join("other.png")?
+        std.sys.Fs.write(config.output_mp4,[7u8])?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(config.output_mp4),std.path.OsPath.from_str(other))?
+        config.filmstrip_png = .Some(other.clone())
+        let hard = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+        assert hard is .Err(.InvalidConfig) && sim.world.tick() == 0
+        assert std.sys.Fs.read(other)? == [7u8]
+    }
+}
+
+test "capture failed tenth render preserves a playable MP4 and removes every temporary file" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?,"atomic-test")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer mycelium.sim.Simulation.release(move sim)
+        let audio = AudioBridge.offline()
+        let config = ClipConfig {width:64,height:32,fps:60,tick_hz:60,total_ticks:12,output_mp4:tmp.join("original.mp4")?,include_audio:false}
+        let _ = capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })?
+        let original = std.sys.Fs.read(config.output_mp4)?
+        assert std.text.from_utf8_slice(original[4..8])? == "ftyp"
+        for include in [false,true] {
+            config.include_audio = include
+            let result = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ frame,_,mut rgba =>
+                if frame == 9 { fail CaptureError.InvalidFrame }
+                for pixel in mut rgba { pixel = 127 }
+                .None
+            })
+            assert result is .Err(.InvalidFrame)
+            assert std.sys.Fs.read(config.output_mp4)? == original && std.sys.Fs.list(tmp.path())?.len() == 1
+        }
+        config.include_audio = false
+        config.filmstrip_png = .Some(tmp.join("bad.png")?)
+        config.filmstrip_cols = std.u32.MAX
+        let failed = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+        assert failed is .Err(.Image(.InvalidDimensions))
+        assert std.sys.Fs.read(config.output_mp4)? == original && std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "capture warmed simulation, digest, sound bounce, filmstrip and spooling allocate nothing" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?,"warm-clip")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer mycelium.sim.Simulation.release(move sim)
+        let _ = sim.apply_module_manifest(mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"sound"}]})?
+        let audio = AudioBridge.offline()
+        audio.load_pcm(mycelium.schema.AssetId {value:9},Vec.filled<f32>(600,0.5),.Mono,48000)?
+        let config = ClipConfig {width:64,height:32,fps:60,tick_hz:60,total_ticks:mycelium.ecs.SOUND_EVENT_RING_CAP+64,output_mp4:tmp.join("warm.mp4")?,
+            filmstrip_png:.Some(tmp.join("warm.png")?)}
+        let baseline = 0u64
+        let report = capture_clip(mut sim,mut audio,AssetSource.new(),config,{ system,f,ids,mut v,mut q =>
+            repeat_sound(system,f,ids,mut v,mut q)
+            let bytes = [0u8;48]
+            let volume = if f.tick == 60 { 0.25f32 } else { 0.5f32 }
+            mycelium.api.PlaySoundEvent {clip:mycelium.schema.AssetId {value:9},volume}.write_bytes(mut bytes)
+            q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
+        },{ frame,_,mut rgba =>
+            // Equal frame and tick rates. Consecutive callbacks bracket the entire hot loop.
+            if frame == mycelium.ecs.SOUND_EVENT_RING_CAP { baseline = std.perf.heap_allocs() }
+            if frame > mycelium.ecs.SOUND_EVENT_RING_CAP { assert std.perf.heap_allocs()-baseline == 0 }
+            rgba[0] = frame.to_u8()
+            .Some(GpuTelemetry {draws:2,triangles:4,instances:1,chunks:1})
+        })?
+        assert report.frames == config.total_ticks && report.audio.voice_events.len() == 2*report.frames
+        let cue = report.audio.voice_events[119]
+        assert cue.volume == 0.25 && cue.tick == 60
+    }
+}
+
+test "a one-second capture preserves audible sound emitted on the final tick" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?,"tail-audio")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sim = mycelium.sim.Simulation.new(7,60,.Standalone,32.0)
+        defer mycelium.sim.Simulation.release(move sim)
+        let _ = sim.apply_module_manifest(mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"tail"}]})?
+        let audio = AudioBridge.offline()
+        let tone = Vec.new<f32>()
+        for i in 0..800 {
+            let phase = i.to_f32()*440.0*2.0*std.f32.PI/48000.0
+            tone.push(phase.sin()*0.7)
+        }
+        audio.load_pcm(mycelium.schema.AssetId {value:42},tone,.Mono,48000)?
+        let path = tmp.join("tail.mp4")?
+        let config = ClipConfig {width:64,height:32,fps:60,tick_hz:60,total_ticks:60,output_mp4:path.clone()}
+        let report = capture_clip(mut sim,mut audio,AssetSource.new(),config,{ _,f,_,_,mut q =>
+            if f.tick == 60 {
+                let bytes = [0u8;48]
+                mycelium.api.PlaySoundEvent {clip:mycelium.schema.AssetId {value:42},volume:1.0}.write_bytes(mut bytes)
+                q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
+            }
+        },{ _,_,_ => .None })?
+        assert report.audio.peak_dbfs > -6.0 && report.audio.voice_events.len() == 1 && report.audio.voice_events[0].tick == 60
+        let pcm_path = tmp.join("decoded.s16")?
+        let decode = std.sys.command("ffmpeg")
+        decode.args = ["-v","error","-xerror","-i",path,"-map","0:a:0","-f","s16le","-ac","2","-ar","48000",pcm_path.clone()]
+        let _ = std.sys.Process.run(decode)?
+        let raw = std.sys.Fs.read(pcm_path)?
+        assert raw.len() >= 48000*4
+        let peak = 0i32
+        let start = 47000u64*4
+        let i = start
+        while i+1 < raw.len() {
+            let lo = raw[i].to_i32()
+            let hi = raw[i+1].to_i32()
+            let sample = (hi << 8) | lo
+            let signed = if sample >= 32768 { sample - 65536 } else { sample }
+            peak = std.num.max(peak,signed.abs())
+            i += 2
+        }
+        assert peak > 1000
+    }
+}

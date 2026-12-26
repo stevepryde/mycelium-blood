@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+@derive(Copy)
+pub struct PickHit {
+    pub entity:Option<mycelium.schema.EntityId>, pub lineage:mycelium.schema.LineageId,
+    pub world_pos:mycelium.api.WorldPos3d, pub normal:math.Vec3, pub depth:f32,
+}
+
+/// Keep the snapshot alive until the readback completes.
+pub fn Sources.entries(s:Sources) -> [Option<Pick>] { s.rows.view_of() }
+
+struct Unproject { inv:math.Mat4, projection:math.Mat4, width:u32, height:u32 }
+fn Unproject.point(u:Unproject,x:u32,y:u32,d:f32) -> Option<math.Vec3> {
+    if !std.f32.is_finite(d) || d <= 0.0 { return .None }
+    // Linear depth is -view.z, not the distance along a unit ray.
+    let clip = u.projection.mul_vec4(math.Vec4.new(0.0,0.0,-d,1.0))
+    let nx = (2.0*x.to_f32()+1.0)/u.width.to_f32()-1.0
+    let ny = 1.0-(2.0*y.to_f32()+1.0)/u.height.to_f32()
+    let p = u.inv.mul_vec4(math.Vec4.new(nx*clip.w,ny*clip.w,clip.z,clip.w))
+    if p.w == 0.0 { return .None }
+    let v = math.Vec3.new(p.x,p.y,p.z).scale(1.0/p.w)
+    if !v.is_finite() { return .None }
+    .Some(v)
+}
+
+fn Unproject.tangent(u:Unproject,x:u32,y:u32,dx:i64,dy:i64,ids:[u32],depths:[f32],p:math.Vec3) -> math.Vec3 {
+    let i = y.to_u64()*u.width.to_u64()+x.to_u64()
+    let best = math.Vec3.ZERO
+    let jump = std.f32.MAX
+    for sign in [-1i64,1i64] {
+        let a = x.to_i64()+sign*dx
+        let b = y.to_i64()+sign*dy
+        if a < 0 || a >= u.width.to_i64() || b < 0 || b >= u.height.to_i64() { continue }
+        let j = b.to_u64()*u.width.to_u64()+a.to_u64()
+        if ids[j] != ids[i] || (depths[j]-depths[i]).abs() >= jump { continue }
+        if u.point(a.to_u32(),b.to_u32(),depths[j]) is .Some(q) {
+            best = q.sub(p).scale(sign.to_f32())
+            jump = (depths[j]-depths[i]).abs()
+        }
+    }
+    best
+}
+
+pub fn pick_pixel(x:u32,y:u32,width:u32,height:u32,source_ids:[u32],linear_depths:[f32],normals:Option<[f32]>,
+    camera:Camera3d,origin:mycelium.schema.ChunkCoord,chunk_size:f32,sources:[Option<Pick>]) -> Option<PickHit> {
+    let n = width.to_u64()*height.to_u64()
+    if x >= width || y >= height || n != source_ids.len() || n != linear_depths.len() ||
+        chunk_size <= 0.0 || !std.f32.is_finite(chunk_size) { return .None }
+    if normals is .Some(rgb) && (n > std.u64.MAX/3 || rgb.len() != n*3) { return .None }
+    let i = y.to_u64()*width.to_u64()+x.to_u64()
+    let id = source_ids[i].to_u64()
+    if id == 0 || id > sources.len() { return .None }
+    let .Some(hit) = sources[id-1] else { return .None }
+    let c = lens(camera,origin,chunk_size,[width,height])
+    let inv = c.projection.mul(c.view).try_inverse()?
+    let u = Unproject {inv,projection:c.projection,width,height}
+    let depth = linear_depths[i]
+    let p = u.point(x,y,depth)?
+    let normal = math.Vec3.ZERO
+    if normals is .Some(rgb) {
+        normal = math.Vec3.new(rgb[3*i],rgb[3*i+1],rgb[3*i+2]).normalize_or_zero()
+    }
+    if !normal.is_finite() || normal.length_sq() == 0.0 {
+        let right = u.tangent(x,y,1,0,source_ids,linear_depths,p)
+        let down = u.tangent(x,y,0,1,source_ids,linear_depths,p)
+        normal = down.cross(right).normalize_or_zero()
+        if normal.length_sq() == 0.0 { normal = camera.pose.local.rotation.mul_vec3(math.Vec3.Z) }
+    }
+    let world_pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(origin,p,chunk_size)
+    .Some(PickHit {entity:hit.entity,lineage:hit.lineage,world_pos,normal,depth})
+}

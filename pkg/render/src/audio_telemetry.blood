@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render
+
+pub const SAMPLE_RATE:u32 = 48000
+pub const SPAM_WINDOW_MS:f64 = 200.0
+pub const SPAM_THRESHOLD:u64 = 8
+pub const SILENCE_MIN_MS:f64 = 100.0
+
+@derive(Copy, std.Json)
+pub struct SilentStretch { pub start_ms:f64, pub end_ms:f64 }
+@derive(Copy)
+pub struct VoiceEvent {
+    pub tick:u64, pub time_ms:f64, pub clip:mycelium.schema.AssetId,
+    pub volume:f32, pub spatial:bool, pub left_gain:f32, pub right_gain:f32,
+}
+@derive(Copy)
+pub struct SpamWarning {
+    pub clip:mycelium.schema.AssetId, pub count:u64, pub window_start_ms:f64, pub window_end_ms:f64,
+}
+pub struct AudioTelemetry {
+    pub sample_rate:u32 = SAMPLE_RATE, pub duration_seconds:f64 = 0.0,
+    pub peak_dbfs:f64 = -120.0, pub integrated_rms_dbfs:f64 = -120.0,
+    /// Normalized energy difference. -1 is fully left, +1 fully right.
+    pub stereo_balance:f64 = 0.0, pub clipping_samples:u64 = 0,
+    pub silent_stretches:Vec<SilentStretch> = [], pub voice_events:Vec<VoiceEvent> = [],
+    pub spam_warnings:Vec<SpamWarning> = [],
+}
+
+pub fn AudioTelemetry.to_json(t:AudioTelemetry) -> str {
+    let s = "{\"sample_rate\":${t.sample_rate},\"duration_seconds\":${std.json.encode(t.duration_seconds)}"
+    s.push(",\"peak_dbfs\":${std.json.encode(t.peak_dbfs)},\"integrated_rms_dbfs\":${std.json.encode(t.integrated_rms_dbfs)}")
+    s.push(",\"stereo_balance\":${std.json.encode(t.stereo_balance)},\"clipping_samples\":${t.clipping_samples}")
+    s.push(",\"silent_stretches\":${std.json.encode(t.silent_stretches)},\"voice_events\":[")
+    for i in 0..t.voice_events.len() {
+        let e = t.voice_events[i]
+        if i > 0 { s.push(",") }
+        s.push("{\"tick\":${e.tick},\"time_ms\":${std.json.encode(e.time_ms)},\"clip\":${e.clip.value}")
+        s.push(",\"volume\":${std.json.encode(e.volume)},\"spatial\":${e.spatial}")
+        s.push(",\"left_gain\":${std.json.encode(e.left_gain)},\"right_gain\":${std.json.encode(e.right_gain)}}")
+    }
+    s.push("],\"spam_warnings\":[")
+    for i in 0..t.spam_warnings.len() {
+        let w = t.spam_warnings[i]
+        if i > 0 { s.push(",") }
+        s.push("{\"clip\":${w.clip.value},\"count\":${w.count},\"window_start_ms\":${std.json.encode(w.window_start_ms)},\"window_end_ms\":${std.json.encode(w.window_end_ms)}}")
+    }
+    s.push("]}")
+    move s
+}
+
+// Merge overlapping qualifying windows; count each trigger in their union once.
+struct Burst { times:Vec<f64> = [], first:u64 = 0, end:u64 = 0, warning:u64 = 0 }
+fn detect_spam(events:[VoiceEvent]) -> Vec<SpamWarning> {
+    let warnings = Vec.new<SpamWarning>()
+    let clips = Map.new<mycelium.schema.AssetId,u64>()
+    let bursts = Vec.new<Burst>()
+    for event in events {
+        if !clips.contains(event.clip) {
+            clips.insert(event.clip,bursts.len())
+            bursts.push(Burst {})
+        }
+        let i = clips.lookup(event.clip) ?? 0
+        bursts[i].times.push(event.time_ms)
+        while event.time_ms-bursts[i].times[bursts[i].first] > SPAM_WINDOW_MS+0.000000001 {
+            bursts[i].first += 1
+        }
+        let first = bursts[i].first
+        let n = bursts[i].times.len()
+        if n-first <= SPAM_THRESHOLD { continue }
+        if first < bursts[i].end {
+            let k = bursts[i].warning
+            warnings[k].count += n-bursts[i].end
+            warnings[k].window_end_ms = event.time_ms
+        } else {
+            bursts[i].warning = warnings.len()
+            warnings.push(SpamWarning {clip:event.clip,count:n-first,window_start_ms:bursts[i].times[first],window_end_ms:event.time_ms})
+        }
+        bursts[i].end = n
+    }
+    move warnings
+}
+
+pub struct AudioBounce {
+    priv hz:u32, priv remainder:u64 = 0, priv ticks:u64 = 0,
+    priv events:Vec<VoiceEvent> = [], pub stereo:Vec<f32> = [],
+}
+pub fn AudioBounce.new(tick_hz:u32) -> AudioBounce requires tick_hz > 0 { AudioBounce {hz:tick_hz} }
+
+fn AudioBounce.for_clip(hz:u32,ticks:u64) -> AudioBounce fails { CaptureError } {
+    if ticks > std.u64.MAX/SAMPLE_RATE.to_u64() { fail .InvalidConfig }
+    let frames = ticks*SAMPLE_RATE.to_u64()/hz.to_u64()
+    if frames > (std.u32.MAX.to_u64()-36)/4 { fail .InvalidConfig }
+    AudioBounce {hz,events:Vec.with_capacity<VoiceEvent>(ticks),stereo:Vec.with_capacity<f32>(frames*2)}
+}
+
+pub fn AudioBounce.advance(mut b:AudioBounce,mut audio:AudioBridge,assets:AssetSource,tick:u64,
+    listener:Listener3d,size:f32,emitters:[Emitter],events:[mycelium.api.PlaySoundEvent]) {
+    let rot = listener.pose.local.rotation
+    let ear = sgl.audio.Listener3d {forward:rot.mul_vec3(math.Vec3.NEG_Z),up:rot.mul_vec3(math.Vec3.Y)}
+    let pos = mycelium.api.WorldPos3d {chunk:listener.pose.chunk,local:listener.pose.local.position}
+    for e in events {
+        let source = mycelium.api.WorldPos3d {chunk:e.chunk,local:e.local_position}
+        let mix = sgl.audio.spatialize(ear,pos.delta_to(source,size),if e.spatial { e.range } else { 0.0 },e.volume,.Stereo)
+        b.events.push(VoiceEvent {tick,time_ms:b.ticks.to_f64()*1000.0/b.hz.to_f64(),clip:e.clip,volume:e.volume,
+            spatial:e.spatial,left_gain:mix.left_gain,right_gain:mix.right_gain})
+    }
+    audio.sync(assets,listener,size,emitters,events,1.0/b.hz.to_f32())
+    // Integer numerator keeps fractional samples exact even over long clips.
+    let total = b.remainder+SAMPLE_RATE.to_u64()
+    let frames = total/b.hz.to_u64()
+    b.remainder = total%b.hz.to_u64()
+    b.ticks += 1
+    let start = b.stereo.len()
+    b.stereo.reserve(frames*2)
+    for _ in 0..(frames*2) { b.stereo.push(0.0) }
+    if frames > 0 { audio.mix(mut b.stereo.slice_mut(start,start+frames*2)) }
+}
+
+fn AudioTelemetry.silence(mut t:AudioTelemetry,start:u64,end:u64) {
+    let scale = 1000.0/SAMPLE_RATE.to_f64()
+    if (end-start).to_f64()*scale >= SILENCE_MIN_MS {
+        t.silent_stretches.push(SilentStretch {start_ms:start.to_f64()*scale,end_ms:end.to_f64()*scale})
+    }
+}
+fn finite_pcm(v:f32) -> f64 { if v.is_finite() { v.to_f64() } else { 0.0 } }
+fn dbfs(v:f64) -> f64 { if v > 0.0 { 20.0*std.f64.log10(v) } else { -120.0 } }
+
+pub fn AudioBounce.finish(b:AudioBounce) -> AudioTelemetry {
+    let t = AudioTelemetry {voice_events:b.events.clone(),spam_warnings:detect_spam(b.events)}
+    let frames = b.stereo.len()/2
+    let quiet = 0u64
+    let peak = 0.0f64
+    let left = 0.0f64
+    let right = 0.0f64
+    for i in 0..frames {
+        let l = finite_pcm(b.stereo[2*i]).abs()
+        let r = finite_pcm(b.stereo[2*i+1]).abs()
+        left += l*l
+        right += r*r
+        peak = std.num.max(peak,std.num.max(l,r))
+        if l >= 1.0 { t.clipping_samples += 1 }
+        if r >= 1.0 { t.clipping_samples += 1 }
+        if l >= 0.00001 || r >= 0.00001 {
+            t.silence(quiet,i)
+            quiet = i+1
+        }
+    }
+    t.silence(quiet,frames)
+    t.duration_seconds = frames.to_f64()/SAMPLE_RATE.to_f64()
+    t.peak_dbfs = dbfs(peak)
+    if frames > 0 { t.integrated_rms_dbfs = dbfs(std.f64.sqrt((left+right)/(frames*2).to_f64())) }
+    if left+right > 0.0 { t.stereo_balance = (right-left)/(right+left) }
+    move t
+}
+
+pub fn encode_wav_pcm16(stereo:[f32],sample_rate:u32) -> Vec<u8> {
+    if sample_rate == 0 || sample_rate > std.u32.MAX/4 || stereo.len()%2 != 0 || stereo.len() > (std.u32.MAX.to_u64()-36)/2 { return [] }
+    let bytes = stereo.len().to_u32()*2
+    let out = std.bytes.Bytes.with_capacity(44+bytes.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(36+bytes)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate*4)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(bytes)
+    for v in stereo {
+        let value = std.num.clamp(std.f64.round(finite_pcm(v)*32768.0),-32768.0,32767.0)
+        out.push_u16_le(value.to_i32().to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

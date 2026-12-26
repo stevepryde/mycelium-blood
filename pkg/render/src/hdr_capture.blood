@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+pub struct HdrConfig {
+    pub size:[u32;2], pub samples:u32 = 16, pub warmup_frames:u32 = 4,
+    pub format:sgl.gpu.TextureFormat = .Rgba8Unorm,
+    pub settings:mycelium.api.GraphicsSettings3d = mycelium.api.GraphicsSettings3d {},
+}
+
+/// Host owns the output and submits each encoder separately. The session
+/// owns an independent scene and only commits submitted shutter samples.
+pub linear struct HdrCapture {
+    /// Populate session.scene before preview or compilation. Submit and settle through HdrCapture.
+    pub session:sgl.r3d.CaptureSession,
+    priv config:HdrConfig,
+    priv warmed:u32 = 0, priv pending:bool = false, priv preview:bool = false,
+    priv retry_input:Option<sgl.r3d.FrameInput> = .None,
+    priv stepped:Option<u64> = .None, priv next:u32 = 0,
+}
+pub fn HdrCapture.new(gpu:sgl.r3d.UploadContext,config:HdrConfig,output:sgl.r3d.PostOutput,
+    move input:sgl.r3d.FrameInput) -> HdrCapture needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if config.samples == 0 || config.samples > 65535 || config.size != output.target.size ||
+        config.format != output.target.format || config.size[0] == 0 || config.size[1] == 0 { fail .InvalidFrame }
+    let session = sgl.r3d.CaptureSession.new(gpu,sgl.r3d.SceneOptions {},output,graphics(config.settings),move input)?
+    HdrCapture {session:move session,config:config.clone()}
+}
+pub fn HdrCapture.release(move h:HdrCapture) needs { sgl.gpu.Driver } {
+    let HdrCapture {session,pending,..} = move h
+    if pending { let _ = session.discard_frame() }
+    sgl.r3d.CaptureSession.release(move session)
+}
+pub fn HdrCapture.samples(h:HdrCapture) -> u32 { h.session.samples() }
+pub fn HdrCapture.resize(mut h:HdrCapture,output:sgl.r3d.PostOutput) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if h.pending || h.next != 0 { fail .InvalidFrame }
+    h.session.resize(output)?
+    h.config.size = output.target.size
+    h.warmed = 0
+}
+fn HdrCapture.request(h:HdrCapture,frame:u64,seconds:f64) -> sgl.r3d.CaptureRequest {
+    sgl.r3d.CaptureRequest {frame,samples:h.config.samples.to_u16(),seconds}
+}
+pub fn HdrCapture.compile(mut h:HdrCapture,encoder:u64,move input:sgl.r3d.FrameInput) -> sgl.r3d.Compilation
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let request = h.request(0,0.0)
+    h.session.compile(encoder,request,move input,graphics(h.config.settings))?
+}
+pub fn HdrCapture.warmup(mut h:HdrCapture,encoder:u64,preview:sgl.r3d.PostOutput,seconds:f64,
+    move input:sgl.r3d.FrameInput) needs { sgl.gpu.Driver } fails { sgl.r3d.WarmupError } {
+    if h.pending || h.next != 0 || h.warmed >= h.config.warmup_frames { fail .Render(.InvalidFrame) }
+    h.session.warmup(encoder,preview,seconds,move input,graphics(h.config.settings))?
+    h.preview = true
+    h.pending = true
+}
+/// Retry a discarded sample with the same frame/index. A discarded first
+/// sample does not roll back the simulation and must not step it again.
+pub fn HdrCapture.capture(mut h:HdrCapture,encoder:u64,frame:u64,seconds:f64,index:u32,
+    move input:sgl.r3d.FrameInput,step:(mut sgl.r3d.Scene,mut sgl.r3d.FrameInput) -> ())
+    -> Option<sgl.r3d.ViewTarget> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if h.pending || index != h.next || (index > 0 && h.stepped != .Some(frame)) { fail .InvalidFrame }
+    if index == 0 {
+        if h.stepped == .Some(frame) && h.retry_input is .Some(saved) {
+            input = saved.clone()
+        } else {
+            step(mut h.session.scene,mut input)
+            h.stepped = .Some(frame)
+            h.retry_input = .Some(input.clone())
+        }
+    }
+    let request = h.request(frame,seconds)
+    let target = h.session.capture(encoder,request,index,move input,graphics(h.config.settings))?
+    h.preview = false
+    h.pending = true
+    target
+}
+pub fn HdrCapture.finish_frame(mut h:HdrCapture) -> bool needs { sgl.gpu.Driver } {
+    if !h.pending || !h.session.finish_frame() { return false }
+    h.pending = false
+    if h.preview { h.warmed += 1 }
+    else {
+        if h.next == 0 { h.retry_input = .None }
+        h.next = (h.next+1)%h.config.samples
+    }
+    true
+}
+pub fn HdrCapture.discard_frame(mut h:HdrCapture) -> bool needs { sgl.gpu.Driver } {
+    if !h.pending || !h.session.discard_frame() { return false }
+    h.pending = false
+    true
+}

@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render
+
+pub struct ClipConfig {
+    pub width:u32, pub height:u32, pub fps:u32, pub tick_hz:u32, pub total_ticks:u64,
+    pub quality:sgl.capture.VideoQuality = .Standard, pub output_mp4:str,
+    pub filmstrip_png:Option<str> = .None, pub filmstrip_cols:u32 = 4, pub max_filmstrip_frames:u32 = 16,
+    pub include_audio:bool = true, pub ffmpeg_program:str = "ffmpeg",
+}
+pub enum CaptureError {
+    InvalidConfig, InvalidFrame, SimulationFault, Io(std.sys.IoError),
+    Video(sgl.capture.VideoError), Image(mycelium.render.gpu.ImageError),
+}
+@derive(Copy, std.Json)
+pub struct GpuTelemetry {
+    pub tick:u64 = 0, pub frame:u64 = 0, pub gpu_ms:Option<f64> = .None,
+    pub draws:u32, pub triangles:u64, pub instances:u64, pub chunks:u64,
+}
+pub struct ClipManifest {
+    pub frames:u64, pub ticks:u64, pub width:u32, pub height:u32, pub fps:u32,
+    pub mp4_path:str, pub filmstrip_path:Option<str>, pub audio:AudioTelemetry, pub tick_digests:Vec<sgl.core.Digest>,
+    pub gpu_telemetry:Vec<GpuTelemetry>,
+}
+pub fn ClipManifest.to_json(m:ClipManifest) -> str {
+    let s = "{\"frames\":${m.frames},\"ticks\":${m.ticks},\"width\":${m.width},\"height\":${m.height},\"fps\":${m.fps}"
+    s.push(",\"mp4_path\":${std.json.encode(m.mp4_path)},\"filmstrip_path\":${std.json.encode(m.filmstrip_path)}")
+    s.push(",\"audio\":${m.audio.to_json()},\"gpu_telemetry\":${std.json.encode(m.gpu_telemetry)},\"tick_digests\":[")
+    for i in 0..m.tick_digests.len() {
+        if i > 0 { s.push(",") }
+        s.push("\"${m.tick_digests[i].to_hex()}\"")
+    }
+    s.push("]}")
+    move s
+}
+
+fn ensure_parent(path:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent)? }
+}
+// Resolve existing path prefixes left-to-right before applying ".." so
+// symlinks are never collapsed lexically ahead of their real targets.
+fn resolve_if_exists(path:str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError {kind:.NotFound,..} => path,
+        _ => ?,
+    }
+}
+fn destination(path:str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur = if path.starts_with("/") { "/" } else { std.sys.Fs.resolve(".")? }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            cur = resolve_if_exists(cur)?
+            cur = std.path.parent(cur) ?? cur
+        } else {
+            cur = resolve_if_exists(std.path.join(cur,part))?
+        }
+    }
+    resolve_if_exists(cur)?
+}
+fn existing_id(path:str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch {
+        std.sys.IoError {kind:.NotFound,..} => .None,
+        _ => ?,
+    }
+}
+fn same_destination(a:str,b:str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = destination(a)?
+    let second = destination(b)?
+    if first == second { return true }
+    let id = existing_id(first)?
+    id.is_some() && id == existing_id(second)?
+}
+fn temporary_mp4(path:str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent(path)?
+    let (pid,nonce) = std.sys.Fs.temp_seed(path)
+    let tmp = std.path.join(std.path.parent(path) ?? ".",".capture-$pid-$nonce.tmp.mp4")
+    let fd = std.sys.Fs.open(tmp,.CreateNew)?
+    std.sys.Fs.close_quiet(move fd)
+    move tmp
+}
+fn timestamp(frame:u64,fps:u32) -> str {
+    let hundredths = (frame*100+fps.to_u64()/2)/fps.to_u64()
+    "t=${hundredths/100}.${hundredths/10%10}${hundredths%10}s"
+}
+
+fn abort_writer(move writer:Option<sgl.capture.VideoWriter>) needs { std.sys.Process } {
+    if move writer is .Some(w) { sgl.capture.VideoWriter.abort(move w) }
+}
+fn remove_spool(move spool:Option<std.sys.AtomicFile>) needs { std.sys.Fs } {
+    if move spool is .Some(f) { std.sys.AtomicFile.abort(move f) }
+}
+fn send_frame(mut writer:Option<sgl.capture.VideoWriter>,rgba:[u8]) needs { std.sys.Process } fails { CaptureError } {
+    let .Some(w) = move writer else { writer = .None; fail .InvalidFrame }
+    let result = try w.write_frame(rgba)
+    writer = .Some(move w)
+    if result is .Err(e) { fail .Video(e.clone()) }
+}
+
+// AtomicFile supplies exclusive sibling paths and abort removes only our
+// own temporary files. No full-clip pixel buffer or second simulation pass.
+fn mux(spool:std.sys.AtomicFile,pcm:[f32],video:sgl.capture.VideoConfig,program:str,frames:u64,bytes:u64)
+    -> u64 needs { std.sys.Fs,std.sys.Process } fails { CaptureError } {
+    let wav = try { std.sys.AtomicFile.create("${video.path}.wav",384)? } catch { e => fail .Io(e) }
+    defer std.sys.AtomicFile.abort(move wav)
+    let data = encode_wav_pcm16(pcm,SAMPLE_RATE)
+    if data.is_empty() { fail .InvalidConfig }
+    try { wav.write_all(data)? } catch { e => fail .Io(e) }
+    let fd = try { std.sys.Fs.open_os(spool.temp_path(),.Read)? } catch { e => fail .Io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let path = wav.temp_path().to_str_lossy()
+    let writer = try { sgl.capture.VideoWriter.open_with_program(video,program,.Some(move path))? } catch { e => fail .Video(e) }
+    let rgba = std.bytes.Bytes.with_capacity(bytes)
+    for i in 0..frames {
+        errdefer sgl.capture.VideoWriter.abort(move writer)
+        rgba.clear()
+        let n = try { std.sys.Fs.read_at(fd,i*bytes,bytes,mut rgba)? } catch { e => fail .Io(e) }
+        if n != bytes { fail .InvalidFrame }
+        try { writer.write_frame(rgba)? } catch { e => fail .Video(e) }
+    }
+    try { sgl.capture.VideoWriter.finish(move writer)? } catch { e => fail .Video(e) }
+}
+
+/// The renderer fills the entire reusable RGBA8 slice or fails. When it
+/// supplies GPU counters, capture assigns their frame number and committed tick.
+pub fn capture_clip(mut sim:mycelium.sim.Simulation,mut audio:AudioBridge,assets:AssetSource,config:ClipConfig,
+    step_fn:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    render_frame_fn:(u64,mycelium.sim.Simulation,mut [u8]) -> Option<GpuTelemetry> fails E) -> ClipManifest
+    needs { std.sys.Fs,std.sys.Process } fails { CaptureError, E } {
+    let video = sgl.capture.VideoConfig {width:config.width,height:config.height,fps:config.fps,
+        quality:config.quality,path:config.output_mp4.clone()}
+    let .Ok(bytes) = try video.expected_frame_bytes() else { fail .InvalidConfig }
+    let hz = config.tick_hz.to_u64()
+    let fps = config.fps.to_u64()
+    if hz == 0 || config.tick_hz != sim.world.tick_hz() || config.total_ticks == 0 ||
+        config.filmstrip_cols == 0 || config.total_ticks > std.u64.MAX/fps { fail .InvalidConfig }
+    if config.filmstrip_png is .Some(p) {
+        if p.is_empty() || config.max_filmstrip_frames == 0 { fail .InvalidConfig }
+        let alias = try { same_destination(video.path,p)? } catch { e => fail .Io(e) }
+        if alias { fail .InvalidConfig }
+    }
+    let count = (config.total_ticks*fps-1)/hz+1
+    if count > std.u64.MAX/bytes || count > std.u64.MAX/std.u32.MAX.to_u64() { fail .InvalidConfig }
+    let keep = if config.filmstrip_png.is_some() { std.num.min(count,config.max_filmstrip_frames.to_u64()) } else { 0u64 }
+    let tiles = Vec.with_capacity<Vec<u8>>(keep)
+    let labels = Vec.with_capacity<str>(keep)
+    video.path = try { temporary_mp4(config.output_mp4)? } catch { e => fail .Io(e) }
+    errdefer { let _ = try std.sys.Fs.remove(video.path) }
+    for i in 0..keep {
+        tiles.push(Vec.zeroed_u8(bytes))
+        labels.push(timestamp(if keep == 1 { 0 } else { i*(count-1)/(keep-1) },config.fps))
+    }
+    let spool:Option<std.sys.AtomicFile> = if config.include_audio {
+        let file = try { std.sys.AtomicFile.create("${video.path}.rgba",384)? } catch { e => fail .Io(e) }
+        .Some(move file)
+    } else { .None }
+    defer remove_spool(move spool)
+    let writer:Option<sgl.capture.VideoWriter> = if config.include_audio { .None } else {
+        let w = try { sgl.capture.VideoWriter.open_with_program(video,config.ffmpeg_program,.None)? } catch { e => fail .Video(e) }
+        .Some(move w)
+    }
+    defer abort_writer(move writer)
+    let bounce = AudioBounce.for_clip(config.tick_hz,config.total_ticks)?
+    let presentation = mycelium.render.gpu.Presentation.new()
+    // Drain pre-capture history once, so a fork never replays old one-shots.
+    presentation.extract(mut sim,true)
+    let digests = Vec.with_capacity<sgl.core.Digest>(config.total_ticks)
+    let telemetry = Vec.with_capacity<GpuTelemetry>(count)
+    let rgba = Vec.zeroed_u8(bytes)
+    let tile = 0u64
+    let frame = 0u64
+    for i in 0..config.total_ticks {
+        sim.step_tick(step_fn)
+        if sim.faulted { fail .SimulationFault }
+        let committed_tick = sim.world.tick()
+        digests.push(sim.world.state_digest())
+        presentation.extract(mut sim,true)
+        // Grow on a new burst size, never just because another tick elapsed.
+        bounce.events.reserve(presentation.sounds.len()*(config.total_ticks-i))
+        bounce.advance(mut audio,assets,committed_tick,Listener3d {pose:presentation.primary.pose},presentation.size,presentation.emitters,presentation.sounds)
+        // Sample every video timestamp in this tick's half-open interval.
+        while frame*hz < (i+1)*fps {
+            if render_frame_fn(frame,sim,mut rgba)? is .Some(stats) {
+                let sample = stats
+                sample.tick = committed_tick
+                sample.frame = frame
+                telemetry.push(sample)
+            }
+            if spool is .Some(file) {
+                try { file.write_all(rgba)? } catch { e => fail .Io(e) }
+            } else { send_frame(mut writer,rgba)? }
+            if tile < keep && (keep == 1 || frame == tile*(count-1)/(keep-1)) {
+                tiles[tile].copy_from_slice(0,rgba,0,bytes)
+                tile += 1
+            }
+            frame += 1
+        }
+    }
+    let frames = if spool is .Some(file) {
+        mux(file,bounce.stereo,video,config.ffmpeg_program,frame,bytes)?
+    } else {
+        let .Some(w) = writer.take() else { fail .InvalidFrame }
+        try { sgl.capture.VideoWriter.finish(move w)? } catch { e => fail .Video(e) }
+    }
+    if config.filmstrip_png is .Some(path) {
+        let sheet = try { mycelium.render.gpu.composite_grid(tiles,video.width,video.height,config.filmstrip_cols,labels)? } catch { e => fail .Image(e) }
+        let png = try { mycelium.render.gpu.encode_png(sheet.rgba,sheet.width,sheet.height)? } catch { e => fail .Image(e) }
+        try { ensure_parent(path)?; std.sys.Fs.write_atomic(path,png)? } catch { e => fail .Io(e) }
+    }
+    try { std.sys.Fs.rename(video.path,config.output_mp4)? } catch { e => fail .Io(e) }
+    ClipManifest {frames,ticks:config.total_ticks,width:video.width,height:video.height,fps:video.fps,
+        mp4_path:config.output_mp4.clone(),gpu_telemetry:move telemetry,filmstrip_path:config.filmstrip_png.clone(),audio:bounce.finish(),tick_digests:move digests}
+}

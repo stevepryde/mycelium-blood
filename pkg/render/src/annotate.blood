@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+pub struct AnnotationBox {
+    pub entity:mycelium.schema.EntityId, pub source_index:u32,
+    pub min:mycelium.api.WorldPos3d, pub max:mycelium.api.WorldPos3d,
+    pub velocity:math.Vec3 = math.Vec3.ZERO, pub label:str = "",
+}
+pub struct PinMarker {
+    pub position:mycelium.api.WorldPos3d, pub label:str = "", pub zone_half_extent:Option<math.Vec3> = .None,
+}
+@derive(Copy)
+pub struct NavEdge { pub a:mycelium.api.WorldPos3d, pub b:mycelium.api.WorldPos3d }
+pub struct AnnotationOverlay {
+    pub boxes:Vec<AnnotationBox> = [], pub pins:Vec<PinMarker> = [], pub nav_edges:Vec<NavEdge> = [],
+    pub draw_grid:bool = false, pub draw_compass:bool = false, pub grid_spacing:f32 = 1.0,
+}
+
+struct OverlayCanvas { rgba:Vec<u8>, w:u32, h:u32, camera:sgl.r3d.Camera, near:f32 }
+@derive(Copy)
+struct Screen { x:f32, y:f32, depth:f32 }
+fn OverlayCanvas.project(c:OverlayCanvas,p:math.Vec3) -> Screen {
+    let q = c.camera.projection.mul_vec4(math.Vec4.new(p.x,p.y,p.z,1.0))
+    Screen {x:(1.0+q.x/q.w)*0.5*c.w.to_f32(),y:(1.0-q.y/q.w)*0.5*c.h.to_f32(),depth:-p.z}
+}
+fn OverlayCanvas.anchor(c:OverlayCanvas,p:math.Vec3) -> Option<Screen> {
+    let v = c.camera.view.transform_point3(p)
+    if -v.z < c.near { return .None }
+    let a = c.project(v)
+    if a.x >= 0.0 && a.y >= 0.0 && a.x < c.w.to_f32() && a.y < c.h.to_f32() { return .Some(a) }
+    .None
+}
+
+// Clip to the viewport before rasterization. Near-plane intersections can project far offscreen.
+fn OverlayCanvas.stroke(mut c:OverlayCanvas,x:f32,y:f32,u:f32,v:f32,color:u32) {
+    let dx = u-x
+    let dy = v-y
+    if !dx.is_finite() || !dy.is_finite() { return }
+    let start = 0.0f32
+    let end = 1.0f32
+    for (p,q) in [(-dx,x),(dx,c.w.to_f32()-x),(-dy,y),(dy,c.h.to_f32()-y)] {
+        if p < 0.0 { start = std.num.max(start,q/p) }
+        else if p > 0.0 { end = std.num.min(end,q/p) }
+        else if q < 0.0 { return }
+    }
+    if start > end { return }
+    let steps = std.num.max(1u64,std.f32.ceil(std.num.max(dx.abs(),dy.abs())*(end-start)).to_u64())
+    for i in 0..(steps+1) {
+        let t = start+(end-start)*i.to_f32()/steps.to_f32()
+        pixel(mut c.rgba,c.w,c.h,(x+dx*t).to_i64(),(y+dy*t).to_i64(),color)
+    }
+}
+fn OverlayCanvas.segment(mut c:OverlayCanvas,a:math.Vec3,b:math.Vec3,color:u32,arrow:bool) {
+    let p = c.camera.view.transform_point3(a)
+    let q = c.camera.view.transform_point3(b)
+    if -p.z < c.near && -q.z < c.near { return }
+    if -p.z < c.near { p = p.lerp(q,(-c.near-p.z)/(q.z-p.z)) }
+    if -q.z < c.near { q = q.lerp(p,(-c.near-q.z)/(p.z-q.z)) }
+    let s = c.project(p)
+    let t = c.project(q)
+    c.stroke(s.x,s.y,t.x,t.y,color)
+    if arrow {
+        let d = math.Vec3.new(t.x-s.x,t.y-s.y,0.0).normalize_or_zero()
+        for side in [-3.0f32,3.0f32] {
+            c.stroke(t.x,t.y,t.x-6.0*d.x+side*d.y,t.y-6.0*d.y-side*d.x,color)
+        }
+    }
+}
+fn OverlayCanvas.wire(mut c:OverlayCanvas,lo:math.Vec3,hi:math.Vec3,color:u32) {
+    let corners = [math.Vec3.ZERO;8]
+    for i in 0..8 {
+        corners[i] = math.Vec3.new(if i&1 == 0 { lo.x } else { hi.x },
+            if i&2 == 0 { lo.y } else { hi.y },if i&4 == 0 { lo.z } else { hi.z })
+        for bit in [1u64,2u64,4u64] {
+            if i&bit != 0 { c.segment(corners[i-bit],corners[i],color,false) }
+        }
+    }
+}
+fn OverlayCanvas.unblocked(c:OverlayCanvas,a:Screen,id:u32,ids:Option<[u32]>,depths:Option<[f32]>) -> bool {
+    for j in 0..5 {
+        for i in 0..5 {
+            let x = a.x.to_i64()+i.to_i64()-2
+            let y = a.y.to_i64()+j.to_i64()-2
+            if x < 0 || y < 0 || x >= c.w.to_i64() || y >= c.h.to_i64() { continue }
+            let k = y.to_u64()*c.w.to_u64()+x.to_u64()
+            if ids is .Some(buf) && (id == 0 || id != buf[k]) { continue }
+            if depths is .Some(buf) && !(a.depth <= buf[k]+0.01) { continue }
+            return true
+        }
+    }
+    false
+}
+fn OverlayCanvas.caption(mut c:OverlayCanvas,a:Screen,label:str) {
+    let limit = c.w.to_i64()
+    let count = glyph_count(label).to_i64()
+    let x = std.num.max(0i64,std.num.min(a.x.to_i64()-3*count,limit-6*count-4))
+    badge(mut c.rgba,c.w,c.h,x,std.num.max(0i64,a.y.to_i64()-14),limit-x,label)
+}
+fn OverlayCanvas.compass(mut c:OverlayCanvas,rotation:math.Quat) {
+    let r = rotation.mul_vec3(math.Vec3.X)
+    let right = math.Vec3.new(r.x,0.0,r.z).try_normalize() ?? math.Vec3.X
+    let cx = c.w.to_f32()-27.0
+    let cy = 25.0f32
+    for (label,x,y) in [("N",0.0f32,-1.0f32),("E",1.0f32,0.0f32),("S",0.0f32,1.0f32),("W",-1.0f32,0.0f32)] {
+        let dx = x*right.x+y*right.z
+        let dy = y*right.x-x*right.z
+        c.stroke(cx,cy,cx+11.0*dx,cy+11.0*dy,if label == "N" { 0xff5353 } else { 0xffffff })
+        badge(mut c.rgba,c.w,c.h,(cx+18.0*dx).to_i64()-5,(cy+18.0*dy).to_i64()-5,10,label)
+    }
+}
+fn OverlayCanvas.grid(mut c:OverlayCanvas,spacing:f32) {
+    let eye = c.camera.eye
+    let x = std.f32.floor(eye.x/spacing)*spacing
+    let z = std.f32.floor(eye.z/spacing)*spacing
+    let extent = 10.0*spacing
+    for i in 0..21 {
+        let d = (i.to_f32()-10.0)*spacing
+        c.segment(math.Vec3.new(x+d,0.0,z-extent),math.Vec3.new(x+d,0.0,z+extent),0x618698,false)
+        c.segment(math.Vec3.new(x-extent,0.0,z+d),math.Vec3.new(x+extent,0.0,z+d),0x618698,false)
+    }
+}
+
+pub fn annotate_rgba(src_rgba:[u8],width:u32,height:u32,camera:Camera3d,origin:mycelium.schema.ChunkCoord,
+    chunk_size:f32,source_ids:Option<[u32]>,linear_depths:Option<[f32]>,overlay:AnnotationOverlay) -> Vec<u8> fails { ImageError } {
+    let bytes = frame_bytes(width,height)?
+    if src_rgba.len() != bytes { fail .InvalidBuffer }
+    validate_layers(bytes,source_ids,linear_depths)?
+    let c = OverlayCanvas {rgba:std.slice.to_vec<u8>(src_rgba),w:width,h:height,camera:lens(camera,origin,chunk_size,[width,height]),near:camera.lens.near}
+    c.draw(camera,origin,chunk_size,source_ids,linear_depths,overlay)
+    move c.rgba
+}
+
+fn validate_layers(bytes:u64,source_ids:Option<[u32]>,linear_depths:Option<[f32]>) fails { ImageError } {
+    if source_ids is .Some(ids) && ids.len() != bytes/4 { fail .InvalidBuffer }
+    if linear_depths is .Some(ds) && ds.len() != bytes/4 { fail .InvalidBuffer }
+}
+
+fn OverlayCanvas.draw(mut c:OverlayCanvas,camera:Camera3d,origin:mycelium.schema.ChunkCoord,
+    chunk_size:f32,source_ids:Option<[u32]>,linear_depths:Option<[f32]>,overlay:AnnotationOverlay) {
+    if overlay.draw_grid && overlay.grid_spacing > 0.0 { c.grid(overlay.grid_spacing) }
+    for edge in overlay.nav_edges {
+        c.segment(edge.a.relative_to(origin,chunk_size),edge.b.relative_to(origin,chunk_size),0x92ed81,false)
+    }
+    for box in overlay.boxes {
+        let lo = box.min.relative_to(origin,chunk_size)
+        let hi = box.max.relative_to(origin,chunk_size)
+        let center = lo.lerp(hi,0.5)
+        c.wire(lo,hi,0x43d9fc)
+        if box.velocity.length_sq() > 0.0 { c.segment(center,center.add(box.velocity),0xff9461,true) }
+        // Trace back from the center along its viewing ray to the first box face.
+        // A corner's minimum depth would let occluders in front of that face pass.
+        if c.anchor(center) is .Some(anchor) {
+            let a = anchor
+            let ray = if camera.lens.orthographic { camera.pose.local.rotation.mul_vec3(math.Vec3.NEG_Z) }
+                else { center.sub(c.camera.eye).scale(1.0/a.depth) }
+            let half = hi.sub(lo).scale(0.5)
+            let offset = a.depth-c.near
+            for (dir,extent) in [(ray.x,half.x),(ray.y,half.y),(ray.z,half.z)] {
+                if dir != 0.0 { offset = std.num.min(offset,extent/dir.abs()) }
+            }
+            a.depth -= offset
+            if c.unblocked(a,box.source_index,source_ids,linear_depths) {
+                if box.label.is_empty() { c.caption(a,"@${box.entity.slot()}v${box.entity.generation()}") }
+                else { c.caption(a,box.label) }
+            }
+        }
+    }
+    for pin in overlay.pins {
+        let p = pin.position.relative_to(origin,chunk_size)
+        if pin.zone_half_extent is .Some(d) { c.wire(p.sub(d),p.add(d),0xffce52) }
+        if c.anchor(p) is .Some(a) {
+            c.stroke(a.x-4.0,a.y,a.x+4.0,a.y,0xffce52)
+            c.stroke(a.x,a.y-4.0,a.x,a.y+4.0,0xffce52)
+            let kind = if pin.zone_half_extent.is_some() { "@zone" } else { "@pin" }
+            c.caption(a,"$kind ${pin.label}")
+        }
+    }
+    if overlay.draw_compass { c.compass(camera.pose.local.rotation) }
+}
