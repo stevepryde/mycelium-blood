@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.loader
+
+struct HostBridge {
+    probe: bool = false, presentation: bool = false,
+    outcome: Option<mycelium.api.ProbeOutcome> = .None,
+}
+fn reply(s: mycelium.api.AbiStatus) -> mycelium.api.AbiHostResult {
+    mycelium.api.AbiHostResult { status: s, value0: 0, value1: 0, out_len: 0 }
+}
+fn scalar(n: u64) -> mycelium.api.AbiHostResult {
+    mycelium.api.AbiHostResult { value0: n, ..reply(.Ok) }
+}
+fn boolean(b: bool) -> mycelium.api.AbiHostResult { scalar(if b { 1 } else { 0 }) }
+fn sized(n: u64, cap: u64) -> mycelium.api.AbiHostResult {
+    mycelium.api.AbiHostResult { out_len: n, ..reply(if cap < n { .BufferTooSmall } else { .Ok }) }
+}
+fn transfer(data: [u8], mut dst: [u8]) -> mycelium.api.AbiHostResult {
+    if dst.len() >= data.len() { let _ = std.slice.copy_bytes(mut dst, data) }
+    sized(data.len(), dst.len())
+}
+fn floats(values: [f32], mut dst: [u8]) -> mycelium.api.AbiHostResult {
+    let r = sized(values.len() * 4, dst.len())
+    if r.status == .Ok {
+        for i in 0..values.len() { std.bytes.store_u32_le_slice(mut dst, i * 4, values[i].to_bits()) }
+    }
+    r
+}
+fn lane(data: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data, i * 4)) }
+
+fn outcome_from_json(data: [u8]) -> Option<mycelium.api.ProbeOutcome> {
+    let v = (try std.json.Value.parse_bytes(data)).ok()?
+    let passed = v.get_view("passed")?.as_bool()?
+    let ticks = v.get_view("ticks_run")?.as_u64()?
+    let message = if v.get_view("message") is .Some(m) { m.as_str()? } else { "" }
+    let metrics = v.get("metrics") ?? std.json.Value.Null
+    .Some(mycelium.api.ProbeOutcome { passed, ticks_run: ticks, message, metrics })
+}
+
+fn read_row(v: mycelium.ecs.SystemView, e: mycelium.schema.EntityId, id: mycelium.schema.ComponentId,
+    mut dst: [u8]) -> mycelium.api.AbiHostResult {
+    if v.read_component(e, id, mut dst) { return sized(dst.len(), dst.len()) }
+    // SystemView's fast lookup requires an exact-sized destination. Find the
+    // actual row on a size query or when the caller supplied spare capacity.
+    let r = reply(.NotBound)
+    v.read_pages(id, { entities, rows =>
+        for i in 0..entities.len() {
+            if entities[i] != e { continue }
+            let size = rows.len() / entities.len()
+            r = transfer(rows[i * size..(i + 1) * size], mut dst)
+        }
+    })
+    r
+}
+// Presentation reads whole pages, but SystemView exposes writable runs of
+// local entities only. Match the runs by entity, preserving read-page offsets.
+fn write_local(mut v: mycelium.ecs.SystemView, id: mycelium.schema.ComponentId, page: u64,
+    src: [u8], mut runs: Vec<(mycelium.schema.EntityId, u64)>) -> mycelium.api.AbiHostResult {
+    runs.clear()
+    let i: u64 = 0
+    let r = reply(.OutOfBounds)
+    v.read_pages(id, { entities, rows =>
+        if i == page {
+            if rows.len() != src.len() { r = reply(.BadArg) }
+            else {
+                r = reply(.Ok)
+                for j in 0..entities.len() {
+                    if entities[j].is_local() && (j == 0 || !entities[j-1].is_local()) {
+                        runs.push((entities[j], j * (rows.len() / entities.len())))
+                    }
+                }
+            }
+        }
+        i += 1
+    })
+    if runs.is_empty() { return r }
+    let next: u64 = 0
+    v.write_pages(id, { entities, mut rows =>
+        if next < runs.len() && entities[0] == runs[next].0 {
+            let offset = runs[next].1
+            let _ = std.slice.copy_bytes(mut rows, src[offset..offset + rows.len()])
+            next += 1
+        }
+    })
+    if v.write_faulted() { return reply(.BadArg) }
+    r
+}
+
+fn pages(mut v: mycelium.ecs.SystemView, id: mycelium.schema.ComponentId, page: u64,
+    write: bool, src: [u8], mut dst: [u8]) -> mycelium.api.AbiHostResult {
+    let r = reply(.OutOfBounds)
+    let i: u64 = 0
+    if write {
+        v.write_pages(id, { _, mut rows =>
+            if i == page {
+                if rows.len() != src.len() { r = reply(.BadArg) }
+                else { let _ = std.slice.copy_bytes(mut rows, src); r = reply(.Ok) }
+            }
+            i += 1
+        })
+        if v.write_faulted() { return reply(.BadArg) }
+    } else {
+        v.read_pages(id, { entities, rows =>
+            if i == page {
+                let n = entities.len()
+                r = sized(n * 8 + rows.len(), dst.len())
+                r.value0 = n
+                if n > 0 { r.value1 = rows.len() / n }
+                if r.status == .Ok {
+                    for j in 0..n { std.bytes.store_u64_le_slice(mut dst, j * 8, entities[j].raw()) }
+                    let _ = std.slice.copy_bytes(mut dst[n * 8..], rows)
+                }
+            }
+            i += 1
+        })
+    }
+    r
+}
+
+fn HostBridge.call(mut bridge: HostBridge, mut reg: Registration, mut v: mycelium.ecs.SystemView,
+    mut q: mycelium.ecs.CommandBuffer, op: mycelium.api.HostOp, a: u64, b: u64, src: [u8],
+    mut dst: [u8]) -> mycelium.api.AbiHostResult {
+    match op {
+        .Reserved => return reply(.BadArg),
+        .IsAlive | .EntityFlags | .ReadComponent | .Despawn | .Insert | .Remove => {
+            let .Some(e) = mycelium.schema.EntityId.from_raw(a) else { return reply(.BadArg) }
+            if op == .IsAlive { return boolean(v.is_alive(e)) }
+            if op == .EntityFlags {
+                let .Some(flags) = v.entity_flags(e) else { return reply(.NotBound) }
+                return scalar(flags.value.to_u64())
+            }
+            if op == .Despawn { q.despawn(e); return reply(.Ok) }
+            if b >= 65535 { return reply(.BadArg) }
+            let id = mycelium.schema.ComponentId { value: b.to_u16() }
+            if op == .ReadComponent { return read_row(v, e, id, mut dst) }
+            if op == .Insert { q.insert(e, id, src) } else { q.remove(e, id) }
+        },
+        .ComponentId | .InternSymbol => {
+            reg.text.clear()
+            if (try std.text.push_utf8(mut reg.text, src)).is_err() { return reply(.BadArg) }
+            if op == .InternSymbol { return scalar(q.intern_symbol(reg.text).value.to_u64()) }
+            let .Some(id) = v.component_id(reg.text) else { return reply(.NotBound) }
+            return scalar(id.value.to_u64())
+        },
+        .ReadPages | .WritePages => {
+            if a >= 65535 { return reply(.BadArg) }
+            let id = mycelium.schema.ComponentId { value: a.to_u16() }
+            if bridge.presentation && op == .WritePages { return write_local(mut v, id, b, src, mut reg.local_runs) }
+            return pages(mut v, id, b, op == .WritePages, src, mut dst)
+        },
+        .ReadEvents | .ReadIntents => {
+            let r = reply(.OutOfBounds)
+            let i: u64 = 0
+            if op == .ReadEvents {
+                v.read_events(a, { row => if i == b { r = transfer(row, mut dst) }; i += 1 })
+            } else {
+                v.read_intents(a, { player, row =>
+                    if i == b { r = transfer(row, mut dst); r.value0 = player.to_u64() }
+                    i += 1
+                })
+            }
+            return r
+        },
+        .ReadTuner => {
+            for (hash, size) in reg.tuners {
+                if hash == a {
+                    if dst.len() < size || v.read_tuner(a, mut dst[..size]) { return sized(size, dst.len()) }
+                }
+            }
+            return reply(.NotBound)
+        },
+        .ResolveSymbol => {
+            if a > std.u32.MAX_U64 { return reply(.BadArg) }
+            let .Some(s) = v.resolve_symbol(mycelium.schema.SymbolId { value: a.to_u32() }) else { return reply(.NotBound) }
+            return transfer(s, mut dst)
+        },
+        .ReadBlob => {
+            let .Some(data) = v.read_blob(mycelium.schema.BlobId { value: a }) else { return reply(.NotBound) }
+            return transfer(data, mut dst)
+        },
+        .Players => {
+            let ids = v.players()
+            let r = sized(4 * ids.len(), dst.len())
+            r.value0 = ids.len()
+            if r.status == .Ok {
+                for i in 0..ids.len() { std.bytes.store_u32_le_slice(mut dst, i * 4, ids[i]) }
+            }
+            return r
+        },
+        .PlayerAim | .ActionHeld | .ActionValue | .SendIntent | .SetBotAction | .SetBotAim => {
+            if a > std.u32.MAX_U64 { return reply(.BadArg) }
+            let player = a.to_u32()
+            if op == .PlayerAim {
+                let aim = v.player_aim(player)
+                return floats([aim.yaw, aim.pitch, aim.delta_yaw, aim.delta_pitch], mut dst)
+            }
+            if op == .ActionHeld { return boolean(v.action_held(player, b)) }
+            if op == .ActionValue { return scalar(v.action_value(player, b).to_bits().to_u64()) }
+            if op == .SendIntent { q.send_intent(player, b, src) }
+            else if op == .SetBotAction {
+                if src.len() != 5 || src[0] > 1 { return reply(.BadArg) }
+                q.set_bot_action(player, b, src[0] == 1, lane(src[1..], 0))
+            } else {
+                if src.len() != 16 { return reply(.BadArg) }
+                q.set_bot_aim(player, mycelium.api.PlayerAim {
+                    yaw: lane(src, 0), pitch: lane(src, 1), delta_yaw: lane(src, 2), delta_pitch: lane(src, 3),
+                })
+            }
+        },
+        .PresentationInput => {
+            let p = v.presentation_input()
+            return floats([p.viewport_size.x, p.viewport_size.y, p.cursor_position.x,
+                p.cursor_position.y, p.frame_time_ms], mut dst)
+        },
+        .RandomU64 => return scalar(v.random_u64()),
+        .Spawn => {
+            if a > 65535 { return reply(.BadArg) }
+            return scalar(q.spawn(mycelium.schema.EntityFlags { value: a.to_u16() }).raw())
+        },
+        .EmitEvent => q.emit_event(a, src),
+        .WriteTuner => q.write_tuner(a, src),
+        .AllocBlob => return scalar(q.alloc_blob(src).value),
+        .SubmitProbeOutcome => {
+            if !bridge.probe || bridge.outcome.is_some() { return reply(.BadArg) }
+            bridge.outcome = outcome_from_json(src)
+            if bridge.outcome.is_none() { return reply(.BadArg) }
+        },
+    }
+    reply(.Ok)
+}

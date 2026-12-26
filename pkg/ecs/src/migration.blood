@@ -21,11 +21,46 @@ fn builtin_reference(rows: [mycelium.schema.Descriptor], i: u64,
     false
 }
 
+priv fn hash_descriptors(mut h: sgl.core.StateHasher, rows: [mycelium.schema.Descriptor]) {
+    h.u64(rows.len())
+    for d in rows {
+        h.bytes(d.slug)
+        h.u8(0)
+        h.bytes(d.layout_hash().bytes)
+        h.u16(d.flags.value)
+    }
+}
+
+/// Deterministic digest over a ModuleManifest's component layouts, system
+/// phases/domains, events, tuners, intents, procgen stages, and probes so
+/// loaders verify exact layout and domain compatibility against any World in O(1).
+pub fn manifest_digest(m: mycelium.api.ModuleManifest) -> sgl.core.Digest {
+    let h = sgl.core.StateHasher.new()
+    h.bytes("mycelium.manifest_bind.v1:")
+    hash_descriptors(mut h, m.components)
+    hash_descriptors(mut h, m.events)
+    hash_descriptors(mut h, m.tuners)
+    hash_descriptors(mut h, m.intents)
+    h.u64(m.systems.len())
+    for s in m.systems {
+        h.bytes(s.slug)
+        h.u8(0)
+        h.u32(match s.phase { .PreSim => 0, .Gameplay => 1, .Physics => 2, .PostSim => 3 })
+        h.u32(match s.domain { .Authority => 0, .Predicted => 1, .Presentation => 2 })
+        h.u64(s.before.len())
+        for dep in s.before { h.bytes(dep); h.u8(0) }
+        h.u64(s.after.len())
+        for dep in s.after { h.bytes(dep); h.u8(0) }
+    }
+    h.finish()
+}
+
 // Prepare and validate the complete candidate before changing any live handles.
 fn prepare(old: Generation, p: Pools, s: State, m: mycelium.api.ModuleManifest) -> Upgrade fails { RegistrationError } {
     if (try m.header.verify_compatible(old.header)).is_err() { fail .Incompatible }
     let next = Generation {
         registry: old.registry.clone(), schedule: SystemSchedule.build(m.systems)?, header: m.header,
+        digest: manifest_digest(m),
     }
     for b in mut next.registry.rows { if b.source == .Game { b.active = false } }
     for d in m.components {

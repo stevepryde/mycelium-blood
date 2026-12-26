@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.loader
+
+// Compiled separately from the shim. Observe dlclose through the module's
+// destructor, including when a rejected candidate never reached its manifest.
+priv const FIXTURE: str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint64_t U;
+typedef uint32_t S;
+typedef struct { U magic; S version, reserved; U compiler; unsigned char hash[32]; U counts[8]; } Table;
+typedef struct { S op; U a, b, len, cap; } Call;
+typedef struct { S status; U a, b, len; } Result;
+typedef Result (*Host)(void *, Call, const unsigned char *, unsigned char *);
+typedef struct SystemFrame {
+    U tick; float fixed_dt, chunk_size; S role, phase, system_index, lane; _Bool is_prediction_step;
+} SystemFrame;
+static U trap;
+#ifndef NO_RUNTIME
+uint64_t blood_last_trap_code(void) { return trap; }
+const char *blood_last_trap_msg(void) {
+#ifdef WIDE_TRAP
+    static char text[301];
+    memset(text, 'x', 300);
+    return text;
+#else
+    return "fixture trap";
+#endif
+}
+#endif
+__attribute__((destructor)) static void unloaded(void) {
+    FILE *f = fopen(MARKER, "a");
+    if (f) { fputc('x', f); fclose(f); }
+}
+static Table table = {MAGIC, VERSION, RESERVED, COMPILER, HASH, {1,0,0,0,1,1,1,sizeof(JSON)-1}};
+const Table *mycelium_logic_entry(void) {
+#ifdef NULL_ENTRY
+    return NULL;
+#elif defined(MISALIGNED)
+    return (const Table *)((const char *)&table + 1);
+#elif defined(BAD_COUNT)
+    table.counts[5]++;
+#elif defined(EMPTY_MANIFEST)
+    table.counts[7] = 0;
+#elif defined(HUGE_MANIFEST)
+    table.counts[7] = 16777217;
+#elif defined(WIDE_TRAP)
+    trap = UINT64_C(1) << 32;
+#elif defined(ENTRY_TRAP)
+    trap = 42;
+#endif
+    return &table;
+}
+S mycelium_logic_manifest(unsigned char *dst, U cap) {
+#if defined(HEADER_FAIL) || defined(HUGE_MANIFEST) || defined(EMPTY_MANIFEST)
+    trap = 99;
+#elif defined(MANIFEST_TRAP)
+    trap = 42;
+#endif
+    if (cap != sizeof(JSON)-1) return 1;
+    memcpy(dst, JSON, cap);
+    return 0;
+}
+S mycelium_logic_bind_ids(void *ctx, Host host, uint16_t *ids, U n) {
+    if (n != 1) return 1;
+    Result r = host(ctx, (Call){3,0,0,sizeof SLUG-1,0}, (const unsigned char *)SLUG, NULL);
+    if (r.status) return r.status;
+    ids[0] = r.a;
+#ifdef WRONG_ID
+    ids[0]++;
+#elif defined(BIND_TRAP)
+    trap = 42;
+#endif
+    return 0;
+}
+S mycelium_logic_run_system(U i, const SystemFrame *f, const uint16_t *ids, U n, void *ctx, Host host) {
+    if (i || !f->tick || f->phase != 1 || n != 1) return 1;
+#ifdef SYSTEM_OUTCOME
+    const unsigned char msg[] = "{\"passed\":true,\"ticks_run\":1}";
+    return host(ctx, (Call){29,0,0,sizeof msg-1,0}, msg, NULL).status;
+#elif defined(BAD_WRITE) || defined(IGNORE_WRITE)
+    unsigned char nan[] = {0,0,192,127};
+    S status = host(ctx, (Call){6,ids[0],0,4,0}, nan, NULL).status;
+    if (status != 1) return 3;
+#ifdef IGNORE_WRITE
+    return 0;
+#else
+    return status;
+#endif
+#elif defined(MIXED)
+    unsigned char edits[] = {10,0,0,0, 20,0,0,0, 30,0,0,0, 40,0,0,0};
+    return host(ctx, (Call){6,ids[0],0,sizeof edits,0}, edits, NULL).status;
+#endif
+    unsigned char row[4], page[12];
+    Result r = host(ctx, (Call){5,ids[0],0,0,0}, NULL, NULL);
+    if (r.status != 2 || r.len != sizeof page) return 1;
+    r = host(ctx, (Call){5,ids[0],0,0,sizeof page}, NULL, page);
+    if (r.status || r.a != 1 || r.b != 4) return 1;
+    U first;
+    memcpy(&first, page, 8);
+    r = host(ctx, (Call){4,first,ids[0],0,4}, NULL, row);
+    if (r.status || r.len != 4 || memcmp(row,page+8,4)) return 1;
+#ifdef STEADY
+    const unsigned char symbol[] = "models/creatures/forest/long_name.glb";
+    for (int j = 0; j < 3; ++j) {
+        r = host(ctx, (Call){3,0,0,sizeof SLUG-1,0}, (const unsigned char *)SLUG, NULL);
+        if (r.status || r.a != ids[0]) return 1;
+        r = host(ctx, (Call){25,0,0,sizeof symbol-1,0}, symbol, NULL);
+        if (r.status || !r.a) return 1;
+    }
+    row[0] ^= 1;
+    return host(ctx, (Call){6,ids[0],0,4,0}, row, NULL).status;
+#endif
+    row[0] -= 7;
+    if (host(ctx, (Call){6,ids[0],0,4,0}, row, NULL).status) return 1;
+    r = host(ctx, (Call){18,3}, NULL, NULL);
+    if (r.status) return 1;
+    Result draw = host(ctx, (Call){17}, NULL, NULL);
+    if (draw.status) return 1;
+    row[0] = draw.a;
+    if (host(ctx, (Call){20,r.a,ids[0],4,0}, row, NULL).status) return 1;
+#ifdef SYSTEM_TRAP
+    trap = 42;
+#endif
+    return 0;
+}
+S mycelium_logic_step_probe(U i, U step, const SystemFrame *f, const uint16_t *ids, U n, void *ctx, Host host) {
+    static U calls;
+    if (i || n != 1 || step != calls++ || !ids || f->lane != 8) return 1;
+#ifdef PROBE_EDIT
+    unsigned char page[12];
+    Result read = host(ctx, (Call){5,ids[0],0,0,sizeof page}, NULL, page);
+    if (read.status || read.a != 1 || read.b != 4) return 1;
+    page[8]++;
+    return host(ctx, (Call){6,ids[0],0,4,0}, page+8, NULL).status;
+#elif defined(BAD_BUFFERS)
+    unsigned char data[8] = "health";
+    Call lookup = {3,0,0,6,0};
+    unsigned char invalid[] = {0xc0,0x80};
+    if (host(NULL, lookup, data, NULL).status != 1 ||
+        host(ctx, (Call){3,0,0,2,0}, invalid, NULL).status != 1 ||
+        host(ctx, (Call){25,0,0,2,0}, invalid, NULL).status != 1 ||
+        host(ctx, lookup, NULL, NULL).status != 1 ||
+        host(ctx, (Call){3,0,0,6,2}, data, NULL).status != 1 ||
+        host(ctx, (Call){17,0,0,67108865,0}, data, NULL).status != 1 ||
+        host(ctx, (Call){17,0,0,0,67108865}, NULL, data).status != 1 ||
+        host(ctx, (Call){3,0,0,6,2}, data, data+5).status != 1 ||
+        host(ctx, (Call){3,0,0,6,2}, data, data+6).status != 0) return 3;
+    return 0;
+#endif
+    if (!step) return 0;
+    const unsigned char msg[] = "{\"passed\":true,\"ticks_run\":2,\"message\":\"done\",\"metrics\":{\"hits\":7}}";
+#ifdef BAD_JSON
+    return host(ctx, (Call){29,0,0,1,0}, msg, NULL).status;
+#endif
+    Result r = host(ctx, (Call){29,0,0,sizeof msg-1,0}, msg, NULL);
+#ifdef DUPLICATE
+    if (r.status) return 3;
+    return host(ctx, (Call){29,0,0,sizeof msg-1,0}, msg, NULL).status;
+#elif defined(PROBE_TRAP)
+    trap = 42;
+#endif
+    return r.status;
+}
+#ifndef MISSING
+S mycelium_logic_generate_chunk(U i, U seed, int32_t x, int32_t y, int32_t z, float size,
+                                unsigned char *out, U cap, U *len) {
+    static int retried;
+#ifdef HUGE_CHUNK
+    *len = 67108865;
+    return cap == 256 ? 2 : 3;
+#endif
+    *len = 513;
+#ifdef GENERATE_TRAP
+    trap = 42;
+#endif
+    if (cap < *len) { retried++; return 2; }
+    if (retried != 1 || cap != *len || i || size != 64) return 1;
+    for (U j = 0; j < cap; ++j) out[j] = seed + x + 2*y + 3*z + j;
+    return 0;
+}
+#endif
+"#
+
+priv fn fixture(dir: std.r#test.TempDir, mode: str) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let slug = if mode == "STEADY" { "player_current_health_points" } else { "health" }
+    let m = mycelium.api.ModuleManifest {
+        components: [mycelium.schema.Descriptor.new(slug.clone(), 4,
+            [mycelium.schema.FieldDescriptor.new("hp", .I32, 0)], [100u8,0,0,0])],
+        systems: [mycelium.api.SystemDescriptor { slug: "damage" }],
+        probes: [mycelium.api.ProbeDescriptor { slug: "alive" }],
+        procgen_stages: [mycelium.api.ProcGenDescriptor { slug: "terrain" }],
+    }
+    if mode == "MIXED" { m.systems[0].domain = .Presentation }
+    if mode == "BAD_WRITE" || mode == "IGNORE_WRITE" {
+        m.components[0] = mycelium.schema.Descriptor.new(slug.clone(), 4,
+            [mycelium.schema.FieldDescriptor.new("hp", .F32, 0)], Vec.filled(4, 0u8))
+    }
+    if mode == "BIND_TRAP" || mode == "WRONG_ID" {
+        m.components[0] = mycelium.schema.Descriptor.new(slug.clone(), 8,
+            [mycelium.schema.FieldDescriptor.new("hp", .I32, 0),
+             mycelium.schema.FieldDescriptor.new("armor", .I32, 4)], Vec.filled(8, 0u8))
+    }
+    if mode == "CYCLE" { m.systems[0].before.push("damage") }
+    let h = m.header
+    let src = "#define $mode 1\n"
+    src.push("#define SLUG \"$slug\"\n")
+    match mode {
+        "MAGIC_FAIL" => h.magic = 0, "VERSION_FAIL" => h.abi_version += 1,
+        "RESERVED_FAIL" => h.reserved = 1, "COMPILER_FAIL" => h.compiler_version_hash += 1,
+        "HASH_FAIL" => h.engine_api_hash[0] ^= 1, _ => {},
+    }
+    if h != m.header { src.push("#define HEADER_FAIL 1\n") }
+    if mode == "JSON_HEADER" { m.header.abi_version += 1 }
+    let json = if mode == "MALFORMED" { "{" } else { m.to_json().encode() }
+    let marker = dir.join("$mode.closed")?
+    src.push("#define MARKER ${std.json.Value.Str(marker).encode()}\n")
+    src.push("#define JSON ${std.json.Value.Str(json).encode()}\n")
+    src.push("#define MAGIC ${h.magic}ULL\n#define VERSION ${h.abi_version}\n#define RESERVED ${h.reserved}\n")
+    src.push("#define COMPILER ${h.compiler_version_hash}ULL\n#define HASH {")
+    for byte in h.engine_api_hash { src.push("$byte,") }
+    src.push("}\n")
+    src.push(FIXTURE)
+    let file = dir.join("$mode.c")?
+    let path = dir.join("$mode.dylib")?
+    std.sys.Fs.write_atomic(file, src)?
+    let cmd = std.sys.command("cc")
+    cmd.args = ["-shared", "-fPIC", "-std=c11", file, "-o", path.clone()]
+    let _ = std.sys.Process.run(cmd)?
+    path
+}
+
+test "a native tick edits a page and spawns with the next host RNG draw" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(91, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let _ = l.swap_and_migrate(mut w, 1, fixture(dir, "VALID")?)?
+        assert l.generation() == 1 && l.is_loaded()
+        let id = w.resolve_id("health").get()?
+        let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(e, id, [85u8,0,0,0])
+        let reference = w.fork()
+        defer mycelium.ecs.World.release(move reference)
+        let child = reference.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let draw: u64 = 0
+        reference.visit({ mut v, mut _q => draw = v.random_u64() })
+        assert reference.insert_raw(e, id, [78u8,0,0,0])
+        assert reference.insert_raw(child, id, [draw.to_u8(),0,0,0])
+        reference.step_with({ _, _, _, mut _v, mut _q => {} })
+        assert l.step_world_loaded(mut w) == .Ok
+        assert w.state_digest() == reference.state_digest()
+    }
+}
+
+priv fn probe_frame() -> mycelium.api.SystemFrame {
+    mycelium.api.SystemFrame { tick: 11, fixed_dt: 0.01, chunk_size: 64.0,
+        phase: .Gameplay, role: .Standalone, system_index: 0, lane: 8 }
+}
+
+test "probe submits exactly once and pure generation retries at the requested capacity" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(1, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let _ = l.swap_and_migrate(mut w, 1, fixture(dir, "VALID")?)?
+        assert l.step_probe(mut w, 0, 0, probe_frame())?.is_none()
+        let outcome = l.step_probe(mut w, 0, 1, probe_frame())?.get()?
+        assert outcome.passed && outcome.ticks_run == 2 && outcome.message == "done"
+        assert outcome.metrics.get("hits")?.as_u64() == .Some(7)
+        let data = l.generate_chunk(0, 19, mycelium.schema.ChunkCoord.new(-5, 4, 9), 64.0)?
+        assert data.len() == 513 && data[0] == 49 && data[255] == 48 && data[512] == 49
+    }
+}
+
+test "rejection closes the candidate and keeps the previous generation callable" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(1, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        w.trace.enabled = true
+        let path = fixture(dir, "VALID")?
+        assert (try l.swap_and_migrate(mut w, 1, dir.join("absent")?)) is .Err(.LoadFailed)
+        let _ = l.swap_and_migrate(mut w, 1, path)?
+        assert (try l.swap_and_migrate(mut w, 1, path)) is .Err(.InvalidGeneration)
+        let id = w.resolve_id("health").get()?
+        let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(e, id, [53u8,0,0,0])
+        let before = w.state_digest()
+        let cases: Vec<(str, Error)> = [
+            ("NO_RUNTIME", .SymbolNotFound), ("CYCLE", .MigrationFailed(.Cycle)),
+            ("EMPTY_MANIFEST", .ManifestInvalid(.Malformed)), ("HUGE_MANIFEST", .ManifestInvalid(.Malformed)),
+            ("BIND_TRAP", .Trapped { code: 42, message: "fixture trap" }), ("WRONG_ID", .ExportFailed(.NotBound)),
+            ("MAGIC_FAIL", .AbiMismatch(.BadMagic)), ("VERSION_FAIL", .AbiMismatch(.VersionMismatch)),
+            ("RESERVED_FAIL", .AbiMismatch(.BadReserved)), ("COMPILER_FAIL", .AbiMismatch(.CompilerMismatch)),
+            ("HASH_FAIL", .AbiMismatch(.ApiMismatch)), ("MISSING", .SymbolNotFound),
+            ("NULL_ENTRY", .InvalidPointer), ("MISALIGNED", .InvalidPointer), ("BAD_COUNT", .CountMismatch),
+            ("MALFORMED", .ManifestInvalid(.Malformed)), ("JSON_HEADER", .AbiMismatch(.VersionMismatch)),
+            ("ENTRY_TRAP", .Trapped { code: 42, message: "fixture trap" }),
+            ("MANIFEST_TRAP", .Trapped { code: 42, message: "fixture trap" }),
+        ]
+        for (mode, expected) in cases {
+            let candidate = fixture(dir, mode)?
+            let .Err(err) = try l.swap_and_migrate(mut w, 2, candidate) else { assert false; continue }
+            assert err == expected
+            assert l.generation() == 1 && l.parked_count() == 0
+            assert w.state_digest() == before
+            assert w.trace.query(mycelium.ecs.TraceFilter { kind: .Some(.LogicSwapped) }).len() == 1
+            assert std.sys.Fs.read_text(dir.join("$mode.closed")?)? == "x"
+        }
+        assert l.step_world_loaded(mut w) == .Ok
+        let row = [0u8; 4]
+        assert w.read_raw(e, id, mut row) && row[0] == 46
+        assert l.generate_chunk(0, 9, mycelium.schema.ChunkCoord.ZERO, 64.0)?[0] == 9
+    }
+}
+
+test "system trap rolls back pages, queued commands, clock and RNG and pauses until replacement" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(72, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let _ = l.swap_and_migrate(mut w, 1, fixture(dir, "SYSTEM_TRAP")?)?
+        let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let id = w.resolve_id("health").get()?
+        assert w.insert_raw(e, id, [44u8,0,0,0])
+        let digest = w.state_digest()
+        assert l.step_world_loaded(mut w) == .Trapped
+        assert w.state_digest() == digest && w.tick() == 0
+        let fault = l.last_fault().get()?
+        assert fault.slug == "damage" && fault.code == 42 && fault.message == "fixture trap"
+        assert l.step_world_loaded(mut w) == .Ok && w.tick() == 1
+        let row = [0u8; 4]
+        assert w.read_raw(e, id, mut row) && row[0] == 44
+        let _ = l.swap_and_migrate(mut w, 2, fixture(dir, "VALID")?)?
+        assert l.step_world_loaded(mut w) == .Ok
+        assert w.read_raw(e, id, mut row) && row[0] == 37
+    }
+}
+
+test "traps override success on probe submission and chunk size queries" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(1, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let path = fixture(dir, "WIDE_TRAP")?
+        let .Err(.Trapped { code, message }) = try l.swap_and_migrate(mut w, 1, path) else { assert false; return }
+        assert code == 4294967296 && message.len() == 256
+        let _ = l.swap_and_migrate(mut w, 2, fixture(dir, "PROBE_TRAP")?)?
+        assert l.step_probe(mut w, 0, 0, probe_frame())?.is_none()
+        assert (try l.step_probe(mut w, 0, 1, probe_frame())) is .Err(.Trapped { code: 42, .. })
+        let _ = l.swap_and_migrate(mut w, 3, fixture(dir, "GENERATE_TRAP")?)?
+        assert (try l.generate_chunk(0, 0, mycelium.schema.ChunkCoord.ZERO, 64.0)) is .Err(.Trapped { code: 42, .. })
+    }
+}
+
+test "six epochs unload the oldest before release and the other five at release" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        {
+            let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+            defer LogicLoader.release(move l)
+            let w = mycelium.ecs.World.new(1, 60, .Standalone)
+            defer mycelium.ecs.World.release(move w)
+            for i in 1u64..7 {
+                let _ = l.swap_and_migrate(mut w, i, fixture(dir, "EPOCH_$i")?)?
+                assert l.parked_count() == std.num.min(i - 1, 4)
+            }
+            assert std.sys.Fs.read_text(dir.join("EPOCH_1.closed")?)? == "x"
+            for i in 2u64..7 {
+                let path = dir.join("EPOCH_$i.closed")?
+                assert !std.sys.Fs.exists(path)?
+            }
+        }
+        for i in 1u64..7 { assert std.sys.Fs.read_text(dir.join("EPOCH_$i.closed")?)? == "x" }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_ticks(mut l: LogicLoader, mut w: mycelium.ecs.World) needs { Native } {
+    for _ in 0..5 { assert l.step_world_loaded(mut w) == .Ok }
+}
+test "warm native page edits and long component and symbol lookups allocate nothing" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(1, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let _ = l.swap_and_migrate(mut w, 1, fixture(dir, "STEADY")?)?
+        let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let id = w.resolve_id("player_current_health_points").get()?
+        assert w.insert_raw(e, id, [44u8,0,0,0])
+        for _ in 0..8 { assert l.step_world_loaded(mut w) == .Ok }
+        let before = std.perf.heap_allocs()
+        warm_ticks(mut l, mut w)
+        let allocations = std.perf.heap_allocs() - before
+        let row = [0u8; 4]
+        assert w.read_raw(e, id, mut row) && row[0] == 45
+        assert allocations == 0
+    }
+}
+
+test "presentation page writes preserve authority rows between local runs" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(1, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let _ = l.swap_and_migrate(mut w, 1, fixture(dir, "MIXED")?)?
+        let id = w.resolve_id("health").get()?
+        let entities = Vec.new<mycelium.schema.EntityId>()
+        for _ in 0..2 {
+            entities.push(w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR))
+            entities.push(w.spawn(mycelium.schema.EntityFlags.LOCAL_ONLY))
+        }
+        for e in entities { assert w.insert_raw(e, id, [99u8,0,0,0]) }
+        assert l.step_world_loaded(mut w) == .Ok
+        let row = [0u8; 4]
+        let expected = [99u8,20,99,40]
+        for i in 0..4 { assert w.read_raw(entities[i], id, mut row) && row[0] == expected[i] }
+    }
+}
+
+test "rejected NaN pages preserve ECS rollback and pause even when the module ignores BadArg" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        for mode in ["BAD_WRITE", "IGNORE_WRITE"] {
+            let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+            defer LogicLoader.release(move l)
+            let w = mycelium.ecs.World.new(1, 60, .Standalone)
+            defer mycelium.ecs.World.release(move w)
+            let _ = l.swap_and_migrate(mut w, 1, fixture(dir, mode)?)?
+            let id = w.resolve_id("health").get()?
+            let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            assert w.insert_raw(e, id, [0u8,0,128,63])
+            let digest = w.state_digest()
+            assert l.step_world_loaded(mut w) == .BadArg
+            assert w.tick() == 0 && w.state_digest() == digest && w.rejected_pages() == 1
+            assert l.step_world_loaded(mut w) == .Ok && w.tick() == 1 && w.rejected_pages() == 1
+        }
+    }
+}
+
+test "probes and systems resolve the target world's component slots" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(1, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let other = mycelium.ecs.World.new(2, 60, .Standalone)
+        defer mycelium.ecs.World.release(move other)
+        let _ = l.swap_and_migrate(mut w, 1, fixture(dir, "PROBE_EDIT")?)?
+        let id = w.resolve_id("health").get()?
+        let first = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(first, id, [88u8,0,0,0])
+        let _ = other.apply_module_manifest(mycelium.api.ModuleManifest {
+            components: [mycelium.schema.Descriptor.new("shield", 4,
+                [mycelium.schema.FieldDescriptor.new("hp", .I32, 0)], [0u8,0,0,0])],
+        })?
+        let _ = other.apply_module_manifest(mycelium.api.ModuleManifest {
+            components: [mycelium.schema.Descriptor.new("health", 4,
+                [mycelium.schema.FieldDescriptor.new("hp", .I32, 0)], [100u8,0,0,0])],
+            systems: [mycelium.api.SystemDescriptor { slug: "damage" }],
+        })?
+        let shifted = other.resolve_id("health").get()?
+        assert shifted != id
+        let second = other.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert other.insert_raw(second, shifted, [33u8,0,0,0])
+        assert l.step_probe(mut other, 0, 0, probe_frame())?.is_none()
+        let row = [0u8; 4]
+        assert other.read_raw(second, shifted, mut row) && row[0] == 34
+        assert l.step_world_loaded(mut w) == .Ok
+        assert w.read_raw(first, id, mut row) && row[0] == 81
+        assert l.step_world_loaded(mut other) == .Ok
+        assert other.read_raw(second, shifted, mut row) && row[0] == 27
+
+        // A world with the same component/system slugs but incompatible layout or domain is rejected.
+        let wrong_layout = mycelium.ecs.World.new(3, 60, .Standalone)
+        defer mycelium.ecs.World.release(move wrong_layout)
+        let _ = wrong_layout.apply_module_manifest(mycelium.api.ModuleManifest {
+            components: [mycelium.schema.Descriptor.new("health", 8,
+                [mycelium.schema.FieldDescriptor.new("hp", .I64, 0)], Vec.filled(8, 0u8))],
+            systems: [mycelium.api.SystemDescriptor { slug: "damage" }],
+        })?
+        assert l.step_world_loaded(mut wrong_layout) == .NotBound
+        assert (try l.step_probe(mut wrong_layout, 0, 0, probe_frame())) is .Err(.ExportFailed(.NotBound))
+
+        let wrong_domain = mycelium.ecs.World.new(4, 60, .Standalone)
+        defer mycelium.ecs.World.release(move wrong_domain)
+        let _ = wrong_domain.apply_module_manifest(mycelium.api.ModuleManifest {
+            components: [mycelium.schema.Descriptor.new("health", 4,
+                [mycelium.schema.FieldDescriptor.new("hp", .I32, 0)], [100u8,0,0,0])],
+            systems: [mycelium.api.SystemDescriptor { slug: "damage", domain: .Presentation }],
+        })?
+        assert l.step_world_loaded(mut wrong_domain) == .NotBound
+    }
+}
+
+test "outcome submission rejects malformed JSON, duplicates and system calls" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(1, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        for mode in ["BAD_JSON", "DUPLICATE"] {
+            let _ = l.swap_and_migrate(mut w, l.generation() + 1, fixture(dir, mode)?)?
+            assert l.step_probe(mut w, 0, 0, probe_frame())?.is_none()
+            assert (try l.step_probe(mut w, 0, 1, probe_frame())) is .Err(.ExportFailed(.BadArg))
+        }
+        let _ = l.swap_and_migrate(mut w, 3, fixture(dir, "SYSTEM_OUTCOME")?)?
+        assert l.step_world_loaded(mut w) == .BadArg && w.tick() == 0
+        assert l.step_world_loaded(mut w) == .Ok && w.tick() == 1
+    }
+}
+
+test "invalid callback ranges fail while adjacent buffers work and oversized chunk requests never retry" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let l = LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+        defer LogicLoader.release(move l)
+        let w = mycelium.ecs.World.new(1, 60, .Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let _ = l.swap_and_migrate(mut w, 1, fixture(dir, "BAD_BUFFERS")?)?
+        assert l.step_probe(mut w, 0, 0, probe_frame())?.is_none()
+        let _ = l.swap_and_migrate(mut w, 2, fixture(dir, "HUGE_CHUNK")?)?
+        assert (try l.generate_chunk(0, 1, mycelium.schema.ChunkCoord.ZERO, 64.0)) is .Err(.ExportFailed(.BadArg))
+    }
+}

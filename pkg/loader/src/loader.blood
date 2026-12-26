@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.loader
+
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024
+const MAX_CHUNK_GEN_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_PARKED_LIBRARIES: u64 = 4
+
+@derive(Eq, Show)
+pub enum Error {
+    LoadFailed, SymbolNotFound, InvalidPointer, AbiMismatch(mycelium.api.AbiError),
+    ManifestInvalid(mycelium.api.ManifestError), CountMismatch,
+    Trapped { code: u64, message: str }, NotLoaded, InvalidGeneration,
+    MigrationFailed(mycelium.ecs.RegistrationError), ExportFailed(mycelium.api.AbiStatus),
+}
+
+pub linear struct LogicLoader {
+    // A one-tick ring recycles the CoW checkpoint's metadata each tick.
+    priv rollback: mycelium.ecs.RewindRing,
+    priv expected: mycelium.api.LogicModuleHeader,
+    priv active: Option<Handle> = .None,
+    priv epoch: u64 = 0,
+    priv parked: Vec<Handle> = [],
+    priv ids: Vec<u16> = [],
+    priv registration: Registration = Registration {},
+    priv last_fault: Option<SystemFault> = .None,
+}
+pub struct SystemFault { pub slug: str, pub code: u64, pub message: str }
+struct Registration {
+    digest: [u8; 32] = [0; 32],
+    text: str = "",
+    components: Vec<str> = [],
+    tuners: Vec<(u64, u64)> = [],
+    systems: Vec<mycelium.api.SystemDescriptor> = [],
+    local_runs: Vec<(mycelium.schema.EntityId, u64)> = [],
+    probes: u64 = 0, stages: u64 = 0,
+}
+pub fn LogicLoader.new(expected_header: mycelium.api.LogicModuleHeader) -> LogicLoader {
+    LogicLoader { expected: expected_header, rollback: mycelium.ecs.RewindRing.with_window(1, 1) }
+}
+pub fn LogicLoader.generation(l: LogicLoader) -> u64 { l.epoch }
+pub fn LogicLoader.parked_count(l: LogicLoader) -> u64 { l.parked.len() }
+pub fn LogicLoader.is_loaded(l: LogicLoader) -> bool { l.active.is_some() }
+pub fn LogicLoader.last_fault(l: LogicLoader) -> Option<view SystemFault> {
+    if l.last_fault is .Some(f) { return .Some(f) }
+    .None
+}
+pub fn LogicLoader.release(move l: LogicLoader) needs { Native } {
+    if l.active is .Some(h) { Native.close(h) }
+    for h in l.parked { Native.close(h) }
+    let LogicLoader { rollback, .. } = move l
+    mycelium.ecs.RewindRing.release(move rollback)
+}
+fn Handle.trap(h: Handle) -> Error needs { Native } {
+    .Trapped { code: Native.code(h), message: Native.message(h).to_str() ?? "invalid trap message" }
+}
+fn status(raw: u32) -> mycelium.api.AbiStatus {
+    match raw {
+        0 => .Ok, 2 => .BufferTooSmall, 3 => .OutOfBounds, 4 => .NotBound, 5 => .Trapped, _ => .BadArg,
+    }
+}
+fn Handle.require_ok(h: Handle, result: mycelium.api.AbiStatus) needs { Native } fails { Error } {
+    if result == .Trapped { fail h.trap() }
+    if result != .Ok { fail .ExportFailed(result) }
+}
+priv fn verify(header: mycelium.api.LogicModuleHeader, expected: mycelium.api.LogicModuleHeader) fails { Error } {
+    try { header.verify_compatible(expected)? } catch { e => fail .AbiMismatch(e) }
+}
+priv fn load_manifest(h: Handle, expected: mycelium.api.LogicModuleHeader) -> mycelium.api.ModuleManifest
+    needs { Native } fails { Error } {
+    let t = mycelium.api.LogicVTable {
+        header: expected, components: 0, events: 0, tuners: 0, intents: 0, systems: 0,
+        procgen_stages: 0, probes: 0, manifest_bytes: 0,
+    }
+    match Native.entry(h, mut t) {
+        0 => {}, 4 => fail .SymbolNotFound, 5 => fail h.trap(), _ => fail .InvalidPointer,
+    }
+    verify(t.header, expected)?
+    if t.manifest_bytes == 0 || t.manifest_bytes > MAX_MANIFEST_BYTES { fail .ManifestInvalid(.Malformed) }
+    let bytes = Vec.filled(t.manifest_bytes, 0u8)
+    h.require_ok(status(Native.manifest(h, mut bytes)))?
+    let json = try { std.json.Value.parse_bytes(bytes)? } catch { _ => fail .ManifestInvalid(.Malformed) }
+    let m = try { mycelium.api.ModuleManifest.from_json(json)? } catch { e => fail .ManifestInvalid(e) }
+    verify(m.header, expected)?
+    if t.components != m.components.len() || t.events != m.events.len() || t.tuners != m.tuners.len()
+        || t.intents != m.intents.len() || t.systems != m.systems.len()
+        || t.procgen_stages != m.procgen_stages.len() || t.probes != m.probes.len() { fail .CountMismatch }
+    m
+}
+
+/// At a tick barrier, migrate and bind a unique artifact before retiring the active module.
+pub fn LogicLoader.swap_and_migrate(mut l: LogicLoader, mut w: mycelium.ecs.World,
+    generation: u64, path: str) -> mycelium.ecs.MigrationReport
+    needs { Native } fails { Error } {
+    if generation <= l.epoch { fail .InvalidGeneration }
+    let name = Vec.new<u8>()
+    name.push_bytes(path)
+    name.push(0)
+    let .Some(candidate) = Native.open(name) else { fail .LoadFailed }
+    errdefer Native.close(candidate)
+    let m = load_manifest(candidate, l.expected)?
+    let reg = Registration { digest: mycelium.ecs.manifest_digest(m).bytes, probes: m.probes.len(), stages: m.procgen_stages.len() }
+    for d in m.components { reg.components.push(d.slug.clone()) }
+    for d in m.tuners { reg.tuners.push((d.slug_hash, d.size)) }
+    for d in mycelium.api.builtin_tuner_descriptors() { reg.tuners.push((d.slug_hash, d.size)) }
+    for s in m.systems { reg.systems.push(s.clone()) }
+    let before = w.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move before)
+    // ECS snapshots omit the trace, including the migration's LogicSwapped entry.
+    let trace: Option<mycelium.ecs.CausalTraceRing> = if w.trace.enabled { .Some(w.trace.clone()) } else { .None }
+    errdefer {
+        w.restore(before)
+        if move trace is .Some(saved) { w.trace = move saved }
+    }
+    let report = try { w.apply_module_manifest(m)? } catch { e => fail .MigrationFailed(e) }
+    let ids = Vec.filled(m.components.len(), mycelium.schema.ComponentId.UNBOUND.value)
+    candidate.bind_ids(mut w, mut reg, mut ids)?
+
+    if l.active is .Some(old) {
+        l.parked.push(old)
+        if l.parked.len() > MAX_PARKED_LIBRARIES {
+            if l.parked.try_remove(0) is .Some(first) { Native.close(first) }
+        }
+    }
+    l.active = .Some(candidate)
+    l.epoch = generation
+    l.registration = move reg
+    l.ids = move ids
+    l.last_fault = .None
+    move report
+}
+
+priv fn dispatch(h: Handle, kind: u32, index: u64, step: u64, frame: mycelium.api.SystemFrame,
+    mut ids: [u16], mut reg: Registration, mut v: mycelium.ecs.SystemView, mut q: mycelium.ecs.CommandBuffer,
+    mut bridge: HostBridge) -> mycelium.api.AbiStatus needs { Native } {
+    let raw = Native.dispatch(h, kind, index, step, frame, mut ids, std.ffi.Ctx.null(),
+        { _, op, a, b, src, mut dst =>
+            if kind == 0 && op != .ComponentId { reply(.BadArg) }
+            else { bridge.call(mut reg, mut v, mut q, op, a, b, src, mut dst) }
+        })
+    status(raw)
+}
+
+fn Handle.bind_ids(h: Handle, mut w: mycelium.ecs.World, mut reg: Registration, mut ids: [u16])
+    needs { Native } fails { Error } {
+    let result = mycelium.api.AbiStatus.NotBound
+    w.visit({ mut v, mut q =>
+        let bridge = HostBridge {}
+        let frame = mycelium.api.SystemFrame { tick: 0, fixed_dt: 0.0, chunk_size: 0.0,
+            phase: .PreSim, role: .Standalone, system_index: 0, lane: 0 }
+        result = dispatch(h, 0, 0, 0, frame, mut ids, mut reg, mut v, mut q, mut bridge)
+        if result == .Ok {
+            for i in 0..ids.len() {
+                let .Some(id) = v.component_id(reg.components[i]) else { result = .NotBound; break }
+                if id.value != ids[i] { result = .NotBound; break }
+            }
+        }
+    })
+    h.require_ok(result)?
+}
+
+// The table is scratch space. A fork or another world can assign the same
+// slugs different slots, even with the same module installed.
+fn LogicLoader.resolve_ids(mut l: LogicLoader, v: mycelium.ecs.SystemView) -> bool {
+    for i in 0..l.ids.len() {
+        let .Some(id) = v.component_id(l.registration.components[i]) else { return false }
+        l.ids[i] = id.value
+    }
+    true
+}
+
+/// Low-level dispatch for a host that owns the tick transaction.
+pub fn LogicLoader.run_system(mut l: LogicLoader, index: u64, frame: mycelium.api.SystemFrame,
+    mut v: mycelium.ecs.SystemView, mut q: mycelium.ecs.CommandBuffer) -> mycelium.api.AbiStatus needs { Native } {
+    if !l.resolve_ids(v) { return .NotBound }
+    l.run_bound(index, frame, mut v, mut q)
+}
+
+fn LogicLoader.run_bound(mut l: LogicLoader, index: u64, frame: mycelium.api.SystemFrame,
+    mut v: mycelium.ecs.SystemView, mut q: mycelium.ecs.CommandBuffer) -> mycelium.api.AbiStatus needs { Native } {
+    let .Some(h) = l.active else { return .NotBound }
+    if index >= l.registration.systems.len() { return .OutOfBounds }
+    let bridge = HostBridge { presentation: l.registration.systems[index].domain == .Presentation }
+    let result = dispatch(h, 1, index, 0, frame, mut l.ids, mut l.registration, mut v, mut q, mut bridge)
+    if result == .Trapped {
+        if h.trap() is .Trapped { code, message } {
+            l.last_fault = .Some(SystemFault { slug: l.registration.systems[index].slug.clone(), code, message: message.clone() })
+        }
+    }
+    result
+}
+
+/// Once an export fails, skip remaining callbacks across all phases. Restore
+/// first so the fault recorded on the live world survives the rollback.
+pub fn LogicLoader.step_world_loaded(mut l: LogicLoader, mut w: mycelium.ecs.World) -> mycelium.api.AbiStatus needs { Native } {
+    if l.active.is_none() { return .NotBound }
+    if w.manifest_digest().bytes != l.registration.digest { return .NotBound }
+    let tick = w.tick()
+    l.rollback.record_keyframe(w)
+    l.rollback.trim_before(tick)
+    let result = mycelium.api.AbiStatus.Ok
+    let failed: u64 = 0
+    let write_fault = false
+    let resolved = false
+    w.step_with({ index, frame, ids, mut v, mut q =>
+        if result != .Ok { return }
+        failed = index
+        // The registry and schedule stay fixed until the next tick barrier.
+        if !resolved {
+            if ids.len() != l.ids.len() || !l.resolve_ids(v) { result = .NotBound; return }
+            for i in 0..ids.len() {
+                if ids[i].value != l.ids[i] { result = .NotBound; return }
+            }
+            resolved = true
+        }
+        result = l.run_bound(index, frame, mut v, mut q)
+        write_fault = v.write_faulted()
+    })
+    // ECS already restored the tick and retained the rejection count and pause.
+    if write_fault {
+        if result == .Trapped {
+            if l.last_fault is .Some(f) { w.fault(failed, "trap ${f.code}: ${f.message}") }
+        }
+        return if result == .Ok { .BadArg } else { result }
+    }
+    if result != .Ok {
+        // The saved keyframe is exact. No replay or game code runs on failure.
+        let .Some(restored) = l.rollback.reconstruct_tick(tick, { mut _w => assert false }) else {
+            assert false
+            return result
+        }
+        std.mem.swap(mut restored.trace, mut w.trace)
+        mycelium.ecs.World.release(std.mem.replace(mut w, move restored))
+        if result == .Trapped {
+            if l.last_fault is .Some(f) { w.fault(failed, "trap ${f.code}: ${f.message}") }
+        } else { w.fault(failed, "system returned $result") }
+    }
+    result
+}
+
+pub fn LogicLoader.step_probe(mut l: LogicLoader, mut w: mycelium.ecs.World, index: u64, step: u64,
+    frame: mycelium.api.SystemFrame) -> Option<mycelium.api.ProbeOutcome> needs { Native } fails { Error } {
+    let .Some(h) = l.active else { fail .NotLoaded }
+    if w.manifest_digest().bytes != l.registration.digest { fail .ExportFailed(.NotBound) }
+    if index >= l.registration.probes { fail .ExportFailed(.OutOfBounds) }
+    let before = w.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move before)
+    let bridge = HostBridge { probe: true }
+    let result = mycelium.api.AbiStatus.NotBound
+    w.visit({ mut v, mut q =>
+        if !l.resolve_ids(v) { return }
+        result = dispatch(h, 2, index, step, frame, mut l.ids, mut l.registration, mut v, mut q, mut bridge)
+        if result == .Ok && v.write_faulted() { result = .BadArg }
+    })
+    if result != .Ok { w.restore(before) }
+    h.require_ok(result)?
+    bridge.outcome
+}
+
+pub fn LogicLoader.generate_chunk(l: LogicLoader, index: u64, seed: u64, coord: mycelium.schema.ChunkCoord,
+    chunk_size: f32) -> Vec<u8> needs { Native } fails { Error } {
+    let .Some(h) = l.active else { fail .NotLoaded }
+    if index >= l.registration.stages { fail .ExportFailed(.OutOfBounds) }
+    let bytes = Vec.filled(256, 0u8)
+    let length: u64 = 0
+    let s = status(Native.generate(h, index, seed, coord.x, coord.y, coord.z, chunk_size, mut bytes, mut length))
+    if s == .BufferTooSmall && length > bytes.len() {
+        if length > MAX_CHUNK_GEN_BYTES { fail .ExportFailed(.BadArg) }
+        bytes.resize_u8(length, 0)
+        s = status(Native.generate(h, index, seed, coord.x, coord.y, coord.z, chunk_size, mut bytes, mut length))
+    }
+    h.require_ok(s)?
+    if length > bytes.len() { fail .ExportFailed(.BadArg) }
+    bytes.truncate(length)
+    bytes
+}
