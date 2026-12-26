@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.schema
+
+/// The host keeps one table per world lineage. Symbol zero is the empty string.
+/// Unresolved numeric handles stay numeric when reflected.
+pub struct SymbolTable {
+    priv symbols: Vec<str>,
+    priv by_name: std.BTreeMap<str, u32>,
+    priv assets: std.BTreeMap<u64, str>,
+}
+pub fn SymbolTable.new() -> SymbolTable {
+    SymbolTable { symbols: [""], by_name: std.BTreeMap.new<str, u32>(), assets: std.BTreeMap.new<u64, str>() }
+}
+pub fn SymbolTable.resolve_symbol(t: SymbolTable, id: SymbolId) -> Option<view str> from { t } {
+    t.symbols.get_view(id.value.to_u64())
+}
+pub fn SymbolTable.resolve_asset_path(t: SymbolTable, id: AssetId) -> Option<view str> from { t } {
+    t.assets.get_view(id.value)
+}
+pub fn SymbolTable.intern_symbol(mut t: SymbolTable, name: str) -> SymbolId fails { CodecError } {
+    if name.is_empty() { return SymbolId.EMPTY }
+    if t.by_name.get_cloned(name) is .Some(value) { return SymbolId { value } }
+    if t.symbols.len() > std.u32.MAX_U64 { fail invalid(name, "symbol table full") }
+    let value = t.symbols.len().to_u32()
+    t.by_name.insert(name.clone(), value)
+    t.symbols.push(name.clone())
+    SymbolId { value }
+}
+pub fn SymbolTable.intern_asset_path(mut t: SymbolTable, path: str) -> AssetId fails { CodecError } {
+    let id = AssetId.from_path(path)
+    let normalized = normalize_asset_path(path)
+    if !normalized.is_empty() {
+        if t.assets.get_view(id.value) is .Some(existing) {
+            if existing != normalized { fail invalid(path, "asset hash collision") }
+        } else {
+            t.assets.insert(id.value, normalized)
+        }
+    }
+    id
+}
+
+pub fn encode_component_json(d: Descriptor, bytes: [u8], symbols: SymbolTable) -> std.json.Value fails { CodecError } {
+    validate_finite_bytes(d, bytes)?
+    encode_fields(d.fields, bytes, symbols)
+}
+pub fn encode_field_json(kind: FieldKind, bytes: [u8], symbols: SymbolTable) -> std.json.Value fails { CodecError } {
+    let h = sgl.core.StateHasher.new()
+    walk_value(kind, bytes, "field", .Validate, mut h)?
+    encode_value(kind, bytes, symbols)
+}
+
+priv fn encode_fields(fields: [FieldDescriptor], b: [u8], symbols: SymbolTable) -> std.json.Value {
+    let o = std.json.object()
+    for f in fields { o.push(f.name, encode_value(f.kind, b[f.offset..f.offset + f.size], symbols)) }
+    o.finish()
+}
+
+priv fn encode_value(k: FieldKind, b: [u8], symbols: SymbolTable) -> std.json.Value {
+    match k {
+        .Bool => .Bool(b[0] != 0),
+        .I8 | .I16 | .I32 | .I64 => std.json.Value.from_i64(signed_bits(b)),
+        .F32 => std.json.Value.from_f64(std.f32.from_bits(read_bits(b).to_u32()).to_f64()),
+        .F64 => std.json.Value.from_f64(std.f64.from_bits(read_bits(b))),
+        .SymbolId => {
+            let id = SymbolId { value: read_bits(b).to_u32() }
+            if symbols.resolve_symbol(id) is .Some(text) { return .Str(text.to_owned()) }
+            std.json.Value.from_u64(read_bits(b))
+        },
+        .AssetId => {
+            let id = AssetId { value: read_bits(b) }
+            if symbols.resolve_asset_path(id) is .Some(text) { return .Str(text.to_owned()) }
+            std.json.Value.from_u64(id.value)
+        },
+        .EntityId if read_bits(b) == 0 => .Null,
+        .Vec2 | .Vec3 | .Vec4 | .IVec2 | .IVec3 | .ChunkCoord | .Quat | .Mat4 => {
+            let lane: FieldKind = if k is .IVec2 | .IVec3 | .ChunkCoord { .I32 } else { .F32 }
+            encode_array(lane, b.len() / 4, 4, b, symbols)
+        },
+        .Array { elem, len, stride } => encode_array(elem.view(), len, stride, b, symbols),
+        .Record { fields, .. } => encode_fields(fields, b, symbols),
+        .Enum { variants, .. } => {
+            let disc = std.bytes.load_u32_le(b, 0)
+            for v in variants {
+                if disc != v.discriminant { continue }
+                if v.fields.is_empty() { return .Str(v.name.clone()) }
+                let outer = std.json.object()
+                outer.push(v.name, encode_fields(v.fields, b, symbols))
+                return outer.finish()
+            }
+            .Null
+        },
+        .U8 | .U16 | .U32 | .U64 | .EntityId | .BlobId | .SliceId => std.json.Value.from_u64(read_bits(b)),
+    }
+}
+
+priv fn encode_array(elem: FieldKind, len: u64, stride: u64, b: [u8], symbols: SymbolTable) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..len {
+        let start = i * stride
+        items.push(encode_value(elem, b[start..start + elem.byte_size()], symbols))
+    }
+    .List(items)
+}
+
+// JSON is lowered to the shared typed input tree. Zero line/column marks a
+// value with no source span. Preserve integer precision and duplicate keys.
+priv fn json_node(v: std.json.Value, depth: u64) -> mycelium.ron.Node fails { CodecError } {
+    if depth > 128 { fail invalid("$", "JSON nesting limit exceeded") }
+    let span = mycelium.ron.Span { start: 0, end: 0, line: 0, col: 0 }
+    let value: mycelium.ron.Value = match v {
+        .Null => .Unit,
+        .Bool(x) => .Bool(x),
+        .Str(s) => .Str(s.clone()),
+        .Number(_) => {
+            if v.as_u64() is .Some(n) { .U64(n) }
+            else if v.as_i64() is .Some(n) { .I64(n) }
+            else if v.as_f64() is .Some(n) { .Float(n) }
+            else { fail invalid("$", "invalid JSON number") }
+        },
+        .List(items) => {
+            let nodes = Vec.new<mycelium.ron.Node>()
+            for i in 0..items.len() { nodes.push(json_node(items.get(i), depth + 1)?) }
+            .List(nodes)
+        },
+        .Object { keys, values } => {
+            if keys.len() != values.len() { fail invalid("$", "malformed object") }
+            let fields = Vec.new<mycelium.ron.Field>()
+            for i in 0..keys.len() {
+                let child = json_node(values.get(i), depth + 1)?
+                fields.push(mycelium.ron.Field { name: keys.get(i).clone(), span, value: child })
+            }
+            .Struct { name: "", fields }
+        },
+    }
+    mycelium.ron.Node { value, span }
+}
+
+pub fn decode_component_json_patch(d: Descriptor, v: std.json.Value, mut dst: [u8], mut symbols: SymbolTable) fails { CodecError } {
+    let root = json_node(v, 0)?
+    decode_component_ron_patch(d, root, mut dst, mut symbols)?
+}
+pub fn decode_field_json(k: FieldKind, v: std.json.Value, mut dst: [u8], mut symbols: SymbolTable) fails { CodecError } {
+    let root = json_node(v, 0)?
+    decode_field_ron(k, root, mut dst, mut symbols)?
+}

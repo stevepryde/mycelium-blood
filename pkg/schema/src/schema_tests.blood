@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.schema
+
+test "generations, local slots, Pod null and canonical asset paths" {
+    assert EntityId.new(7, 0) is .None
+    assert EntityId.from_raw(0xffffffff) is .None
+    assert EntityId.new_local(0x80000000, 4) is .None
+    let .Some(id) = EntityId.new_local(12, 9) else { assert false; return }
+    assert id.raw() == 0x000000098000000c
+    assert id.is_local() && id.table_slot() == 12 && id.generation() == 9
+    assert PodEntityId.from_option(.Some(id)).get() == .Some(id)
+    assert PodEntityId.from_option(.None).is_none()
+    assert ChunkCoord.new(4, -1, 3) < ChunkCoord.ZERO
+    assert ChunkCoord.new(-5, 0, 2) > ChunkCoord.ZERO
+    assert fnv1a_64("hello") == 0xa430d84680aabd0b
+    assert AssetId.from_path("./\\./hello").value == 0xa430d84680aabd0b
+    assert AssetId.from_path("///./.\\").is_none()
+    assert AssetId.from_path("a\\b") == AssetId.from_path("/./a/b")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn digest(d: Descriptor, row: [u8]) -> sgl.core.Digest fails { CodecError } {
+    let h = sgl.core.StateHasher.new()
+    d.hash_canonical_bytes(row, mut h)?
+    h.finish()
+}
+
+test "layout identity includes field metadata while state ignores padding and signed zero" {
+    let d = Descriptor.new("motion", 4, [FieldDescriptor.new("x", .F32, 0), FieldDescriptor.new("n", .U8, 4)], Vec.filled(8, 0u8))
+    d.validate()?
+    let original = d.layout_hash()
+    // Independent BLAKE3 over the Rust v1 wire image, including NUL separators.
+    assert original.to_hex() == "d5ccc129f5852539a311facf389cc66a070c6660fe00ba719997a6f511e9b541"
+    let bytes = d.default_bytes.clone()
+    let first = digest(d, bytes)?
+    bytes[7] = 64
+    bytes[3] = 128
+    assert digest(d, bytes)? == first
+    bytes[4] = 2
+    assert digest(d, bytes)? != first
+    bytes[4] = 0
+    bytes[2] = 128
+    bytes[3] = 63
+    assert digest(d, bytes)? != first
+    d.fields[1].name = "m"
+    assert d.layout_hash() != original
+    d.fields[1].name = "n"
+    d.fields[1].kind = .I8
+    assert d.layout_hash() != original
+    d.fields[1].kind = .U8
+    d.fields[1].offset = 5
+    assert d.layout_hash() != original
+    d.fields[1].offset = 4
+    d.align = 8
+    assert d.layout_hash() != original
+}
+
+test "input settings and window-independent actions" {
+    let c = InputConfig {
+        mouse_sensitivity: std.f32.from_bits(0x7fc00000),
+        gamepad_look_speed: std.f32.from_bits(0xff800000),
+        stick_deadzone: 1.1, trigger_threshold: -0.0,
+    }.sanitized()
+    assert c.mouse_sensitivity == 0.0022 && c.gamepad_look_speed == 2.6
+    assert c.stick_deadzone == 0.94 && c.trigger_threshold.to_bits() == 0
+    let negative = InputConfig { mouse_sensitivity: -3.0, stick_deadzone: -1.0, trigger_threshold: 4.0 }.sanitized()
+    assert negative.mouse_sensitivity > 0.0 && negative.stick_deadzone == 0.0 && negative.trigger_threshold == 1.0
+    assert InputBinding.parse(" Key:KeyA ") == .Some(.Key(.KeyA))
+    assert InputBinding.parse("Mouse:Right") == .Some(.MouseButton(.Right))
+    assert InputBinding.parse("Pad:LeftStickX-") == .Some(.GamepadAxis { axis: .LeftStickX, dir: .Negative })
+    assert InputBinding.parse("Gamepad:InvalidButton") is .None
+    let actions = default_action_bindings()
+    validate_action_bindings(actions)?
+    actions.insert("jump", ["Gamepad:InvalidButton"])
+    assert (try validate_action_bindings(actions)) is .Err(_)
+}
+
+test "bundle table boundaries, borrowed payload and raw BLAKE3" {
+    let files: Vec<BundleFile> = [BundleFile { path: "a", bytes: b"abc" }, BundleFile { path: "b", bytes: b"123" }]
+    let data = pack_bundle(files)?
+    let reader = BundleReader.from_bytes(data)?
+    reader.verify_hashes()?
+    assert reader.entries()[0].offset == 128
+    assert reader.entries()[0].blake3.to_hex() == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    assert reader.get("b") is .Some(payload) && std.bytes.eq(payload, "123")
+    for n in 0..122 { assert (try BundleReader.from_bytes(data.view_of()[..n])) is .Err(_) }
+    data[0] = 0
+    assert (try BundleReader.from_bytes(data)) is .Err(.BadMagic)
+    data[0] = 'M'
+    data[8] = 3
+    assert (try BundleReader.from_bytes(data)) is .Err(.UnsupportedVersion)
+    data[8] = 1
+    data[21] = 129
+    assert (try BundleReader.from_bytes(data)) is .Err(.Unaligned)
+    data[21] = 64
+    assert (try BundleReader.from_bytes(data)) is .Err(.OverlapsTable)
+    data[21] = 128
+    data[73] = 'a'
+    assert (try BundleReader.from_bytes(data)) is .Err(.DuplicatePath)
+    data[73] = 255
+    assert (try BundleReader.from_bytes(data)) is .Err(.InvalidPath)
+    data[73] = 'b'
+    data.put_u64_le(29, std.u64.MAX)
+    assert (try BundleReader.from_bytes(data)) is .Err(.OutsideArchive)
+    data.put_u64_le(29, 3)
+    data[128] = 0
+    let damaged = BundleReader.from_bytes(data)?
+    assert (try damaged.verify_hashes()) is .Err(.BadHash(_))
+}
+
+priv fn reflected() -> Descriptor {
+    let variants: Vec<VariantDescriptor> = [
+        VariantDescriptor { name: "Idle", discriminant: 0, fields: [] },
+        VariantDescriptor { name: "Run", discriminant: 7, fields: [FieldDescriptor.new("speed", .F32, 4)] },
+    ]
+    let record: FieldKind = .Record { slug: "stats", size: 8, fields: [
+        FieldDescriptor.new("score", .I16, 0), FieldDescriptor.new("weight", .F32, 4),
+    ] }
+    Descriptor.new("pose", 8, [
+        FieldDescriptor.new("active", .Bool, 0),
+        FieldDescriptor.new("count", .U8, 1),
+        FieldDescriptor.new("label", .SymbolId, 4),
+        FieldDescriptor.new("mesh", .AssetId, 8),
+        FieldDescriptor.new("target", .EntityId, 16),
+        FieldDescriptor.new("position", .Vec3, 24),
+        FieldDescriptor.new("chunk", .ChunkCoord, 36),
+        FieldDescriptor.new("rotation", .Quat, 48),
+        FieldDescriptor.new("transform", .Mat4, 64),
+        FieldDescriptor.new("stats", .Array { elem: Box.new(record), len: 2, stride: 12 }, 128),
+        FieldDescriptor.new("mode", .Enum { slug: "mode", size: 8, variants }, 152),
+        FieldDescriptor.new("value", .F64, 160),
+        FieldDescriptor.new("data", .BlobId, 168),
+    ], Vec.filled(176, 0u8))
+}
+
+test "RON and JSON resolve the same handles, math lanes, records, array strides and tagged payloads" {
+    let d = reflected()
+    d.validate()?
+    let syms = SymbolTable.new()
+    let row = d.default_bytes.clone()
+    let doc = mycelium.ron.parse(r#"Pose(
+        active:true, count:255, label:"player", mesh:"./art/m.glb", target:Some(4294967297),
+        position:(1, -2, 3.5), chunk:[-1, 0, 2], rotation:(0,0,0,1),
+        transform:[1,0,0,0,0,1,0,0,0,0,1,0,4,5,6,1],
+        stats:[(score:-2,weight:0.5), {"score":7,"weight":12}],
+        mode:Run(speed:2.25), value:-0.125, data:18446744073709551615,
+    )"#)?
+    decode_component_ron_patch(d, doc.root, mut row.view_of_mut(), mut syms)?
+    assert std.bytes.load_u64_le(row, 16) == 4294967297
+    assert std.bytes.load_u32_le(row, 36).to_i32() == -1
+    assert std.bytes.load_u32_le(row, 60) == 0x3f800000
+    assert std.bytes.load_u32_le(row, 112) == 0x40800000
+    assert std.bytes.load_u16_le(row, 128) == 65534 && row[140] == 7
+    assert row[152] == 7 && std.bytes.load_u32_le(row, 156) == 0x40100000
+    assert std.bytes.load_u64_le(row, 168) == std.u64.MAX
+    let json = encode_component_json(d, row, syms)?
+    assert json.get("mesh")?.as_str() == .Some("art/m.glb")
+    assert json.get("label")?.as_str() == .Some("player")
+    assert json.get("mode")?.get("Run")?.get("speed")?.as_f64() == .Some(2.25)
+    let other = d.default_bytes.clone()
+    let wire = std.json.Value.parse(json.encode())?
+    decode_component_json_patch(d, wire, mut other.view_of_mut(), mut syms)?
+    assert std.bytes.eq(other, row)
+    let unit = mycelium.ron.parse("(mode:Idle, target:None)")?
+    decode_component_ron_patch(d, unit.root, mut row.view_of_mut(), mut syms)?
+    let after = encode_component_json(d, row, syms)?
+    assert after.get("mode")?.as_str() == .Some("Idle")
+    assert after.get("target")?.is_null()
+    assert row[1] == 255 && std.bytes.load_u64_le(row, 152) == 0
+    decode_component_json_patch(d, after, mut other.view_of_mut(), mut syms)?
+    assert std.bytes.eq(other, row)
+    let info = d.to_json()
+    assert info.get("fields")?.at(9)?.get("kind")?.as_str() == .Some("[stats; 2]")
+}
+
+test "invalid input returns a typed error and reports nested RON source locations" {
+    let d = reflected()
+    let syms = SymbolTable.new()
+    let row = d.default_bytes.clone()
+    let bad: Vec<str> = [
+        r#"{"absent":0}"#, r#"{"count":256}"#, r#"{"active":1}"#, r#"{"value":"NaN"}"#,
+        r#"{"position":[1e100,0,0]}"#, r#"{"target":1}"#, r#"{"chunk":[2147483648,0,0]}"#,
+        r#"{"stats":[{"score":-32769},{}]}"#, r#"{"mode":{"Run":{"x":0}}}"#, r#"{"count":2,"count":3}"#,
+    ]
+    for text in bad {
+        let json = std.json.Value.parse(text)?
+        assert (try decode_component_json_patch(d, json, mut row.view_of_mut(), mut syms)) is .Err(_)
+    }
+    let doc = mycelium.ron.parse("(stats:[(score:0),\n(weight:false)])")?
+    let result = try decode_component_ron_patch(d, doc.root, mut row.view_of_mut(), mut syms)
+    let .Err(e) = result else { assert false; return }
+    assert e.path == "pose.stats[1].weight" && e.line == 2 && e.col == 9
+    let short: [u8; 2] = [0, 0]
+    assert (try decode_field_json(.F32, std.json.Value.from_i64(5), mut short, mut syms)) is .Err(_)
+    assert (try encode_field_json(.Quat, short, syms)) is .Err(_)
+    assert (try digest(d, short)) is .Err(_)
+    let bad_ron: Vec<str> = ["(count:-1)", "(wrong:0)", "(target:Some(0))", "(mode:Run)", "(value:NaN)", "(value:inf)"]
+    for text in bad_ron {
+        let bad_doc = mycelium.ron.parse(text)?
+        assert (try decode_component_ron_patch(d, bad_doc.root, mut row.view_of_mut(), mut syms)) is .Err(_)
+    }
+}
+
+test "validation and hashing walk only active named bytes at every nesting level" {
+    let d = reflected()
+    let row = d.default_bytes.clone()
+    let first = digest(d, row)?
+    row.put_u32_le(136, 0x7fc00000)
+    row.put_u32_le(156, 0xff800000)
+    assert digest(d, row)? == first
+    row[152] = 7
+    assert (try validate_finite_bytes(d, row)) is .Err(_)
+    row.put_u32_le(156, 0)
+    assert digest(d, row)? != first
+    let offsets: Vec<u64> = [24, 52, 124, 132, 144, 156]
+    for offset in offsets {
+        row.put_u32_le(offset, 0x7fc00000)
+        assert (try validate_finite_bytes(d, row)) is .Err(_)
+        row.put_u32_le(offset, 0x7f800000)
+        assert (try validate_finite_bytes(d, row)) is .Err(_)
+        row.put_u32_le(offset, 0)
+    }
+    row.put_u64_le(160, 0xfff0000000000000)
+    assert (try validate_finite_bytes(d, row)) is .Err(_)
+    row.put_u64_le(160, 0)
+    d.default_bytes[152] = 9
+    assert (try d.validate()) is .Err(_)
+    d.default_bytes[152] = 0
+    d.default_bytes.put_u32_le(144, 0x7fc00000)
+    assert (try d.validate()) is .Err(_)
+    d.default_bytes.put_u32_le(144, 0)
+    d.fields[1].offset = std.u64.MAX
+    assert (try d.validate()) is .Err(_)
+    assert (try digest(d, row)) is .Err(_)
+    d.fields[1].offset = 1
+    d.fields[1].name = "active"
+    assert (try d.validate()) is .Err(_)
+}
+
+test "three-way migration selects authored values by name and widens only mutated compatible fields" {
+    let old = Descriptor.new("state", 4, [
+        FieldDescriptor.new("signed", .I32, 0), FieldDescriptor.new("speed", .F32, 4),
+        FieldDescriptor.new("count", .U16, 8), FieldDescriptor.new("small", .I16, 10),
+        FieldDescriptor.new("changed", .U8, 12), FieldDescriptor.new("same", .U8, 13),
+        FieldDescriptor.new("removed", .U8, 14), FieldDescriptor.new("health", .U8, 15),
+    ], Vec.filled(16, 0u8))
+    let new = Descriptor.new("state", 8, [
+        FieldDescriptor.new("count", .U64, 0), FieldDescriptor.new("signed", .I64, 8),
+        FieldDescriptor.new("speed", .F64, 16), FieldDescriptor.new("small", .F32, 24),
+        FieldDescriptor.new("same", .U8, 28), FieldDescriptor.new("added", .U8, 29),
+        FieldDescriptor.new("changed", .Bool, 30), FieldDescriptor.new("health", .U8, 31),
+    ], Vec.filled(32, 0u8))
+    old.default_bytes[13] = 2
+    new.default_bytes[28] = 9
+    new.default_bytes[29] = 7
+    new.default_bytes[30] = 1
+    let plan = MigrationPlan.compute(old, new)
+    assert plan.notices.len() == 1 && plan.notices[0].contains("changed")
+    let live = old.default_bytes.clone()
+    live.put_u32_le(0, 0xffffff80)
+    live.put_u32_le(4, 0x3fc00000)
+    live.put_u16_le(8, 65535)
+    live.put_u16_le(10, 0xfffd)
+    live[12] = 33
+    live[14] = 6
+    live[15] = 84
+    let out = Vec.filled(32, 0u8)
+    plan.migrate_row(live, .None, .None, mut out.view_of_mut())?
+    assert std.bytes.load_u64_le(out, 0) == 65535
+    assert std.bytes.load_u64_le(out, 8).to_i64() == -128
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 16)) == 1.5
+    assert std.f32.from_bits(std.bytes.load_u32_le(out, 24)) == -3.0
+    assert out[28] == 9 && out[29] == 7 && out[30] == 1 && out[31] == 84
+    let prior = old.default_bytes.clone()
+    prior[15] = 84
+    prior.put_u16_le(8, 65535)
+    let authored = new.default_bytes.clone()
+    authored[31] = 95
+    authored[29] = 75
+    authored.put_u64_le(0, 100000)
+    plan.migrate_row(live, .Some(prior.view_of()), .Some(authored.view_of()), mut out.view_of_mut())?
+    assert out[31] == 95 && out[29] == 75 && std.bytes.load_u64_le(out, 0) == 100000
+    assert std.bytes.load_u64_le(out, 8).to_i64() == -128
+    assert (try plan.migrate_row(live, .None, .Some(prior.view_of()), mut out.view_of_mut())) is .Err(_)
+}
+
+test "exact integer limits and rejected numeric values" {
+    let t = SymbolTable.new()
+    let b = Vec.filled(8, 0u8)
+    let lo = std.json.Value.parse("-9223372036854775808")?
+    decode_field_json(.I64, lo, mut b.view_of_mut(), mut t)?
+    assert std.bytes.load_u64_le(b, 0) == 0x8000000000000000
+    let above = std.json.Value.parse("18446744073709551616")?
+    assert (try decode_field_json(.U64, above, mut b.view_of_mut(), mut t)) is .Err(_)
+    let text: Vec<str> = ["NaN", "Infinity", "-Infinity", "1e500"]
+    for number in text {
+        let v = std.json.Value.Number(std.json.Number { text: number.clone() })
+        assert (try decode_field_json(.F64, v, mut b.view_of_mut(), mut t)) is .Err(_)
+    }
+}
+
+test "malformed layouts fail before using offsets or array strides" {
+    let d = Descriptor.new("shape", 3, [FieldDescriptor.new("v", .U32, 0)], Vec.filled(4, 0u8))
+    assert (try d.validate()) is .Err(_)
+    d.align = 4
+    d.size = 8
+    assert (try d.validate()) is .Err(_)
+    d.size = 4
+    d.fields[0].kind = .Enum { slug: "choice", size: 4, variants: [
+        VariantDescriptor { name: "First", discriminant: 0, fields: [] },
+        VariantDescriptor { name: "Second", discriminant: 0, fields: [] },
+    ] }
+    assert (try d.validate()) is .Err(_)
+    d.fields[0].kind = .Array { elem: Box.new(FieldKind.U64), len: 1, stride: 4 }
+    assert (try d.validate()) is .Err(_)
+    let bytes = d.default_bytes.clone()
+    let t = SymbolTable.new()
+    let input = std.json.Value.parse("[1]")?
+    assert (try decode_field_json(d.fields[0].kind, input, mut bytes.view_of_mut(), mut t)) is .Err(_)
+    let overflow: FieldKind = .Array { elem: Box.new(FieldKind.U32), len: 0x4000000000000001, stride: 4 }
+    assert (try encode_field_json(overflow, bytes, t)) is .Err(_)
+}
+
+test "reflection rejects non-finite RON nodes even without parsing source text" {
+    let b: [u8; 8] = [0; 8]
+    let t = SymbolTable.new()
+    let span = mycelium.ron.Span { start: 10, end: 13, line: 3, col: 2 }
+    let values: Vec<u64> = [0x7ff8000000000000, 0xfff0000000000000, 0x7ff0000000000000]
+    for bits in values {
+        let node = mycelium.ron.Node { value: .Float(std.f64.from_bits(bits)), span }
+        assert (try decode_field_ron(.F64, node, mut b, mut t)) is .Err(_)
+    }
+}
+
+test "bundle ranges may touch or be out of order but cannot alias" {
+    let block: [u8; 128] = [5; 128]
+    let files: Vec<BundleFile> = [BundleFile { path: "a", bytes: block }, BundleFile { path: "b", bytes: block }]
+    let data = pack_bundle(files)?
+    // Offsets in the wire table follow each one-byte name and its length.
+    data.put_u64_le(74, 128)
+    assert (try BundleReader.from_bytes(data)) is .Err(.OverlappingPayloads)
+    data.put_u64_le(74, 192)
+    assert (try BundleReader.from_bytes(data)) is .Err(.OverlappingPayloads)
+    data.put_u64_le(21, 256)
+    assert (try BundleReader.from_bytes(data)) is .Err(.OverlappingPayloads)
+    data.put_u64_le(74, 128)
+    let reversed = BundleReader.from_bytes(data)?
+    reversed.verify_hashes()?
+    assert reversed.entries()[0].path == "a" && reversed.entries()[0].offset == 256
+
+    let empty: Vec<BundleFile> = [BundleFile { path: "a", bytes: block }, BundleFile { path: "b", bytes: b"" }]
+    let archive = pack_bundle(empty)?
+    let offsets: Vec<u64> = [128, 192, 256]
+    for offset in offsets {
+        archive.put_u64_le(74, offset)
+        let reader = BundleReader.from_bytes(archive)?
+        reader.verify_hashes()?
+        assert reader.get("b") is .Some(payload) && payload.len() == 0
+    }
+}
+
+test "tuple variants use descriptor order and failed patches preserve the whole row" {
+    let d = reflected()
+    let row = d.default_bytes.clone()
+    let syms = SymbolTable.new()
+    let doc = mycelium.ron.parse("(mode:Run(2.25))")?
+    decode_component_ron_patch(d, doc.root, mut row.view_of_mut(), mut syms)?
+    assert std.bytes.load_u32_le(row, 152) == 7 && std.bytes.load_u32_le(row, 156) == 0x40100000
+    let before = row.clone()
+    let bad: Vec<str> = [
+        "(count:9, mode:Run())",
+        "(count:9, mode:Run(2,3))",
+        "(count:9, mode:Run(false))",
+        "(mode:(Run:Walk(2.25)))",
+        "(mode:(Run:Walk(speed:2.25)))",
+    ]
+    for source in bad {
+        let patch = mycelium.ron.parse(source)?
+        assert (try decode_component_ron_patch(d, patch.root, mut row.view_of_mut(), mut syms)) is .Err(_)
+        assert std.bytes.eq(row, before)
+    }
+    let bad_json: Vec<str> = [
+        r#"{"count":9,"mode":{"Run":{"speed":false}}}"#,
+        r#"{"mode":{"Run":{}}}"#,
+    ]
+    for text in bad_json {
+        let json = std.json.Value.parse(text)?
+        assert (try decode_component_json_patch(d, json, mut row.view_of_mut(), mut syms)) is .Err(_)
+        assert std.bytes.eq(row, before)
+    }
+}
+
+test "direct enum decode commits all tuple items together" {
+    let kind: FieldKind = .Enum { slug: "motion", size: 12, variants: [
+        VariantDescriptor { name: "Move", discriminant: 5, fields: [
+            FieldDescriptor.new("x", .F32, 8), FieldDescriptor.new("y", .F32, 4),
+        ] },
+    ] }
+    let syms = SymbolTable.new()
+    let bytes = Vec.filled(12, 0u8)
+    let doc = mycelium.ron.parse("Move(1.0,2.0)")?
+    decode_field_ron(kind, doc.root, mut bytes.view_of_mut(), mut syms)?
+    assert std.bytes.load_u32_le(bytes, 8) == 0x3f800000 && std.bytes.load_u32_le(bytes, 4) == 0x40000000
+    let before = bytes.clone()
+    let bad = mycelium.ron.parse("Move(9.0,false)")?
+    assert (try decode_field_ron(kind, bad.root, mut bytes.view_of_mut(), mut syms)) is .Err(_)
+    assert std.bytes.eq(bytes, before)
+    let json = std.json.Value.parse(r#"{"Move":{"x":9,"y":false}}"#)?
+    assert (try decode_field_json(kind, json, mut bytes.view_of_mut(), mut syms)) is .Err(_)
+    assert std.bytes.eq(bytes, before)
+}
+
+test "field ranges cannot overlap inside a row, record or even an inactive variant" {
+    let fields: Vec<FieldDescriptor> = [FieldDescriptor.new("a", .U32, 8), FieldDescriptor.new("b", .U32, 6)]
+    let d = Descriptor.new("state", 4, fields.clone(), Vec.filled(12, 0u8))
+    assert (try d.validate()) is .Err(_)
+    d.fields = [FieldDescriptor.new("nested", .Record { slug: "child", size: 12, fields: fields.clone() }, 0)]
+    assert (try d.validate()) is .Err(_)
+    let offsets: Vec<u64> = [6, 2, 4]
+    for offset in offsets {
+        fields[1].offset = offset
+        d.fields[0].kind = .Enum { slug: "choice", size: 12, variants: [
+            VariantDescriptor { name: "None", discriminant: 0, fields: [] },
+            VariantDescriptor { name: "Pair", discriminant: 1, fields: fields.clone() },
+        ] }
+        if offset == 4 { d.validate()? }
+        else { assert (try d.validate()) is .Err(_) }
+    }
+}
+
+test "slugs and component size obey the registration contract" {
+    let invalid_names: Vec<str> = ["", "Bad Name", "A", "two words", "1st", "_first", "health_", "health__points"]
+    for slug in invalid_names {
+        let bad = Descriptor.new(slug.clone(), 4, [FieldDescriptor.new("v", .U32, 0)], Vec.filled(4, 0u8))
+        assert (try bad.validate()) is .Err(_)
+    }
+    let d = Descriptor.new("unit_3d", 8, [FieldDescriptor.new("v", .U32, 0)], Vec.filled(4, 0u8))
+    assert (try d.validate()) is .Err(_)
+    d.align = 4
+    d.validate()?
+    d.fields[0].kind = .Record { slug: "Bad", size: 4, fields: [] }
+    assert (try d.validate()) is .Err(_)
+    d.fields[0].kind = .Enum { slug: "bad name", size: 4, variants: [
+        VariantDescriptor { name: "Idle", discriminant: 0, fields: [] },
+    ] }
+    assert (try d.validate()) is .Err(_)
+}
+
+test "default padding must be zero in rows, records, strides and unused enum bytes" {
+    let d = reflected()
+    let padding: Vec<u64> = [2, 130, 136, 143, 151, 156]
+    for offset in padding {
+        d.default_bytes[offset] = 1
+        assert (try d.validate()) is .Err(_)
+        d.default_bytes[offset] = 0
+    }
+    d.default_bytes[152] = 7
+    d.default_bytes.put_u32_le(156, 0x40100000)
+    d.validate()?
+}
+
+test "only the active enum variant may occupy default payload bytes" {
+    let kind: FieldKind = .Enum { slug: "choice", size: 12, variants: [
+        VariantDescriptor { name: "Wide", discriminant: 0, fields: [FieldDescriptor.new("value", .U64, 4)] },
+        VariantDescriptor { name: "Narrow", discriminant: 1, fields: [FieldDescriptor.new("value", .U16, 8)] },
+    ] }
+    let d = Descriptor.new("state", 4, [FieldDescriptor.new("choice", kind, 0)], Vec.filled(12, 0u8))
+    d.default_bytes[0] = 1
+    d.default_bytes[8] = 5
+    d.validate()?
+    d.default_bytes[4] = 7
+    assert (try d.validate()) is .Err(_)
+    d.default_bytes[0] = 0
+    d.validate()?
+}
+
+test "SliceId retains unsigned precision through RON, JSON, canonical hashing and migration" {
+    let d = Descriptor.new("inventory", 8, [FieldDescriptor.new("items", .SliceId, 0)], Vec.filled(8, 0u8))
+    d.validate()?
+    let syms = SymbolTable.new()
+    let live = d.default_bytes.clone()
+    let doc = mycelium.ron.parse("(items:18446744073709551614)")?
+    decode_component_ron_patch(d, doc.root, mut live.view_of_mut(), mut syms)?
+    let id = SliceId { raw: std.bytes.load_u64_le(live, 0) }
+    assert !id.is_empty() && id.raw == 0xfffffffffffffffe
+    let json = encode_component_json(d, live, syms)?
+    assert json.get("items")?.as_u64() == .Some(18446744073709551614)
+    let wire = std.json.Value.parse(json.encode())?
+    let decoded = d.default_bytes.clone()
+    decode_component_json_patch(d, wire, mut decoded.view_of_mut(), mut syms)?
+    assert std.bytes.eq(decoded, live)
+    let h = sgl.core.StateHasher.new()
+    h.u64(d.slug_hash)
+    h.u64(0xfffffffffffffffe)
+    assert digest(d, live)? == h.finish()
+
+    let new = Descriptor.new("inventory", 8, [FieldDescriptor.new("items", .SliceId, 8)], Vec.filled(16, 0u8))
+    let plan = MigrationPlan.compute(d, new)
+    let prior = d.default_bytes.clone()
+    prior.put_u64_le(0, 12)
+    let authored = new.default_bytes.clone()
+    authored.put_u64_le(8, 35)
+    let out = new.default_bytes.clone()
+    plan.migrate_row(live, .Some(prior.view_of()), .Some(authored.view_of()), mut out.view_of_mut())?
+    assert std.bytes.load_u64_le(out, 8) == 0xfffffffffffffffe
+    plan.migrate_row(prior, .Some(prior.view_of()), .Some(authored.view_of()), mut out.view_of_mut())?
+    assert std.bytes.load_u64_le(out, 8) == 35
+    plan.migrate_row(d.default_bytes, .Some(prior.view_of()), .Some(authored.view_of()), mut out.view_of_mut())?
+    assert (SliceId { raw: std.bytes.load_u64_le(out, 8) }).is_empty()
+}
+
+test "migration detects a bytewise change from positive to negative zero" {
+    let old = Descriptor.new("lift", 4, [FieldDescriptor.new("speed", .F32, 0)], Vec.filled(4, 0u8))
+    let new = Descriptor.new("lift", 4, old.fields.clone(), Vec.filled(4, 0u8))
+    new.default_bytes.put_u32_le(0, 0x3f800000)
+    let live: [u8; 4] = [0, 0, 0, 128]
+    let out: [u8; 4] = [0; 4]
+    MigrationPlan.compute(old, new).migrate_row(live, .None, .None, mut out)?
+    assert std.bytes.load_u32_le(out, 0) == 0x80000000
+}
+
+test "integer widening preserves signed minima and the unsigned maximum" {
+    let old = Descriptor.new("limits", 4, [
+        FieldDescriptor.new("a", .I8, 0), FieldDescriptor.new("b", .I8, 1),
+        FieldDescriptor.new("c", .I8, 2), FieldDescriptor.new("d", .I8, 3),
+        FieldDescriptor.new("e", .U32, 4), FieldDescriptor.new("f", .I32, 8),
+    ], Vec.filled(12, 0u8))
+    let new = Descriptor.new("limits", 8, [
+        FieldDescriptor.new("a", .I32, 0), FieldDescriptor.new("b", .I64, 8),
+        FieldDescriptor.new("c", .F32, 4), FieldDescriptor.new("d", .F64, 16),
+        FieldDescriptor.new("e", .U64, 24), FieldDescriptor.new("f", .F64, 32),
+    ], Vec.filled(40, 0u8))
+    let live: [u8; 12] = [128, 128, 128, 128, 255, 255, 255, 255, 1, 0, 0, 128]
+    let out: [u8; 40] = [0; 40]
+    MigrationPlan.compute(old, new).migrate_row(live, .None, .None, mut out)?
+    assert std.bytes.load_u32_le(out, 0).to_i32() == -128
+    assert std.bytes.load_u64_le(out, 8).to_i64() == -128
+    assert std.f32.from_bits(std.bytes.load_u32_le(out, 4)) == -128.0
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 16)) == -128.0
+    assert std.bytes.load_u64_le(out, 24) == 4294967295
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 32)) == -2147483647.0
+}

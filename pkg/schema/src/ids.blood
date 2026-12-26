@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.schema
+
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x0100000001b3 }
+    h
+}
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EntityId { priv bits: u64 }
+pub const EntityId.LOCAL_SLOT_BIT: u32 = 0x80000000
+pub fn EntityId.new(slot: u32, generation: u32) -> Option<EntityId> {
+    EntityId.from_raw((generation.to_u64() << 32) | slot.to_u64())
+}
+pub fn EntityId.new_local(idx: u32, generation: u32) -> Option<EntityId> {
+    if idx >= EntityId.LOCAL_SLOT_BIT { return .None }
+    EntityId.new(idx | EntityId.LOCAL_SLOT_BIT, generation)
+}
+pub fn EntityId.from_raw(bits: u64) -> Option<EntityId> {
+    if bits >> 32 == 0 { .None } else { .Some(EntityId { bits }) }
+}
+pub fn EntityId.raw(id: EntityId) -> u64 { id.bits }
+pub fn EntityId.slot(id: EntityId) -> u32 { id.bits.to_u32() }
+pub fn EntityId.generation(id: EntityId) -> u32 { (id.bits >> 32).to_u32() }
+pub fn EntityId.is_local(id: EntityId) -> bool { id.slot() >= EntityId.LOCAL_SLOT_BIT }
+pub fn EntityId.table_slot(id: EntityId) -> u32 { id.slot() & 0x7fffffff }
+impl sgl.core.CanonicalWrite for EntityId {
+    fn canonical_write(v: EntityId, mut out: sgl.core.StateHasher) { out.u64(v.bits) }
+}
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PodEntityId { pub value: u64 }
+pub const PodEntityId.NONE: PodEntityId = PodEntityId { value: 0 }
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ComponentId { pub value: u16 }
+pub const ComponentId.UNBOUND: ComponentId = ComponentId { value: 65535 }
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SymbolId { pub value: u32 }
+pub const SymbolId.EMPTY: SymbolId = SymbolId { value: 0 }
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BlobId { pub value: u64 }
+pub const BlobId.EMPTY: BlobId = BlobId { value: 0 }
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SliceId { pub raw: u64 }
+pub const SliceId.EMPTY: SliceId = SliceId { raw: 0 }
+pub fn SliceId.is_empty(id: SliceId) -> bool { id.raw == 0 }
+impl sgl.core.CanonicalWrite for SliceId {
+    fn canonical_write(v: SliceId, mut out: sgl.core.StateHasher) { out.u64(v.raw) }
+}
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LineageId { pub value: u32 }
+pub const LineageId.DYNAMIC: LineageId = LineageId { value: 0 }
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct AssetId { pub value: u64 }
+pub const AssetId.NONE: AssetId = AssetId { value: 0 }
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EntityFlags { pub value: u16 }
+pub const EntityFlags.NONE: EntityFlags = EntityFlags { value: 0 }
+pub const EntityFlags.VISIBLE: EntityFlags = EntityFlags { value: 1 }
+pub const EntityFlags.ENABLED: EntityFlags = EntityFlags { value: 2 }
+pub const EntityFlags.PERSISTENT: EntityFlags = EntityFlags { value: 4 }
+pub const EntityFlags.STATIC: EntityFlags = EntityFlags { value: 8 }
+pub const EntityFlags.LOCAL_ONLY: EntityFlags = EntityFlags { value: 16 }
+pub const EntityFlags.DEFAULT_ACTOR: EntityFlags = EntityFlags { value: 3 }
+pub const EntityFlags.DEFAULT_STATIC: EntityFlags = EntityFlags { value: 11 }
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ComponentFlags { pub value: u16 }
+pub const ComponentFlags.NONE: ComponentFlags = ComponentFlags { value: 0 }
+pub const ComponentFlags.REPLICATED: ComponentFlags = ComponentFlags { value: 1 }
+pub const ComponentFlags.PREDICTED: ComponentFlags = ComponentFlags { value: 2 }
+pub const ComponentFlags.SPATIAL: ComponentFlags = ComponentFlags { value: 4 }
+pub const ComponentFlags.TUNEABLE: ComponentFlags = ComponentFlags { value: 8 }
+
+pub fn PodEntityId.some(id: EntityId) -> PodEntityId { PodEntityId { value: id.raw() } }
+pub fn PodEntityId.from_option(id: Option<EntityId>) -> PodEntityId {
+    match id { .Some(v) => PodEntityId.some(v), .None => PodEntityId.NONE }
+}
+pub fn PodEntityId.get(id: PodEntityId) -> Option<EntityId> { EntityId.from_raw(id.value) }
+pub fn PodEntityId.is_none(id: PodEntityId) -> bool { id.get() is .None }
+
+pub fn AssetId.is_none(id: AssetId) -> bool { id.value == 0 }
+priv fn path_start(s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '/' || s[i] == 92 { i += 1 }
+        else if s[i] == '.' && i + 1 < s.len() && (s[i + 1] == '/' || s[i + 1] == 92) { i += 2 }
+        else { break }
+    }
+    i
+}
+pub fn normalize_asset_path(path: str) -> str {
+    let normalized = path.replace("\\", "/")
+    normalized[path_start(normalized)..].clone()
+}
+@overflow(wrap)
+pub fn AssetId.from_path(path: str) -> AssetId {
+    let bytes: [u8] = path
+    let start = path_start(bytes)
+    if start == bytes.len() { return AssetId.NONE }
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes[start..] {
+        let canonical: u8 = if b == 92 { '/' } else { b }
+        h = (h ^ canonical.to_u64()) * 0x0100000001b3
+    }
+    AssetId { value: h }
+}
+
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct ChunkCoord { pub x: i32, pub y: i32, pub z: i32 }
+pub const ChunkCoord.ZERO: ChunkCoord = ChunkCoord { x: 0, y: 0, z: 0 }
+pub fn ChunkCoord.new(x: i32, y: i32, z: i32) -> ChunkCoord { ChunkCoord { x, y, z } }
+impl Ord for ChunkCoord {
+    fn unordered(v: ChunkCoord) -> bool { false }
+    fn cmp(a: ChunkCoord, b: ChunkCoord) -> std.Ordering {
+        if a.y != b.y { return a.y.cmp(b.y) }
+        if a.z != b.z { return a.z.cmp(b.z) }
+        a.x.cmp(b.x)
+    }
+}
+impl sgl.core.CanonicalWrite for ChunkCoord {
+    fn canonical_write(v: ChunkCoord, mut out: sgl.core.StateHasher) {
+        out.i32(v.x)
+        out.i32(v.y)
+        out.i32(v.z)
+    }
+}
+
+pub fn EntityFlags.contains(f: EntityFlags, flag: EntityFlags) -> bool {
+    (f.value & flag.value) == flag.value
+}
+pub fn EntityFlags.with(f: EntityFlags, flag: EntityFlags, enabled: bool) -> EntityFlags {
+    EntityFlags { value: if enabled { f.value | flag.value } else { f.value & (flag.value ^ 0xffff) } }
+}
+pub fn ComponentFlags.contains(f: ComponentFlags, flag: ComponentFlags) -> bool {
+    (f.value & flag.value) == flag.value
+}
+pub fn ComponentFlags.union(f: ComponentFlags, flag: ComponentFlags) -> ComponentFlags {
+    ComponentFlags { value: f.value | flag.value }
+}

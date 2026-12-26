@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.schema
+
+pub enum FieldMigrationOp {
+    CopyExact { old_offset: u64, new_offset: u64, size: u64 },
+    Widen { old_offset: u64, new_offset: u64, old_kind: FieldKind, new_kind: FieldKind },
+    TakeNewDefault { new_offset: u64, size: u64 },
+}
+
+pub struct MigrationPlan {
+    pub slug: str,
+    pub old_size: u64,
+    pub new_size: u64,
+    priv old_default: Vec<u8>,
+    priv new_default: Vec<u8>,
+    pub ops: Vec<FieldMigrationOp>,
+    pub notices: Vec<str>,
+}
+
+priv fn can_widen(src: FieldKind, dst: FieldKind) -> bool {
+    match src {
+        .I8 | .I16 => dst is .I32 | .I64 | .F32 | .F64,
+        .I32 => dst is .I64 | .F64,
+        .U8 | .U16 => dst is .U32 | .U64,
+        .U32 => dst is .U64,
+        .F32 => dst is .F64,
+        _ => false,
+    }
+}
+
+pub fn MigrationPlan.compute(old: Descriptor, new: Descriptor) -> MigrationPlan {
+    let ops = Vec.new<FieldMigrationOp>()
+    let notices = Vec.new<str>()
+    for f in new.fields {
+        if old.field(f.name) is .Some(prev) {
+            // Opaque handles such as SliceId migrate only as the same kind, never as integers.
+            if prev.kind == f.kind && prev.size == f.size {
+                ops.push(.CopyExact { old_offset: prev.offset, new_offset: f.offset, size: f.size })
+                continue
+            }
+            if can_widen(prev.kind, f.kind) {
+                ops.push(.Widen {
+                    old_offset: prev.offset, new_offset: f.offset,
+                    old_kind: prev.kind.clone(), new_kind: f.kind.clone(),
+                })
+                continue
+            }
+            notices.push("${new.slug}.${f.name} changed from ${prev.kind.tag()} to ${f.kind.tag()}. Reset to authored value.")
+        }
+        ops.push(.TakeNewDefault { new_offset: f.offset, size: f.size })
+    }
+    MigrationPlan {
+        slug: new.slug.clone(), old_size: old.size, new_size: new.size,
+        old_default: old.default_bytes.clone(), new_default: new.default_bytes.clone(),
+        ops, notices,
+    }
+}
+
+priv fn widened_bits(src: FieldKind, dst: FieldKind, b: [u8]) -> u64 {
+    if src is .F32 { return std.f32.from_bits(read_bits(b).to_u32()).to_f64().to_bits() }
+    if src is .U8 | .U16 | .U32 { return read_bits(b) }
+    let n = signed_bits(b)
+    match dst {
+        .F32 => n.to_f32().to_bits().to_u64(),
+        .F64 => n.to_f64().to_bits(),
+        _ => n.to_u64(),
+    }
+}
+
+pub fn MigrationPlan.migrate_row(p: MigrationPlan, old_live: [u8], old_authored: Option<[u8]>,
+    new_authored: Option<[u8]>, mut out_new: [u8]) fails { CodecError } {
+    let before = old_authored ?? p.old_default.view_of()
+    let after = new_authored ?? p.new_default.view_of()
+    if before.len() != p.old_size || old_live.len() != p.old_size ||
+       after.len() != p.new_size || out_new.len() != p.new_size {
+        fail invalid(p.slug, "wrong migration row size")
+    }
+    let _ = std.slice.copy_bytes(mut out_new, after)
+    for op in p.ops {
+        let (a, b, width, target) = match op {
+            .CopyExact { old_offset, new_offset, size } => (old_offset, new_offset, size, size),
+            .Widen { old_offset, new_offset, old_kind, new_kind } =>
+                (old_offset, new_offset, old_kind.byte_size(), new_kind.byte_size()),
+            .TakeNewDefault { .. } => continue,
+        }
+        if a > p.old_size || width > p.old_size - a || b > p.new_size || target > p.new_size - b {
+            fail invalid(p.slug, "migration field out of bounds")
+        }
+        let live = old_live[a..a + width]
+        // Match Rust Mycelium byte for byte, including signed zero and nested padding.
+        // Only an untouched field inherits the new authored value.
+        if std.bytes.eq(live, before[a..a + width]) { continue }
+        if op is .Widen { old_kind, new_kind, .. } {
+            if !can_widen(old_kind, new_kind) { fail invalid(p.slug, "invalid widening") }
+            write_bits(mut out_new[b..b + target], widened_bits(old_kind, new_kind, live))
+        } else {
+            let _ = std.slice.copy_bytes(mut out_new[b..b + target], live)
+        }
+    }
+}

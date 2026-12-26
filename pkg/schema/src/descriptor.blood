@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.schema
+
+@derive(Eq)
+pub enum FieldKind {
+    Bool, U8, U16, U32, U64, I8, I16, I32, I64, F32, F64,
+    Vec2, Vec3, Vec4, IVec2, IVec3, Quat, Mat4, ChunkCoord,
+    EntityId, SymbolId, AssetId, BlobId, SliceId,
+    Array { elem: Box<FieldKind>, len: u64, stride: u64 },
+    Record { slug: str, size: u64, fields: Vec<FieldDescriptor> },
+    Enum { slug: str, size: u64, variants: Vec<VariantDescriptor> },
+}
+
+pub fn FieldKind.byte_size(k: FieldKind) -> u64 {
+    match k {
+        .Bool | .U8 | .I8 => 1,
+        .U16 | .I16 => 2,
+        .U32 | .I32 | .F32 | .SymbolId => 4,
+        .U64 | .I64 | .F64 | .Vec2 | .IVec2 | .EntityId | .AssetId | .BlobId | .SliceId => 8,
+        .Vec3 | .IVec3 | .ChunkCoord => 12,
+        .Vec4 | .Quat => 16,
+        .Mat4 => 64,
+        .Array { len, stride, .. } => std.u64.saturating_mul(len, stride),
+        .Record { size, .. } | .Enum { size, .. } => size,
+    }
+}
+
+pub fn FieldKind.tag(k: FieldKind) -> str {
+    match k {
+        .Bool => "bool",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .I8 => "i8",
+        .I16 => "i16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .F32 => "f32",
+        .F64 => "f64",
+        .Vec2 => "Vec2",
+        .Vec3 => "Vec3",
+        .Vec4 => "Vec4",
+        .IVec2 => "IVec2",
+        .IVec3 => "IVec3",
+        .Quat => "Quat",
+        .Mat4 => "Mat4",
+        .ChunkCoord => "ChunkCoord",
+        .EntityId => "EntityId",
+        .SymbolId => "SymbolId",
+        .AssetId => "AssetId",
+        .BlobId => "BlobId",
+        .SliceId => "SliceId",
+        .Array { .. } => "Array",
+        .Record { .. } => "Record",
+        .Enum { .. } => "Enum",
+    }
+}
+
+@derive(Eq)
+pub struct TuneRange { pub min: f64, pub max: f64, pub step: f64, pub unit: str }
+@derive(Eq)
+pub struct VariantDescriptor {
+    pub name: str,
+    pub discriminant: u32,
+    /// Offsets are measured from the enum's u32 tag.
+    pub fields: Vec<FieldDescriptor>,
+}
+@derive(Eq)
+pub struct FieldDescriptor {
+    pub name: str,
+    pub kind: FieldKind,
+    pub offset: u64,
+    pub size: u64,
+    pub tune: Option<TuneRange> = .None,
+}
+pub fn FieldDescriptor.new(move name: str, move kind: FieldKind, offset: u64) -> FieldDescriptor {
+    let size = kind.byte_size()
+    FieldDescriptor { name, kind, offset, size }
+}
+
+pub struct Descriptor {
+    pub slug: str,
+    pub slug_hash: u64,
+    pub size: u64,
+    pub align: u64,
+    pub flags: ComponentFlags = ComponentFlags.NONE,
+    pub fields: Vec<FieldDescriptor>,
+    pub default_bytes: Vec<u8>,
+    pub is_pod: bool = true,
+}
+pub fn Descriptor.new(move slug: str, align: u64, move fields: Vec<FieldDescriptor>, move default_bytes: Vec<u8>) -> Descriptor {
+    let slug_hash = fnv1a_64(slug)
+    let size = default_bytes.len()
+    Descriptor { slug, slug_hash, size, align, fields, default_bytes }
+}
+pub fn Descriptor.field(d: Descriptor, name: str) -> Option<view FieldDescriptor> from { d } {
+    find_field(d.fields, name)
+}
+priv fn find_field(fields: [FieldDescriptor], name: str) -> Option<view FieldDescriptor> from { fields } {
+    for f in fields { if f.name == name { return .Some(f) } }
+    .None
+}
+
+@derive(Show)
+pub struct CodecError {
+    pub path: str,
+    pub message: str,
+    pub line: u32 = 0,
+    pub col: u32 = 0,
+}
+
+priv fn invalid(path: str, message: str) -> CodecError {
+    CodecError { path: path.clone(), message: message.clone() }
+}
+
+priv fn valid_slug(s: [u8]) -> bool {
+    if s.len() == 0 || s[0] < 'a' || s[0] > 'z' { return false }
+    if s[s.len() - 1] == '_' { return false }
+    let prev_under = false
+    for c in s[1..] {
+        if c == '_' {
+            if prev_under { return false }
+            prev_under = true
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            prev_under = false
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Descriptor.validate(d: Descriptor) fails { CodecError } {
+    if !valid_slug(d.slug) || d.slug_hash != fnv1a_64(d.slug) { fail invalid(d.slug, "invalid slug or hash") }
+    if !d.is_pod { fail invalid(d.slug, "component must be Pod") }
+    if d.align == 0 || (d.align & (d.align - 1)) != 0 || d.size % d.align != 0 { fail invalid(d.slug, "invalid alignment") }
+    check_fields(d.fields, d.size, 0)?
+    if d.default_bytes.len() != d.size { fail invalid(d.slug, "wrong default size") }
+    let h = sgl.core.StateHasher.new()
+    walk_fields(d.fields, d.default_bytes, .Default, 0, mut h)?
+}
+
+priv fn check_fields(fields: [FieldDescriptor], size: u64, first: u64) fails { CodecError } {
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.name.is_empty() || find_field(fields[..i], f.name) is .Some(_) {
+            fail invalid(f.name, "empty or duplicate field")
+        }
+        if f.offset < first || f.offset > size || f.size > size - f.offset || f.kind.byte_size() != f.size {
+            fail invalid(f.name, "field outside layout or wrong size")
+        }
+        for prev in fields[..i] {
+            if f.size != 0 && prev.size != 0 && f.offset < prev.offset + prev.size && prev.offset < f.offset + f.size {
+                fail invalid(f.name, "overlapping fields")
+            }
+        }
+        check_kind(f.kind)?
+    }
+}
+
+priv fn check_kind(k: FieldKind) fails { CodecError } {
+    match k {
+        .Array { elem, len, stride } => {
+            if elem.is_empty() || stride == 0 || len > std.u64.MAX / stride || elem.view().byte_size() > stride {
+                fail invalid("array", "invalid element or stride")
+            }
+            check_kind(elem.view())?
+        },
+        .Record { slug, size, fields } => {
+            if !valid_slug(slug) { fail invalid(slug, "invalid record slug") }
+            check_fields(fields, size, 0)?
+        },
+        .Enum { slug, size, variants } => {
+            if !valid_slug(slug) { fail invalid(slug, "invalid enum slug") }
+            if size < 4 || variants.is_empty() { fail invalid(slug, "invalid enum layout") }
+            for i in 0..variants.len() {
+                let v = variants[i]
+                if v.name.is_empty() { fail invalid(slug, "empty variant name") }
+                for prev in variants.view_of()[..i] {
+                    if prev.name == v.name || prev.discriminant == v.discriminant {
+                        fail invalid(slug, "duplicate variant name or discriminant")
+                    }
+                }
+                check_fields(v.fields, size, 4)?
+            }
+        },
+        _ => {},
+    }
+}
+
+// StateHasher.bytes prepends a length. The v1 layout format uses raw UTF-8.
+priv fn hash_raw(mut h: sgl.core.StateHasher, bytes: [u8]) {
+    for b in bytes { h.u8(b) }
+}
+pub fn Descriptor.layout_hash(d: Descriptor) -> sgl.core.Digest {
+    let h = sgl.core.StateHasher.new()
+    hash_raw(mut h, "mycelium.schema.v1:")
+    hash_raw(mut h, d.slug)
+    h.u8(0)
+    h.u64(d.size)
+    h.u64(d.align)
+    layout_fields(mut h, d.fields)
+    h.finish()
+}
+priv fn layout_fields(mut h: sgl.core.StateHasher, fields: [FieldDescriptor]) {
+    h.u64(fields.len())
+    for f in fields {
+        hash_raw(mut h, f.name)
+        h.u8(0)
+        h.u64(f.offset)
+        h.u64(f.size)
+        layout_kind(mut h, f.kind)
+    }
+}
+priv fn layout_kind(mut h: sgl.core.StateHasher, k: FieldKind) {
+    hash_raw(mut h, k.tag())
+    h.u64(k.byte_size())
+    match k {
+        .Array { elem, len, stride } => {
+            h.u64(len)
+            h.u64(stride)
+            if !elem.is_empty() { layout_kind(mut h, elem.view()) }
+        },
+        .Record { slug, size, fields } => {
+            hash_raw(mut h, slug)
+            h.u64(size)
+            layout_fields(mut h, fields)
+        },
+        .Enum { slug, size, variants } => {
+            hash_raw(mut h, slug)
+            h.u64(size)
+            h.u64(variants.len())
+            for v in variants {
+                hash_raw(mut h, v.name)
+                h.u32(v.discriminant)
+                layout_fields(mut h, v.fields)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn kind_label(k: FieldKind) -> str {
+    match k {
+        .Array { elem, len, .. } if !elem.is_empty() => "[${kind_label(elem.view())}; $len]",
+        .Record { slug, .. } | .Enum { slug, .. } => slug.clone(),
+        _ => k.tag(),
+    }
+}
+
+pub fn Descriptor.to_json(d: Descriptor) -> std.json.Value {
+    let o = std.json.object()
+    o.push("slug", .Str(d.slug.clone()))
+    o.push("slug_hash", std.json.Value.from_u64(d.slug_hash))
+    o.push("size", std.json.Value.from_u64(d.size))
+    o.push("align", std.json.Value.from_u64(d.align))
+    o.push("replicated", .Bool(d.flags.contains(ComponentFlags.REPLICATED)))
+    o.push("predicted", .Bool(d.flags.contains(ComponentFlags.PREDICTED)))
+    o.push("spatial", .Bool(d.flags.contains(ComponentFlags.SPATIAL)))
+    o.push("tuneable", .Bool(d.flags.contains(ComponentFlags.TUNEABLE)))
+    o.push("is_pod", .Bool(d.is_pod))
+    let items = std.buf.new<std.json.Value>()
+    for f in d.fields {
+        let obj = std.json.object()
+        obj.push("name", .Str(f.name.clone()))
+        obj.push("kind", .Str(kind_label(f.kind)))
+        obj.push("offset", std.json.Value.from_u64(f.offset))
+        obj.push("size", std.json.Value.from_u64(f.size))
+        if f.tune is .Some(t) {
+            let range = std.json.object()
+            range.push("min", std.json.Value.from_f64(t.min))
+            range.push("max", std.json.Value.from_f64(t.max))
+            range.push("step", std.json.Value.from_f64(t.step))
+            range.push("unit", .Str(t.unit.clone()))
+            obj.push("tune", range.finish())
+        } else { obj.push("tune", .Null) }
+        items.push(obj.finish())
+    }
+    o.push("fields", .List(items))
+    o.finish()
+}

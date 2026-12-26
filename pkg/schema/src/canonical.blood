@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.schema
+
+// Scalar access is little-endian, independent of the CPU's native representation.
+// Callers pass a checked scalar field (1, 2, 4 or 8 bytes).
+priv fn read_bits(bytes: [u8]) -> u64 {
+    match bytes.len() {
+        1 => bytes[0].to_u64(),
+        2 => std.bytes.load_u16_le(bytes, 0).to_u64(),
+        4 => std.bytes.load_u32_le(bytes, 0).to_u64(),
+        8 => std.bytes.load_u64_le(bytes, 0),
+        _ => 0,
+    }
+}
+priv fn write_bits(mut dst: [u8], bits: u64) {
+    for i in 0..dst.len() { dst[i] = (bits >> (8 * i)).to_u8() }
+}
+priv fn signed_bits(bytes: [u8]) -> i64 {
+    let v = read_bits(bytes)
+    match bytes.len() {
+        1 => v.to_i8().to_i64(),
+        2 => v.to_i16().to_i64(),
+        4 => v.to_i32().to_i64(),
+        _ => v.to_i64(),
+    }
+}
+
+pub fn Descriptor.hash_canonical_bytes(d: Descriptor, bytes: [u8], mut hasher: sgl.core.StateHasher) fails { CodecError } {
+    if bytes.len() != d.size { fail invalid(d.slug, "wrong row size") }
+    hasher.u64(d.slug_hash)
+    walk_fields(d.fields, bytes, .Hash, 0, mut hasher)?
+}
+pub fn validate_finite_bytes(schema: Descriptor, bytes: [u8]) fails { CodecError } {
+    if bytes.len() != schema.size { fail invalid(schema.slug, "wrong row size") }
+    let h = sgl.core.StateHasher.new()
+    walk_fields(schema.fields, bytes, .Validate, 0, mut h)?
+}
+
+@derive(Copy)
+priv enum WalkMode { Hash, Validate, Default }
+
+// Fields are declared in canonical order, which need not be offset order.
+// Skip the tag of an active enum and check only gaps between non-empty fields.
+priv fn check_gaps(fields: [FieldDescriptor], bytes: [u8], first: u64) fails { CodecError } {
+    let cursor = first
+    while cursor < bytes.len() {
+        let start = bytes.len()
+        let end = bytes.len()
+        for f in fields {
+            if f.size != 0 && f.offset >= cursor && f.offset < start {
+                start = f.offset
+                end = start + f.size
+            }
+        }
+        check_zero(bytes[cursor..start])?
+        cursor = end
+    }
+}
+priv fn check_zero(bytes: [u8]) fails { CodecError } {
+    for b in bytes { if b != 0 { fail invalid("default_bytes", "nonzero padding") } }
+}
+
+priv fn walk_fields(fields: [FieldDescriptor], bytes: [u8], mode: WalkMode, first: u64, mut h: sgl.core.StateHasher) fails { CodecError } {
+    if mode is .Default { check_gaps(fields, bytes, first)? }
+    for f in fields {
+        if f.offset > bytes.len() || f.size > bytes.len() - f.offset { fail invalid(f.name, "field out of bounds") }
+        walk_value(f.kind, bytes[f.offset..f.offset + f.size], f.name, mode, mut h)?
+    }
+}
+
+priv fn walk_value(k: FieldKind, b: [u8], name: str, mode: WalkMode, mut h: sgl.core.StateHasher) fails { CodecError } {
+    if b.len() != k.byte_size() { fail invalid(name, "wrong field size") }
+    match k {
+        .Array { elem, len, stride } => {
+            if elem.is_empty() || stride == 0 || elem.view().byte_size() > stride { fail invalid(name, "invalid array") }
+            let width = elem.view().byte_size()
+            for i in 0..len {
+                let at = i * stride
+                walk_value(elem.view(), b[at..at + width], name, mode, mut h)?
+                if mode is .Default { check_zero(b[at + width..at + stride])? }
+            }
+        },
+        .Record { fields, .. } => walk_fields(fields, b, mode, 0, mut h)?,
+        .Enum { variants, .. } => {
+            if b.len() < 4 { fail invalid(name, "missing enum tag") }
+            let disc = std.bytes.load_u32_le(b, 0)
+            if mode is .Hash { h.u32(disc) }
+            for v in variants {
+                if v.discriminant == disc {
+                    walk_fields(v.fields, b, mode, 4, mut h)?
+                    return
+                }
+            }
+            fail invalid(name, "unknown enum tag")
+        },
+        .F64 => {
+            let bits = read_bits(b)
+            let v = std.f64.from_bits(bits)
+            if !std.f64.is_finite(v) { fail invalid(name, "non-finite f64") }
+            if mode is .Hash { h.u64(if v == 0.0 { 0 } else { bits }) }
+        },
+        .F32 | .Vec2 | .Vec3 | .Vec4 | .Quat | .Mat4 => {
+            for i in 0..(b.len() / 4) {
+                let bits = std.bytes.load_u32_le(b, i * 4)
+                let v = std.f32.from_bits(bits)
+                if !std.f32.is_finite(v) { fail invalid(name, "non-finite f32") }
+                if mode is .Hash { h.u32(if v == 0.0 { 0 } else { bits }) }
+            }
+        },
+        .Bool => {
+            if b[0] > 1 { fail invalid(name, "invalid bool") }
+            if mode is .Hash { h.bool(b[0] != 0) }
+        },
+        .SliceId => {
+            if mode is .Hash { h.write(SliceId { raw: read_bits(b) }) }
+        },
+        _ => {
+            if k is .EntityId && read_bits(b) != 0 && EntityId.from_raw(read_bits(b)) is .None {
+                fail invalid(name, "invalid entity generation")
+            }
+            if mode is .Hash { hash_raw(mut h, b) }
+        },
+    }
+}

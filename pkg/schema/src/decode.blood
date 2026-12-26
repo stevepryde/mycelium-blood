@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.schema
+
+priv fn at_span(path: str, span: mycelium.ron.Span, message: str) -> CodecError {
+    CodecError { path: path.clone(), message: message.clone(), line: span.line, col: span.col }
+}
+
+pub fn decode_component_ron_patch(d: Descriptor, node: mycelium.ron.Node, mut dst: [u8], mut symbols: SymbolTable) fails { CodecError } {
+    if dst.len() != d.size { fail at_span(d.slug, node.span, "wrong row size") }
+    check_fields(d.fields, d.size, 0)?
+    let row = std.slice.to_vec(dst)
+    decode_fields(d.fields, node, d.slug, false, mut row.view_of_mut(), mut symbols)?
+    validate_finite_bytes(d, row)?
+    let _ = std.slice.copy_bytes(mut dst, row)
+}
+
+pub fn decode_field_ron(k: FieldKind, node: mycelium.ron.Node, mut dst: [u8], mut symbols: SymbolTable) fails { CodecError } {
+    if dst.len() != k.byte_size() { fail at_span("field", node.span, "wrong field size") }
+    check_kind(k)?
+    let field = std.slice.to_vec(dst)
+    decode_value(k, node, "field", mut field.view_of_mut(), mut symbols)?
+    let h = sgl.core.StateHasher.new()
+    walk_value(k, field, "field", .Validate, mut h)?
+    let _ = std.slice.copy_bytes(mut dst, field)
+}
+
+priv fn decode_fields(fields: [FieldDescriptor], n: mycelium.ron.Node, path: str,
+    require_all: bool, mut dst: [u8], mut symbols: SymbolTable) fails { CodecError } {
+    let seen = std.BTreeSet.new<str>()
+    match n.value {
+        .Struct { fields: members, .. } => {
+            for m in members {
+                decode_member(fields, m.name, m.span, m.value, path, mut seen, mut dst, mut symbols)?
+            }
+        },
+        .Map(entries) => {
+            for e in entries {
+                match e.key.value {
+                    .Str(key) | .Ident(key) => decode_member(fields, key, e.key.span, e.value, path, mut seen, mut dst, mut symbols)?,
+                    _ => fail at_span(path, e.key.span, "expected field name"),
+                }
+            }
+        },
+        _ => fail at_span(path, n.span, "expected record"),
+    }
+    if require_all && seen.len() != fields.len() {
+        fail at_span(path, n.span, "missing required field")
+    }
+}
+priv fn decode_member(fields: [FieldDescriptor], key: str, span: mycelium.ron.Span, n: mycelium.ron.Node,
+    prefix: str, mut seen: std.BTreeSet<str>, mut dst: [u8], mut symbols: SymbolTable) fails { CodecError } {
+    let path = "$prefix.$key"
+    let .Some(f) = find_field(fields, key) else { fail at_span(path, span, "unknown field") }
+    if seen.contains(key) { fail at_span(path, span, "duplicate field") }
+    seen.insert(key.clone())
+    decode_value(f.kind, n, path, mut dst[f.offset..f.offset + f.size], mut symbols)?
+}
+
+priv fn decode_array(elem: FieldKind, len: u64, stride: u64, n: mycelium.ron.Node,
+    path: str, mut dst: [u8], mut symbols: SymbolTable) fails { CodecError } {
+    match n.value {
+        .Tuple { items, .. } | .List(items) => {
+            if items.len() != len { fail at_span(path, n.span, "wrong array length") }
+            for i in 0..len {
+                let at = stride * i
+                decode_value(elem, items[i], "$path[$i]", mut dst[at..at + elem.byte_size()], mut symbols)?
+            }
+        },
+        _ => fail at_span(path, n.span, "expected tuple or list"),
+    }
+}
+
+priv fn decode_variant(variants: [VariantDescriptor], name: str, payload: Option<view mycelium.ron.Node>,
+    span: mycelium.ron.Span, path: str, mut dst: [u8], mut symbols: SymbolTable) fails { CodecError } {
+    for v in variants {
+        if v.name != name { continue }
+        if payload is .None && !v.fields.is_empty() { fail at_span(path, span, "missing enum payload") }
+        std.slice.fill(mut dst, 0u8)
+        std.bytes.store_u32_le_slice(mut dst, 0, v.discriminant)
+        if payload is .Some(p) {
+            match p.value {
+                .Tuple { name: tuple_name, items } => {
+                    if !tuple_name.is_empty() && tuple_name != name {
+                        fail at_span(path, p.span, "mismatched enum variant name")
+                    }
+                    if items.len() != v.fields.len() { fail at_span(path, p.span, "wrong enum tuple arity") }
+                    for i in 0..items.len() {
+                        let f = v.fields[i]
+                        decode_value(f.kind, items[i], "$path.$name[$i]", mut dst[f.offset..f.offset + f.size], mut symbols)?
+                    }
+                },
+                .Struct { name: struct_name, .. } => {
+                    if !struct_name.is_empty() && struct_name != name {
+                        fail at_span(path, p.span, "mismatched enum variant name")
+                    }
+                    decode_fields(v.fields, p, "$path.$name", true, mut dst, mut symbols)?
+                },
+                _ => decode_fields(v.fields, p, "$path.$name", true, mut dst, mut symbols)?,
+            }
+        }
+        return
+    }
+    fail at_span(path, span, "unknown enum variant")
+}
+
+priv fn decode_value(k: FieldKind, n: mycelium.ron.Node, path: str,
+    mut dst: [u8], mut symbols: SymbolTable) fails { CodecError } {
+    match k {
+        .Record { fields, .. } => decode_fields(fields, n, path, false, mut dst, mut symbols)?,
+        .Enum { variants, .. } => {
+            match n.value {
+                .Str(name) | .Ident(name) =>
+                    decode_variant(variants, name, .None, n.span, path, mut dst, mut symbols)?,
+                .Struct { name, .. } | .Tuple { name, .. } if !name.is_empty() =>
+                    decode_variant(variants, name, .Some(n), n.span, path, mut dst, mut symbols)?,
+                .Struct { fields, .. } if fields.len() == 1 =>
+                    decode_variant(variants, fields[0].name, .Some(fields[0].value), n.span, path, mut dst, mut symbols)?,
+                _ => fail at_span(path, n.span, "expected enum variant"),
+            }
+        },
+        .Array { elem, len, stride } => decode_array(elem.view(), len, stride, n, path, mut dst, mut symbols)?,
+        .IVec2 | .IVec3 | .ChunkCoord => decode_array(.I32, dst.len() / 4, 4, n, path, mut dst, mut symbols)?,
+        .Vec2 | .Vec3 | .Vec4 | .Quat | .Mat4 => decode_array(.F32, dst.len() / 4, 4, n, path, mut dst, mut symbols)?,
+        .Bool => {
+            let .Some(value) = n.as_bool() else { fail at_span(path, n.span, "expected bool") }
+            dst[0] = if value { 1 } else { 0 }
+        },
+        .F32 | .F64 => {
+            let .Some(v) = n.as_finite_f64() else { fail at_span(path, n.span, "expected finite number") }
+            if k is .F32 {
+                let f = v.to_f32()
+                if !std.f32.is_finite(f) { fail at_span(path, n.span, "out of f32 range") }
+                write_bits(mut dst, f.to_bits().to_u64())
+            } else { write_bits(mut dst, v.to_bits()) }
+        },
+        .I8 | .I16 | .I32 | .I64 => {
+            let .Some(i) = n.as_i64() else { fail at_span(path, n.span, "expected signed integer") }
+            if (k is .I8 && i.to_i8().to_i64() != i) || (k is .I16 && i.to_i16().to_i64() != i) ||
+                (k is .I32 && i.to_i32().to_i64() != i) { fail at_span(path, n.span, "signed integer out of range") }
+            write_bits(mut dst, i.to_u64())
+        },
+        .EntityId => {
+            let raw = match n.value {
+                .Unit if n.span.line == 0 => 0u64,
+                .Ident(name) if name == "None" => 0u64,
+                .Tuple { name, items } if name == "Some" && items.len() == 1 => {
+                    let .Some(id) = items[0].as_u64() else { fail at_span(path, items[0].span, "expected entity id") }
+                    if id == 0 { fail at_span(path, n.span, "null entity in Some") }
+                    id
+                },
+                _ => {
+                    let .Some(id) = n.as_u64() else { fail at_span(path, n.span, "expected entity id") }
+                    id
+                },
+            }
+            if raw != 0 && EntityId.from_raw(raw) is .None { fail at_span(path, n.span, "invalid generation") }
+            write_bits(mut dst, raw)
+        },
+        .SymbolId | .AssetId | .U8 | .U16 | .U32 | .U64 | .BlobId | .SliceId => {
+            if k is .SymbolId && n.value is .Str(s) {
+                write_bits(mut dst, symbols.intern_symbol(s)?.value.to_u64())
+            } else if k is .AssetId && n.value is .Str(s) {
+                write_bits(mut dst, symbols.intern_asset_path(s)?.value)
+            } else if k is .AssetId && n.value is .Unit && n.span.line == 0 {
+                write_bits(mut dst, 0)
+            } else {
+                let .Some(u) = n.as_u64() else { fail at_span(path, n.span, "expected unsigned integer") }
+                if dst.len() < 8 && u >= (1u64 << (8 * dst.len())) {
+                    fail at_span(path, n.span, "unsigned integer out of range")
+                }
+                write_bits(mut dst, u)
+            }
+        },
+    }
+}

@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.schema
+
+pub const BUNDLE_MAGIC: str = "MYCEBNDL"
+pub const BUNDLE_VERSION: u32 = 1
+pub const BUNDLE_ALIGNMENT: u64 = 64
+pub const BUNDLE_FILENAME: str = "game.bundle"
+
+@derive(Eq, Show)
+pub enum BundleError {
+    Truncated, BadMagic, UnsupportedVersion, InvalidPath, Unaligned, OutsideArchive,
+    OverlapsTable, OverlappingPayloads, DuplicatePath, TooLarge, BadHash { path: str },
+}
+
+pub struct BundleEntry {
+    pub path: str,
+    pub offset: u64,
+    pub len: u64,
+    pub blake3: sgl.core.Digest,
+}
+
+/// The archive stays with the caller, including when backed by a mapped file.
+/// A tree index avoids attacker-controlled hash collisions without OS entropy.
+pub struct BundleReader {
+    priv bytes: [u8],
+    priv table: Vec<BundleEntry>,
+    priv index: std.BTreeMap<str, u64>,
+}
+
+pub fn BundleReader.from_bytes(bytes: [u8]) -> BundleReader fails { BundleError } {
+    if bytes.len() < 16 { fail .Truncated }
+    if !std.bytes.eq(bytes[..8], BUNDLE_MAGIC) { fail .BadMagic }
+    if std.bytes.load_u32_le(bytes, 8) != BUNDLE_VERSION { fail .UnsupportedVersion }
+    let count = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if count > (bytes.len() - 16) / 52 { fail .Truncated }
+    let table = Vec.new<BundleEntry>()
+    let index = std.BTreeMap.new<str, u64>()
+    let pos: u64 = 16
+    for i in 0..count {
+        if bytes.len() - pos < 4 { fail .Truncated }
+        let n = std.bytes.load_u32_le(bytes, pos).to_u64()
+        pos += 4
+        if bytes.len() - pos < n + 48 { fail .Truncated }
+        let path = try { std.bytes.to_str(bytes[pos..pos + n])? } catch { std.Malformed { .. } => fail .InvalidPath }
+        pos += n
+        let offset = std.bytes.load_u64_le(bytes, pos)
+        let len = std.bytes.load_u64_le(bytes, pos + 8)
+        if offset % BUNDLE_ALIGNMENT != 0 { fail .Unaligned }
+        if offset > bytes.len() || len > bytes.len() - offset { fail .OutsideArchive }
+        if index.contains(path) { fail .DuplicatePath }
+        index.insert(path.clone(), i)
+        let hash: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut hash, bytes[pos + 16..pos + 48])
+        table.push(BundleEntry { path, offset, len, blake3: sgl.core.Digest { bytes: hash } })
+        pos += 48
+    }
+    // Sort indices only, preserving both the exported table and the path index.
+    let payloads = Vec.new<u64>()
+    for i in 0..table.len() {
+        if table[i].offset < pos { fail .OverlapsTable }
+        if table[i].len != 0 { payloads.push(i) }
+    }
+    payloads.sort_unstable_by { a, b => table[a].offset.cmp(table[b].offset) }
+    let end = pos
+    for i in payloads {
+        let entry = table[i]
+        if entry.offset < end { fail .OverlappingPayloads }
+        end = entry.offset + entry.len
+    }
+    BundleReader { bytes, table, index }
+}
+pub fn BundleReader.entries(r: BundleReader) -> [BundleEntry] { r.table.view_of() }
+pub fn BundleReader.get(r: BundleReader, path: str) -> Option<[u8]> from { r } {
+    let i = r.index.get_cloned(path)?
+    let e = r.table[i]
+    .Some(r.bytes[e.offset..e.offset + e.len])
+}
+/// Digest.hash_bytes is raw BLAKE3, with no domain or length prefix.
+pub fn BundleReader.verify_hashes(r: BundleReader) fails { BundleError } {
+    for e in r.table {
+        if sgl.core.Digest.hash_bytes(r.bytes[e.offset..e.offset + e.len]) != e.blake3 {
+            fail .BadHash { path: e.path.clone() }
+        }
+    }
+}
+
+pub struct BundleFile { pub path: str, pub bytes: [u8] }
+
+priv fn aligned(n: u64) -> u64 fails { BundleError } {
+    if n > std.u64.MAX - 63 { fail .TooLarge }
+    (n + 63) / BUNDLE_ALIGNMENT * BUNDLE_ALIGNMENT
+}
+
+pub fn pack_bundle(files: [BundleFile]) -> Vec<u8> fails { BundleError } {
+    if files.len() > std.u32.MAX_U64 { fail .TooLarge }
+    let names = std.BTreeSet.new<str>()
+    let end: u64 = 16
+    for f in files {
+        if names.contains(f.path) { fail .DuplicatePath }
+        names.insert(f.path.clone())
+        if f.path.len() > std.u32.MAX_U64 || f.path.len() + 52 > std.u64.MAX - end { fail .TooLarge }
+        end += 52 + f.path.len()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(BUNDLE_MAGIC)
+    out.push_u32_le(BUNDLE_VERSION)
+    out.push_u32_le(files.len().to_u32())
+    for f in files {
+        end = aligned(end)?
+        if f.bytes.len() > std.u64.MAX - end { fail .TooLarge }
+        out.push_u32_le(f.path.len().to_u32())
+        out.push_str(f.path)
+        out.push_u64_le(end)
+        out.push_u64_le(f.bytes.len())
+        out.push_bytes(sgl.core.Digest.hash_bytes(f.bytes).bytes)
+        end += f.bytes.len()
+    }
+    for f in files {
+        out.resize(aligned(out.len())?, 0)
+        out.push_bytes(f.bytes)
+    }
+    out.into_vec()
+}
