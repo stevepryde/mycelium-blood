@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ron
+
+pub fn to_ron_pretty(node: Node) -> str fails { Error } { node.to_ron_pretty()? }
+pub fn to_ron_compact(node: Node) -> str fails { Error } { node.to_ron_compact()? }
+
+pub fn Node.to_ron_pretty(n: Node) -> str fails { Error } { render(n.value, n.span, [], true)? }
+pub fn Node.to_ron_compact(n: Node) -> str fails { Error } { render(n.value, n.span, [], false)? }
+
+// Standalone values and extension names have no source position.
+priv const NO_SPAN: Span = Span { start: 0, end: 0, line: 1, col: 1 }
+
+pub fn Value.to_ron_pretty(v: Value) -> str fails { Error } { render(v, NO_SPAN, [], true)? }
+pub fn Value.to_ron_compact(v: Value) -> str fails { Error } { render(v, NO_SPAN, [], false)? }
+
+pub fn Document.to_ron_pretty(doc: Document) -> str fails { Error } {
+    render(doc.root.value, doc.root.span, doc.extensions, true)?
+}
+
+pub fn Document.to_ron_compact(doc: Document) -> str fails { Error } {
+    render(doc.root.value, doc.root.span, doc.extensions, false)?
+}
+
+priv fn invalid_ast(span: Span, message: str) -> Error {
+    Error { kind: .InvalidAst, span, message: message.clone(), context: "" }
+}
+
+priv fn valid_identifier(bytes: [u8]) -> bool {
+    if bytes.len == 0 || !ident_start(bytes[0]) { return false }
+    for b in bytes[1..] { if !ident_continue(b) { return false } }
+    true
+}
+
+priv fn require_value_name(name: str, span: Span) fails { Error } {
+    if !valid_identifier(name) || name == "true" || name == "false" || special_float(name).is_some() {
+        fail invalid_ast(span, "expected a non-reserved RON identifier")
+    }
+}
+
+priv struct Writer { out: str = "", pretty: bool, depth: u32 = 0 }
+
+priv fn render(v: Value, span: Span, extensions: [str], pretty: bool) -> str fails { Error } {
+    let w = Writer { pretty }
+    if extensions.len > 0 {
+        w.out.push("#![enable(")
+        for i in 0..extensions.len {
+            if !known_extension(extensions[i]) {
+                fail invalid_ast(NO_SPAN, "unknown RON extension")
+            }
+            if i > 0 { w.out.push(if pretty { ", " } else { "," }) }
+            w.out.push(extensions[i])
+        }
+        w.out.push(")]")
+        if pretty { w.out.push("\n") }
+    }
+    w.value(v, span)?
+    move w.out
+}
+
+priv fn Writer.escaped(mut w: Writer, c: std.text.Char, quote: u32) {
+    if c == quote || c == 92 {
+        w.out.push("\\")
+        std.text.push_char(mut w.out, c)
+    } else if c == 0 {
+        w.out.push("\\0")
+    } else if c == 9 {
+        w.out.push("\\t")
+    } else if c == 10 {
+        w.out.push("\\n")
+    } else if c == 13 {
+        w.out.push("\\r")
+    } else if c < 32 || c == 127 {
+        w.out.push("\\x")
+        std.text.push_hex_u64(mut w.out, c.to_u64(), 2)
+    } else {
+        std.text.push_char(mut w.out, c)
+    }
+}
+
+priv fn Writer.line(mut w: Writer) {
+    if w.pretty {
+        w.out.push("\n")
+        for _ in 0..w.depth { w.out.push("    ") }
+    }
+}
+
+priv fn Writer.begin_item(mut w: Writer, i: u64) {
+    if i == 0 { w.depth += 1 } else { w.out.push(",") }
+    w.line()
+}
+
+priv fn Writer.close(mut w: Writer, count: u64, delimiter: str) {
+    if count > 0 {
+        w.depth -= 1
+        w.line()
+    }
+    w.out.push(delimiter)
+}
+
+priv fn Writer.sequence(mut w: Writer, items: [Node], tuple: bool, singleton_comma: bool) fails { Error } {
+    w.out.push(if tuple { "(" } else { "[" })
+    for i in 0..items.len {
+        w.begin_item(i)
+        w.node(items[i])?
+    }
+    if singleton_comma && items.len == 1 { w.out.push(",") }
+    w.close(items.len, if tuple { ")" } else { "]" })
+}
+
+priv fn Writer.node(mut w: Writer, n: Node) fails { Error } {
+    w.value(n.value, n.span)?
+}
+
+priv fn Writer.value(mut w: Writer, v: Value, span: Span) fails { Error } {
+    if w.depth >= MAX_DEPTH {
+        match v {
+            .Unit | .Tuple { .. } | .List { .. } | .Struct { .. } | .Map { .. } =>
+                fail invalid_ast(span, "RON nesting exceeds 128 levels"),
+            _ => {},
+        }
+    }
+    match v {
+        .Unit => w.out.push("()"),
+        .Bool(b) => w.out.push(if b { "true" } else { "false" }),
+        .I64(i) => {
+            if i >= 0 { w.out.push("+") }
+            std.text.push_i64(mut w.out, i)
+        },
+        .U64(u) => std.text.push_u64(mut w.out, u),
+        .Float(f) => std.text.push_f64_shortest(mut w.out, f),
+        .Char(c) => {
+            w.out.push("'")
+            w.escaped(c, 39)
+            w.out.push("'")
+        },
+        .Str(s) => {
+            w.out.push("\"")
+            for c in s.chars() { w.escaped(c, 34) }
+            w.out.push("\"")
+        },
+        .Ident(name) => {
+            require_value_name(name, span)?
+            w.out.push(name)
+        },
+        .Tuple { name, items } => {
+            if !name.is_empty() {
+                require_value_name(name, span)?
+            } else if items.is_empty() {
+                fail invalid_ast(span, "use Unit for an empty anonymous tuple")
+            }
+            w.out.push(name)
+            w.sequence(items, true, name.is_empty())?
+        },
+        .List(items) => w.sequence(items, false, false)?,
+        .Struct { name, fields } => {
+            if !name.is_empty() { require_value_name(name, span)? }
+            if fields.is_empty() { fail invalid_ast(span, "expected at least one struct field") }
+            let names = std.BTreeSet.new<str>()
+            w.out.push(name)
+            w.out.push("(")
+            for i in 0..fields.len() {
+                w.begin_item(i)
+                let field = fields[i]
+                if !valid_identifier(field.name) {
+                    fail invalid_ast(field.span, "invalid field name")
+                }
+                if !names.insert(field.name.clone()) {
+                    fail invalid_ast(field.span, "duplicate struct field")
+                }
+                w.out.push(field.name)
+                w.out.push(if w.pretty { ": " } else { ":" })
+                w.node(field.value)?
+            }
+            w.close(fields.len(), ")")
+        },
+        .Map(entries) => {
+            w.out.push("{")
+            for i in 0..entries.len() {
+                w.begin_item(i)
+                w.node(entries[i].key)?
+                w.out.push(if w.pretty { ": " } else { ":" })
+                w.node(entries[i].value)?
+            }
+            w.close(entries.len(), "}")
+        },
+    }
+}

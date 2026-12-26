@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ron
+
+fn special_float(word: str) -> Option<f64> {
+    if word == "inf" { return .Some(std.f64.INFINITY) }
+    if word == "nan" || word == "NaN" { return .Some(std.f64.NAN) }
+    .None
+}
+
+priv fn Cursor.invalid_number(mut p: Cursor, start: Span, message: str) -> Error {
+    p.scan_ident()
+    p.error(p.finish(start), .InvalidNumber, message)
+}
+
+priv fn Cursor.number_digits(mut p: Cursor, start: Span, base: u8) -> bool fails { Error } {
+    let first = p.at
+    while std.num.digit_value(p.peek()) < base {
+        p.bump()
+        if p.peek() == '_' {
+            if std.num.digit_value(p.next_byte()) >= base {
+                fail p.invalid_number(start, "expected digit after separator")
+            }
+            p.bump()
+        }
+    }
+    p.at != first
+}
+
+priv fn Cursor.decimal(mut p: Cursor, start: Span) -> Value fails { Error } {
+    if p.eat('.') { let _ = p.number_digits(start, 10)? }
+    if p.eat('e') || p.eat('E') {
+        if p.peek() == '+' || p.peek() == '-' { p.bump() }
+        if !p.number_digits(start, 10)? {
+            fail p.invalid_number(start, "missing exponent digits")
+        }
+    }
+    if ident_continue(p.peek()) {
+        fail p.invalid_number(start, "invalid float suffix")
+    }
+    let token = p.bytes[start.start..p.at]
+    let value = try {
+        if std.bytes.find_byte(token, 0, token.len, '_') < token.len {
+            let clean = Vec.new<u8>()
+            for b in token { if b != '_' { clean.push(b) } }
+            std.num.parse_f64_bytes(clean)?
+        } else {
+            std.num.parse_f64_bytes(token)?
+        }
+    } catch {
+        std.Malformed { .. } => fail p.error(p.finish(start), .InvalidNumber, "invalid float"),
+    }
+    .Float(value)
+}
+
+fn Cursor.number(mut p: Cursor) -> Value fails { Error } {
+    let start = p.mark()
+    let negative = p.eat('-')
+    let signed = negative || p.eat('+')
+    if signed && ident_start(p.peek()) {
+        let word = p.identifier()?
+        let .Some(v) = special_float(word) else {
+            fail p.error(p.finish(start), .InvalidNumber, "expected number after sign")
+        }
+        return .Float(if negative { -v } else { v })
+    }
+    let base = 10u8
+    if p.peek() == '0' {
+        base = match p.next_byte() { 'x' => 16, 'o' => 8, 'b' => 2, _ => 10 }
+        if base != 10 {
+            p.bump()
+            p.bump()
+        }
+    }
+    let digits = p.at
+    let any = p.number_digits(start, base)?
+    if base == 10 && (p.peek() == '.' || p.peek() == 'e' || p.peek() == 'E') {
+        return p.decimal(start)?
+    }
+    if !any || ident_continue(p.peek()) {
+        fail p.invalid_number(start, "invalid integer digits")
+    }
+    let limit = if negative { 1u64 << 63 } else { std.u64.MAX }
+    let magnitude = 0u64
+    for b in p.bytes[digits..p.at] {
+        if b == '_' { continue }
+        let d = std.num.digit_value(b).to_u64()
+        if magnitude > (limit - d) / base.to_u64() {
+            fail p.error(p.finish(start), .IntegerOverflow, "integer out of range")
+        }
+        magnitude = magnitude * base.to_u64() + d
+    }
+    if !signed || (!negative && magnitude > std.i64.MAX.to_u64()) { return .U64(magnitude) }
+    if magnitude == 1u64 << 63 { return .I64(std.i64.MIN) }
+    .I64(if negative { -magnitude.to_i64() } else { magnitude.to_i64() })
+}

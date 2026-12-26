@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ron
+
+test "engine manifest preserves bindings and input settings" {
+    let doc = parse(r#"#![enable(implicit_some, unwrap_newtypes)]
+        (
+            actions: {"jump": [Space, Gamepad(A)], "move": [W, Up]},
+            input: (sensitivity: 0.004, invert_y: false,),
+        )"#)?
+    assert doc.extensions.len() == 2
+    assert doc.extensions[0] == "implicit_some"
+    assert doc.extensions[1] == "unwrap_newtypes"
+    let .Some(input) = doc.root.field("input") else { assert false; return }
+    let .Some(sensitivity) = input.field("sensitivity") else { assert false; return }
+    assert sensitivity.as_finite_f64() == .Some(0.004)
+    let .Some(inverted) = input.field("invert_y") else { assert false; return }
+    assert inverted.as_bool() == .Some(false)
+    let .Some(actions) = doc.root.field("actions") else { assert false; return }
+    let .Some(entries) = actions.as_map() else { assert false; return }
+    assert entries.len == 2
+    assert entries[0].key.as_str() is .Some(s) && s == "jump"
+    let .Some(keys) = entries[0].value.as_list() else { assert false; return }
+    assert keys[1].name() is .Some(s) && s == "Gamepad"
+}
+
+priv fn round_trip(source: str) needs { std.test.Asserts } fails { Error } {
+    let doc = parse(source)?
+    let compact = doc.to_ron_compact()?
+    let pretty = doc.to_ron_pretty()?
+    let a = parse(compact)?
+    let b = parse(pretty)?
+    assert a == doc
+    assert b == doc
+}
+
+test "prefab, region stamps and tape documents" {
+    let prefab = r#"(name: "birch", components: {"Transform": (position: (4, -5, 7), scale: 1.0)},
+        children: [(prefab: "leaf", overrides: {}), (prefab: "branch", children: [])])"#
+    let stamps = r#"#![enable(implicit_some, unwrap_newtypes)]
+        #![enable(unwrap_variant_newtypes)]
+        (stamps: [(shape: Box3d(center: (16.0, 0.0, 16.0), half_extents: (6.0, 4.0, 6.0)),
+                   op: Flatten(target_y: 0.25, falloff: 1.0))])"#
+    let tape = r#"(frames: [(tick: 0, actions: []), (tick: 1, actions: [Jump, Move(1, -1)])], pins: [])"#
+    round_trip(prefab)?
+    round_trip(stamps)?
+    round_trip(tape)?
+    let doc = parse(stamps)?
+    let .Some(list) = doc.root.field("stamps") else { assert false; return }
+    let .Some(rows) = list.as_list() else { assert false; return }
+    let .Some(shape) = rows[0].field("shape") else { assert false; return }
+    assert shape.name() is .Some(n) && n == "Box3d"
+    let .Some(center) = shape.field("center") else { assert false; return }
+    let .Some(coords) = center.as_tuple() else { assert false; return }
+    assert coords.len == 3
+    assert coords[2].as_f64() == .Some(16.0)
+    let .Some(op) = rows[0].field("op") else { assert false; return }
+    assert op.name() is .Some(n) && n == "Flatten"
+    assert op.field("target_y") is .Some(y) && y.as_f64() == .Some(0.25)
+}
+
+test "unit, singleton, option, variants and arbitrary map keys" {
+    let source = r#"/* outer /* nested */ end */ [
+        (), (42,), Some(Thing), None, Foo(), Foo(1,2,), Foo /* t */ (a: 1,),
+        {"z": (), 7: true, Label: false, (1,2): [] , [3]: {},},
+    ] // done"#
+    let doc = parse(source)?
+    let .Some(rows) = doc.root.as_list() else { assert false; return }
+    assert rows[0].value is .Unit
+    assert rows[1].as_tuple() is .Some(t) && t.len == 1 && t[0].as_u64() == .Some(42)
+    assert rows[2].name() is .Some(s) && s == "Some"
+    assert rows[2].as_tuple() is .Some(t) && t[0].value is .Ident(v) && v == "Thing"
+    assert rows[3].value is .Ident(v) && v == "None"
+    assert rows[4].as_tuple() is .Some(t) && t.len == 0
+    assert rows[5].as_tuple() is .Some(t) && t.len == 2
+    assert rows[6].as_struct_fields() is .Some(f) && f[0].name == "a"
+    assert to_ron_compact(doc.root)? == r#"[(),(42,),Some(Thing),None,Foo(),Foo(1,2),Foo(a:1),{"z":(),7:true,Label:false,(1,2):[],[3]:{}}]"#
+    round_trip(source)?
+}
+
+test "integer boundaries, radices, signs and decimal exponents" {
+    let source = "[-9223372036854775808, +9223372036854775807, 18446744073709551615, -0x7_f, 0b10_11, 0o7_0, 1_000, 1e-6, -2.5E+3, 0.004, +1.0, -0.0, 5e-324, 1.7976931348623157e308]"
+    let doc = parse(source)?
+    let .Some(xs) = doc.root.as_list() else { assert false; return }
+    assert xs[0].as_i64() == .Some(std.i64.MIN)
+    assert xs[0].as_u64().is_none()
+    assert xs[1].as_i64() == .Some(std.i64.MAX)
+    assert xs[2].as_u64() == .Some(std.u64.MAX)
+    assert xs[2].as_i64().is_none()
+    assert xs[3].as_i64() == .Some(-127)
+    assert xs[4].as_u64() == .Some(11)
+    assert xs[5].as_u64() == .Some(56)
+    assert xs[6].as_u64() == .Some(1000)
+    assert xs[7].as_f64() == .Some(0.000001)
+    assert xs[8].as_f64() == .Some(-2500.0)
+    assert xs[9].as_f64() == .Some(0.004)
+    assert to_ron_compact(xs[10])? == "1.0"
+    assert to_ron_compact(xs[11])? == "-0.0"
+    assert xs[12].as_f64() is .Some(f) && f.to_bits() == 1
+    assert xs[13].as_f64() == .Some(std.f64.MAX)
+    round_trip(source)?
+}
+
+test "nonfinite numbers are available for schema rejection" {
+    let doc = parse("[inf,-inf,nan,+inf,NaN]")?
+    let .Some(xs) = doc.root.as_list() else { assert false; return }
+    assert xs[0].as_f64() == .Some(std.f64.INFINITY)
+    assert xs[1].as_f64() == .Some(std.f64.NEG_INFINITY)
+    assert xs[2].as_f64() is .Some(n) && std.f64.is_nan(n)
+    for x in xs {
+        assert x.as_f64().is_some()
+        assert x.as_finite_f64().is_none()
+    }
+}
+
+test "escaped scalars, raw delimiters and multiline text" {
+    let source = r###"['a','\n','\r','\t','\\','\'','\0','\x41','\u{1F344}','🍄',
+        "\n\r\t\\\"\'\0\x41\u{1F344}", r"no\n", r#"a "b" c"#, r##"a "# b"##, "one
+two", "\xC3\xA9", "\x01\x7f"]"###
+    let doc = parse(source)?
+    let .Some(xs) = doc.root.as_list() else { assert false; return }
+    let codes: Vec<u32> = [97, 10, 13, 9, 92, 39, 0, 65, 127812, 127812]
+    for i in 0..codes.len() {
+        assert xs[i].value is .Char(c) && c == codes[i]
+    }
+    assert xs[10].as_str() is .Some(s) && s == "\n\r\t\\\"'\0A🍄"
+    assert xs[11].as_str() is .Some(s) && s == "no\\n"
+    assert xs[12].as_str() is .Some(s) && s == "a \"b\" c"
+    assert xs[13].as_str() is .Some(s) && s == "a \"# b"
+    assert xs[14].as_str() is .Some(s) && s == "one\ntwo"
+    assert xs[15].as_str() is .Some(s) && s == "é"
+    assert to_ron_compact(xs[16])? == r#""\x01\x7f""#
+    round_trip(source)?
+}
+
+test "Unicode columns and byte offsets exclude leading and trailing trivia" {
+    let doc = parse("// x\n  [\"🍄\", Foo /*x*/, \n    -7,] ")?
+    let .Some(items) = doc.root.as_list() else { assert false; return }
+    assert doc.root.span == Span { start: 7, end: 36, line: 2, col: 3 }
+    assert items[0].span == Span { start: 8, end: 14, line: 2, col: 4 }
+    assert items[1].span == Span { start: 16, end: 19, line: 2, col: 9 }
+    assert items[2].span == Span { start: 32, end: 34, line: 3, col: 5 }
+}
+
+test "errors locate the offending token, duplicate field and EOF" {
+    let .Err(err) = try parse("(\n  a: [\"🍄\", }") else { assert false; return }
+    assert err.kind == .UnexpectedToken
+    assert err.span == Span { start: 16, end: 17, line: 2, col: 12 }
+    assert err.context == "}"
+    let .Err(dup) = try parse("Foo(x: 1,\n  x: 2)") else { assert false; return }
+    assert dup.kind == .DuplicateField
+    assert dup.span == Span { start: 12, end: 13, line: 2, col: 3 }
+    assert dup.context == "x"
+    let .Err(eof) = try parse("[1,\n  ") else { assert false; return }
+    assert eof.kind == .UnexpectedEnd
+    assert eof.span == Span { start: 6, end: 6, line: 2, col: 3 }
+}
+
+priv fn rejects(text: str, kind: ErrorKind) needs { std.test.Asserts } {
+    let .Err(err) = try parse(text) else { assert false; return }
+    assert err.kind == kind
+}
+
+test "malformed documents produce typed failures" {
+    rejects("", .UnexpectedEnd)
+    rejects(" \n /* comment */ // eof", .UnexpectedEnd)
+    rejects("(a:1) true", .TrailingInput)
+    rejects("/* /* nested */", .UnterminatedComment)
+    rejects("[", .UnexpectedEnd)
+    rejects("[(1,2]", .UnexpectedToken)
+    rejects("{a 1}", .UnexpectedToken)
+    rejects("Foo(a:1,a:2)", .DuplicateField)
+    rejects("#![enable(unknown)] ()", .InvalidHeader)
+    rejects("1e+", .InvalidNumber)
+    rejects("0x", .InvalidNumber)
+    rejects("1_", .InvalidNumber)
+    rejects("99999999999999999999999999", .IntegerOverflow)
+    rejects("18446744073709551616", .IntegerOverflow)
+    rejects("-9223372036854775809", .IntegerOverflow)
+    rejects("0x10000000000000000", .IntegerOverflow)
+    rejects("'\n", .UnterminatedString)
+    rejects("''", .InvalidChar)
+    rejects("'ab'", .InvalidChar)
+    rejects("\"unfinished", .UnterminatedString)
+    rejects("r##\"unfinished\"#", .UnterminatedString)
+    rejects(r#""\xFF""#, .InvalidEscape)
+    rejects(r#""\q""#, .InvalidEscape)
+    rejects(r#""\x4""#, .InvalidEscape)
+    rejects(r#""\u{}""#, .InvalidEscape)
+    rejects(r#"'\u{D800}'"#, .InvalidEscape)
+    rejects(r#""\u{110000}""#, .InvalidEscape)
+}
+
+priv fn nesting(open: str, close: str) needs { std.test.Asserts } fails { Error } {
+    let valid = ""
+    for _ in 0..128 { valid.push(open) }
+    valid.push("0")
+    for _ in 0..128 { valid.push(close) }
+    let _ = parse(valid)?
+    rejects("$open$valid$close", .MaxDepthExceeded)
+}
+
+test "exactly 128 compounds accepted and 129 rejected" {
+    nesting("[", "]")?
+    nesting("(", ")")?
+    nesting("Name(field:", ")")?
+    nesting("{0:", "}")?
+}
+
+test "every incomplete prefix fails through the parser error channel" {
+    let source = r###"#![enable(implicit_some)]
+        [ /* a /* b */ */ Box3d(x: -1.2e-6, y: "\u{1F344}\x41"),
+          {Some(1): r##"two "# marks"##}, 'a', (false,)]"###
+    let prefix = ""
+    for c in source.chars() {
+        let outcome = try parse(prefix)
+        assert outcome.is_err()
+        std.text.push_char(mut prefix, c)
+    }
+    let _ = parse(source)?
+}
+
+test "canonical output retains extensions, authored order and numeric types" {
+    let source = "#![enable(implicit_some)] Item(z: 1e0, a: {B: +0xFFFF_FFFF_FFFF_FFFF, A: 2_0.5_0})"
+    let doc = parse(source)?
+    assert doc.to_ron_compact()? == "#![enable(implicit_some)]Item(z:1.0,a:{B:18446744073709551615,A:20.5})"
+    assert doc.to_ron_pretty()? == r#"#![enable(implicit_some)]
+Item(
+    z: 1.0,
+    a: {
+        B: 18446744073709551615,
+        A: 20.5
+    }
+)"#
+    round_trip(source)?
+}
+
+test "diagnostics keep full tokens and scalar boundaries" {
+    let .Err(trailing) = try parse("[]\n  unexpected_2") else { assert false; return }
+    assert trailing.context == "unexpected_2"
+    assert trailing.span == Span { start: 5, end: 17, line: 2, col: 3 }
+    let .Err(escape) = try parse(r#""\🍄""#) else { assert false; return }
+    assert escape.context == "\\🍄"
+    assert escape.span == Span { start: 1, end: 6, line: 1, col: 2 }
+}
+
+test "balanced comments stop at the 129th opener" {
+    let opens = ""
+    let closes = ""
+    for _ in 0..128 {
+        opens.push("/*")
+        closes.push("*/")
+    }
+    let doc = parse("$opens$closes 0")?
+    assert doc.root.as_u64() == .Some(0)
+    let .Err(err) = try parse("$opens/**/$closes 0") else { assert false; return }
+    assert err.kind == .MaxDepthExceeded
+    assert err.span == Span { start: 256, end: 258, line: 1, col: 257 }
+    assert err.context == "/*"
+}
+
+test "bad numbers include the whole suffix" {
+    let .Err(err) = try parse("0b12") else { assert false; return }
+    assert err.kind == .InvalidNumber
+    assert err.span == Span { start: 0, end: 4, line: 1, col: 1 }
+    assert err.context == "0b12"
+    let inputs: Vec<str> = ["0o78", "0x1G", "12abc", "1.5suffix", "1e2abc", "1_2_z"]
+    for input in inputs {
+        let .Err(bad) = try parse("[$input]") else { assert false; return }
+        assert bad.kind == .InvalidNumber
+        assert bad.context == input
+    }
+}
+
+priv fn escape_error(source: str, span: Span, context: str) needs { std.test.Asserts } {
+    let .Err(err) = try parse(source) else { assert false; return }
+    assert err.kind == .InvalidEscape
+    assert err.span == span
+    assert err.context == context
+}
+
+test "escape diagnostics identify the bad scalar or escaped byte" {
+    escape_error(r#""\x4Z""#, Span { start: 1, end: 5, line: 1, col: 2 }, "\\x4Z")
+    escape_error(r#""\u{4🍄}""#, Span { start: 1, end: 9, line: 1, col: 2 }, "\\u{4🍄")
+    escape_error(r#""ok\xFFend""#, Span { start: 3, end: 7, line: 1, col: 4 }, "\\xFF")
+    escape_error(r#""é\xC3\xA9\xFF""#, Span { start: 11, end: 15, line: 1, col: 11 }, "\\xFF")
+    escape_error(r#""\xC3""#, Span { start: 1, end: 5, line: 1, col: 2 }, "\\xC3")
+    let doc = parse(r#""\xE2\x82\xAC\xF0\x9F\x8D\x84""#)?
+    assert doc.root.as_str() is .Some(s) && s == "€🍄"
+}
+
+test "character byte escapes are ASCII only" {
+    escape_error(r#"'\xC3\xA9'"#, Span { start: 1, end: 5, line: 1, col: 2 }, "\\xC3")
+    escape_error(r#"'\x80'"#, Span { start: 1, end: 5, line: 1, col: 2 }, "\\x80")
+    escape_error(r#"'\xFF'"#, Span { start: 1, end: 5, line: 1, col: 2 }, "\\xFF")
+    let doc = parse("'é'")?
+    assert doc.root.value is .Char(c) && c == 233
+}
+
+test "typed option consumers distinguish None from malformed variants" {
+    let doc = parse("[None, Some(42), Some, Some(), Some(1, 2), None(1)]")?
+    let .Some(items) = doc.root.as_list() else { assert false; return }
+    assert items[0].as_option() is .Some(.None)
+    let .Some(.Some(inner)) = items[1].as_option() else { assert false; return }
+    assert inner.as_u64() == .Some(42)
+    for i in 2..items.len { assert items[i].as_option().is_none() }
+}
+
+priv fn synthetic(move value: Value) -> Node {
+    Node { value, span: Span { start: 0, end: 0, line: 1, col: 1 } }
+}
+
+priv fn member(move name: str, move value: Value) -> Field {
+    Field { name, span: Span { start: 0, end: 0, line: 1, col: 1 }, value: synthetic(move value) }
+}
+
+test "authored AST preserves compound kinds and extensions in both formats" {
+    let key = synthetic(.Tuple { name: "Name", items: [] })
+    let value = synthetic(.Tuple { name: "", items: [synthetic(.Unit)] })
+    let entries: Vec<Entry> = [Entry { key, value }]
+    let fields: Vec<Field> = [member("_map2", .Map(move entries)), member("flag", .Bool(true))]
+    let root = synthetic(.Struct { name: "Record", fields })
+    let doc = Document { extensions: ["implicit_some", "unwrap_newtypes"], root }
+    let compact = doc.to_ron_compact()?
+    assert compact == "#![enable(implicit_some,unwrap_newtypes)]Record(_map2:{Name():((),)},flag:true)"
+    assert parse(compact)? == doc
+    assert parse(doc.to_ron_pretty()?)? == doc
+}
+
+priv fn unrepresentable(move value: Value) needs { std.test.Asserts } {
+    let .Err(compact) = try value.to_ron_compact() else { assert false; return }
+    let .Err(pretty) = try value.to_ron_pretty() else { assert false; return }
+    assert compact.kind == .InvalidAst
+    assert pretty.kind == .InvalidAst
+}
+
+test "formatters reject ambiguous shapes and invalid names" {
+    unrepresentable(.Tuple { name: "", items: [] })
+    unrepresentable(.Struct { name: "", fields: [] })
+    unrepresentable(.Struct { name: "Empty", fields: [] })
+    let invalid: Vec<str> = ["", "true", "false", "NaN", "inf", "nan", "2nd", "a-b", "é"]
+    for name in invalid { unrepresentable(.Ident(name.clone())) }
+    unrepresentable(.Tuple { name: "A B", items: [] })
+    unrepresentable(.Struct { name: "2nd", fields: [member("x", .Unit)] })
+    unrepresentable(.Struct { name: "", fields: [member("x!", .Unit)] })
+    unrepresentable(.Struct { name: "", fields: [member("x", .Unit), member("x", .Bool(false))] })
+    let doc = Document { extensions: ["bad-name"], root: synthetic(.Unit) }
+    let .Err(err) = try doc.to_ron_pretty() else { assert false; return }
+    assert err.kind == .InvalidAst
+    let nested = synthetic(.List([synthetic(.Ident("false"))]))
+    let .Err(child) = try to_ron_compact(nested) else { assert false; return }
+    assert child.kind == .InvalidAst
+}
+
+test "nonfinite floats have canonical spellings" {
+    let root = synthetic(.List([synthetic(.Float(std.f64.NAN)), synthetic(.Float(std.f64.INFINITY)),
+        synthetic(.Float(std.f64.NEG_INFINITY))]))
+    assert root.to_ron_compact()? == "[NaN,inf,-inf]"
+}

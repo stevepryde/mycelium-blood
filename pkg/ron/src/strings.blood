@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ron
+
+// Cursor.error extends a partial byte range to the end of the scalar.
+priv fn Cursor.bad_escape(p: Cursor, start: Span, message: str) -> Error {
+    let end = if p.done() { p.at } else { p.at + 1 }
+    p.error(Span { end, ..start }, .InvalidEscape, message)
+}
+
+priv fn Cursor.hex_digit(mut p: Cursor, start: Span) -> u32 fails { Error } {
+    if !std.text.is_ascii_hexdigit(p.peek()) {
+        fail p.bad_escape(start, "expected hexadecimal digit")
+    }
+    let d = std.num.digit_value(p.peek())
+    p.bump()
+    d.to_u32()
+}
+
+priv fn Cursor.hex_byte(mut p: Cursor, start: Span) -> u8 fails { Error } {
+    let hi = p.hex_digit(start)?
+    let lo = p.hex_digit(start)?
+    (hi * 16 + lo).to_u8()
+}
+
+// Decode one scalar at a time so a truncated sequence still points at
+// its leading byte escape, even after earlier valid escaped scalars.
+priv fn Cursor.byte_escape(mut p: Cursor, start: Span, character: bool, mut out: str) fails { Error } {
+    let b = p.hex_byte(start)?
+    if b < 128 {
+        std.text.push_byte(mut out, b)
+        return
+    }
+    if character {
+        fail p.error(p.finish(start), .InvalidEscape, "expected ASCII byte in character literal")
+    }
+    let lead = p.finish(start)
+    let width: u64 = if b < 0xc2 || b > 0xf4 {
+        fail p.error(lead, .InvalidEscape, "invalid UTF-8 leading byte")
+    } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+    let bytes: [u8; 4] = [b, 0, 0, 0]
+    let count = 1u64
+    while count < width && p.peek() == '\\' && p.next_byte() == 'x' {
+        let next = p.mark()
+        p.bump()
+        p.bump()
+        bytes[count] = p.hex_byte(next)?
+        count += 1
+    }
+    try { std.text.push_utf8(mut out, bytes[..count])? } catch {
+        std.Malformed { .. } => fail p.error(lead, .InvalidEscape, "invalid UTF-8 byte escape"),
+    }
+}
+
+priv fn Cursor.escape(mut p: Cursor, character: bool, mut out: str) fails { Error } {
+    let start = p.mark()
+    p.bump()
+    if p.done() { fail p.error(start, .InvalidEscape, "missing escape code") }
+    let b = p.peek()
+    p.bump()
+    match b {
+        'n' => std.text.push_byte(mut out, '\n'),
+        'r' => std.text.push_byte(mut out, '\r'),
+        't' => std.text.push_byte(mut out, '\t'),
+        '0' => std.text.push_byte(mut out, 0),
+        '\\' => out.push("\\"),
+        '"' => out.push("\""),
+        '\'' => out.push("'"),
+        'x' => p.byte_escape(start, character, mut out)?,
+        'u' => {
+            if !p.eat('{') {
+                fail p.bad_escape(start, "expected { after \\u")
+            }
+            let cp = 0u32
+            let first = p.at
+            while std.text.is_ascii_hexdigit(p.peek()) && p.at - first < 6 {
+                cp = cp * 16 + p.hex_digit(start)?
+            }
+            if p.at == first || !p.eat('}') {
+                fail p.bad_escape(start, "expected 1-6 hex digits and }")
+            }
+            let .Some(c) = std.text.Char.check(cp) else {
+                fail p.error(p.finish(start), .InvalidEscape, "invalid Unicode scalar")
+            }
+            std.text.push_char(mut out, c)
+        },
+        _ => fail p.error(p.finish(start), .InvalidEscape, "unknown escape"),
+    }
+}
+
+fn Cursor.quoted(mut p: Cursor) -> Value fails { Error } {
+    let start = p.mark()
+    let quote = p.peek()
+    p.bump()
+    let out = ""
+    while !p.done() && p.peek() != quote {
+        if p.peek() == '\\' {
+            p.escape(quote == '\'', mut out)?
+        } else {
+            let from = p.at
+            while !p.done() && p.peek() != quote && p.peek() != '\\' { p.bump() }
+            try { std.text.push_utf8(mut out, p.bytes[from..p.at])? } catch {
+                std.Malformed { .. } => fail p.error(p.finish(start), .InvalidEscape, "invalid UTF-8 in literal"),
+            }
+        }
+    }
+    if !p.eat(quote) {
+        fail p.error(p.finish(start), .UnterminatedString, "missing closing quote")
+    }
+    if quote == '"' { return .Str(move out) }
+    if !out.is_empty() {
+        let ch = std.text.decode_char(out, 0)
+        if ch.len == out.len() { return .Char(ch.c) }
+    }
+    fail p.error(p.finish(start), .InvalidChar, "expected one Unicode scalar")
+}
+
+fn Cursor.raw_string(mut p: Cursor) -> Value fails { Error } {
+    let start = p.mark()
+    p.bump()
+    while p.eat('#') {}
+    let hashes = p.at - start.start - 1
+    p.require_byte('"', "expected raw string quote")?
+    let from = p.at
+    while !p.done() {
+        let end = p.at
+        if p.eat('"') {
+            let count = 0u64
+            while count < hashes && p.eat('#') { count += 1 }
+            if count == hashes {
+                return .Str(std.text.from_utf8_lossy(p.bytes[from..end]))
+            }
+        } else {
+            p.bump()
+        }
+    }
+    fail p.error(p.finish(start), .UnterminatedString, "missing raw string terminator")
+}

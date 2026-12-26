@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ron
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    UnexpectedEnd, UnexpectedToken, TrailingInput, InvalidHeader,
+    UnterminatedComment, UnterminatedString, InvalidEscape, InvalidChar,
+    InvalidNumber, IntegerOverflow, DuplicateField, MaxDepthExceeded, InvalidAst,
+}
+
+/// Parse errors include up to 64 bytes of the offending token. InvalidAst
+/// has empty context and uses the node or field span when available.
+@derive(Show)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: str,
+    pub span: Span,
+    pub context: str,
+}
+
+@derive(Copy)
+struct Cursor {
+    bytes: [u8],
+    at: u64 = 0,
+    line: u32 = 1,
+    col: u32 = 1,
+}
+
+fn Cursor.done(p: Cursor) -> bool { p.at == p.bytes.len }
+
+fn Cursor.peek(p: Cursor) -> u8 {
+    if p.done() { 0 } else { p.bytes[p.at] }
+}
+
+fn Cursor.next_byte(p: Cursor) -> u8 {
+    if p.at + 1 < p.bytes.len { p.bytes[p.at + 1] } else { 0 }
+}
+
+fn Cursor.mark(p: Cursor) -> Span {
+    Span { start: p.at, end: p.at, line: p.line, col: p.col }
+}
+
+fn Cursor.finish(p: Cursor, start: Span) -> Span { Span { end: p.at, ..start } }
+
+// Keep diagnostics bounded even when an unterminated token fills the input.
+fn Cursor.error(p: Cursor, pos: Span, kind: ErrorKind, message: str) -> Error {
+    let end = pos.end
+    if end == pos.start && end < p.bytes.len {
+        if ident_start(p.bytes[end]) {
+            while end < p.bytes.len && ident_continue(p.bytes[end]) { end += 1 }
+        } else {
+            end += 1
+        }
+    }
+    while end < p.bytes.len && (p.bytes[end] & 192) == 128 { end += 1 }
+    let limit = std.bytes.utf8_safe_prefix_len(p.bytes, std.num.min(end, pos.start + 64))
+    let context = std.text.from_utf8_lossy(p.bytes[pos.start..limit])
+    Error { kind, message: message.clone(), span: Span { end, ..pos }, context }
+}
+
+fn Cursor.expected(p: Cursor, message: str) -> Error {
+    let kind: ErrorKind = if p.done() { .UnexpectedEnd } else { .UnexpectedToken }
+    p.error(p.mark(), kind, message)
+}
+
+// Called only for an observed byte. Continuation bytes don't advance columns.
+fn Cursor.bump(mut p: Cursor) {
+    let b = p.bytes[p.at]
+    p.at += 1
+    if b == '\n' {
+        if p.line < std.u32.MAX { p.line += 1 }
+        p.col = 1
+    } else if b & 192 != 128 && p.col < std.u32.MAX {
+        p.col += 1
+    }
+}
+
+fn Cursor.eat(mut p: Cursor, b: u8) -> bool {
+    if !p.done() && p.peek() == b {
+        p.bump()
+        return true
+    }
+    false
+}
+
+fn Cursor.require_byte(mut p: Cursor, b: u8, message: str) fails { Error } {
+    if !p.eat(b) { fail p.expected(message) }
+}
+
+fn Cursor.skip(mut p: Cursor) fails { Error } {
+    while !p.done() {
+        if std.text.is_ascii_space(p.peek()) {
+            p.bump()
+        } else if p.peek() == '/' && p.next_byte() == '/' {
+            while !p.done() && p.peek() != '\n' { p.bump() }
+        } else if p.peek() == '/' && p.next_byte() == '*' {
+            let start = p.mark()
+            p.bump()
+            p.bump()
+            let depth = 1u32
+            while depth > 0 {
+                if p.done() {
+                    fail p.error(p.finish(start), .UnterminatedComment, "expected */")
+                }
+                if p.peek() == '/' && p.next_byte() == '*' {
+                    if depth == MAX_DEPTH {
+                        let opener = Span { end: p.at + 2, ..p.mark() }
+                        fail p.error(opener, .MaxDepthExceeded, "block comment nesting exceeds 128 levels")
+                    }
+                    depth += 1
+                    p.bump()
+                } else if p.peek() == '*' && p.next_byte() == '/' {
+                    depth -= 1
+                    p.bump()
+                }
+                p.bump()
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn ident_start(b: u8) -> bool { b == '_' || std.text.is_ascii_alpha(b) }
+
+fn ident_continue(b: u8) -> bool { b == '_' || std.text.is_ascii_alnum(b) }
+
+fn Cursor.scan_ident(mut p: Cursor) {
+    while ident_continue(p.peek()) { p.bump() }
+}
+
+fn Cursor.identifier(mut p: Cursor) -> str fails { Error } {
+    if !ident_start(p.peek()) { fail p.expected("expected identifier") }
+    let start = p.at
+    p.scan_ident()
+    std.text.from_utf8_lossy(p.bytes[start..p.at])
+}

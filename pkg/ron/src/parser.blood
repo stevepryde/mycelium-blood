@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ron
+
+// Each compound enters with its opening delimiter under the cursor. Elements
+// start after trivia and return just past their final non-trivia byte.
+fn Cursor.node(mut p: Cursor, depth: u32) -> Node fails { Error } {
+    let start = p.mark()
+    let b = p.peek()
+    let value = if b == '(' || b == '[' || b == '{' {
+        p.compound(depth, "")?
+    } else if b == '"' || b == '\'' {
+        p.quoted()?
+    } else if b == 'r' && (p.next_byte() == '"' || p.next_byte() == '#') {
+        p.raw_string()?
+    } else if std.text.is_ascii_digit(b) || b == '+' || b == '-' || b == '.' {
+        p.number()?
+    } else if ident_start(b) {
+        p.named(depth)?
+    } else {
+        fail p.expected("expected RON value")
+    }
+    Node { value, span: p.finish(start) }
+}
+
+priv fn Cursor.named(mut p: Cursor, depth: u32) -> Value fails { Error } {
+    let word = p.identifier()?
+    if word == "true" || word == "false" { return .Bool(word == "true") }
+    if special_float(word) is .Some(v) { return .Float(v) }
+    let look = p
+    look.skip()?
+    if look.peek() != '(' { return .Ident(move word) }
+    p.at = look.at
+    p.line = look.line
+    p.col = look.col
+    p.compound(depth, move word)?
+}
+
+priv fn Cursor.compound(mut p: Cursor, depth: u32, move name: str) -> Value fails { Error } {
+    if depth >= MAX_DEPTH {
+        fail p.error(p.mark(), .MaxDepthExceeded, "RON nesting exceeds 128 levels")
+    }
+    let open = p.peek()
+    p.bump()
+    p.skip()?
+    if open == '{' { return p.map_entries(depth + 1)? }
+    if open == '[' { return .List(p.sequence(depth + 1, ']')?) }
+    if p.peek() == ')' && name.is_empty() {
+        p.bump()
+        return .Unit
+    }
+    // Look through the first identifier and comments without materializing
+    // the first tuple element or consuming a nested variant.
+    if ident_start(p.peek()) {
+        let look = p
+        look.scan_ident()
+        look.skip()?
+        if look.peek() == ':' {
+            let fields = p.fields(depth + 1)?
+            return .Struct { name, fields }
+        }
+    }
+    let items = p.sequence(depth + 1, ')')?
+    .Tuple { name, items }
+}
+
+// After an item, accept a closer directly or after the optional final comma.
+fn Cursor.closed(mut p: Cursor, close: u8) -> bool fails { Error } {
+    p.skip()?
+    if p.eat(close) { return true }
+    p.require_byte(',', "expected comma or closing delimiter")?
+    p.skip()?
+    p.eat(close)
+}
+
+priv fn Cursor.sequence(mut p: Cursor, depth: u32, close: u8) -> Vec<Node> fails { Error } {
+    let items = Vec.new<Node>()
+    if p.eat(close) { return move items }
+    loop {
+        items.push(p.node(depth)?)
+        if p.closed(close)? { break }
+    }
+    items
+}
+
+priv fn Cursor.colon(mut p: Cursor) fails { Error } {
+    p.skip()?
+    p.require_byte(':', "expected : before value")?
+    p.skip()?
+}
+
+priv fn Cursor.map_entries(mut p: Cursor, depth: u32) -> Value fails { Error } {
+    let entries = Vec.new<Entry>()
+    if p.eat('}') { return .Map(move entries) }
+    loop {
+        let key = p.node(depth)?
+        p.colon()?
+        let value = p.node(depth)?
+        entries.push(Entry { key, value })
+        if p.closed('}')? { break }
+    }
+    .Map(move entries)
+}
+
+priv fn Cursor.fields(mut p: Cursor, depth: u32) -> Vec<Field> fails { Error } {
+    let fields = Vec.new<Field>()
+    let names = std.BTreeSet.new<str>()
+    loop {
+        let start = p.mark()
+        let name = p.identifier()?
+        let span = p.finish(start)
+        if !names.insert(name.clone()) {
+            fail p.error(span, .DuplicateField, "duplicate struct field")
+        }
+        p.colon()?
+        let value = p.node(depth)?
+        fields.push(Field { name, span, value })
+        if p.closed(')')? { break }
+    }
+    fields
+}

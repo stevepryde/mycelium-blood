@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ron
+
+/// Half-open UTF-8 byte range. Line and Unicode scalar column start at one.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64, pub line: u32, pub col: u32 }
+
+@derive(Eq)
+pub struct Document { pub extensions: Vec<str>, pub root: Node }
+
+pub struct Node { pub value: Value, pub span: Span }
+
+/// Source positions are metadata, so reformatting preserves equality.
+impl Eq for Node {
+    fn eq(a: Node, b: Node) -> bool { a.value == b.value }
+}
+
+pub struct Field { pub name: str, pub span: Span, pub value: Node }
+
+impl Eq for Field {
+    fn eq(a: Field, b: Field) -> bool { a.name == b.name && a.value == b.value }
+}
+
+@derive(Eq)
+pub struct Entry { pub key: Node, pub value: Node }
+
+/// Empty name means anonymous. Some(x) is a named tuple, None a bare Ident.
+/// Use Unit for () and a named empty Tuple for Name(). Structs require
+/// at least one field. Formatters reject unrepresentable values with InvalidAst.
+/// A sign selects I64 when representable. Other magnitudes use U64.
+@derive(Eq)
+pub enum Value {
+    Unit,
+    Bool { value: bool },
+    I64 { value: i64 },
+    U64 { value: u64 },
+    Float { value: f64 },
+    Char { value: std.text.Char },
+    Str { value: str },
+    Ident { name: str },
+    Tuple { name: str, items: Vec<Node> },
+    Struct { name: str, fields: Vec<Field> },
+    List { items: Vec<Node> },
+    Map { entries: Vec<Entry> },
+}
+
+/// Schema consumers use this to enforce option arity. The parser preserves
+/// other variants as ordinary identifiers or tuples.
+pub fn Node.as_option(n: Node) -> Option<Option<view Node>> {
+    match n.value {
+        .Ident(name) if name == "None" => .Some(.None),
+        .Tuple { name, items } if name == "Some" && items.len() == 1 => .Some(.Some(items[0])),
+        _ => .None,
+    }
+}
+
+pub fn Node.as_bool(n: Node) -> Option<bool> {
+    match n.value { .Bool(v) => .Some(v), _ => .None }
+}
+
+pub fn Node.as_i64(n: Node) -> Option<i64> {
+    match n.value {
+        .I64(v) => .Some(v),
+        .U64(v) => if v <= std.i64.MAX.to_u64() { .Some(v.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn Node.as_u64(n: Node) -> Option<u64> {
+    match n.value {
+        .U64(v) => .Some(v),
+        .I64(v) if v >= 0 => .Some(v.to_u64()),
+        _ => .None,
+    }
+}
+
+pub fn Node.as_f64(n: Node) -> Option<f64> {
+    match n.value {
+        .Float(v) => .Some(v),
+        .I64(v) => .Some(v.to_f64()),
+        .U64(v) => .Some(v.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn Node.as_finite_f64(n: Node) -> Option<f64> {
+    let v = n.as_f64()?
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+pub fn Node.as_str(n: Node) -> Option<view str> {
+    match n.value { .Str(v) => .Some(v), _ => .None }
+}
+
+pub fn Node.name(n: Node) -> Option<view str> {
+    match n.value {
+        .Ident(v) => .Some(v),
+        .Tuple { name, .. } | .Struct { name, .. } if !name.is_empty() => .Some(name),
+        _ => .None,
+    }
+}
+
+pub fn Node.as_list(n: Node) -> Option<[Node]> {
+    match n.value { .List(v) => .Some(v.view_of()), _ => .None }
+}
+
+pub fn Node.as_tuple(n: Node) -> Option<[Node]> {
+    match n.value { .Tuple { items, .. } => .Some(items.view_of()), _ => .None }
+}
+
+pub fn Node.as_map(n: Node) -> Option<[Entry]> {
+    match n.value { .Map(v) => .Some(v.view_of()), _ => .None }
+}
+
+pub fn Node.as_struct_fields(n: Node) -> Option<[Field]> {
+    match n.value { .Struct { fields, .. } => .Some(fields.view_of()), _ => .None }
+}
+
+pub fn Node.field(n: Node, name: str) -> Option<view Node> {
+    let fields = n.as_struct_fields()?
+    for f in fields {
+        if f.name == name { return .Some(f.value) }
+    }
+    .None
+}
