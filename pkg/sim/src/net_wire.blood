@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+pub const NET_PROTOCOL_VERSION: u32 = 2
+pub const MAX_UNRELIABLE_DATAGRAM: u64 = 1168
+const HELLO: u8 = 1
+const WELCOME: u8 = 2
+const REJECT: u8 = 3
+const INTENT: u8 = 4
+const SPAWN: u8 = 5
+const DESPAWN: u8 = 6
+const BASELINE: u8 = 7
+const GENERATION: u8 = 8
+const INPUT: u8 = 9
+const DELTA: u8 = 10
+const ACK: u8 = 11
+
+fn fast_lane() -> sgl.net.Delivery {
+    let .Some(lane) = sgl.net.Lane.new(1) else { return .LatestState }
+    .Unreliable(lane)
+}
+pub struct ClientHello {
+    pub protocol_version: u32 = NET_PROTOCOL_VERSION,
+    pub content_manifest_hash: [u8;32] = [0;32],
+    pub replication_schema_digest: [u8;32] = [0;32],
+    pub logic_generation: u64 = 0, pub dev_mode: bool = false, pub player_name: str = "Player",
+}
+@derive(Copy)
+pub struct ServerWelcome {
+    pub player_id: u32, pub tick_hz: u32, pub chunk_size: f32, pub server_tick: u64,
+    pub logic_generation: u64, pub avatar_entity: Option<mycelium.schema.EntityId>,
+}
+@derive(Copy, Eq)
+pub enum RejectReason {
+    ProtocolMismatch, ContentMismatch, SchemaMismatch,
+    DevGenerationSkew { expected: u64, got: u64 }, ServerFull, InvalidHandshake,
+}
+pub fn ClientHello.encode(h: ClientHello, mut b: Vec<u8>) -> bool {
+    b.clear()
+    if h.player_name.is_empty() || h.player_name.len() > 64 { return false }
+    b.push(HELLO)
+    b.push_u32_le(h.protocol_version)
+    b.push_bytes(h.content_manifest_hash)
+    b.push_bytes(h.replication_schema_digest)
+    b.push_u64_le(h.logic_generation)
+    b.push(if h.dev_mode { 1 } else { 0 })
+    b.push(h.player_name.len().to_u8())
+    b.push_bytes(h.player_name)
+    true
+}
+fn hash_at(src: [u8], start: u64) -> [u8;32] {
+    let a = [0u8;32]
+    for i in 0..32 { a[i] = src[start+i] }
+    a
+}
+pub fn ClientHello.decode(b: [u8]) -> Option<ClientHello> {
+    if b.len() < 80 || b.len() > 143 || b[0] != HELLO || b[77] > 1 || b.len() != 79 + b[78].to_u64() { return .None }
+    let name = std.text.from_utf8_slice(b[79..]) ?? return .None
+    .Some(ClientHello { protocol_version: std.bytes.load_u32_le(b,1), content_manifest_hash: hash_at(b,5),
+        replication_schema_digest: hash_at(b,37), logic_generation: std.bytes.load_u64_le(b,69),
+        dev_mode: b[77] == 1, player_name: move name })
+}
+pub fn ServerWelcome.encode(w: ServerWelcome, schema: [u8;32], mut b: Vec<u8>) {
+    b.clear()
+    b.push(WELCOME)
+    b.push_u32_le(w.player_id)
+    b.push_u32_le(w.tick_hz)
+    b.push_u32_le(w.chunk_size.to_bits())
+    b.push_u64_le(w.server_tick)
+    b.push_u64_le(w.logic_generation)
+    b.push_u64_le(mycelium.schema.PodEntityId.from_option(w.avatar_entity).value)
+    b.push_bytes(schema)
+}
+pub fn ServerWelcome.decode(b: [u8], schema: [u8;32]) -> Option<ServerWelcome> {
+    if b.len() != 69 || b[0] != WELCOME || hash_at(b,37) != schema { return .None }
+    let id = std.bytes.load_u64_le(b,29)
+    let avatar = mycelium.schema.EntityId.from_raw(id)
+    let size = std.f32.from_bits(std.bytes.load_u32_le(b,9))
+    let hz = std.bytes.load_u32_le(b,5)
+    let player = std.bytes.load_u32_le(b,1)
+    if player == 0 || hz == 0 || !size.is_finite() || size <= 0.0 ||
+        (id != 0 && avatar.is_none()) || (avatar is .Some(e) && e.is_local()) { return .None }
+    .Some(ServerWelcome { player_id: player, tick_hz: hz, chunk_size: size, server_tick: std.bytes.load_u64_le(b,13),
+        logic_generation: std.bytes.load_u64_le(b,21), avatar_entity: avatar })
+}
+fn reject_packet(reason: RejectReason, mut b: Vec<u8>) {
+    b.clear()
+    b.push(REJECT)
+    match reason {
+        .ProtocolMismatch => b.push(1), .ContentMismatch => b.push(2), .SchemaMismatch => b.push(3),
+        .DevGenerationSkew { expected, got } => { b.push(4); b.push_u64_le(expected); b.push_u64_le(got) },
+        .ServerFull => b.push(5), .InvalidHandshake => b.push(6),
+    }
+}
+fn rejection(b: [u8]) -> RejectReason {
+    if b.len() == 18 && b[1] == 4 {
+        return .DevGenerationSkew { expected: std.bytes.load_u64_le(b,2), got: std.bytes.load_u64_le(b,10) }
+    }
+    if b.len() != 2 { return .InvalidHandshake }
+    match b[1] {
+        1 => .ProtocolMismatch, 2 => .ContentMismatch, 3 => .SchemaMismatch,
+        5 => .ServerFull, _ => .InvalidHandshake,
+    }
+}
+
+// Eight full frames including aim fit in one datagram even with eight actions each.
+pub struct PlayerInputFrame {
+    pub tick: u64 = 0, pub aim: mycelium.api.PlayerAim = mycelium.api.PlayerAim {},
+    pub actions: [mycelium.ecs.Action;8] = [mycelium.ecs.Action { hash: 0, held: false, value: 0.0 };8],
+    pub count: u64 = 0,
+}
+fn PlayerInputFrame.apply(f: PlayerInputFrame, mut w: mycelium.ecs.World, player: u32) {
+    w.set_aim(player,f.aim)
+    w.replace_actions(player,f.actions[..f.count])
+}
+fn PlayerInputFrame.canonical(mut f: PlayerInputFrame) -> bool {
+    if f.count > 8 || !f.aim.yaw.is_finite() || !f.aim.pitch.is_finite() ||
+        !f.aim.delta_yaw.is_finite() || !f.aim.delta_pitch.is_finite() { return false }
+    f.aim.yaw = mycelium.api.PlayerAim.canonical_yaw(f.aim.yaw)
+    f.aim.pitch = mycelium.api.PlayerAim.clamp_pitch(f.aim.pitch)
+    f.aim.delta_yaw = mycelium.api.PlayerAim.wrap_angle_pi(f.aim.delta_yaw)
+    for i in 0..f.count { if !f.actions[i].value.is_finite() { return false } }
+    true
+}
+fn PlayerInputFrame.append(f: PlayerInputFrame, mut b: Vec<u8>) {
+    b.push_u64_le(f.tick)
+    for x in [f.aim.yaw,f.aim.pitch,f.aim.delta_yaw,f.aim.delta_pitch] { b.push_u32_le(x.to_bits()) }
+    b.push(f.count.to_u8())
+    for i in 0..f.count {
+        let a = f.actions[i]
+        b.push_u64_le(a.hash)
+        b.push(if a.held { 1 } else { 0 })
+        b.push_u32_le(a.value.to_bits())
+    }
+}
+fn read_inputs(b: [u8], mut frames: Vec<PlayerInputFrame>, mut q: sgl.core.InputQueue<PlayerInputFrame>) -> bool {
+    if b.len() < 10 || b.len() > MAX_UNRELIABLE_DATAGRAM || b[9] == 0 || b[9] > 8 { return false }
+    let r = std.bytes.Reader.new(b[10..])
+    frames.clear()
+    let n = b[9].to_u64()
+    for i in 0..n {
+        let f = PlayerInputFrame { tick: r.u64_le() ?? return false }
+        f.aim.yaw = std.f32.from_bits(r.u32_le() ?? return false)
+        f.aim.pitch = std.f32.from_bits(r.u32_le() ?? return false)
+        f.aim.delta_yaw = std.f32.from_bits(r.u32_le() ?? return false)
+        f.aim.delta_pitch = std.f32.from_bits(r.u32_le() ?? return false)
+        f.count = (r.u8() ?? return false).to_u64()
+        if f.count > 8 || (i > 0 && f.tick <= frames[i-1].tick) { return false }
+        for j in 0..f.count {
+            let hash = r.u64_le() ?? return false
+            let held = r.u8() ?? return false
+            if held > 1 { return false }
+            f.actions[j] = mycelium.ecs.Action { hash, held: held == 1, value: std.f32.from_bits(r.u32_le() ?? return false) }
+        }
+        if !f.canonical() { return false }
+        frames.push(move f)
+    }
+    if r.remaining() != 0 || frames[n-1].tick.saturating_sub(q.next_tick()) >= q.capacity() { return false }
+    for i in 0..n { if (try q.push(frames[i].tick,frames[i].clone())).is_err() { return false } }
+    true
+}

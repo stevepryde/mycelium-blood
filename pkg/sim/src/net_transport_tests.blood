@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+fn mixed_session(mut udp: sgl.net.UdpServer, mut ws: sgl.net.NativeWebSocketServer,
+    mut native: sgl.net.UdpClient, mut socket: sgl.net.NativeWebSocketClient) -> bool needs { std.sys.Clock } {
+    let network = sgl.net.SimulatedNetwork.new(sgl.net.SimulatedConfig { loss_per_10k: 0 },19) ?? return false
+    defer network.release()
+    let addr = std.sys.SocketAddr.localhost(5742)
+    let config = sgl.net.EndpointConfig { magic: [77,89,67] }
+    let simulated = sgl.net.ServerEndpoint.new(network.transport(addr),config,[5;32]) ?? return false
+    defer simulated.release()
+    let remote = sgl.net.ClientEndpoint.connect(network.transport(std.sys.SocketAddr.localhost(5743)),addr,config,0,89) ?? return false
+    defer remote.release()
+    let (local,memory) = sgl.net.memory_duplex()
+    defer local.release()
+    defer memory.release()
+    let s = NetServer.new(11,60,16.0,NetConfig {})
+    defer NetServer.release(move s)
+    let a = NetClient.new(11,60,16.0,ClientHello {})
+    let b = NetClient.new(11,60,16.0,ClientHello {})
+    let c = NetClient.new(11,60,16.0,ClientHello {})
+    let d = NetClient.new(11,60,16.0,ClientHello {})
+    defer NetClient.release(move a)
+    defer NetClient.release(move b)
+    defer NetClient.release(move c)
+    defer NetClient.release(move d)
+    let start = std.sys.Clock.now()
+    let now = 0u64
+    while std.sys.Clock.now()-start < 3000000000 {
+        a.poll_and_step(mut local,now,PlayerInputFrame {},{ _,_,_,_,_ => })
+        b.poll_and_step(mut remote,now,PlayerInputFrame {},{ _,_,_,_,_ => })
+        c.poll_and_step(mut native,now,PlayerInputFrame {},{ _,_,_,_,_ => })
+        d.poll_and_step(mut socket,now,PlayerInputFrame {},{ _,_,_,_,_ => })
+        s.poll_source(1,mut memory,now)
+        s.poll_source(2,mut simulated,now)
+        s.poll_source(3,mut udp,now)
+        s.poll_source(4,mut ws,now)
+        s.step({ _,_,_,_,_ => })
+        s.flush_source(1,mut memory,now)
+        s.flush_source(2,mut simulated,now)
+        s.flush_source(3,mut udp,now)
+        s.flush_source(4,mut ws,now)
+        if s.players() == 4 && a.replicas.items.len() == 4 && b.replicas.items.len() == 4 &&
+            c.replicas.items.len() == 4 && d.replicas.items.len() == 4 {
+            let ids = Set.new<u32>()
+            for welcome in [a.welcome,b.welcome,c.welcome,d.welcome] {
+                let w = welcome ?? return false
+                if !ids.insert(w.player_id) || s.avatar(w.player_id) != w.avatar_entity { return false }
+            }
+            return true
+        }
+        now += 16
+    }
+    false
+}
+test "network mixed memory simulated UDP and live same-port UDP WebSocket session" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let config = sgl.net.EndpointConfig { magic: [77,89,67] }
+        let identity = sgl.net.WebSocketIdentity { magic: [77,89,67], subprotocol: "mycelium.v1" }
+        let ok = sgl.net.UdpServer.bind(local,config) { move udp =>
+            defer udp.release()
+            let addr = udp.local_addr()
+            let listener = sgl.net.NativeWebSocketServerConfig { bind_addr: addr, identity: identity.clone(),
+                origin_policy: sgl.net.OriginPolicy.allow_any() }
+            let opened = try sgl.net.NativeWebSocketServer.bind(listener) { move ws =>
+                defer ws.release()
+                let joined: Option<bool> = try sgl.net.UdpClient.connect(local,addr,config,0) { move client =>
+                    defer client.release()
+                    let dial = sgl.net.NativeWebSocketClientConfig { url: "ws://${addr.text()}/game/ws", origin: "http://localhost", identity: identity.clone() }
+                    let connected = try sgl.net.NativeWebSocketClient.connect(dial) { move socket =>
+                        defer socket.release()
+                        mixed_session(mut udp,mut ws,mut client,mut socket)
+                    }
+                    connected == .Ok(true)
+                }
+                joined is .Some(true)
+            }
+            opened is .Ok(true)
+        }?
+        assert ok
+    }
+}

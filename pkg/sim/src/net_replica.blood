@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+struct Replica {
+    local: mycelium.schema.EntityId, server: mycelium.schema.EntityId,
+    rows: Vec<ReplicaRow> = [],
+    snapshots: sgl.core.SnapshotBuffer<mycelium.api.WorldPos3d> = sgl.core.SnapshotBuffer.new(12,
+        sgl.core.Playback { delay_ticks: 2, max_extrapolation_ticks: 4 }),
+}
+struct Replicas {
+    indices: Map<mycelium.schema.EntityId,u64> = Map.new<mycelium.schema.EntityId,u64>(),
+    items: Vec<Replica> = [], sequence: u64 = 0, latest: u64 = 0,
+    spare: Vec<Replica> = [], cache: ArenaCache = ArenaCache {},
+    pose: mycelium.schema.ComponentId = mycelium.schema.ComponentId.UNBOUND,
+}
+fn Replicas.reset(mut r: Replicas, mut s: Simulation) {
+    for e in r.items { let _ = s.world.despawn(e.local) }
+    r.items.clear()
+    r.indices.clear()
+    r.sequence = 0
+    r.latest = 0
+    r.spare.clear()
+    r.pose = s.world.resolve_id("world_transform3d") ?? mycelium.schema.ComponentId.UNBOUND
+}
+fn Replicas.remove(mut r: Replicas, mut w: mycelium.ecs.World, id: mycelium.schema.EntityId) {
+    let .Some(i) = r.indices.remove(id) else { return }
+    let _ = w.despawn(r.items[i].local)
+    let entry = r.items.swap_remove(i) ?? return
+    r.spare.push(move entry)
+    if i < r.items.len() { r.indices.insert(r.items[i].server,i) }
+    r.rebind(mut w,id)
+}
+fn Replicas.spawn(mut r: Replicas, local: mycelium.schema.EntityId, server: mycelium.schema.EntityId, bindings: [Binding]) {
+    r.indices.insert(server,r.items.len())
+    if (try r.spare.pop()) is .Ok(e) {
+        e.local = local
+        e.server = server
+        e.snapshots.clear()
+        for row in mut e.rows { row.bytes.clear(); row.refs.clear() }
+        r.items.push(move e)
+    } else {
+        let e = Replica { local,server }
+        // Empty slots represent authoritative absence, even if a predicted
+        // system has added the component since the last correction.
+        for binding in bindings { e.rows.push(ReplicaRow { cid: binding.cid }) }
+        r.items.push(move e)
+    }
+}
+fn Replicas.resolve(r: Replicas, server: mycelium.schema.EntityId) -> u64 {
+    let i = r.indices.lookup(server) ?? return 0
+    r.items[i].local.raw()
+}
+// An AOI transition can invalidate references in otherwise unchanged rows.
+fn Replicas.rebind(mut r: Replicas, mut w: mycelium.ecs.World, server: mycelium.schema.EntityId) {
+    let value = r.resolve(server)
+    for e in mut r.items {
+        for row in mut e.rows {
+            let changed = false
+            for j in 0..row.refs.len() {
+                let link = row.refs[j]
+                if link.server == server {
+                    row.bytes.put_u64_le(link.at,value)
+                    changed = true
+                }
+            }
+            if changed { let _ = w.insert_raw(e.local,row.cid,row.bytes) }
+        }
+    }
+}
+fn Replica.restore(mut e: Replica, mut w: mycelium.ecs.World) {
+    for row in e.rows {
+        if row.bytes.is_empty() { let _ = w.remove(e.local,row.cid) }
+        else { let _ = w.insert_raw(e.local,row.cid,row.bytes) }
+    }
+}
+fn Replica.position(e: Replica, pose: mycelium.schema.ComponentId) -> Option<mycelium.api.WorldPos3d> {
+    for row in e.rows {
+        if row.cid == pose && row.bytes.len() == 52 {
+            let t = mycelium.api.WorldTransform3d.read_bytes(row.bytes)
+            return .Some(mycelium.api.WorldPos3d { chunk: t.chunk, local: t.local.position })
+        }
+    }
+    .None
+}
+// Validate the entire envelope before changing any ECS row. All lengths
+// refer to encoded bytes. Zero is a component removal, never a partial row.
+fn Replicas.check_records(r: Replicas, s: Simulation, data: [u8], tag: u8) -> bool {
+    let reader = std.bytes.Reader.new(data)
+    let count = 0u64
+    while reader.remaining() != 0 {
+        let id = mycelium.schema.EntityId.from_raw(reader.u64_le() ?? return false) ?? return false
+        if id.is_local() || r.indices.contains(id) == (tag == SPAWN) { return false }
+        let flags = mycelium.schema.EntityFlags { value: reader.u16_le() ?? return false }
+        if flags.contains(mycelium.schema.EntityFlags.LOCAL_ONLY) { return false }
+        let n = reader.u16_le() ?? return false
+        for _ in 0..n.to_u64() {
+            let slot = (reader.u16_le() ?? return false).to_u64()
+            if slot >= s.replication.len() { return false }
+            let binding = s.replication[slot]
+            let len = (reader.u32_le() ?? return false).to_u64()
+            let row = reader.take(len) ?? return false
+            if len == 0 && tag != SPAWN { continue }
+            if binding.cid == r.pose {
+                let raw = [0u8;52]
+                if !decode_pose(row,s.world.chunk_size(),mut raw) { return false }
+            } else if !valid_row(s.descriptors[binding.index],row) { return false }
+        }
+        count += 1
+    }
+    tag == DELTA || count == 1
+}
+fn Replicas.apply(mut r: Replicas, mut s: Simulation, data: [u8], tag: u8, tick: u64,
+    avatar: Option<mycelium.schema.EntityId>) -> bool {
+    let reader = std.bytes.Reader.new(data)
+    let own = false
+    while reader.remaining() != 0 {
+        let id = mycelium.schema.EntityId.from_raw(reader.u64_le() ?? return false) ?? return false
+        let flags = mycelium.schema.EntityFlags { value: reader.u16_le() ?? return false }
+        if tag == SPAWN {
+            let local = s.world.spawn(flags)
+            r.spawn(local,id,s.replication)
+            r.rebind(mut s.world,id)
+        }
+        let i = r.indices.lookup(id) ?? return false
+        let _ = s.world.set_flags(r.items[i].local,flags)
+        let n = reader.u16_le() ?? return false
+        for _ in 0..n.to_u64() {
+            let slot = (reader.u16_le() ?? return false).to_u64()
+            let binding = s.replication[slot]
+            let len = (reader.u32_le() ?? return false).to_u64()
+            let row = reader.take(len) ?? return false
+            if binding.cid == r.pose && len > 0 {
+                let raw = [0u8;52]
+                if !decode_pose(row,s.world.chunk_size(),mut raw) { return false }
+                r.items[i].rows[slot].bytes.clear()
+                r.items[i].rows[slot].bytes.push_bytes(raw)
+            } else {
+                r.items[i].rows[slot].decode(s.descriptors[binding.index],row,mut r.cache,mut s.world)
+                for j in 0..r.items[i].rows[slot].refs.len() {
+                    let link = r.items[i].rows[slot].refs[j]
+                    let value = r.resolve(link.server)
+                    r.items[i].rows[slot].bytes.put_u64_le(link.at,value)
+                }
+            }
+        }
+        if avatar == .Some(id) { own = true }
+        else {
+            r.items[i].restore(mut s.world)
+            if r.items[i].position(r.pose) is .Some(pos) { let _ = r.items[i].snapshots.insert_recent(tick,pos) }
+        }
+    }
+    if tag == DELTA {
+        for e in mut r.items {
+            if avatar == .Some(e.server) || e.snapshots.newest_tick() == .Some(tick) { continue }
+            if e.position(r.pose) is .Some(pos) { let _ = e.snapshots.insert_recent(tick,pos) }
+        }
+    }
+    own
+}
+pub fn NetClient.local_entity(c: NetClient, server: mycelium.schema.EntityId) -> Option<mycelium.schema.EntityId> {
+    let i = c.replicas.indices.lookup(server) ?? return .None
+    .Some(c.replicas.items[i].local)
+}
+pub fn NetClient.remote_position(c: NetClient, server: mycelium.schema.EntityId, tick: u64, alpha: f32)
+    -> Option<sgl.core.Sampled<mycelium.api.WorldPos3d>> {
+    let i = c.replicas.indices.lookup(server) ?? return .None
+    let size = c.sim.world.chunk_size()
+    let samples = c.replicas.items[i].snapshots
+    // Interpolate one tick back to measure velocity even across a lost packet.
+    let newest = samples.newest_tick() ?? return .None
+    let a = samples.sample_with(newest+1,0.0,{ p,q,t => p.add_offset(p.delta_to(q,size).scale(t),size) },{ p,_ => p })
+    let previous = match a {
+        .Some(.Interpolated(p)) => p,
+        _ => (samples.newest() ?? return .None).1,
+    }
+    samples.sample_with(tick,alpha,{ p,q,t => p.add_offset(p.delta_to(q,size).scale(t),size) },
+        { p,t => p.add_offset(previous.delta_to(p,size).scale(t),size) })
+}

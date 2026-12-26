@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+test "network 50000 movers across 400 chunks and 64 independent interests" {
+    let a = AoiTracker {}
+    let pose = mycelium.schema.ComponentId { value: 3 }
+    let raw = [0u8;52]
+    for slot in 0..50001u64 {
+        let .Some(id) = mycelium.schema.EntityId.new(slot.to_u32(),1) else { assert false; return }
+        let cell = slot/125
+        let chunk = mycelium.schema.ChunkCoord.new((cell%20).to_i32(),0,(cell/20).to_i32())
+        let flags = mycelium.schema.EntityFlags.DEFAULT_ACTOR.with(mycelium.schema.EntityFlags.PERSISTENT,slot == 50000)
+        a.index(id,chunk,flags,1)
+        mycelium.api.WorldTransform3d { chunk,local: mycelium.api.Transform3d.from_xyz(3.0,2.0,5.0) }.write_bytes(mut raw)
+        a.slots[slot].record(0,pose,raw,2)
+    }
+    let clients = Vec.new<Encoder>()
+    let config = AoiConfig { max_spawns_per_tick: 3200 }
+    for player in 0..64u64 {
+        let x = ((player%8)*19/7).to_i32()
+        let z = ((player/8)*19/7).to_i32()
+        let center = mycelium.schema.ChunkCoord.new(x,0,z)
+        let e = Encoder.new()
+        e.interest.update(a,center,config,1)
+        let ids = e.interest.entered
+        let globals = 0u64
+        let seen = Set.new<mycelium.schema.EntityId>()
+        for id in ids {
+            assert seen.insert(id)
+            if id.slot() == 50000 { globals += 1; continue }
+            let cell = id.slot()/125
+            assert ((cell%20).to_i32()-x).abs() <= 2 && ((cell/20).to_i32()-z).abs() <= 2
+        }
+        let width = std.num.min(19,x+2)-std.num.max(0,x-2)+1
+        let depth = std.num.min(19,z+2)-std.num.max(0,z-2)+1
+        assert globals == 1 && ids.len() == (width*depth*125).to_u64()+1
+        for j in 0..e.interest.entered.len() { e.interest.enter(e.interest.entered[j],1) }
+        e.interest.update(a,center,config,2)
+        let avatar = e.interest.active[1].id
+        e.delta(a,2,0,avatar,pose,16.0,1168)
+        assert e.packet.len() <= 1168 && e.packet.len() > 1000
+        let r = std.bytes.Reader.new(e.packet.view_of()[26..])
+        while r.remaining() > 0 {
+            let .Some(bits) = r.u64_le() else { assert false; return }
+            assert mycelium.schema.EntityId.from_raw(bits) is .Some(entity) && seen.contains(entity)
+            assert r.skip(4).is_some() && r.u16_le() == .Some(0) && r.u32_le() == .Some(38)
+            assert r.skip(38).is_some()
+        }
+        clients.push(move e)
+    }
+    // Move a player wholly out of the old neighborhood. Only the global remains.
+    clients[0].interest.update(a,mycelium.schema.ChunkCoord.new(19,0,19),config,3)
+    assert clients[0].interest.exited.len() == 1125 && clients[0].interest.entered.len() == 1125
+}
+test "network starvation order and exact packet acknowledgments under a one-row budget" {
+    let a = AoiTracker {}
+    let e = Encoder.new()
+    let cid = mycelium.schema.ComponentId { value: 5 }
+    for i in 0..32u64 {
+        let .Some(id) = mycelium.schema.EntityId.new(i.to_u32(),1) else { assert false; return }
+        a.index(id,mycelium.schema.ChunkCoord.ZERO,mycelium.schema.EntityFlags.DEFAULT_ACTOR,1)
+        e.interest.enter(id,1)
+    }
+    let got = Set.new<mycelium.schema.EntityId>()
+    let avatar = e.interest.active[0].id
+    for tick in 2..34u64 {
+        for i in 0..32 { a.slots[i].record(0,cid,[tick.to_u8()],tick) }
+        e.interest.update(a,mycelium.schema.ChunkCoord.ZERO,AoiConfig {},tick)
+        e.delta(a,tick,0,avatar,mycelium.schema.ComponentId.UNBOUND,16.0,45)
+        assert e.packet.len() == 45
+        let .Some(id) = mycelium.schema.EntityId.from_raw(std.bytes.load_u64_le(e.packet,26)) else { assert false; return }
+        assert got.insert(id)
+        e.acknowledge(tick)
+    }
+    assert got.len() == 32
+    for tick in 34..66u64 {
+        e.interest.update(a,mycelium.schema.ChunkCoord.ZERO,AoiConfig {},tick)
+        e.delta(a,tick,0,avatar,mycelium.schema.ComponentId.UNBOUND,16.0,45)
+        if tick < 65 { assert e.packet.len() == 45 } else { assert e.packet.len() == 26 }
+        e.acknowledge(tick)
+    }
+}

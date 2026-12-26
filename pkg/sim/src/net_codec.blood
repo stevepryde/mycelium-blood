@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+fn axis(x: f32, size: f32) -> u64 {
+    std.num.clamp(x * (1048576.0 / size) + 0.5,0.0,1048575.0).to_u64()
+}
+pub fn pack_local(p: math.Vec3, size: f32) -> u64 {
+    axis(p.x,size) | (axis(p.y,size) << 20) | (axis(p.z,size) << 40)
+}
+pub fn unpack_local(bits: u64, size: f32) -> math.Vec3 {
+    math.Vec3.new((bits & 1048575).to_f32(),((bits >> 20) & 1048575).to_f32(),
+        ((bits >> 40) & 1048575).to_f32()).scale(size / 1048576.0)
+}
+
+// Fold the omitted component's sign into the other three. Offset binary
+// keeps zero exactly representable and leaves the all-ones code unused.
+const ROT_SCALE: f32 = 23169.0608
+pub fn pack_rotation(rotation: math.Quat) -> u64 {
+    let q = rotation.try_normalize() ?? math.Quat.IDENTITY
+    let v = [q.x,q.y,q.z,q.w]
+    let largest = 0u64
+    for i in 1..4 { if std.f32.abs(v[i]) > std.f32.abs(v[largest]) { largest = i } }
+    let factor = if v[largest] < 0.0 { -ROT_SCALE } else { ROT_SCALE }
+    let bits = largest
+    let shift = 2u64
+    for i in 0..4 {
+        if i == largest { continue }
+        bits |= (v[i]*factor + 16383.5).to_u64() << shift
+        shift += 15
+    }
+    bits
+}
+pub fn unpack_rotation(bits: u64) -> Option<math.Quat> {
+    if bits >> 47 != 0 { return .None }
+    let largest = bits & 3
+    let v = [0.0f32;4]
+    let sum = 0.0f32
+    let shift = 2u64
+    for i in 0..4 {
+        if i == largest { continue }
+        let n = (bits >> shift) & 32767
+        if n == 32767 { return .None }
+        v[i] = (n.to_f32()-16383.0)/ROT_SCALE
+        sum += v[i]*v[i]
+        shift += 15
+    }
+    if sum > 0.751 { return .None }
+    v[largest] = std.f32.sqrt(1.0-sum)
+    .Some(math.Quat.from_xyzw(v[0],v[1],v[2],v[3]))
+}
+fn encode_pose(mut b: Vec<u8>, row: [u8], size: f32) {
+    let t = mycelium.api.WorldTransform3d.read_bytes(row)
+    t.normalize(size)
+    b.push_u32_le(t.chunk.x.to_u32())
+    b.push_u32_le(t.chunk.y.to_u32())
+    b.push_u32_le(t.chunk.z.to_u32())
+    b.push_u64_le(pack_local(t.local.position,size))
+    let q = pack_rotation(t.local.rotation)
+    b.push_u32_le(q.to_u32())
+    b.push_u16_le((q >> 32).to_u16())
+    b.push_bytes(row[40..])
+}
+fn decode_pose(src: [u8], size: f32, mut row: [u8]) -> bool {
+    if src.len() != 38 || row.len() != 52 { return false }
+    let pos = std.bytes.load_u64_le(src,12)
+    if pos >> 60 != 0 { return false }
+    let bits = std.bytes.load_u32_le(src,20).to_u64() | (std.bytes.load_u16_le(src,24).to_u64() << 32)
+    let rotation = unpack_rotation(bits) ?? return false
+    let c = mycelium.schema.ChunkCoord.new(std.bytes.load_u32_le(src,0).to_i32(),
+        std.bytes.load_u32_le(src,4).to_i32(),std.bytes.load_u32_le(src,8).to_i32())
+    let scale = math.Vec3.new(std.f32.from_bits(std.bytes.load_u32_le(src,26)),
+        std.f32.from_bits(std.bytes.load_u32_le(src,30)),std.f32.from_bits(std.bytes.load_u32_le(src,34)))
+    if !scale.is_finite() { return false }
+    mycelium.api.WorldTransform3d { chunk: c, local: mycelium.api.Transform3d {
+        position: unpack_local(pos,size), rotation, scale } }.write_bytes(mut row)
+    true
+}
+
+// Each packet contains absolute values for every row changed since that
+// entity's acknowledged tick. Losing either packet or ACK simply repeats
+// the changes. A late ACK never covers rows skipped for lack of space.
+struct Sent { tick: u64 = 0, ids: Vec<mycelium.schema.EntityId> = [] }
+struct Encoder {
+    interest: Interest = Interest {}, history: Vec<Sent> = [], priority: Vec<u64> = [],
+    sequence: u64 = 0, packet: Vec<u8> = [], large: Vec<u64> = [],
+}
+fn Encoder.new() -> Encoder {
+    let e = Encoder {}
+    for _ in 0..64 { e.history.push(Sent { ids: Vec.with_capacity(96) }) }
+    move e
+}
+fn Encoder.acknowledge(mut e: Encoder, tick: u64) {
+    let sent = e.history[tick%64]
+    if sent.tick != tick { return }
+    for id in sent.ids {
+        if e.interest.lookup.lookup(id) is .Some(i) {
+            if e.interest.active[i].ack < tick { e.interest.active[i].ack = tick }
+        }
+    }
+}
+fn packet_start(mut b: Vec<u8>, tag: u8, tick: u64, seq: u64, generation: u64) {
+    b.clear()
+    b.push(tag)
+    b.push_u64_le(tick)
+    b.push_u64_le(seq)
+    b.push_u64_le(generation)
+}
+fn write_entity(mut b: Vec<u8>, id: mycelium.schema.EntityId, e: Indexed, ack: u64,
+    pose: mycelium.schema.ComponentId, size: f32) {
+    b.push_u64_le(id.raw())
+    b.push_u16_le(e.flags.value)
+    let at = b.len()
+    b.push_u16_le(0)
+    let count = 0u16
+    for row in e.rows {
+        if row.changed <= ack || (ack == 0 && row.bytes.is_empty()) { continue }
+        count += 1
+        b.push_u16_le(row.slot)
+        if row.cid == pose && row.bytes.len() == 52 {
+            b.push_u32_le(38)
+            encode_pose(mut b,row.bytes,size)
+        } else {
+            b.push_u32_le(row.bytes.len().to_u32())
+            b.push_bytes(row.bytes)
+        }
+    }
+    b.put_u16_le(at,count)
+}
+fn Encoder.delta(mut e: Encoder, a: AoiTracker, tick: u64, generation: u64, avatar: mycelium.schema.EntityId,
+    pose: mycelium.schema.ComponentId, size: f32, budget: u64) {
+    let limit = std.num.min(budget,MAX_UNRELIABLE_DATAGRAM)
+    packet_start(mut e.packet,DELTA,tick,e.sequence,generation)
+    e.packet.push(0)
+    let h = tick%64
+    e.history[h].tick = tick
+    e.history[h].ids.clear()
+    e.priority.clear()
+    e.large.clear()
+    for i in 0..e.interest.active.len() {
+        let m = e.interest.active[i]
+        if m.seen != tick { continue }
+        if a.slots[m.id.slot().to_u64()].changed > m.ack { e.priority.push(i) }
+        else if m.id == avatar { e.packet[25] = 1 }
+    }
+    let members = e.interest.active
+    e.priority.sort_unstable_by { i,j =>
+        if members[i].age != members[j].age { members[j].age.cmp(members[i].age) }
+        else { i.cmp(j) }
+    }
+    for i in e.priority {
+        let m = e.interest.active[i]
+        let at = e.packet.len()
+        write_entity(mut e.packet,m.id,a.slots[m.id.slot().to_u64()],m.ack,pose,size)
+        if e.packet.len() > limit {
+            if 26+e.packet.len()-at > limit { e.large.push(i) }
+            e.packet.truncate(at)
+            e.interest.active[i].age = m.age.saturating_add(1)
+        } else {
+            e.interest.active[i].age = 0
+            e.history[h].ids.push(m.id)
+            if m.id == avatar { e.packet[25] = 1 }
+        }
+    }
+    if limit < 26 { e.packet.clear() }
+}
+
+// The index in this table is the sole component identity on the wire.
+// Registry slots may differ after either host unloads a module.
+@derive(Copy)
+struct Binding { hash: u64, index: u64, cid: mycelium.schema.ComponentId }
+fn Simulation.bind_replication(mut s: Simulation) {
+    s.replication.clear()
+    for index in 0..s.descriptors.len() {
+        let d = s.descriptors[index]
+        if !d.flags.contains(mycelium.schema.ComponentFlags.REPLICATED) { continue }
+        let cid = s.world.resolve_id(d.slug) ?? continue
+        s.replication.push(Binding { hash: d.slug_hash, index, cid })
+    }
+    s.replication.sort_unstable_by { a,b => a.hash.cmp(b.hash) }
+    let h = sgl.core.StateHasher.new()
+    for binding in s.replication {
+        let d = s.descriptors[binding.index]
+        h.u64(binding.hash)
+        h.bytes(d.layout_hash().bytes)
+        h.u16(d.flags.value)
+    }
+    s.schema_digest = h.finish().bytes
+}
+pub fn Simulation.replication_schema_digest(s: Simulation) -> [u8;32] { s.schema_digest }

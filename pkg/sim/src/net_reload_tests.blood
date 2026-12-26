@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+fn replicated(move slug: str) -> mycelium.schema.Descriptor {
+    let d = mycelium.schema.Descriptor.new(move slug,4,[mycelium.schema.FieldDescriptor.new("value",.U32,0)],[0,0,0,0])
+    d.flags = mycelium.schema.ComponentFlags.REPLICATED.union(mycelium.schema.ComponentFlags.PREDICTED)
+    move d
+}
+fn install(mut s: Simulation, m: mycelium.api.ModuleManifest) -> [u8;32] {
+    assert (try s.apply_module_manifest(m)).is_ok()
+    s.replication_schema_digest()
+}
+test "network client and server first reload suspend gameplay on replicated additions and removals" {
+    for client_first in [true,false] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true })
+        let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: true })
+        defer NetServer.release(move s)
+        defer NetClient.release(move c)
+        for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        let .Some(avatar) = s.avatar(1) else { assert false; return }
+        let manifests = [mycelium.api.ModuleManifest { components: [replicated("health"),replicated("rank")] },mycelium.api.ModuleManifest {}]
+        for gen in 1..3u64 {
+            let m = manifests[gen-1]
+            let now = gen*20
+            if client_first {
+                let digest = install(mut c.sim,m)
+                c.set_logic_generation(gen,digest)
+            } else {
+                let digest = install(mut s.sim,m)
+                s.set_logic_generation(gen,digest)
+                s.poll_and_step(mut server,now-1,{ _,_,_,_,_ => })
+            }
+            let tick = c.sim.world.tick()
+            for t in now..now+4 { memory_tick(mut s,mut c,mut server,mut client,t) }
+            assert c.welcome.is_none() && c.sim.world.tick() == tick
+            if client_first {
+                let digest = install(mut s.sim,m)
+                s.set_logic_generation(gen,digest)
+            } else {
+                let digest = install(mut c.sim,m)
+                c.set_logic_generation(gen,digest)
+            }
+            if gen == 1 { store(mut s.sim.world,avatar,"rank",[77,0,0,0]) }
+            for t in now+4..now+13 { memory_tick(mut s,mut c,mut server,mut client,t) }
+            assert c.welcome is .Some(w) && w.logic_generation == gen && w.avatar_entity == .Some(avatar)
+            let .Some(local) = c.avatar() else { assert false; return }
+            if gen == 1 {
+                let row = [0u8;4]
+                assert c.sim.world.resolve_id("rank") is .Some(cid) && c.sim.world.read_raw(local,cid,mut row) && row[0] == 77
+            } else { assert c.sim.world.resolve_id("rank").is_none() }
+        }
+    }
+}
+test "network canonical wire slots relocate late entity references and arena contents" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer NetServer.release(move s)
+    defer NetClient.release(move c)
+    let links = mycelium.schema.Descriptor.new("links",8,[
+        mycelium.schema.FieldDescriptor.new("target",.EntityId,0),
+        mycelium.schema.FieldDescriptor.new("blob",.BlobId,8),
+        mycelium.schema.FieldDescriptor.new("name",.SymbolId,16),
+    ],Vec.zeroed_u8(24))
+    links.flags = mycelium.schema.ComponentFlags.REPLICATED
+    let _ = install(mut c.sim,mycelium.api.ModuleManifest { components: [replicated("obsolete"),replicated("rank")] })
+    let _ = install(mut s.sim,mycelium.api.ModuleManifest { components: [links.clone(),replicated("rank")] })
+    let _ = install(mut c.sim,mycelium.api.ModuleManifest { components: [replicated("rank"),links.clone()] })
+    assert s.sim.world.resolve_id("links") != c.sim.world.resolve_id("links")
+    let _ = c.sim.world.intern_symbol("unrelated")
+    let _ = c.sim.world.alloc_blob([99])
+    let _ = place(mut c.sim.world,math.Vec3.ZERO)
+    let floor = place(mut s.sim.world,math.Vec3.ZERO)
+    let actor_id = place(mut s.sim.world,math.Vec3.ZERO)
+    let row = Vec.zeroed_u8(24)
+    row.put_u64_le(0,floor.raw())
+    row.put_u64_le(8,s.sim.world.alloc_blob([3,1,4,1,5]).value)
+    row.put_u32_le(16,s.sim.world.intern_symbol("moving floor").value)
+    store(mut s.sim.world,actor_id,"links",row)
+    store(mut s.sim.world,actor_id,"rank",[39,0,0,0])
+    for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let .Some(local) = c.local_entity(actor_id) else { assert false; return }
+    let .Some(cid) = c.sim.world.resolve_id("links") else { assert false; return }
+    let rank = [0u8;4]
+    assert c.sim.world.resolve_id("rank") is .Some(r) && c.sim.world.read_raw(local,r,mut rank) && rank[0] == 39
+    assert c.sim.world.read_raw(local,cid,mut row.view_of_mut())
+    let .Some(target) = c.local_entity(floor) else { assert false; return }
+    assert target != floor && std.bytes.load_u64_le(row,0) == target.raw()
+    c.sim.world.visit({ mut v,_ =>
+        assert v.resolve_symbol(mycelium.schema.SymbolId { value: std.bytes.load_u32_le(row,16) }) is .Some(name) && name == "moving floor"
+        assert v.read_blob(mycelium.schema.BlobId { value: std.bytes.load_u64_le(row,8) }) is .Some(data) && std.bytes.eq(data,[3,1,4,1,5])
+    })
+    set_pose(mut s.sim.world,floor,mycelium.api.WorldTransform3d { chunk: mycelium.schema.ChunkCoord.new(9,0,0) })
+    for t in 5..9 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.sim.world.read_raw(local,cid,mut row.view_of_mut()) && std.bytes.load_u64_le(row,0) == 0
+    set_pose(mut s.sim.world,floor,mycelium.api.WorldTransform3d {})
+    for t in 9..13 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.sim.world.read_raw(local,cid,mut row.view_of_mut())
+    assert c.local_entity(floor) is .Some(new_target) && new_target != target && std.bytes.load_u64_le(row,0) == new_target.raw()
+}

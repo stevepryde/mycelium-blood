@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+@derive(Copy)
+pub struct AoiConfig {
+    pub radius_chunks: i32 = 2, pub max_unreliable_bytes: u64 = 1168, pub max_spawns_per_tick: u64 = 64,
+}
+struct RepRow {
+    slot: u16, cid: mycelium.schema.ComponentId, bytes: Vec<u8> = [], seen: u64 = 0, changed: u64 = 0,
+}
+struct Indexed {
+    id: Option<mycelium.schema.EntityId> = .None, chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+    flags: mycelium.schema.EntityFlags = mycelium.schema.EntityFlags.NONE,
+    prev: u64 = 0, next: u64 = 0, seen: u64 = 0, changed: u64 = 0, rows: Vec<RepRow> = [],
+}
+// Intrusive chunk lists use one-based links. A global entity belongs to
+// exactly one list, regardless of whether its chunk is also in range.
+pub struct AoiTracker {
+    priv heads: Map<mycelium.schema.ChunkCoord,u64> = Map.new<mycelium.schema.ChunkCoord,u64>(),
+    priv scratch: Vec<u8> = [], priv global: u64 = 0, priv slots: Vec<Indexed> = [],
+}
+fn AoiTracker.unlink(mut a: AoiTracker, slot: u64) {
+    let prev = a.slots[slot].prev
+    let next = a.slots[slot].next
+    let key = a.slots[slot].chunk
+    if prev != 0 { a.slots[prev-1].next = next }
+    else if a.slots[slot].flags.contains(mycelium.schema.EntityFlags.PERSISTENT) { a.global = next }
+    else if next == 0 { let _ = a.heads.remove(key) }
+    else { a.heads.insert(key,next) }
+    if next != 0 { a.slots[next-1].prev = prev }
+    a.slots[slot].id = .None
+}
+fn AoiTracker.index(mut a: AoiTracker, id: mycelium.schema.EntityId, chunk: mycelium.schema.ChunkCoord,
+    flags: mycelium.schema.EntityFlags, tick: u64) {
+    let slot = id.slot().to_u64()
+    if a.slots.len() <= slot {
+        a.slots.reserve(slot+1-a.slots.len())
+        while a.slots.len() <= slot { a.slots.push(Indexed {}) }
+    }
+    a.slots[slot].seen = tick
+    if a.slots[slot].id == .Some(id) {
+        if a.slots[slot].flags == flags && a.slots[slot].chunk == chunk { return }
+    } else { a.slots[slot].rows.clear() }
+    if a.slots[slot].id.is_some() { a.unlink(slot) }
+    let global = flags.contains(mycelium.schema.EntityFlags.PERSISTENT)
+    let head = if global { a.global } else { a.heads.lookup(chunk) ?? 0 }
+    if head != 0 { a.slots[head-1].prev = slot+1 }
+    if global { a.global = slot+1 } else { a.heads.insert(chunk,slot+1) }
+    a.slots[slot].prev = 0
+    a.slots[slot].next = head
+    a.slots[slot].chunk = chunk
+    a.slots[slot].id = .Some(id)
+    a.slots[slot].flags = flags
+    a.slots[slot].changed = tick
+}
+fn Indexed.record(mut e: Indexed, slot: u16, cid: mycelium.schema.ComponentId, bytes: [u8], tick: u64) {
+    for row in mut e.rows {
+        if row.cid != cid { continue }
+        row.seen = tick
+        if !std.bytes.eq(row.bytes,bytes) {
+            row.bytes.clear()
+            row.bytes.push_bytes(bytes)
+            row.changed = tick
+            e.changed = tick
+        }
+        return
+    }
+    e.rows.push(RepRow { slot, cid, bytes: bytes.to_vec(), seen: tick, changed: tick })
+    e.changed = tick
+}
+// The ECS exposes page visitors, not a change stream. Walk replicated
+// columns once globally and relink only on membership changes.
+fn AoiTracker.sync(mut a: AoiTracker, mut s: Simulation) {
+    a.capture(mut s.world,s.hierarchy,s.descriptors,s.replication)
+}
+fn AoiTracker.capture(mut a: AoiTracker, mut world: mycelium.ecs.World, hierarchy: mycelium.world.HierarchyTransformCache, descriptors: [mycelium.schema.Descriptor], bindings: [Binding]) {
+    let tick = world.tick()
+    world.visit({ mut v, _ =>
+        for wire in 0..bindings.len() {
+            let cid = bindings[wire].cid
+            let d = descriptors[bindings[wire].index]
+            v.read_pages(cid,{ ids, rows =>
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    if id.is_local() { continue }
+                    let slot = id.slot().to_u64()
+                    if slot >= a.slots.len() || a.slots[slot].seen != tick {
+                        let .Some(flags) = v.entity_flags(id) else { continue }
+                        let pos = hierarchy.world_pos(id) ?? mycelium.api.WorldPos3d {}
+                        a.index(id,pos.chunk,flags,tick)
+                    }
+                    let bytes = rows[i*d.size..(i+1)*d.size]
+                    encode_handles(v,d,bytes,mut a.scratch)
+                    a.slots[slot].record(wire.to_u16(),cid,a.scratch,tick)
+                }
+            })
+        }
+    })
+    for i in 0..a.slots.len() {
+        if a.slots[i].id.is_none() { continue }
+        if a.slots[i].seen != tick { a.unlink(i); continue }
+        let removed = false
+        for row in mut a.slots[i].rows {
+            if row.seen != tick && !row.bytes.is_empty() { row.bytes.clear(); row.changed = tick; removed = true }
+        }
+        if removed { a.slots[i].changed = tick }
+    }
+}
+fn AoiTracker.visit(a: AoiTracker, center: mycelium.schema.ChunkCoord, radius: i32, add: mycelium.schema.EntityId -> ()) {
+    let link = a.global
+    while link != 0 {
+        if a.slots[link-1].id is .Some(id) { add(id) }
+        link = a.slots[link-1].next
+    }
+    let r = radius.to_i64()
+    for x in -r..r+1 {
+        for y in -r..r+1 {
+            for z in -r..r+1 {
+                let cx = center.x.to_i64()+x
+                let cy = center.y.to_i64()+y
+                let cz = center.z.to_i64()+z
+                if cx.to_i32().to_i64() != cx || cy.to_i32().to_i64() != cy || cz.to_i32().to_i64() != cz { continue }
+                let key = mycelium.schema.ChunkCoord.new(cx.to_i32(),cy.to_i32(),cz.to_i32())
+                link = a.heads.lookup(key) ?? 0
+                while link != 0 {
+                    if a.slots[link-1].id is .Some(id) { add(id) }
+                    link = a.slots[link-1].next
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct Member { id: mycelium.schema.EntityId, seen: u64, ack: u64, age: u64 = 0 }
+struct Interest {
+    lookup: Map<mycelium.schema.EntityId,u64> = Map.new<mycelium.schema.EntityId,u64>(),
+    active: Vec<Member> = [], entered: Vec<mycelium.schema.EntityId> = [], exited: Vec<mycelium.schema.EntityId> = [],
+}
+fn Interest.update(mut p: Interest, a: AoiTracker, center: mycelium.schema.ChunkCoord, config: AoiConfig, tick: u64) {
+    p.entered.clear()
+    p.exited.clear()
+    a.visit(center,config.radius_chunks,{ id =>
+        if p.lookup.lookup(id) is .Some(i) { p.active[i].seen = tick }
+        else if p.entered.len() < config.max_spawns_per_tick { p.entered.push(id) }
+    })
+    for m in p.active { if m.seen != tick { p.exited.push(m.id) } }
+}
+fn Interest.enter(mut p: Interest, id: mycelium.schema.EntityId, tick: u64) {
+    p.lookup.insert(id,p.active.len())
+    p.active.push(Member { id, seen: tick, ack: tick })
+}
+fn Interest.leave(mut p: Interest, id: mycelium.schema.EntityId) {
+    let .Some(i) = p.lookup.remove(id) else { return }
+    let _ = p.active.swap_remove(i) ?? return
+    if i < p.active.len() { p.lookup.insert(p.active[i].id,i) }
+}

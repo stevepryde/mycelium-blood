@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+// The same traversal drives encoding, validation and relocation, including
+// active enum variants and strided arrays inside nested records.
+@derive(Copy, Eq)
+enum HandleKind { Entity, Symbol, Blob }
+fn handles(fields: [mycelium.schema.FieldDescriptor], row: [u8], base: u64,
+    visit: (HandleKind,u64) -> bool) -> bool {
+    for f in fields {
+        if !handle_value(f.kind,row,base+f.offset,visit) { return false }
+    }
+    true
+}
+fn handle_value(k: mycelium.schema.FieldKind, row: [u8], at: u64, visit: (HandleKind,u64) -> bool) -> bool {
+    match k {
+        .EntityId => visit(.Entity,at),
+        .SymbolId => visit(.Symbol,at),
+        .BlobId | .SliceId => visit(.Blob,at),
+        .Array { elem,len,stride } => {
+            for i in 0..len { if !handle_value(elem.view(),row,at+i*stride,visit) { return false } }
+            true
+        },
+        .Record { fields,.. } => handles(fields,row,at,visit),
+        .Enum { variants,.. } => {
+            let tag = std.bytes.load_u32_le(row,at)
+            for v in variants { if v.discriminant == tag { return handles(v.fields,row,at,visit) } }
+            false
+        },
+        _ => true,
+    }
+}
+// Replace arena indexes with lengths. Their contents follow the fixed row
+// in field order. Entity references remain server IDs until the client maps them.
+fn encode_handles(v: mycelium.ecs.SystemView, d: mycelium.schema.Descriptor, row: [u8], mut out: Vec<u8>) {
+    out.clear()
+    out.push_bytes(row)
+    let _ = handles(d.fields,row,0,{ kind,at =>
+        if kind == .Symbol {
+            let key = mycelium.schema.SymbolId { value: std.bytes.load_u32_le(row,at) }
+            out.put_u32_le(at,0)
+            if v.resolve_symbol(key) is .Some(name) {
+                out.put_u32_le(at,name.len().to_u32())
+                out.push_bytes(name)
+            }
+        } else if kind == .Blob {
+            let key = mycelium.schema.BlobId { value: std.bytes.load_u64_le(row,at) }
+            out.put_u64_le(at,0)
+            if v.read_blob(key) is .Some(data) {
+                out.put_u64_le(at,data.len())
+                out.push_bytes(data)
+            }
+        }
+        true
+    })
+}
+fn valid_row(d: mycelium.schema.Descriptor, row: [u8]) -> bool {
+    if row.len() < d.size || (try mycelium.schema.validate_finite_bytes(d,row[..d.size])).is_err() { return false }
+    let tail = std.bytes.Reader.new(row[d.size..])
+    let valid = handles(d.fields,row,0,{ kind,at =>
+        if kind == .Entity { return true }
+        if kind == .Symbol {
+            let data = tail.take(std.bytes.load_u32_le(row,at).to_u64()) ?? return false
+            return (try std.bytes.validate_utf8(data)).is_ok()
+        }
+        tail.skip(std.bytes.load_u64_le(row,at)).is_some()
+    })
+    valid && tail.remaining() == 0
+}
+struct ArenaCache {
+    symbols: Map<sgl.core.Digest,u32> = Map.new<sgl.core.Digest,u32>(),
+    blobs: Map<sgl.core.Digest,u64> = Map.new<sgl.core.Digest,u64>(),
+}
+@derive(Copy)
+struct Reference { at: u64, server: mycelium.schema.EntityId }
+struct ReplicaRow {
+    cid: mycelium.schema.ComponentId, bytes: Vec<u8> = [], refs: Vec<Reference> = [],
+}
+fn ReplicaRow.decode(mut dst: ReplicaRow, d: mycelium.schema.Descriptor, row: [u8],
+    mut cache: ArenaCache, mut w: mycelium.ecs.World) {
+    dst.bytes.clear()
+    dst.refs.clear()
+    if row.is_empty() { return }
+    dst.bytes.push_bytes(row[..d.size])
+    let tail = std.bytes.Reader.new(row[d.size..])
+    let _ = handles(d.fields,row,0,{ kind,at =>
+        if kind == .Entity {
+            if mycelium.schema.EntityId.from_raw(std.bytes.load_u64_le(row,at)) is .Some(id) {
+                dst.refs.push(Reference { at, server: id })
+            }
+            dst.bytes.put_u64_le(at,0)
+        } else if kind == .Symbol {
+            let data = tail.take(std.bytes.load_u32_le(row,at).to_u64()) ?? return false
+            if data.is_empty() { return true }
+            let key = sgl.core.Digest.hash_bytes(data)
+            if !cache.symbols.contains(key) {
+                let text = std.text.from_utf8_slice(data) ?? return false
+                cache.symbols.insert(key,w.intern_symbol(text).value)
+            }
+            dst.bytes.put_u32_le(at,cache.symbols.lookup(key) ?? return false)
+        } else {
+            let data = tail.take(std.bytes.load_u64_le(row,at)) ?? return false
+            if data.is_empty() { return true }
+            let key = sgl.core.Digest.hash_bytes(data)
+            if !cache.blobs.contains(key) { cache.blobs.insert(key,w.alloc_blob(data).value) }
+            dst.bytes.put_u64_le(at,cache.blobs.lookup(key) ?? return false)
+        }
+        true
+    })
+}

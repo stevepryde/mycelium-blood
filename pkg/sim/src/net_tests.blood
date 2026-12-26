@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+fn memory_tick(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServerIo, mut client: sgl.net.MemoryClientIo, now: u64) {
+    c.poll_and_step(mut client,now,PlayerInputFrame {},{ _,_,_,_,_ => })
+    s.poll_and_step(mut server,now,{ _,_,_,_,_ => })
+}
+test "network handshake rejects bad hashes versions and truncated payloads" {
+    let packet = Vec.new<u8>()
+    assert ClientHello {}.encode(mut packet)
+    for n in 0..packet.len() { assert ClientHello.decode(packet.view_of()[..n]).is_none() }
+    packet.push(1)
+    assert ClientHello.decode(packet).is_none()
+    for reason in [RejectReason.ProtocolMismatch,.ContentMismatch,.SchemaMismatch] {
+        let h = ClientHello {}
+        if reason == .ProtocolMismatch { h.protocol_version = 7 }
+        if reason == .ContentMismatch { h.content_manifest_hash[9] = 3 }
+        if reason == .SchemaMismatch { h.replication_schema_digest[31] = 4 }
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig {})
+        let c = NetClient.new(1,60,16.0,h)
+        defer NetServer.release(move s)
+        defer NetClient.release(move c)
+        for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        assert c.rejected == .Some(reason) && s.players() == 0
+    }
+}
+test "network generation skew waits for installed logic and rejects release mismatch" {
+    for gen in [0u64,7,8] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: gen != 0, logic_generation: 9 })
+        let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: gen != 0, logic_generation: gen })
+        defer NetServer.release(move s)
+        defer NetClient.release(move c)
+        for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        assert c.welcome.is_none() && s.players() == 0
+        if gen == 0 { assert c.rejected == .Some(.InvalidHandshake); continue }
+        assert c.rejected == .Some(.DevGenerationSkew { expected: 9, got: gen })
+        c.set_logic_generation(9,c.sim.replication_schema_digest())
+        for t in 5..10 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        if gen == 7 { assert c.welcome.is_none() && s.players() == 0; continue }
+        assert c.welcome is .Some(first) && first.logic_generation == 9 && c.avatar().is_some()
+        client.send(sgl.net.RELIABLE_ORDERED,[SPAWN,1],10)?
+        client.send(fast_lane(),[DELTA,0],10)?
+        client.send(fast_lane(),[INPUT,8,1],10)?
+        client.flush(10)
+        s.poll_source(0,mut server,10)
+        assert s.invalid_packets == 3
+    }
+    // Reverse skew: generation-9 dev client connecting to generation-8 server
+    // retries periodically until the server upgrades to generation 9.
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true, logic_generation: 8 })
+    let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: true, logic_generation: 9 })
+    defer NetServer.release(move s)
+    defer NetClient.release(move c)
+    for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t*16) }
+    assert c.welcome.is_none() && c.rejected == .Some(.DevGenerationSkew { expected: 8, got: 9 })
+    s.set_logic_generation(9,s.sim.replication_schema_digest())
+    for t in 5..30 { memory_tick(mut s,mut c,mut server,mut client,t*16) }
+    assert c.welcome is .Some(w) && w.logic_generation == 9 && s.players() == 1
+}
+test "network quantized poses preserve signed chunks and all four quaternion hemispheres" {
+    let raw = [0u8;52]
+    let wire = Vec.new<u8>()
+    for i in 0..4 {
+        for sign in [-1.0f32,1.0] {
+            let v = [0.16f32,-0.32,0.45,-0.56]
+            v[i] = sign*0.8
+            let .Some(q) = math.Quat.from_xyzw(v[0],v[1],v[2],v[3]).try_normalize() else { assert false; return }
+            let t = mycelium.api.WorldTransform3d { chunk: mycelium.schema.ChunkCoord.new(-199999,33,99212),
+                local: mycelium.api.Transform3d { position: math.Vec3.new(0.001,127.99999,33.3333), rotation: q } }
+            t.write_bytes(mut raw)
+            wire.clear()
+            encode_pose(mut wire,raw,128.0)
+            for n in 0..wire.len() { assert !decode_pose(wire.view_of()[..n],128.0,mut raw) }
+            assert decode_pose(wire,128.0,mut raw)
+            let result = mycelium.api.WorldTransform3d.read_bytes(raw)
+            assert result.chunk == t.chunk && result.local.position.sub(t.local.position).length() < 0.001
+            let a = result.local.rotation
+            assert (a.x*sign-q.x).abs() < 0.0001 && (a.y*sign-q.y).abs() < 0.0001
+            assert (a.z*sign-q.z).abs() < 0.0001 && (a.w*sign-q.w).abs() < 0.0001
+            assert (a.x*a.x+a.y*a.y+a.z*a.z+a.w*a.w-1.0).abs() < 0.0001
+        }
+    }
+}
+test "network memory duplex warmed ticks" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer NetServer.release(move s)
+    defer NetClient.release(move c)
+    for t in 0..20 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    for t in 20..50 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.confirmed == 49 && s.players() == 1
+}
+
+fn staircase(mut s: Simulation) {
+    let start = mycelium.schema.ChunkCoord.ZERO
+    let data = mycelium.world.ChunkPhysicsData.new(start)
+    let _ = data.static_primitives.insert(sgl.physics.Collider.new(1,sgl.physics.Shape.Box(math.Vec3.new(8.0,0.5,8.0)),math.Vec3.new(8.0,0.5,8.0)))
+    let _ = data.static_primitives.insert(sgl.physics.Collider.new(2,sgl.physics.Shape.Box(math.Vec3.new(2.0,0.1,5.0)),math.Vec3.new(11.0,1.1,6.0)))
+    s.physics.admit_chunk(start,move data)
+    floor_chunk(mut s,mycelium.schema.ChunkCoord.new(1,0,0))
+    let result = try s.apply_module_manifest(mycelium.api.ModuleManifest { systems: [
+        mycelium.api.SystemDescriptor { slug: "walk", domain: .Predicted },
+        mycelium.api.SystemDescriptor { slug: "effects", domain: .Presentation },
+    ] })
+    assert result.is_ok()
+}
+fn walk(index: u64, id: Option<mycelium.schema.EntityId>, player: u32,
+    mut v: mycelium.ecs.SystemView, mut q: mycelium.ecs.CommandBuffer) {
+    let .Some(actor_id) = id else { return }
+    if index == 1 {
+        let fx = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert fx.is_local()
+        q.despawn(actor_id)
+        q.despawn(fx)
+        return
+    }
+    let cid = v.component_id("mover3d") ?? return
+    let row = [0u8;64]
+    if !v.read_component(actor_id,cid,mut row) { return }
+    let m = mycelium.api.Mover3d.read_bytes(row)
+    m.velocity = math.Vec3.new(v.action_value(player,17),-6.0,0.0)
+    m.write_bytes(mut row)
+    q.insert(actor_id,cid,row)
+}
+fn mover_digest(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> sgl.core.Digest {
+    let row = [0u8;64]
+    mover_of(w,id).write_bytes(mut row)
+    sgl.core.Digest.hash_bytes(row)
+}
+test "network predicted stair climb and seam crossing under loss jitter and reordering" {
+    let net = sgl.net.SimulatedNetwork.new(sgl.net.SimulatedConfig { one_way_latency_ms: 40, jitter_ms: 9,
+        loss_per_10k: 200, reorder_per_10k: 800, duplicate_per_10k: 0 },12345)?
+    defer net.release()
+    let address = std.sys.SocketAddr.localhost(7123)
+    let config = sgl.net.EndpointConfig { magic: [77,89,67] }
+    let server = sgl.net.ServerEndpoint.new(net.transport(address),config,[1;32])?
+    defer server.release()
+    let a = sgl.net.ClientEndpoint.connect(net.transport(std.sys.SocketAddr.localhost(7124)),address,config,0,23)?
+    defer a.release()
+    let b = sgl.net.ClientEndpoint.connect(net.transport(std.sys.SocketAddr.localhost(7125)),address,config,0,42)?
+    defer b.release()
+    let s = NetServer.new(12,60,16.0,NetConfig { allowed_actions: .Some([17]) })
+    let c = NetClient.new(12,60,16.0,ClientHello {})
+    let other = NetClient.new(12,60,16.0,ClientHello {})
+    defer NetServer.release(move s)
+    defer NetClient.release(move c)
+    defer NetClient.release(move other)
+    staircase(mut s.sim)
+    staircase(mut c.sim)
+    staircase(mut other.sim)
+    let climbed = false
+    let interpolated = false
+    let bounded = false
+    let predicted = false
+    let replay = false
+    for t in 0..300u64 {
+        let now = t*1000/60
+        let input = PlayerInputFrame { count: 1 }
+        let active = t >= 80 && t < 202
+        input.actions[0] = mycelium.ecs.Action { hash: 17, held: active, value: if active { 6.0 } else { 0.0 } }
+        let own = c.avatar()
+        let player = if c.welcome is .Some(w) { w.player_id } else { 0u32 }
+        c.poll_and_step(mut a,now,input,{ index,frame,_,mut v,mut q =>
+            if frame.is_prediction_step { replay = true; assert index == 0 }
+            walk(index,own,player,mut v,mut q)
+        })
+        other.poll_and_step(mut b,now,PlayerInputFrame {},{ _,_,_,_,_ => })
+        let avatar = s.avatar(player)
+        if t == 55 {
+            assert s.players() == 2
+            let .Some(id) = avatar else { assert false; return }
+            set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d.from_xyz(7.0,2.0,5.0) })
+            let row = [0u8;64]
+            mycelium.api.Mover3d {}.write_bytes(mut row)
+            store(mut s.sim.world,id,"mover3d",row)
+        }
+        s.poll_and_step(mut server,now,{ index,_,_,mut v,mut q =>
+            assert index == 0
+            walk(index,avatar,player,mut v,mut q)
+        })
+        if t >= 80 && avatar is .Some(id) && own is .Some(local) {
+            let pose = pose_of(s.sim.world,id)
+            if pose.local.position.y > 2.09 { climbed = true }
+            if t == 81 && pose_of(c.sim.world,local).local.position.x > pose.local.position.x { predicted = true }
+            if t > 100 && t < 190 {
+                let latest = other.replicas.latest
+                if other.remote_position(id,latest+2,0.0) is .Some(.Interpolated(last)) &&
+                    other.remote_position(id,latest+6,0.0) is .Some(.Extrapolated(limit)) &&
+                    other.remote_position(id,latest+16,0.0) is .Some(.Held(held)) &&
+                    last.delta_to(limit,16.0).x > 0.35 && limit == held { bounded = true }
+                if other.remote_position(id,latest,0.5) is .Some(.Interpolated(p)) &&
+                    other.remote_position(id,latest,0.0) is .Some(.Interpolated(prev)) &&
+                    prev.delta_to(p,16.0).x > 0.01 { interpolated = true }
+            }
+        }
+    }
+    assert climbed && predicted && replay && interpolated && bounded
+    let .Some(w) = c.welcome else { assert false; return }
+    let .Some(id) = w.avatar_entity else { assert false; return }
+    let .Some(local) = c.avatar() else { assert false; return }
+    let end = pose_of(s.sim.world,id)
+    assert end.chunk.x == 1 && end.local.position.x > 2.0
+    assert mover_digest(s.sim.world,id) == mover_digest(c.sim.world,local)
+    assert pose_of(c.sim.world,local).local.position.sub(end.local.position).length() < 0.001
+    assert other.remote_position(id,400,0.0) is .Some(.Held(_))
+}
+
+// Exercise the same packet handlers with borrowed payloads. The pinned
+// SGL memory pipe owns copies of every queued payload and poll result.
+fn core_tick(mut s: NetServer, mut c: NetClient, pose: mycelium.schema.ComponentId) {
+    c.prepare_input(PlayerInputFrame {})
+    c.predict(c.local_tick,false,{ _,_,_,_,_ => })
+    assert s.receive(0,sgl.net.SOLO_CONNECTION,fast_lane(),c.packet)
+    let id = s.peers[0].avatar
+    let pos = math.Vec3.new(s.sim.world.tick().to_f32()/16.0,2.0,5.0)
+    set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d { position: pos } })
+    s.step({ _,_,_,_,_ => })
+    let tick = s.sim.world.tick()
+    s.peers[0].encoder.interest.update(s.tracker,mycelium.schema.ChunkCoord.ZERO,s.config.aoi,tick)
+    s.peers[0].encoder.delta(s.tracker,tick,0,id,pose,16.0,1168)
+    let ack = c.receive(fast_lane(),s.peers[0].encoder.packet,{ _,_,_,_,_ => })
+    assert ack == .Some(tick)
+    s.peers[0].encoder.acknowledge(tick)
+}
+@budget(max_heap_allocs: 0)
+fn warmed_net(mut s: NetServer, mut c: NetClient, pose: mycelium.schema.ComponentId) {
+    for _ in 0..30 { core_tick(mut s,mut c,pose) }
+}
+test "network warmed input prediction AOI delta decode and replay reuse storage" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer NetServer.release(move s)
+    defer NetClient.release(move c)
+    for t in 0..20 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let .Some(pose) = s.sim.world.resolve_id("world_transform3d") else { assert false; return }
+    for _ in 0..20 { core_tick(mut s,mut c,pose) }
+    let before = std.perf.heap_allocs()
+    warmed_net(mut s,mut c,pose)
+    assert std.perf.heap_allocs() == before
+    assert c.avatar() is .Some(id) && pose_of(c.sim.world,id).local.position.x == 69.0/16.0
+}
+
+test "network declared intents arrive once under the authenticated player and aim remains canonical" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer NetServer.release(move s)
+    defer NetClient.release(move c)
+    let intent = mycelium.schema.Descriptor.new("pickup",4,[mycelium.schema.FieldDescriptor.new("item",.U32,0)],[0,0,0,0])
+    let manifest = mycelium.api.ModuleManifest { intents: [intent.clone()], systems: [mycelium.api.SystemDescriptor { slug: "accept" }] }
+    let _ = s.sim.apply_module_manifest(manifest)?
+    let _ = c.sim.apply_module_manifest(manifest)?
+    for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.send_intent(mut client,4,intent.slug_hash,[23,0,0,0])?
+    assert (try c.send_intent(mut client,4,99,[1])).is_err()
+    let seen = 0u64
+    let aimed = false
+    let input = PlayerInputFrame { aim: mycelium.api.PlayerAim { yaw: 6.5, pitch: -9.0 } }
+    for t in 4..20 {
+        c.poll_and_step(mut client,t,input,{ _,_,_,_,_ => })
+        s.poll_and_step(mut server,t,{ _,_,_,mut v,_ =>
+            v.read_intents(intent.slug_hash,{ player,row =>
+                assert player == 1 && std.bytes.load_u32_le(row,0) == 23
+                seen += 1
+            })
+            let aim = v.player_aim(1)
+            if aim.pitch == -mycelium.api.MAX_AIM_PITCH_RAD && aim.yaw > 0.21 && aim.yaw < 0.22 { aimed = true }
+        })
+    }
+    assert seen == 1 && aimed
+}

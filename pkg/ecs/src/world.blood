@@ -72,6 +72,10 @@ pub fn World.with_header(seed: u64, tick_hz: u32, role: mycelium.api.SimRole, he
 /// Successful event streams from the last tick attempt, independent of phase expiry.
 pub fn World.committed_event_hashes(w: World) -> [u64] { w.committed.view_of() }
 pub fn World.tick(w: World) -> u64 { w.state.tick }
+/// Rebase only the prediction clock. The replica owner restores predicted rows.
+pub fn World.reset_prediction_tick(mut w: World, tick: u64) {
+    if w.state.role == .Client { w.state.tick = tick }
+}
 pub fn World.tick_hz(w: World) -> u32 { w.state.tick_hz }
 pub fn World.role(w: World) -> mycelium.api.SimRole { w.state.role }
 pub fn World.chunk_size(w: World) -> f32 { w.state.chunk_size }
@@ -319,6 +323,43 @@ fn World.edit_input(mut w: World, edit: (mut PlayerInputState) -> ()) {
     w.edit({ mut p, mut s, mut _trace =>
         s.inputs = detach_input(mut p.inputs, s.inputs)
         edit(mut p.inputs.entries[s.inputs].data)
+    })
+}
+/// A network frame replaces the previous action set, including released keys.
+pub fn World.replace_actions(mut w: World, player: u32, actions: [Action]) {
+    w.edit_input({ mut input =>
+        let i = input.ensure(player)
+        input.frames[i].actions.clear()
+        for action in actions { input.set_action(player,action) }
+    })
+}
+pub fn World.remove_player(mut w: World, player: u32) {
+    w.edit_input({ mut input =>
+        let .Ok(i) = try input.ids.index_of(player) else { return }
+        input.frames[i].actions.clear()
+        input.frames[i].aim = mycelium.api.PlayerAim {}
+        for j in i+1..input.ids.len() {
+            input.ids[j-1] = input.ids[j]
+            input.frames.swap(j-1,j)
+        }
+        input.ids.truncate(input.ids.len()-1)
+    })
+    w.edit({ mut p, mut s, mut _trace =>
+        s.intents = detach_intents(mut p.intents,s.intents)
+        for stream in mut p.intents.entries[s.intents].data.streams {
+            let kept = 0u64
+            let size = stream.schema.size
+            for i in 0..stream.players.len() {
+                if stream.players[i] == player { continue }
+                if kept != i {
+                    stream.players[kept] = stream.players[i]
+                    for j in 0..size { stream.data[kept*size+j] = stream.data[i*size+j] }
+                }
+                kept += 1
+            }
+            stream.players.truncate(kept)
+            stream.data.truncate(kept*size)
+        }
     })
 }
 pub fn World.set_action(mut w: World, player: u32, action: Action) {

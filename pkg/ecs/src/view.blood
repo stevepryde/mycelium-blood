@@ -7,6 +7,7 @@ pub struct SystemView {
     priv pools: Pools, priv state: State, priv trace: CausalTraceRing,
     priv domain: mycelium.api.SystemDomain = .Authority, priv role: mycelium.api.SimRole,
     priv phase: mycelium.api.SystemPhase, priv system: str = "",
+    priv predicted_rng: sgl.core.SplitMix64 = sgl.core.SplitMix64.new(0),
     priv write_faulted: bool = false,
 }
 /// A direct visit has no tick transaction. Restore a snapshot or repair the
@@ -123,6 +124,7 @@ impl mycelium.api.WorldView for SystemView {
     fn presentation_input(w: SystemView) -> mycelium.schema.PresentationInput { w.pools.inputs.entries[w.state.inputs].data.presentation }
     fn random_u64(mut w: SystemView) -> u64 {
         if w.domain == .Presentation { return w.state.presentation_rng.next_u64() }
+        if w.domain == .Predicted { return w.predicted_rng.next_u64() }
         w.state.rng.next_u64()
     }
 }
@@ -177,6 +179,11 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
             if paused && sys.domain != .Presentation { continue }
             if view_data.pools.faults.entries[view_data.state.faults].data.contains(index) { continue }
             view_data.domain = sys.domain
+            // Prediction must not depend on authority-only draws or prior replay passes.
+            if sys.domain == .Predicted {
+                let seed = view_data.state.rng.stream_seed()
+                view_data.predicted_rng = sgl.core.SplitMix64.new(sgl.core.derive_stream_seed(seed,frame.tick,i.to_u32(),0))
+            }
             commands.domain = sys.domain
             commands.system = i.to_u32()
             commands.lane = 0
