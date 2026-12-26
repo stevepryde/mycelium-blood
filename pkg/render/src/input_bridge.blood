@@ -10,8 +10,9 @@ pub struct PlayerAction {
 struct Binding { input: mycelium.schema.InputBinding, action: u64, value: f32 = 0.0 }
 pub struct InputBridge {
     pub config: mycelium.schema.InputConfig, pub aim: mycelium.api.PlayerAim = mycelium.api.PlayerAim {},
-    pub locked: bool = false, priv focused: bool = true, priv warp: bool = false,
+    pub tab_releases_lock: bool = false, pub locked: bool = false, priv focused: bool = true, priv warp: bool = false,
     priv bindings: Vec<Binding> = [], priv actions: Vec<PlayerAction> = [],
+    priv pending: Vec<f32> = [],
 }
 pub fn InputBridge.new(config: mycelium.schema.InputConfig, actions: std.BTreeMap<str, Vec<str>>) -> InputBridge fails { mycelium.schema.BindingError } {
     let b = InputBridge { config: config.sanitized() }
@@ -19,6 +20,7 @@ pub fn InputBridge.new(config: mycelium.schema.InputConfig, actions: std.BTreeMa
     actions.for_each { name, tokens =>
         let action = b.actions.len()
         b.actions.push(PlayerAction { hash:mycelium.schema.fnv1a_64(name) })
+        b.pending.push(0.0)
         for token in tokens {
             let .Some(input) = mycelium.schema.InputBinding.parse(token) else { continue }
             b.bindings.push(Binding { input, action })
@@ -29,8 +31,6 @@ pub fn InputBridge.new(config: mycelium.schema.InputConfig, actions: std.BTreeMa
 pub fn InputBridge.actions(b: InputBridge) -> [PlayerAction] { b.actions.view_of() }
 pub fn InputBridge.begin_frame(mut b: InputBridge) {
     for a in mut b.actions { a.pressed = false; a.released = false }
-    b.aim.delta_pitch = 0.0
-    b.aim.delta_yaw = 0.0
     b.warp = false
 }
 pub fn InputBridge.capture(mut b: InputBridge, locked: bool) {
@@ -46,7 +46,7 @@ fn InputBridge.combine(mut b: InputBridge) {
         }
         let held = value != 0.0
         if held != b.actions[i].held {
-            if held { b.actions[i].pressed = true } else { b.actions[i].released = true }
+            if held { b.actions[i].pressed = true; b.pending[i] = value } else { b.actions[i].released = true }
         }
         b.actions[i].held = held
         b.actions[i].value = value
@@ -56,6 +56,7 @@ pub fn InputBridge.focus(mut b: InputBridge, focused: bool) {
     b.focused = focused
     if !focused {
         b.capture(false)
+        for value in mut b.pending { value = 0.0 }
         for k in mut b.bindings { k.value = 0.0 }
         b.combine()
     }
@@ -63,7 +64,7 @@ pub fn InputBridge.focus(mut b: InputBridge, focused: bool) {
 /// False leaves an activation click with the uncaptured menu or Director.
 pub fn InputBridge.button(mut b: InputBridge, input: mycelium.schema.InputBinding, down: bool) -> bool {
     if !b.focused || (!b.locked && down && input is .MouseButton {..}) { return false }
-    if down && input is .Key(key) && (key == .Escape || key == .Tab) { b.capture(false) }
+    if down && input is .Key(key) && (key == .Escape || (b.tab_releases_lock && key == .Tab)) { b.capture(false) }
     let handled = false
     for k in mut b.bindings {
         if k.input == input { k.value = if down { 1.0 } else { 0.0 }; handled = true }
@@ -114,4 +115,19 @@ pub fn InputBridge.gamepad(mut b: InputBridge, pad: Option<view sgl.input.Gamepa
 pub fn InputBridge.apply(b: InputBridge, mut world: mycelium.ecs.World, player: u32) {
     for a in b.actions { world.set_action(player,mycelium.ecs.Action {hash:a.hash, held:a.held, value:a.value}) }
     world.set_aim(player,b.aim)
+}
+
+/// Overlay short presses on live input for the first fixed tick only.
+pub fn InputBridge.apply_taps(b: InputBridge, mut world: mycelium.ecs.World, player: u32) {
+    for i in 0..b.actions.len() {
+        let a = b.actions[i]
+        if !a.held && b.pending[i] != 0.0 {
+            world.set_action(player,mycelium.ecs.Action {hash:a.hash, held:true, value:b.pending[i]})
+        }
+    }
+}
+pub fn InputBridge.consume_tick(mut b: InputBridge) {
+    for value in mut b.pending { value = 0.0 }
+    b.aim.delta_pitch = 0.0
+    b.aim.delta_yaw = 0.0
 }

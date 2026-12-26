@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client
+
+fn gpu() -> sgl.r3d.UploadContext { sgl.r3d.UploadContext { device: 1, queue: 2 } }
+fn config() -> Config {
+    Config { seed: 72, size: [64; 2], headless: true, graphics: mycelium.api.GraphicsSettings3d {
+        preset: .Low, antialiasing: .Off, dynamic_gi: .Off, ambient_occlusion: 0,
+    } }
+}
+fn frame(dt: f64) -> Frame {
+    Frame { encoder: 1, target: sgl.r3d.ViewTarget { view_id: 51, size: [64; 2], format: .Bgra8Unorm },
+        dt_seconds: dt, elapsed_seconds: 0.0 }
+}
+fn triangle(x: i32) -> mycelium.api.ChunkVisualMesh {
+    mycelium.api.ChunkVisualMesh { chunk: mycelium.schema.ChunkCoord.new(x, 0, 0),
+        positions: [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y], indices: [0, 1, 2] }
+}
+fn encode(mut s: Session, dt: f64) -> FrameOutcome needs { sgl.gpu.Driver } fails { Error } {
+    s.encode_frame([], .None, [], frame(dt), { _, _, _, _, _ => })?
+}
+fn start() -> Session needs { sgl.gpu.Driver, sgl.audio.Driver } fails { Error } {
+    let s = Session.new(gpu(), config())?
+    errdefer Session.release(move s)
+    assert encode(mut s, 1.0)? == .LoadingGate && !s.is_loading()
+    move s
+}
+
+// Ask Blood to resolve pkg/client/package.blood. Only production edges
+// appear in pkg info, regardless of comments, layout and test dependencies.
+test "release facade has no host, mock, tooling or control dependencies" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("blood")
+        cmd.args = ["pkg", "info", "mycelium.client", "--json"]
+        let result = std.sys.Process.run_status(cmd)?
+        assert result.status == .Code(0)
+        let info = std.json.Value.parse(result.stdout)?
+        let deps = info.get("deps")?
+        assert deps.len() > 0
+        for i in 0..deps.len() {
+            let .Some(name) = deps.at(i)?.as_str() else { assert false; continue }
+            match name {
+                "mycelium.director" | "mycelium.loader" | "mycelium.protocol" | "mycelium.dev" |
+                "mycelium.ron" | "sgl.host" | "sgl.gpu_mock" | "http" | "watch" => assert false,
+                _ => {}
+            }
+        }
+    }
+}
+
+test "invalid settings and interrupted GPU construction unwind every acquired handle" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        for i in 0..7 {
+            let c = config()
+            match i {
+                0 => { c.tick_hz = 0 }
+                1 => { c.chunk_size = std.f32.NAN }
+                2 => { c.size[0] = 0 }
+                3 => { c.format = .Rgba16Float }
+                4 => { c.max_catchup_ticks = 0 }
+                5 => c.actions.insert("bad", ["NotAKey"])
+                _ => sgl.gpu_mock.Record.fail_at(4)
+            }
+            match try Session.new(gpu(), c) {
+                .Ok(s) => { Session.release(move s); assert false }
+                .Err(e) => {
+                    if i < 5 { assert e is .InvalidConfig }
+                    else if i == 5 { assert e is .Binding(_) }
+                    else { assert e is .Scene(_) && sgl.gpu_mock.Record.created() > 0 }
+                }
+            }
+            assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        }
+    }
+}
+
+test "submission commits once, rollback allows retry, timing stays paired with its frame" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        errdefer Session.release(move s)
+        assert !s.settle_frame(true)
+        assert encode(mut s, 1.0/60.0)? == .Rendered
+        assert (try encode(mut s, 0.5)) is .Err(.InvalidState)
+        assert s.status().tick == 1 && s.status().frame == 0
+        assert s.settle_frame(true) && s.status().frame == 1 && !s.settle_frame(true)
+        s.record_gpu_timing(1, 3.5)
+        s.record_gpu_timing(0, 8.0)
+        assert s.status().render.gpu_ms == .Some(3.5)
+        assert encode(mut s, 0.0)? == .Rendered && s.settle_frame(false)
+        assert s.status().frame == 1 && !s.settle_frame(false)
+        assert encode(mut s, 0.0)? == .Rendered && s.settle_frame(true)
+        assert s.status().frame == 2
+        s.pump_audio(1.0)
+        assert !s.status().audio_connected
+        Session.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "a frozen load admits one chunk per frame and discards clock debt" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer Session.release(move s)
+        assert encode(mut s, 1.0/120.0)? == .Rendered && s.settle_frame(true)
+        s.request_scene_load()
+        s.bridge.budget.max_chunk_uploads_per_frame = 1
+        let bad = triangle(0)
+        bad.indices.clear()
+        assert s.encode_frame([], .None, [bad], frame(2.0), { _, _, _, _, _ => })? == .LoadingGate
+        assert s.is_loading() && s.status().render.failed_uploads == 1
+        let chunks = [triangle(0), triangle(1), triangle(2)]
+        for i in 0..3 {
+            assert s.is_loading()
+            assert s.encode_frame([], .None, chunks, frame(2.0), { _, _, _, _, _ => })? == .LoadingGate
+            let status = s.status()
+            assert status.tick == 0 && status.frame == 1 && !s.settle_frame(true)
+            assert status.render.chunks == i+1 && status.render.pending == 2-i
+        }
+        assert !s.is_loading()
+        assert encode(mut s, 1.0/120.0)? == .Rendered && s.settle_frame(true)
+        assert s.status().tick == 0
+        assert encode(mut s, 1.0/120.0)? == .Rendered && s.settle_frame(true)
+        assert s.status().tick == 1
+    }
+}
+
+test "invalid host timestamps still produce submittable render frames" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer Session.release(move s)
+        let f = frame(0.0)
+        for elapsed in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, -1.0, 1.0e100] {
+            f.elapsed_seconds = elapsed
+            assert s.encode_frame([], .None, [], f, { _, _, _, _, _ => })? == .Rendered
+            assert s.settle_frame(true)
+        }
+    }
+}
+
+test "occlusion and empty targets skip passes and a resized surface resumes drawing" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        errdefer Session.release(move s)
+        let passes = sgl.gpu_mock.Record.passes()
+        let f = frame(1.0/60.0)
+        assert s.encode_frame([.Occluded { occluded: true }], .None, [], f, { _, _, _, _, _ => })? == .SkippedOccluded
+        f.target.size = [0; 2]
+        assert s.encode_frame([.Occluded { occluded: false }], .None, [], f, { _, _, _, _, _ => })? == .SkippedOccluded
+        assert sgl.gpu_mock.Record.passes() == passes && !s.settle_frame(true) && s.status().tick == 2
+        f.target.size = [96, 48]
+        assert s.encode_frame([.Resize { width: 96, height: 48 }], .None, [], f, { _, _, _, _, _ => })? == .Rendered
+        assert s.settle_frame(true) && sgl.gpu_mock.Record.passes() > passes
+        assert s.sim.world.input().presentation.viewport_size == math.Vec2.new(96.0, 48.0)
+        Session.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+fn action(s: Session, name: str) -> mycelium.render.PlayerAction {
+    let hash = mycelium.schema.fnv1a_64(name)
+    for a in s.input.actions() { if a.hash == hash { return a } }
+    assert false
+    mycelium.render.PlayerAction { hash }
+}
+
+test "activation clicks, blur, key edges, lock warp, escape and close reach the right owner" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer Session.release(move s)
+        let click = Event.MouseButton { button: 0, down: true, x: 10.0, y: 20.0 }
+        assert !s.handle_event(click)
+        s.apply_events([click], .None, 0.0)
+        assert !action(s, "primary").held
+        let w = macos_key_token(13) ?? fail Error.InvalidState
+        let press = Event.Key { token: w, down: true, repeat: false }
+        let lock = Event.PointerLockChanged { locked: true }
+        let motion = Event.PointerMove { x: 5.0, y: 7.0, dx: 123.0, dy: -25.0 }
+        s.apply_events([press, lock, motion, click], .None, 0.0)
+        assert s.status().pointer_locked && s.input.aim.yaw == 0.0
+        assert action(s, "primary").pressed && action(s, "move_forward").pressed
+        s.apply_events([motion], .None, 0.0)
+        assert s.input.aim.yaw != 0.0 && action(s, "move_forward").held && !action(s, "move_forward").pressed
+        s.apply_events([.Key { token: w, down: false, repeat: false }], .None, 0.0)
+        assert action(s, "move_forward").released
+        s.apply_events([press, .Focus { focused: false }], .None, 0.0)
+        assert !s.status().focused && !s.status().pointer_locked && action(s, "primary").released
+        assert !s.sim.world.input().action(0, mycelium.schema.fnv1a_64("move_forward")).held
+        s.apply_events([.Focus { focused: true }, lock], .None, 0.0)
+        assert s.status().pointer_locked
+        s.apply_events([.Key { token: .Escape, down: true, repeat: false }], .None, 0.0)
+        assert !s.status().pointer_locked
+        let passes = sgl.gpu_mock.Record.passes()
+        assert s.encode_frame([.CloseRequested, lock, press, .Resize {width: 42, height: 42}], .None, [], frame(1.0), { _, _, _, _, _ => })? == .Closed
+        assert s.status().tick == 0 && sgl.gpu_mock.Record.passes() == passes
+        assert !s.input.locked && !action(s,"move_forward").held && s.size[0] == 64
+    }
+}
+
+fn insert(mut w: mycelium.ecs.World, id: mycelium.schema.EntityId, slug: str, row: [u8]) {
+    assert w.resolve_id(slug) is .Some(cid) && w.insert_raw(id, cid, row)
+}
+fn actor(mut s: Session) -> mycelium.schema.EntityId fails { mycelium.ecs.RegistrationError } {
+    let _ = s.sim.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems: [mycelium.api.SystemDescriptor { slug: "move" }],
+    })?
+    let id = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let bytes = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    let pose = mycelium.api.WorldTransform3d {}
+    pose.local.position.z = -4.0
+    pose.write_bytes(mut bytes)
+    insert(mut s.sim.world, id, "world_transform3d", bytes)
+    id
+}
+fn walk(mut v: mycelium.ecs.SystemView) {
+    if !v.action_held(0, mycelium.schema.fnv1a_64("move_forward")) { return }
+    let .Some(cid) = v.component_id("world_transform3d") else { assert false; return }
+    v.write_pages(cid, { _, mut row =>
+        let pose = mycelium.api.WorldTransform3d.read_bytes(row)
+        pose.local.position.x += 0.01
+        pose.write_bytes(mut row)
+    })
+}
+fn replay() -> sgl.core.Digest needs { sgl.gpu.Driver, sgl.audio.Driver }
+    fails { Error, mycelium.ecs.RegistrationError } {
+    let s = start()?
+    defer Session.release(move s)
+    let id = actor(mut s)?
+    for dt in [std.f64.NAN, -0.5, 1.0/120.0, 1.0/60.0, 5.0] {
+        let key = Event.Key { token: .KeyW, down: true, repeat: false }
+        assert s.encode_frame([key], .None, [], frame(dt), { _, _, _, mut v, _ => walk(mut v) })? == .Rendered
+        assert s.settle_frame(true)
+    }
+    assert s.status().tick == 5 && s.status().alpha > 0.49 && s.status().alpha < 0.51
+    let pose = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    assert s.sim.world.resolve_id("world_transform3d") is .Some(cid) && s.sim.world.read_raw(id, cid, mut pose)
+    assert mycelium.api.WorldTransform3d.read_bytes(pose).local.position.x > 0.049
+    insert(mut s.sim.world, id, "gameplay_pause", [1])
+    assert encode(mut s, 2.0)? == .Rendered && s.settle_frame(true)
+    assert s.status().paused && s.status().alpha == 1.0 && s.status().tick == 9
+    assert s.sim.world.resolve_id("gameplay_pause") is .Some(pause) && s.sim.world.remove(id, pause)
+    assert encode(mut s, 1.0/120.0)? == .Rendered && s.settle_frame(true)
+    assert !s.status().paused && s.status().tick == 10
+    assert encode(mut s, 1.0/120.0)? == .Rendered && s.settle_frame(true)
+    assert s.status().tick == 10
+    s.sim.world.state_digest()
+}
+test "bounded deterministic gameplay and pause timing survive independent replays" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let first = replay()?
+        assert replay()? == first
+    }
+}
+
+fn media(mut s: Session, id: mycelium.schema.EntityId, texture: mycelium.schema.AssetId, clip: mycelium.schema.AssetId) {
+    let sprite = Vec.zeroed_u8(mycelium.api.Sprite2d.ROW_SIZE)
+    mycelium.api.Sprite2d { texture, screen_space: true }.write_bytes(mut sprite)
+    insert(mut s.sim.world, id, "sprite2d", sprite)
+    let planar = Vec.zeroed_u8(mycelium.api.Transform2d.ROW_SIZE)
+    mycelium.api.Transform2d {}.write_bytes(mut planar)
+    insert(mut s.sim.world, id, "transform2d", planar)
+    let sound = Vec.zeroed_u8(mycelium.api.AudioEmitter3d.ROW_SIZE)
+    mycelium.api.AudioEmitter3d { clip }.write_bytes(mut sound)
+    insert(mut s.sim.world, id, "audio_emitter3d", sound)
+}
+
+test "canonical archive feeds a sprite and hot-reloaded looping WAV, corrupt remount is atomic" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer Session.release(move s)
+        let id = actor(mut s)?
+        let png = image.png_encode(image.Image { w: 4, h: 4, pixels: Vec.filled(64, 255u8) })?
+        let wave = Vec.new<u8>()
+        wave.push_str("RIFF")
+        wave.push_u32_le(40)
+        wave.push_str("WAVEfmt ")
+        wave.push_u32_le(16)
+        wave.push_u16_le(1)
+        wave.push_u16_le(1)
+        wave.push_u32_le(48000)
+        wave.push_u32_le(96000)
+        wave.push_u16_le(2)
+        wave.push_u16_le(16)
+        wave.push_str("data")
+        wave.push_u32_le(4)
+        wave.push_u16_le(16384)
+        wave.push_u16_le(49152)
+        let bytes = mycelium.schema.pack_bundle([
+            mycelium.schema.BundleFile { path: "./hud.png", bytes: png.view_of() },
+            mycelium.schema.BundleFile { path: "tone.wav", bytes: wave.view_of() },
+        ])?
+        assert mount_bundle_bytes(mut s.assets, bytes)? == 2
+        let texture = mycelium.schema.AssetId.from_path("hud.png")
+        assert s.assets.resolve_bytes(mycelium.schema.AssetId.from_path("./hud.png")) is .Some(data) && std.bytes.eq(data,png)
+        let revision = s.assets.revision(texture)
+        let offset = mycelium.schema.BundleReader.from_bytes(bytes)?.entries()[1].offset
+        bytes[offset] = 0
+        assert (try mount_bundle_bytes(mut s.assets, bytes)) is .Err(.Bundle(.BadHash { .. }))
+        assert s.assets.revision(texture) == revision
+        media(mut s, id, texture, asset_id_for_path("tone.wav"))
+        assert encode(mut s, 1.0/60.0)? == .Rendered && s.settle_frame(true)
+        assert s.status().render.upload_bytes == 64
+        let pcm = [0.0f32; 128]
+        s.mix_offline(mut pcm)
+        assert pcm.any({ x => x.abs() > 0.01 })
+        // The existing looping emitter must switch banks before the next mix.
+        let silent = wave.clone()
+        for i in silent.len()-4..silent.len() { silent[i] = 0 }
+        let clip = mycelium.schema.AssetId.from_path("tone.wav")
+        s.assets.put(clip, move silent)
+        assert encode(mut s, 0.0)? == .Rendered && s.settle_frame(true)
+        s.mix_offline(mut pcm)
+        assert !pcm.any({ x => x != 0.0 })
+        s.assets.put(clip, move wave)
+        assert encode(mut s, 0.0)? == .Rendered && s.settle_frame(true)
+        s.mix_offline(mut pcm)
+        assert pcm.any({ x => x.abs() > 0.01 })
+    }
+}
+
+test "browser pad input targets the selected player and disconnect releases the action" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let c = config()
+        c.player_id = 7
+        let s = Session.new(gpu(), c)?
+        defer Session.release(move s)
+        let backend = sgl.input.BrowserGamepadBackend.new()
+        let sample = sgl.input.BrowserSample {}
+        backend.sample(0, "pad", sample, false)
+        sample.buttons[0] = true
+        backend.sample(0, "pad", sample, false)
+        let pads = sgl.input.Gamepads.with_backend(move backend)
+        defer sgl.input.Gamepads.release(move pads)
+        let _ = pads.poll()
+        let pad = pads.gamepad(pads.gamepads()[0].id)
+        s.apply_events([], pad, 0.01)
+        let jump = mycelium.schema.fnv1a_64("jump")
+        assert s.sim.world.input().action(7, jump).held && !s.sim.world.input().action(0, jump).held
+        s.apply_events([], .None, 0.01)
+        assert !s.sim.world.input().action(7, jump).held && action(s, "jump").released
+    }
+}
+
+test "manifest indices follow declaration order while presentation keeps ticking through gameplay pause" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer Session.release(move s)
+        let _ = s.sim.apply_module_manifest(mycelium.api.ModuleManifest {
+            components: [mycelium.api.GameplayPause.schema()],
+            systems: [
+                mycelium.api.SystemDescriptor { slug: "camera", phase: .PostSim, domain: .Presentation },
+                mycelium.api.SystemDescriptor { slug: "move" },
+            ],
+        })?
+        let id = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let calls = 0u64
+        for i in 0..2 {
+            if i == 1 { insert(mut s.sim.world, id, "gameplay_pause", [1]) }
+            let result = s.encode_frame([], .None, [], frame(1.0/60.0), { index, f, ids, v, _ =>
+                assert f.role == .Standalone && !f.is_prediction_step && f.lane == 0
+                assert f.tick == i+1 && f.fixed_dt == 1.0f32/60.0 && f.chunk_size == 32.0
+                assert !ids.is_empty() && v.component_id("gameplay_pause") == .Some(ids[0])
+                if calls == 0 {
+                    assert index == 1 && f.system_index == 0 && f.phase == .Gameplay
+                } else {
+                    assert index == 0 && f.system_index == 1 && f.phase == .PostSim
+                }
+                calls += 1
+            })?
+            assert result == .Rendered && s.settle_frame(true)
+            assert calls == i+2
+        }
+        assert s.status().paused && s.status().alpha == 1.0 && s.status().tick == 2
+    }
+}
+
+test "three catch-up ticks interpolate from the penultimate pose" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer Session.release(move s)
+        let id = actor(mut s)?
+        let asset = mycelium.schema.AssetId { value: 1 }
+        s.bridge.register_mesh(asset, triangle(0))?
+        let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+        mycelium.api.Mesh3d { asset }.write_bytes(mut mesh)
+        insert(mut s.sim.world, id, "mesh3d", mesh)
+        let key = Event.Key { token: .KeyW, down: true, repeat: false }
+        for dt in [1.0f64/60.0, 3.5/60.0] {
+            assert s.encode_frame([key], .None, [], frame(dt), { _, _, _, mut v, _ => walk(mut v) })? == .Rendered
+            assert s.settle_frame(true)
+        }
+        assert s.status().tick == 4 && (s.status().alpha - 0.5).abs() < 0.000001
+        assert (s.presentation.actors[0].pose.local.position.x - 0.035).abs() < 0.000001
+    }
+}
+
+test "half-frame motion and a complete tap reach exactly the next tick, including catch-up" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer Session.release(move s)
+        let _ = actor(mut s)?
+        s.input.capture(true)
+        s.input.config.mouse_sensitivity = 0.125
+        let tap = [
+            Event.PointerMove { x: 0.0, y: 0.0, dx: 2.0, dy: -1.0 },
+            Event.Key { token: .Space, down: true, repeat: false },
+            Event.Key { token: .Space, down: false, repeat: false },
+        ]
+        let jump = mycelium.schema.fnv1a_64("jump")
+        for ticks in [1u64, 3u64] {
+            let before = s.status().tick
+            assert s.encode_frame(tap, .None, [], frame(1.0/120.0), { _, _, _, _, _ => assert false })? == .Rendered
+            assert s.settle_frame(true) && s.status().tick == before
+            let calls = 0u64
+            for dt in [(ticks.to_f64()-0.5)/60.0, 1.0/60.0] {
+                let outcome = s.encode_frame([], .None, [], frame(dt), { _, _, _, v, _ =>
+                    let a = v.player_aim(0)
+                    if calls == 0 {
+                        assert a.delta_yaw == -0.25 && a.delta_pitch == 0.125
+                        assert v.action_held(0,jump) && v.action_value(0,jump) == 1.0
+                    } else {
+                        assert a.delta_yaw == 0.0 && a.delta_pitch == 0.0
+                        assert !v.action_held(0,jump) && v.action_value(0,jump) == 0.0
+                    }
+                    calls += 1
+                })?
+                assert outcome == .Rendered && s.settle_frame(true)
+            }
+            assert calls == ticks+1
+        }
+    }
+}
+
+test "headless frame leaves the full short one-shot for offline mixing" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer Session.release(move s)
+        let _ = actor(mut s)?
+        s.audio.load_pcm(mycelium.schema.AssetId {value:1}, [0.5f32;400], .Mono, 48000)?
+        assert s.encode_frame([], .None, [], frame(1.0/60.0), { _, _, _, _, mut q => cue(mut q) })? == .Rendered
+        assert s.settle_frame(true)
+        s.pump_audio(1.0)
+        let pcm = [0.0f32;802]
+        s.mix_offline(mut pcm)
+        assert pcm[0] > 0.0 && pcm[798] > 0.0 && pcm[799] > 0.0
+        assert pcm[800] == 0.0 && pcm[801] == 0.0
+    }
+}
+
+test "disconnected live mixer drains elapsed stereo frames through partial and full chunks" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let c = config()
+        c.headless = false
+        let s = Session.new(gpu(), c)?
+        defer Session.release(move s)
+        // Simulate the backoff after a failed sink without opening a device.
+        s.retry_in = 3.0
+        let clip = mycelium.schema.AssetId {value:1}
+        let event = mycelium.api.PlaySoundEvent {clip}
+        let listener = mycelium.render.Listener3d {}
+        s.audio.load_pcm(clip, Vec.filled(4800,0.5f32), .Mono, 48000)?
+        s.audio.sync(s.assets,listener,32.0,[],[event],0.0)
+        s.pump_audio(0.09997)
+        let pcm = [0.0f32;64]
+        s.mix_offline(mut pcm)
+        assert pcm[0] > 0.0 && pcm[3] > 0.0 && pcm[4] == 0.0
+        // Carry fractional sample time across 144 Hz calls (3 * 48000/144 == 1000 frames).
+        let short_clip = mycelium.schema.AssetId {value:2}
+        let short_event = mycelium.api.PlaySoundEvent {clip:short_clip}
+        s.audio.load_pcm(short_clip, Vec.filled(1001,0.5f32), .Mono, 48000)?
+        s.audio_drain_rem = 0.0
+        s.audio.sync(s.assets,listener,32.0,[],[short_event],0.0)
+        let heap = std.perf.heap_allocs()
+        for _ in 0..3 { s.pump_audio(1.0/144.0) }
+        assert std.perf.heap_allocs() == heap
+        s.mix_offline(mut pcm)
+        assert pcm[0] > 0.0 && pcm[1] > 0.0 && pcm[2] == 0.0
+        // Multi-second disconnect drains beyond 1 second cleanly.
+        let long_clip = mycelium.schema.AssetId {value:3}
+        let long_event = mycelium.api.PlaySoundEvent {clip:long_clip}
+        s.audio.load_pcm(long_clip, Vec.filled(96000,0.5f32), .Mono, 48000)?
+        s.retry_in = 5.0
+        s.audio.sync(s.assets,listener,32.0,[],[long_event],0.0)
+        s.pump_audio(2.1)
+        s.mix_offline(mut pcm)
+        assert !pcm.any({ x => x != 0.0 })
+    }
+}
+
+test "canonical duplicate asset IDs reject the whole mount before any replacement" {
+    let assets = mycelium.render.AssetSource.new()
+    let id = mycelium.schema.AssetId.from_path("hud.png")
+    assets.put(id,[7])
+    let revision = assets.revision(id)
+    let bytes = mycelium.schema.pack_bundle([
+        mycelium.schema.BundleFile { path: "other.png", bytes: [1] },
+        mycelium.schema.BundleFile { path: "./hud.png", bytes: [2] },
+        mycelium.schema.BundleFile { path: "hud.png", bytes: [3] },
+    ])?
+    assert (try mount_bundle_bytes(mut assets,bytes)) is .Err(.Bundle(.DuplicatePath))
+    assert assets.resolve_bytes(mycelium.schema.AssetId.from_path("other.png")).is_none()
+    assert assets.revision(id) == revision && assets.resolve_bytes(id) is .Some(data) && data[0] == 7
+}

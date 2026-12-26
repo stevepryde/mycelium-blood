@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client
+
+fn cue(mut q: mycelium.ecs.CommandBuffer) {
+    let row = [0u8; 48]
+    mycelium.api.PlaySoundEvent { clip: mycelium.schema.AssetId { value: 1 } }.write_bytes(mut row)
+    q.emit_event(mycelium.schema.fnv1a_64("play_sound"), row)
+}
+
+fn populate(mut s: Session) needs { sgl.gpu.Driver }
+    fails { mycelium.ecs.RegistrationError, sgl.r3d.SceneError, sgl.audio.PcmError } {
+    let id = actor(mut s)?
+    let asset = mycelium.schema.AssetId { value: 1 }
+    s.bridge.register_mesh(asset, triangle(0))?
+    s.audio.load_pcm(asset, [0.5, -0.25, 0.1], .Mono, 48000)?
+    let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+    mycelium.api.Mesh3d { asset }.write_bytes(mut mesh)
+    insert(mut s.sim.world, id, "mesh3d", mesh)
+    let lamp = Vec.zeroed_u8(mycelium.api.PointSpotLight3d.ROW_SIZE)
+    mycelium.api.PointSpotLight3d { emits_into_gi: false }.write_bytes(mut lamp)
+    insert(mut s.sim.world, id, "light3d", lamp)
+    media(mut s, id, mycelium.schema.AssetId.NONE, asset)
+    // Reach the bounded sound history high-water mark during fixture setup.
+    s.sim.world.step_with({ _, _, _, _, mut q =>
+        for _ in 0..mycelium.ecs.SOUND_EVENT_RING_CAP { cue(mut q) }
+    })
+    s.input.capture(true)
+}
+
+fn cycle(mut s: Session) needs { sgl.gpu.Driver } fails { Error } {
+    let events = [
+        Event.PointerMove { x: 1.0, y: 2.0, dx: 0.25, dy: -0.125 },
+        Event.Key { token: .KeyW, down: true, repeat: false },
+        Event.Key { token: .Space, down: s.sim.world.tick()%2 == 0, repeat: false },
+    ]
+    let f = frame(3.0/60.0)
+    f.elapsed_seconds = s.sim.world.tick().to_f64()/60.0
+    let result = s.encode_frame(events, .None, [], f, { _, _, _, mut v, mut q =>
+        walk(mut v)
+        cue(mut q)
+    })?
+    assert result == .Rendered && s.settle_frame(true)
+    let pcm = [0.0f32; 128]
+    s.mix_offline(mut pcm)
+}
+
+@budget(max_heap_allocs: 0)
+fn warmed(mut s: Session) needs { sgl.gpu.Driver } fails { Error } {
+    for _ in 0..20 {
+        cycle(mut s)?
+        assert s.status().render.instance_edits == 1 && s.presentation.sounds.len() == 3
+    }
+}
+
+test "twenty full warmed BGRA frames with moving mesh, light, sprite, input and audio allocate nothing" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = Session.new(gpu(), config())?
+        errdefer Session.release(move s)
+        populate(mut s)?
+        assert encode(mut s, 0.0)? == .LoadingGate
+        for _ in 0..8 { cycle(mut s)? }
+        assert s.presentation.lights.len() == 1 && s.presentation.sprites.len() == 1
+        assert s.presentation.emitters.len() == 1 && s.status().render.instances == 1
+        let heap = std.perf.heap_allocs()
+        let resources = sgl.gpu_mock.Record.resources()
+        warmed(mut s)?
+        let heap_delta = std.perf.heap_allocs() - heap
+        let gpu_delta = sgl.gpu_mock.Record.resources() - resources
+        Session.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+        assert heap_delta == 0 && gpu_delta == 0
+    }
+}

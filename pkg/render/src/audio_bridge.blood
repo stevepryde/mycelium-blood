@@ -7,20 +7,27 @@ pub struct Listener3d { pub pose: mycelium.api.WorldTransform3d = mycelium.api.W
 pub struct Emitter {
     pub id: mycelium.schema.EntityId, pub position: mycelium.api.WorldPos3d, pub sound: mycelium.api.AudioEmitter3d,
 }
+@derive(Copy)
+struct CachedClip { clip: sgl.audio.ClipId, revision: u64 }
 pub struct AudioBridge {
     priv origin: Option<mycelium.schema.ChunkCoord> = .None,
     priv engine: sgl.audio.AudioEngine = sgl.audio.AudioEngine.offline(48000),
-    priv clips: Map<mycelium.schema.AssetId,sgl.audio.ClipId> = Map.new<mycelium.schema.AssetId,sgl.audio.ClipId>(),
+    priv clips: Map<mycelium.schema.AssetId,CachedClip> = Map.new<mycelium.schema.AssetId,CachedClip>(),
 }
 pub fn AudioBridge.load_pcm(mut b: AudioBridge, id: mycelium.schema.AssetId, samples: [f32], channels: sgl.audio.PcmChannels, rate: u32) fails { sgl.audio.PcmError } {
     let clip = b.engine.load_pcm("${id.value}",samples,channels,rate)?
-    b.clips.insert(id,clip)
+    b.clips.insert(id,CachedClip {clip, revision:0})
 }
 fn AudioBridge.clip(mut b: AudioBridge, id: mycelium.schema.AssetId, assets: AssetSource) -> Option<sgl.audio.ClipId> {
-    if b.clips.lookup(id) is .Some(clip) { return .Some(clip) }
+    let revision = assets.revision(id)
+    let cached = b.clips.lookup(id)
+    if cached is .Some(c) && c.revision == revision { return .Some(c.clip) }
     let bytes = assets.resolve_bytes(id)?
-    let clip = b.engine.load_clip("${id.value}",bytes)
-    b.clips.insert(id,clip)
+    let name = "${id.value}"
+    // Replacing a live SGL bank normally crossfades the old PCM.
+    if cached.is_some() { b.engine.remove_clip(name) }
+    let clip = b.engine.load_clip(name,bytes)
+    b.clips.insert(id,CachedClip {clip, revision})
     .Some(clip)
 }
 /// Pass the current batch of fresh one-shots once.
@@ -68,9 +75,6 @@ pub fn AudioBridge.pump(mut b: AudioBridge, move output: Option<sgl.audio.Output
         if device.pump(mut b.engine) { return .Some(move device) }
         device.release()
     }
-    // Drain offline while disconnected so one-shots cannot pile up for reconnect.
-    let scratch = [0.0f32;1600]
-    b.mix(mut scratch)
     .None
 }
 pub fn AudioBridge.offline() -> AudioBridge { AudioBridge {} }
