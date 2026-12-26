@@ -67,12 +67,18 @@ fn tokenize(src: str) -> Vec<Token> fails { Error } {
     tokens
 }
 
-struct Signature { params: Vec<(str,str)> = [], result: str = "void", body: u64 = 0 }
+@derive(Copy, Eq)
+enum ShaderStage { Vertex, Fragment, Compute }
+@derive(Copy)
+struct Attributes { stage: Option<ShaderStage> = .None, position: bool = false, workgroup: bool = false }
+struct Signature { attrs: Attributes = Attributes {}, position: bool = false, params: Vec<(str,str)> = [], result: str = "void", body: u64 = 0 }
 struct Shader {
     tokens: Vec<Token>, at: u64 = 0, depth: u64 = 0,
     types: std.BTreeMap<str,str> = std.BTreeMap.new<str,str>(),
     functions: std.BTreeMap<str,Signature> = std.BTreeMap.new<str,Signature>(),
-    variables: Vec<(str,str)> = [], result: str = "void", returned: bool = false,
+    variables: Vec<(str,str)> = [], result: str = "void", stage: Option<ShaderStage> = .None,
+    loop_depth: u32 = 0, switch_depth: u32 = 0,
+    positions: std.BTreeSet<str> = std.BTreeSet.new<str>(),
 }
 fn Shader.peek(p: Shader) -> str { p.tokens[p.at].text.clone() }
 fn Shader.bad(p: Shader, msg: str) -> Error { p.tokens[p.at].error(msg) }
@@ -94,21 +100,28 @@ fn Shader.enter(mut p: Shader) fails { Error } {
     if p.depth >= 96 { fail p.bad("WGSL nesting too deep") }
     p.depth += 1
 }
-fn Shader.attrs(mut p: Shader) fails { Error } {
+fn Shader.attrs(mut p: Shader) -> Attributes fails { Error } {
+    let a = Attributes {}
     while p.eat("@") {
         let token = p.tokens[p.at].clone()
         let attr = p.name()?
         match attr {
-            "vertex" | "fragment" | "compute" | "invariant" | "must_use" => continue,
+            "vertex" | "fragment" | "compute" => {
+                if a.stage.is_some() { fail token.error("multiple entry-point stages") }
+                a.stage = .Some(match attr { "vertex" => .Vertex, "fragment" => .Fragment, _ => .Compute })
+            },
+            "invariant" | "must_use" => continue,
             "builtin" | "interpolate" | "diagnostic" => {
                 p.need("(")?
-                let _ = p.name()?
-                if p.eat(",") { let _ = p.name()? }
+                let value = p.name()?
+                if attr == "builtin" && value == "position" { a.position = true }
+                if attr != "builtin" && p.eat(",") { let _ = p.name()? }
                 p.need(")")?
             },
             "group" | "binding" | "location" | "id" | "align" | "size" | "workgroup_size" | "blend_src" => {
                 p.need("(")?
                 let _ = p.expr(1)?
+                if attr == "workgroup_size" { a.workgroup = true }
                 if attr == "workgroup_size" && p.eat(",") {
                     let _ = p.expr(1)?
                     if p.eat(",") { let _ = p.expr(1)? }
@@ -118,6 +131,7 @@ fn Shader.attrs(mut p: Shader) fails { Error } {
             _ => fail token.error("unknown attribute $attr"),
         }
     }
+    a
 }
 fn Shader.qualifier(mut p: Shader) fails { Error } {
     if !p.eat("<") { return }
@@ -317,75 +331,95 @@ fn Shader.condition(mut p: Shader) fails { Error } {
     let token = p.tokens[p.at].clone()
     if !compatible("bool",p.expr(1)?) { fail token.error("expected boolean condition") }
 }
-fn Shader.block(mut p: Shader) fails { Error } {
+fn Shader.loop_body(mut p: Shader) fails { Error } {
+    p.loop_depth += 1
+    let _ = p.block()?
+    p.loop_depth -= 1
+}
+fn Shader.block(mut p: Shader) -> bool fails { Error } {
+    let returned = false
     p.enter()?
     p.need("{")?
     let mark = p.variables.len()
     while !p.eat("}") {
-        p.attrs()?
+        let _ = p.attrs()?
         if p.eat(";") { continue }
-        if p.peek() == "{" || p.eat("loop") || p.eat("continuing") { p.block()?; continue }
+        if p.eat("loop") { p.loop_body()?; continue }
+        if p.peek() == "{" || p.eat("continuing") { returned = p.block()? || returned; continue }
         if p.eat("if") {
+            let all = true
             loop {
                 p.condition()?
-                p.block()?
-                if !p.eat("else") { break }
-                if !p.eat("if") { p.block()?; break }
+                all = p.block()? && all
+                if !p.eat("else") { all = false; break }
+                if !p.eat("if") { all = p.block()? && all; break }
             }
+            returned = returned || all
             continue
         }
-        if p.eat("while") { p.condition()?; p.block()?; continue }
+        if p.eat("while") { p.condition()?; p.loop_body()?; continue }
         if p.eat("for") {
             let outer = p.variables.len()
             p.need("(")?
             if !p.eat(";") { p.action()?; p.need(";")? }
             if !p.eat(";") { p.condition()?; p.need(";")? }
             if !p.eat(")") { p.action()?; p.need(")")? }
-            p.block()?
+            p.loop_body()?
             p.variables.truncate(outer)
             continue
         }
         if p.eat("switch") {
             let _ = p.expr(1)?
             p.need("{")?
+            p.switch_depth += 1
+            let all = true
+            let fallback = false
             while !p.eat("}") {
                 if p.eat("case") {
                     loop {
-                        if !p.eat("default") { let _ = p.expr(1)? }
+                        if p.eat("default") { fallback = true } else { let _ = p.expr(1)? }
                         if !p.eat(",") { break }
                     }
-                } else { p.need("default")? }
+                } else { p.need("default")?; fallback = true }
                 let _ = p.eat(":")
-                p.block()?
+                all = p.block()? && all
             }
+            p.switch_depth -= 1
+            returned = returned || all && fallback
             continue
         }
         if p.eat("return") {
-            p.returned = true
+            returned = true
             let token = p.tokens[p.at].clone()
             let actual = if p.peek() == ";" { "void" } else { p.expr(1)? }
             if !compatible(p.result,actual) || p.result == "void" && actual != "void" { fail token.error("expected ${p.result}, found $actual") }
         } else if p.eat("break") {
+            if p.loop_depth == 0 && p.switch_depth == 0 { fail p.bad("break outside loop or switch") }
             if p.eat("if") { p.condition()? }
-        } else if !p.eat("continue") && !p.eat("discard") { p.action()? }
+        } else if p.eat("continue") {
+            if p.loop_depth == 0 { fail p.bad("continue outside loop") }
+        } else if p.eat("discard") {
+            if p.stage != .Some(.Fragment) { fail p.bad("discard outside fragment") }
+        } else { p.action()? }
         p.need(";")?
     }
     p.variables.truncate(mark)
     p.depth -= 1
+    returned
 }
-fn Shader.function(mut p: Shader) -> str fails { Error } {
-    let sig = Signature {}
+fn Shader.function(mut p: Shader, move attrs: Attributes) -> str fails { Error } {
+    let sig = Signature { attrs }
     let name = p.name()?
     p.need("(")?
     while !p.eat(")") {
-        p.attrs()?
+        let _ = p.attrs()?
         let arg = p.name()?
         p.need(":")?
         let t = p.ty()?
         sig.params.push((arg,t))
         if !p.eat(",") { p.need(")")?; break }
     }
-    if p.eat("->") { p.attrs()?; sig.result = p.ty()? }
+    if p.eat("->") { sig.position = p.attrs()?.position; sig.result = p.ty()? }
     sig.body = p.at
     p.functions.insert(name.clone(),move sig)
     // Defer bodies until calls to later declarations have a complete signature.
@@ -404,9 +438,15 @@ fn Shader.body(mut p: Shader, sig: Signature) fails { Error } {
     for param in sig.params { p.variables.push(param.clone()) }
     p.at = sig.body
     p.result = sig.result.clone()
-    p.returned = false
-    p.block()?
-    if p.result != "void" && !p.returned { fail p.tokens[p.at-1].error("missing return value") }
+    p.stage = sig.attrs.stage
+    if p.stage == .Some(.Vertex) && !(sig.position && p.result == "vec4f" || p.positions.contains(p.result)) {
+        fail p.bad("vertex output requires @builtin(position) vec4<f32>")
+    }
+    if p.stage == .Some(.Compute) && (!sig.attrs.workgroup || p.result != "void") {
+        fail p.bad("compute requires @workgroup_size and void return")
+    }
+    let returned = p.block()?
+    if p.result != "void" && !returned { fail p.tokens[p.at-1].error("missing return value") }
     p.variables.truncate(mark)
 }
 fn wgsl_metadata(b: [u8]) -> str fails { Error } {
@@ -424,22 +464,23 @@ fn wgsl_metadata(b: [u8]) -> str fails { Error } {
     let functions = Vec.new<str>()
     while !p.peek().is_empty() {
         if p.eat(";") { continue }
-        p.attrs()?
+        let attrs = p.attrs()?
         let keyword = p.peek()
         if keyword == "struct" || keyword == "fn" || keyword == "alias" || keyword == "override" || keyword == "const" {
             let next = p.tokens[p.at+1]
             if !declared.insert(next.text.clone()) { fail next.error("duplicate module declaration") }
         }
         if p.eat("fn") {
-            functions.push(p.function()?)
+            functions.push(p.function(move attrs)?)
         } else if p.eat("struct") {
-            let _ = p.name()?
+            let name = p.name()?
             p.need("{")?
             while !p.eat("}") {
-                p.attrs()?
+                let field = p.attrs()?
                 let _ = p.name()?
                 p.need(":")?
-                let _ = p.ty()?
+                let ty = p.ty()?
+                if field.position && ty == "vec4f" { let _ = p.positions.insert(name.clone()) }
                 if !p.eat(",") { p.need("}")?; break }
             }
         } else if p.eat("alias") {

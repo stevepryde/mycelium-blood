@@ -100,7 +100,7 @@ Dependencies flow strictly downward. Cycles, upward imports, and GPU/FFI/network
 - **ARCH-9 — Standard Blood build modes.**
   - **Dev hot-reload:** `blood build <entry> --dev --emit dylib` (or `--emit cdylib` with `--emit-header`) for fast incremental `game_logic` swaps, while engine hosts run optimized (`--release` / `--opt 2`).
   - **Release native & server:** `blood build <entry> --release --opt 3 --lto thin` (linking `game_logic` statically).
-  - **Release web:** `blood build <entry> --release --target wasm32-unknown-unknown --emit cdylib --opt s --lto full`.
+  - **Release web:** `blood build <entry> --release --target wasm32-unknown-unknown --emit cdylib --opt s --lto thin`.
 - **ARCH-10 — Native and Browser parity (`D-25`).** Native desktop (macOS via `sgl.host`, plus Linux/Windows as `sgl-blood` support matures) and browser (`wasm32-unknown-unknown` + `sgl.gpu` WebGPU bridge) are both first-class targets. Platform-specific capabilities (`dev-hot` dylib, native FFmpeg capture, hardware ray queries) degrade cleanly by target contract.
 - **ARCH-11 — `sgl-blood` upstream rule (`D-26`).** Mycelium pins `https://github.com/stevepryde/sgl-blood.git` at one shared Git revision across all packages in `package.lock`. Never copy, fork, or vendor SGL packages; land general rendering, audio, math, netcode, or kinematic physics primitives upstream in `sgl-blood`.
 - **ARCH-12 — Coherence over legacy shims.** When an engine contract changes, migrate specs, templates, guides, and tests in one change; leave no deprecated aliases or compatibility shims behind.

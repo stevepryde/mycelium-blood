@@ -154,20 +154,22 @@ fn dependency(url: str, member: str, extra: str = "") -> str {
     "Dep { name: \"mycelium.$member\", source: $src$extra }"
 }
 
-fn sgl_dep(member: str) -> str {
-    "Dep { name: \"sgl.$member\", source: .Git { url: \"https://github.com/stevepryde/sgl-blood.git\", rev: \"$SGL_REV\", path: \"pkg/$member\" } }"
+fn sgl_dep(member: str, extra: str = "") -> str {
+    "Dep { name: \"sgl.$member\"$extra, source: .Git { url: \"https://github.com/stevepryde/sgl-blood.git\", rev: \"$SGL_REV\", path: \"pkg/$member\" } }"
 }
 
 fn package_text(name: str, deps: Vec<str>, shell: bool) -> str {
     let entry = if shell { "\n    entry: \"$name.main\"" } else { "" }
     let caps = match name {
-        "server" => "[.Clock, .Net, .Random, .Scheduler]",
-        "client" | "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
+        "server" | "client" | "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
         _ => "[]",
     }
     let exports = if name == "game_logic_hot" {
         r#"
     ffi: Ffi { symbols: ["hot_*"], common: Link { c_sources: ["hot_shim.c"], c_flags: ["-DHOT_RUNTIME"] } }"#
+    } else if name == "client" {
+        r#"
+    ffi: Ffi { symbols: ["mycelium_*"], common: Link { c_sources: ["state.c"] } }"#
     } else { "" }
     let body = std.text.join(deps, "\n        ")
     "Package {\n    name: \"$name\"$entry\n    caps: $caps$exports\n    deps: [\n        $body\n    ]\n}\n"
@@ -196,24 +198,31 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
         "Dep { name: \"math\", source: .Blood }",
     ], false))?
     let transform = if o.two_d { "Transform2d" } else { "Transform3d" }
-    let source = GAME.replace("TRANSFORM", transform)
+    let source = GAME.replace("TRANSFORM", transform).replace("POSE_SIZE", if o.two_d { "24" } else { "40" }).replace("POSE_SLUG",std.text.ascii_lower_str(transform))
     p.create("pkg/game_logic/src/game.blood", move source)?
     p.create("pkg/game_logic_hot/hot_shim.c", ADAPTER.clone())?
     p.create("pkg/game_logic_hot/package.blood", package_text("game_logic_hot", [game.clone(), api.clone()], false))?
     p.create("pkg/game_logic_hot/src/hot.blood", HOT.clone())?
     for name in ["server", "client", "client_dev"] {
         let deps: Vec<str> = [dependency(engine, "engine", ", caps: [.Clock, .Net, .Random, .Scheduler]"), game.clone()]
-        if name != "server" { deps.push(dependency(engine, "protocol")) }
-        if name == "client" {
+        if name == "client_dev" {
+            deps.push(dependency(engine, "protocol"))
             deps.push(dependency(engine, "ecs"))
             deps.push(dependency(engine, "ron"))
             deps.push(dependency(engine, "schema"))
-            deps.push(dependency(engine, "api"))
-        }
-        if name == "client_dev" {
+            p.create("shells/client_dev/src/replay.blood", REPLAY.clone())?
             deps.push(dependency(engine, "loader", ", allow_ffi: true"))
             deps.push(dependency(engine, "api"))
             deps.push(r#"Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }"#)
+        } else {
+            for member in ["schema","api","ecs","world","ron"] { deps.push(dependency(engine, member)) }
+            deps.push(dependency(engine,"sim",", caps: [.Clock, .Net, .Random, .Scheduler]"))
+            deps.push(sgl_dep("net", ", caps: [.Clock, .Net, .Random, .Scheduler]"))
+            p.create("shells/$name/src/bundle.blood","namespace $name\n$BUNDLE")?
+        }
+        if name == "client" {
+            p.create("shells/client/state.c", STATE.clone())?
+            p.create("shells/client/src/web.blood", WEB.clone())?
         }
         p.create("shells/$name/package.blood", package_text(name, deps, true))?
         p.create("shells/$name/src/main.blood", shell_source(name))?
@@ -247,14 +256,63 @@ pub fn tick_actor(frame: mycelium.api.SystemFrame, spawn: (mycelium.schema.Entit
     if frame.tick == 1 { spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR, [100, 0, 0, 0]) }
 }
 
+fn movement<W: mycelium.api.WorldView>(world: W, player: u32) -> (f32,f32) {
+    let x = world.action_value(player,mycelium.schema.fnv1a_64("move_right")) - world.action_value(player,mycelium.schema.fnv1a_64("move_left"))
+    let y = world.action_value(player,mycelium.schema.fnv1a_64("move_back")) - world.action_value(player,mycelium.schema.fnv1a_64("move_forward"))
+    (x,y)
+}
+
+pub fn move_player<W: mycelium.api.WorldView,Q: mycelium.api.CommandQueue>(player: u32, avatar: mycelium.schema.EntityId,
+    frame: mycelium.api.SystemFrame, world: W, mut q: Q) {
+    let (dx,dy) = movement(world,player)
+    if dx == 0.0 && dy == 0.0 { return }
+    let id = world.component_id("world_transform3d") ?? return
+    let bytes = [0u8;52]
+    if !world.read_component(avatar,id,mut bytes) { return }
+    let pose = mycelium.api.WorldTransform3d.read_bytes(bytes)
+    pose.local.position.x = std.num.clamp(pose.local.position.x + dx*frame.fixed_dt*10.0,-11.0,11.0)
+    pose.local.position.y = std.num.clamp(pose.local.position.y + dy*frame.fixed_dt*10.0,-6.0,6.0)
+    pose.write_bytes(mut bytes)
+    q.insert(avatar,id,bytes)
+}
+
 pub fn run_system<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(index: u64,
-    frame: mycelium.api.SystemFrame, ids: [mycelium.schema.ComponentId], mut _view: W, mut q: Q) {
+    frame: mycelium.api.SystemFrame, ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
     if index == 0 {
+        let (dx,dy) = movement(world,1)
+        if frame.role == .Standalone && (dx != 0.0 || dy != 0.0) {
+            let transform = world.component_id("POSE_SLUG") ?? return
+            world.read_pages(ids[0],{ entities,_ =>
+                for actor in entities {
+                    let bytes = [0u8;POSE_SIZE]
+                    let pose = if world.read_component(actor,transform,mut bytes) { mycelium.api.TRANSFORM.read_bytes(bytes) }
+                        else { mycelium.api.TRANSFORM {} }
+                    pose.position.x = std.num.clamp(pose.position.x+dx*frame.fixed_dt*10.0,-11.0,11.0)
+                    pose.position.y = std.num.clamp(pose.position.y+dy*frame.fixed_dt*10.0,-6.0,6.0)
+                    pose.write_bytes(mut bytes)
+                    q.insert(actor,transform,bytes)
+                }
+            })
+        }
         tick_actor(frame, { flags, row =>
             let actor = q.spawn(flags)
             q.insert(actor, ids[0], row)
         })
     }
+}
+
+pub fn visit_actors<W: mycelium.api.WorldView>(w: W, visit: (f32,f32) -> ()) {
+    let actor = w.component_id("sample_actor") ?? return
+    let transform = w.component_id("POSE_SLUG") ?? return
+    w.read_pages(actor,{ entities,_ =>
+        for entity in entities {
+            let bytes = [0u8;POSE_SIZE]
+            if w.read_component(entity,transform,mut bytes) {
+                let pose = mycelium.api.TRANSFORM.read_bytes(bytes)
+                visit(pose.position.x,pose.position.y)
+            } else { visit(0.0,0.0) }
+        }
+    })
 }
 
 test "starter components have valid field layouts and default rows" {
@@ -265,18 +323,11 @@ test "starter components have valid field layouts and default rows" {
 
 fn shell_source(name: str) -> str {
     if name == "client_dev" { return CONTROL.clone() }
-    if name == "client" { return REPLAY.clone() }
-    r#"namespace server
-
-pub fn main() {
-    let runtime = mycelium.engine.Runtime.new(.Server, mycelium.engine.RuntimeManifest {})
-    defer mycelium.engine.Runtime.release(move runtime)
-    assert (try runtime.apply_module_manifest(game_logic.manifest())) is .Ok(_)
-}
-"#
+    if name == "client" { return CLIENT.clone() }
+    SERVER.clone()
 }
 
-const REPLAY: str = r#"namespace client
+const REPLAY: str = r#"namespace client_dev
 
 fn find_descriptor(m: mycelium.api.ModuleManifest, slug: str) -> Option<mycelium.schema.Descriptor> {
     for d in m.components { if d.slug == slug { return .Some(d.clone()) } }
@@ -400,24 +451,15 @@ fn replay(dir: str, filter: str, config: mycelium.engine.RuntimeManifest)
     }
 }
 
-pub fn main() {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
-        let args = std.os.args()
-        if !args.is_empty() && args[0] == "--module-manifest" {
-            if (try std.sys.Stdio.write_out(game_logic.manifest().to_json().encode())) is .Err(_) { std.sys.Process.exit(1) }
-            return
-        }
-        if !args.is_empty() && args[0] == "--replay-tapes" {
-            try {
-                let text = std.sys.Fs.read_text("engine.ron") ?? fail std.sys.io(.Invalid, "engine.ron")
-                let cfg = mycelium.engine.RuntimeManifest.from_ron_str(text) ?? fail std.sys.io(.Invalid, "engine.ron")
-                replay("tapes", args.get(1) ?? "", cfg)?
-            } catch { e => { std.sys.Stdio.eprintln(e.path); std.sys.Process.exit(1) } }
-            return
-        }
-        let runtime = mycelium.engine.Runtime.new(.Standalone, mycelium.engine.RuntimeManifest {})
-        defer mycelium.engine.Runtime.release(move runtime)
-        assert (try runtime.apply_module_manifest(game_logic.manifest())) is .Ok(_)
+fn inspect_game(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args[0] == "--module-manifest" {
+        if (try std.sys.Stdio.write_out(game_logic.manifest().to_json().encode())) is .Err(_) { std.sys.Process.exit(1) }
+        return
     }
+    try {
+        let text = std.sys.Fs.read_text("engine.ron") ?? fail std.sys.io(.Invalid, "engine.ron")
+        let cfg = mycelium.engine.RuntimeManifest.from_ron_str(text) ?? fail std.sys.io(.Invalid, "engine.ron")
+        replay("tapes", if args.len > 1 { args[1].clone() } else { "" }, cfg)?
+    } catch { e => { std.sys.Stdio.eprintln(e.path); std.sys.Process.exit(1) } }
 }
 "#

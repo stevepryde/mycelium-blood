@@ -61,9 +61,12 @@ my-game/
 - **PROJ-7 — Four First-Class Export Targets.** `myce export <target>` builds into `export/<target>/` with `game_logic` statically linked (`D-3`) and zero dev packages (`ARCH-7`):
   - `native`: `export/native/<game>` (`shells/client`, `--release --opt 3 --lto thin`) + `game.bundle` + `THIRD_PARTY_NOTICES.txt`.
   - `macos-app`: `export/macos-app/<Title>.app/` with binary in `Contents/MacOS/`, `game.bundle` and `THIRD_PARTY_NOTICES.txt` in `Contents/Resources/`, `Info.plist`, optional `icon.icns`, clean for `codesign --verify --deep --strict`.
-  - `web`: `export/web/` (`index.html`, `_headers`, WebGPU/JS glue from `sgl-blood`, `--target wasm32-unknown-unknown --emit cdylib --opt s --lto full` `.wasm`, `game.bundle`, `THIRD_PARTY_NOTICES.txt`), supporting `?connect=<host:port|ws-url>` and `?name=<player>`.
+  - `web`: `export/web/` (`index.html`, `_headers`, WebGPU/JS glue from `sgl-blood`, `--target wasm32-unknown-unknown --emit cdylib --opt s --lto thin` `.wasm`, `game.bundle`, `THIRD_PARTY_NOTICES.txt`), supporting `?connect=<host:port|ws-url>` and `?name=<player>`.
   - `server`: `export/server/<game>-server` (`shells/server`, headless `mycelium.engine`, zero GPU/FFI) + server-subset `game.bundle` + `THIRD_PARTY_NOTICES.txt`.
-- **PROJ-8 — Automated Licence Notice Compliance.** Every export generates `THIRD_PARTY_NOTICES.txt` combining `sgl-blood`'s notices, locked package licences, and attributions in `assets/LICENSES.ron`.
+  - The starter verifies the bundle index and payload hashes, registers game systems and loads prefabs and region stamps before ticking. Native clients and servers support `--bundle <path>`, `--ticks <n>` and `--max-ticks <n>`. Without an override they search beside the executable, in the app's Resources directory, then the working directory. The console client accepts WASD commands, quit or EOF. The server listens on `--port <p>` (default 0), prints its bound port and handles SIGINT and SIGTERM.
+  - Browser hosts call the `mycelium_` functions `alloc`, `free`, `init`, `input`, `step`, `render_frame`, `net_recv` and `net_poll`. The client holds one session per Wasm instance. It presents RGBA frames through WebGPU or a 2D canvas. The starter's `mycelium_connect` supplies the player name for the SGL handshake on `/game/ws` with subprotocol `mycelium.v2`. The browser calls `mycelium_shutdown` on teardown.
+  - POSIX exports stage in `export/.releases/<target>-<pid>-<nonce>` and replace the public relative symlink with one rename. A legacy directory is moved aside once and restored if installation fails. Retiring the replaced version is best effort after publication.
+- **PROJ-8 — Automated Licence Notice Compliance.** Every export generates `THIRD_PARTY_NOTICES.txt` combining `sgl-blood`'s notices, locked package licences, and attributions in `assets/LICENSES.ron`. Export fails when a locked package has no resolvable licence.
 
 ## Acceptance
 

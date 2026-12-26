@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+test "MCP export_game builds and reports a runnable headless release" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        fixture(root,"42")?
+        std.sys.Fs.write_atomic("$root/workspace.blood",r#"Workspace { members: ["pkg/*", "shells/*"] }"#)?
+        std.sys.Fs.write_atomic("$root/package.lock","Lock { deps: [] }")?
+        std.sys.Fs.write_atomic("$root/engine.ron",r#"(title: "Moon Base")"#)?
+        std.sys.Fs.make_dir_all("$root/pkg/game_logic/src")?
+        std.sys.Fs.write_atomic("$root/pkg/game_logic/package.blood",r#"Package { name: "game_logic", caps: [] }"#)?
+        std.sys.Fs.write_atomic("$root/pkg/game_logic/src/game.blood","namespace game_logic\npub fn answer() -> u32 { 42 }\n")?
+        std.sys.Fs.make_dir_all("$root/shells/server/src")?
+        std.sys.Fs.write_atomic("$root/shells/server/package.blood",r#"Package {
+            name: "server", entry: "server.main", deps: [Dep { name: "game_logic" }]
+        }"#)?
+        std.sys.Fs.write_atomic("$root/shells/server/src/main.blood","namespace server\npub fn main() { assert game_logic.answer() == 42 }\n")?
+        let host = Host.new(root,load_engine_config(root)?,"","")?
+        defer Host.release(move host)
+        let reply = json(host.rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"export_game","arguments":{"target":"server"}}}"#))?
+        let result = field(reply,"result")
+        let report = field(result,"structuredContent")
+        assert field(result,"isError") == .Bool(false)
+        assert string(report,"target") == "server"
+        let dir = "${std.sys.Fs.resolve(root)?}/export/server"
+        assert string(report,"output_dir") == dir
+        let binary = string(report,"binary_path")
+        assert binary == "$dir/moon-base-server"
+        assert std.sys.Process.run_status(std.sys.command(binary))?.status == .Code(0)
+        let bytes = std.sys.Fs.read(string(report,"bundle_path"))?
+        let reader = mycelium.schema.BundleReader.from_bytes(bytes)?
+        assert field(report,"bundle_bytes") == num(bytes.len())
+        assert field(report,"bundle_entries") == num(reader.entries().len)
+        assert reader.get("engine.ron").is_some()
+        assert std.sys.Fs.stat(string(report,"notices_path"))?.len > 0
+        let .List(files) = field(report,"files") else { assert false; return }
+        assert files.len() == std.sys.Fs.list(dir)?.len()
+        for f in files.view_of() { assert std.sys.Fs.stat("$dir/${f.as_str() ?? ""}")?.kind == .File }
+    }
+}
+
+test "server bundles extract mesh collision triangles without including the render model" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        std.sys.Fs.create_dir("$root/assets")?
+        let triangles = triangle_data()
+        std.sys.Fs.write_atomic("$root/assets/mesh.glb",test_glb(triangles))?
+        std.sys.Fs.write_atomic("$root/assets/blue.png",image.png_encode(image.Image {w:1,h:1,pixels:[0,0,255,255]})?)?
+        let data = release_content(root,true)?.pack(root)?
+        let reader = mycelium.schema.BundleReader.from_bytes(data)?
+        assert reader.get("assets/mesh.glb").is_none() && reader.get("assets/blue.png").is_none()
+        let index = json(std.bytes.to_str(reader.get("assets/mesh.glb.collision.json") ?? fail problem("missing metadata"))?)?
+        let part = field(index,"collision").at(0) ?? fail problem("missing part")
+        let offset = field(part,"offset").as_u64() ?? fail problem("missing offset")
+        let binary = reader.get("assets/mesh.glb.collision.bin") ?? fail problem("missing triangles")
+        assert std.bytes.eq(binary[offset..offset+36],triangles[..36])
+    }
+}
+
+test "missing stage preserves the previous release" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/native")?
+        std.sys.Fs.write_atomic("$root/native/game","working")?
+        let result: Option<()> = try publish(root,"native","missing")
+        assert result.is_none()
+        assert read_text("$root/native/game")? == "working"
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+test "publishing rejects unmanaged directories and keeps managed releases visible to concurrent readers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/native/nested")?
+        std.sys.Fs.write_atomic("$root/native/nested/old","previous")?
+        std.sys.Fs.make_dir_all("$root/.releases/native-1-0/nested")?
+        std.sys.Fs.write_atomic("$root/.releases/native-1-0/nested/old","v0")?
+        let unmanaged: Option<()> = try publish(root,"native","native-1-0")
+        assert unmanaged.is_none() && read_text("$root/native/nested/old")? == "previous"
+        remove_output("$root/native")?
+        let fd = std.sys.Fs.open("$root/.releases/native-1-0/nested",.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd,0o555)?
+        publish(root,"native","native-1-0")?
+        assert std.sys.Fs.list("$root/.releases")?.len() == 1
+        let stop = std.sync.Atomic.new(false)
+        let ready = std.sync.Latch.new(1)
+        scope {
+            let task = fork {
+                let missing = (try std.sys.Fs.stat("$root/native")).is_err()
+                ready.count_down()
+                while !stop.load(.Acquire) {
+                    if (try std.sys.Fs.stat("$root/native")).is_err() { missing = true }
+                }
+                missing
+            }
+            errdefer { stop.store(true,.Release); let _ = std.tasks.Task.join_ok(move task) }
+            ready.wait()
+            for i in 1..65u64 {
+                std.sys.Fs.create_dir("$root/.releases/native-1-$i")?
+                publish(root,"native","native-1-$i")?
+            }
+            stop.store(true,.Release)
+            assert !std.tasks.Task.join_ok(move task)
+        }
+        assert std.sys.Fs.list(root)?.len() == 2 && std.sys.Fs.list("$root/.releases")?.len() == 1
+    }
+}
+
+test "locked dependency without a known license requires installed attribution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let hash = std.enc.hex_32(std.hash.blake3("fixture"))
+        let dir = "$root/.blood/pkgs/$hash"
+        std.sys.Fs.make_dir_all(dir)?
+        let dep = mycelium.ron.parse("(hash:\"blake3:$hash\")")?
+        assert (try package_license(root,"demo","other",dep.root)).is_err()
+        std.sys.Fs.write_atomic("$dir/LICENSE","SPDX-License-Identifier: ISC\n")?
+        assert package_license(root,"demo","other",dep.root)? == "ISC"
+    }
+}
+
+test "shader entry points and flow control are checked before caching" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/shaders")?
+        for invalid in ["@fragment fn f(){ break; }","fn f(){ switch 1 { default: { continue; } } }",
+            "@vertex fn v() -> vec4f { return vec4f(0.0); }","@vertex fn v() {}","@compute fn c() {}",
+            "@compute @workgroup_size(2) fn c() -> i32 { return 1; }","fn f(){ discard; }",
+            "fn f() -> f32 { if true { return 1.0; } }"] {
+            std.sys.Fs.write_atomic("$root/shaders/f.wgsl",invalid)?
+            let result = AssetDaemon.ingest_all(root)?
+            assert result.diagnostics.len() == 1 && result.diagnostics[0].severity == .Error && result.assets.is_empty()
+        }
+        for valid in ["@vertex fn v() -> @builtin(position) vec4<f32> { return vec4f(1.0); }",
+            "@vertex fn v() -> Out { return Out(vec4f(1.0)); } struct Out { @builtin(position) p: vec4f }",
+            "@fragment fn f(){ loop { break; } switch 1 { default: { break; } } discard; }"] {
+            std.sys.Fs.write_atomic("$root/shaders/f.wgsl",valid)?
+            assert AssetDaemon.ingest_all(root)?.diagnostics.is_empty()
+        }
+    }
+}

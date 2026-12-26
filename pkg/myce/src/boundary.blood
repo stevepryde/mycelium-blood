@@ -1,63 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace myce
 
-// Blood's package records use braces, dotted variants and newline separators.
-// Translate only punctuation outside literals/comments, then let the RON
-// parser enforce nesting, decode strings and reject ambiguous duplicate fields.
 fn manifest(path: str) -> mycelium.ron.Node needs { std.sys.Fs } fails { Error } {
-    let s = read(path)?
-    let i = 0u64
-    let out = ""
-    let separator = false
-    while i < s.len() {
-        let c = s.byte(i)
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-            i += 1
-            continue
-        }
-        if c == '/' && i + 1 < s.len() {
-            if s.byte(i + 1) == '/' {
-                i = s.find_from("\n", i) ?? s.len()
-                continue
-            }
-            if s.byte(i + 1) == '*' {
-                let end = s.find_from("*/", i + 2) ?? fail problem("unterminated comment in $path")
-                i = end + 2
-                continue
-            }
-        }
-        if separator && c != '}' && c != ']' && c != ',' && c != ':' && c != '{' { out.push(",") }
-        separator = false
-        let start = i
-        i += 1
-        if c == '{' { out.push("(") }
-        else if c == '}' { out.push(")"); separator = true }
-        else if c == '[' || c == ']' || c == ',' || c == ':' {
-            out.push(s[start..i])
-            separator = c == ']'
-        } else if c == '"' {
-            while i < s.len() {
-                let b = s.byte(i)
-                i += 1
-                if b == '"' { break }
-                if b == '\\' && i < s.len() { i += 1 }
-            }
-            out.push(s[start..i])
-            separator = true
-        } else {
-            let begin = if c == '.' { i } else { start }
-            while i < s.len() {
-                let b = s.byte(i)
-                if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { break }
-                i += 1
-            }
-            if c >= 128 || begin == i { fail problem("invalid token in $path") }
-            out.push(s[begin..i])
-            separator = true
-        }
-    }
-    let doc = try { mycelium.ron.parse(out)? } catch { e => fail problem("$path: ${e.message} at ${e.span.col}") }
-    doc.root
+    try { mycelium.dev.read_manifest(path)? } catch { e => fail problem(e.message) }
 }
 
 fn forbidden(name: str) -> bool {
@@ -106,35 +51,6 @@ fn dependencies(n: mycelium.ron.Node, mut queue: Vec<str>) fails { Error } {
     }
 }
 
-// Blood workspace member globs end in /* (one level) or /** (recursive).
-fn discover(dir: str, recursive: bool, mut paths: std.BTreeSet<str>) needs { std.sys.Fs } fails { Error } {
-    for entry in entries(dir)? {
-        if entry.kind != .Dir || entry.name.starts_with(".") { continue }
-        let child = "$dir/${entry.name}"
-        if kind("$child/package.blood")? == .Some(.File) { let _ = paths.insert(child.clone()) }
-        if recursive { discover(child, true, mut paths)? }
-    }
-}
-
-fn workspace_paths(root: str) -> std.BTreeSet<str> needs { std.sys.Fs } fails { Error } {
-    let ws = manifest("$root/workspace.blood")?
-    let invalid = problem("invalid workspace members")
-    let .Some(field) = ws.field("members") else { fail invalid }
-    let .Some(items) = field.as_list() else { fail invalid }
-    let paths = std.BTreeSet.new<str>()
-    for item in items {
-        let .Some(raw) = item.as_str() else { fail invalid }
-        let pattern = raw.to_owned()
-        let path = std.path.normalize(std.path.join(root, pattern))
-        if !path.starts_with("$root/") && path != root { fail invalid }
-        if path.ends_with("/*") || path.ends_with("/**") {
-            let dir = std.path.parent(path) ?? fail invalid
-            if kind(dir)? == .Some(.Dir) { discover(dir, path.ends_with("/**"), mut paths)? }
-        } else { let _ = paths.insert(path.clone()) }
-    }
-    paths
-}
-
 fn boundary(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     let game = manifest("$root/pkg/game_logic/package.blood")?
     if package_name(game)? != "game_logic" || game.field("caps").is_none() {
@@ -150,7 +66,7 @@ fn boundary(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
             for item in items { packages.insert(package_name(item)?, item.clone()) }
         }
     }
-    let paths = workspace_paths(root)?
+    let paths = try { mycelium.dev.workspace_paths(root)? } catch { e => fail problem(e.message) }
     if !paths.contains("$root/pkg/game_logic") { fail problem("ARCH-2: game_logic missing from workspace") }
     let members = Vec.new<str>()
     while paths.pop_first() is .Some(path) {

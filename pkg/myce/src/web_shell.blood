@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+// Wasm instances have independent memory. Only the opaque Blood owner token
+// crosses this boundary. No game state is interpreted by C.
+const STATE: str = r#"#include <stdint.h>
+#include <stddef.h>
+static uint64_t handle;
+uint64_t mycelium_handle(void) { return handle; }
+uint64_t mycelium_swap(uint64_t next) {
+    uint64_t previous = handle;
+    handle = next;
+    return previous;
+}
+#if defined(__wasm__)
+extern void *blood_alloc(size_t, size_t);
+extern void blood_free(void *, size_t);
+uint32_t mycelium_reserve(uint32_t n) { return (uint32_t)blood_alloc(n,16); }
+void mycelium_drop(uint32_t p, uint32_t n) { blood_free((void *)p,n); }
+#endif
+"#
+
+const WEB: str = r#"namespace client
+
+extern service State {
+    fn handle() -> u64 = "mycelium_handle"
+    fn swap(value: u64) -> u64 = "mycelium_swap"
+    fn reserve(len: u32) -> u32 = "mycelium_reserve"
+    fn drop(ptr: u32, len: u32) = "mycelium_drop"
+}
+
+@export("mycelium_alloc")
+pub fn alloc(len: u32) -> u32 {
+    provide { State } { State.reserve(len) }
+}
+@export("mycelium_free")
+pub fn free(ptr: u32, len: u32) {
+    provide { State } { State.drop(ptr,len) }
+}
+
+struct Bridge { events: Vec<sgl.net.BrowserEvent> = [], frames: Vec<Vec<u8>> = [], queued: u64 = 0 }
+impl sgl.net.BrowserSocket for Bridge {
+    fn open(mut b: Bridge, _url: str, _protocol: str) -> bool { true }
+    fn buffered_amount(b: Bridge) -> u64 { b.queued }
+    fn send_binary(mut b: Bridge, data: [u8]) -> bool {
+        b.frames.push(std.slice.to_vec(data))
+        b.queued += data.len
+        true
+    }
+    fn poll_events(mut b: Bridge) -> Vec<sgl.net.BrowserEvent> { std.mem.replace(mut b.events,[]) }
+    fn close(mut b: Bridge) { b.events.clear() }
+}
+
+linear struct Session {
+    local: mycelium.sim.Simulation, client: mycelium.sim.NetClient, io: sgl.net.BrowserWebSocketClient<Bridge>,
+    input: mycelium.sim.PlayerInputFrame = mycelium.sim.PlayerInputFrame {},
+    elapsed: f64 = 0.0, debt: f64 = 0.0, connected: bool = false,
+}
+fn Session.release(move s: Session) {
+    let Session { local, client, io, .. } = move s
+    local.release()
+    client.release()
+    io.release()
+}
+
+@export("mycelium_shutdown")
+pub fn shutdown() {
+    provide { State } {
+        let old = State.swap(0)
+        if old != 0 { Session.release(std.hot.box_into_inner<Session>(old)) }
+    }
+}
+
+@export("mycelium_init")
+pub fn init(bundle: [u8]) -> i32 {
+    let reader = mycelium.schema.BundleReader.from_bytes(bundle) ?? return 1
+    let cfg = config(reader) ?? return 2
+    let socket = sgl.net.BrowserWebSocketConfig { url:"", identity:sgl.net.WebSocketIdentity {
+        magic:[77,89,67], subprotocol:"mycelium.v2" } }
+    let io = sgl.net.BrowserWebSocketClient.connect(Bridge {},socket) ?? return 3
+    let client = mycelium.sim.NetClient.new(cfg.world_seed,cfg.tick_hz,cfg.chunk_size.to_f32(),mycelium.sim.ClientHello {})
+    let local = mycelium.sim.Simulation.new(cfg.world_seed,cfg.tick_hz,.Standalone,cfg.chunk_size.to_f32())
+    let session = Session { local,client,io }
+    if !mount(mut session.local,reader) { session.release(); return 4 }
+    match move std.hot.try_box_new(move session) {
+        .Err(s) => { s.release(); return 5 },
+        .Ok(id) => {
+            shutdown()
+            provide { State } { let _ = State.swap(id) }
+            0
+        },
+    }
+}
+
+fn update(f: (mut Session) -> i32) -> i32 needs { State } {
+    let id = State.handle()
+    if id == 0 { return -1 }
+    std.hot.with_box_mut<Session,i32>(id,f)
+}
+
+@export("mycelium_connect")
+pub fn connect(name: [u8]) -> i32 needs { State } {
+    let player = if name.is_empty() { "Player" } else { std.bytes.to_str(name) ?? return -1 }
+    if player.len() > 64 { return -1 }
+    update({ mut s =>
+        let hello = mycelium.sim.ClientHello {player_name:player.clone()}
+        let c = mycelium.sim.NetClient.new(s.client.sim.seed,s.client.sim.world.tick_hz(),s.client.sim.world.chunk_size(),hello)
+        if (try c.sim.apply_module_manifest(game_logic.manifest())).is_err() { c.release(); return -1 }
+        mycelium.sim.NetClient.release(std.mem.replace(mut s.client,move c))
+        s.io.socket.events.push(.Open("mycelium.v2"))
+        s.connected = true
+        0
+    })
+}
+
+@export("mycelium_net_recv")
+pub fn receive(data: [u8]) -> i32 needs { State } {
+    if data.is_empty() || data.len > 16406 { return -1 }
+    update({ mut s =>
+        if !s.connected || s.io.socket.events.len() >= 4096 { return -1 }
+        s.io.socket.events.push(.Binary(std.slice.to_vec(data)))
+        0
+    })
+}
+
+@export("mycelium_net_poll")
+pub fn poll(mut out: [u8]) -> i32 needs { State } {
+    update({ mut s =>
+        let b = s.io.socket
+        if b.frames.is_empty() { return 0 }
+        if b.frames[0].len() > out.len { return -1 }
+        let frame = s.io.socket.frames.try_remove(0) ?? return -1
+        s.io.socket.queued -= frame.len()
+        let _ = std.slice.copy_bytes(mut out,frame)
+        frame.len().to_i32()
+    })
+}
+
+@export("mycelium_input")
+pub fn input(code: u32, down: u32, dx: f32, dy: f32) -> i32 needs { State } {
+    if !dx.is_finite() || !dy.is_finite() { return -1 }
+    update({ mut s =>
+        let aim = s.input.aim
+        aim.yaw = mycelium.api.PlayerAim.canonical_yaw(aim.yaw + dx*0.005)
+        aim.pitch = mycelium.api.PlayerAim.clamp_pitch(aim.pitch + dy*0.005)
+        s.input.aim = aim
+        s.local.world.set_aim(1,aim)
+        if code == 0 { return 0 }
+        let action = match code {
+            87 | 38 => "move_forward", 83 | 40 => "move_back", 65 | 37 => "move_left", 68 | 39 => "move_right",
+            32 => "jump", 1 => "primary", 2 => "secondary", 69 => "interact", _ => return 0,
+        }
+        let hash = mycelium.schema.fnv1a_64(action)
+        let edge = mycelium.ecs.Action { hash,held:down != 0,value:if down != 0 { 1.0 } else { 0.0 } }
+        s.local.world.set_action(1,edge)
+        let index = for i in 0..s.input.count { if s.input.actions[i].hash == hash { break i } } else { s.input.count }
+        if index == s.input.count { s.input.count += 1 }
+        s.input.actions[index] = edge
+        0
+    })
+}
+
+@export("mycelium_step")
+pub fn step(dt_ms: f32) -> u32 needs { State } {
+    if !dt_ms.is_finite() || dt_ms < 0.0 { return 0 }
+    let tick = 0u32
+    let _ = update({ mut s =>
+        let dt = std.num.min(dt_ms,250.0).to_f64()
+        s.elapsed += dt
+        s.debt += dt * s.client.sim.world.tick_hz().to_f64()
+        let steps = std.num.min(8u64,(s.debt/1000.0).to_u64())
+        s.debt -= (s.debt/1000.0).to_u64().to_f64()*1000.0
+        for _ in 0..steps {
+            if s.connected {
+                s.client.poll_and_step(mut s.io,s.elapsed.to_u64(),s.input,
+                    { i,f,ids,mut v,mut q => game_logic.run_system(i,f,ids,mut v,mut q) })
+            }
+            if s.client.welcome.is_none() {
+                s.local.step_tick({ i,f,ids,mut v,mut q => game_logic.run_system(i,f,ids,mut v,mut q) })
+            }
+        }
+        tick = if s.client.welcome.is_some() { s.client.local_tick.to_u32() } else { s.local.world.tick().to_u32() }
+        0
+    })
+    tick
+}
+
+@export("mycelium_render_frame")
+pub fn render(out: std.ffi.MutPtr<u32>, width: u32, height: u32) -> i32 {
+    if out.is_null() || width == 0 || height == 0 || width > 8192 || height > 8192 { return -1 }
+    let x = 0.0f32
+    let y = 0.0f32
+    let visible = false
+    let aim = mycelium.api.PlayerAim {}
+    let pulse = 0u32
+    provide { State } {
+        if update({ mut s =>
+            if s.client.avatar() is .Some(id) {
+                let row = [0u8;52]
+                let pose = s.client.sim.world.resolve_id("world_transform3d") ?? return -1
+                if s.client.sim.world.read_raw(id,pose,mut row) {
+                    let t = mycelium.api.WorldTransform3d.read_bytes(row)
+                    x = t.local.position.x
+                    y = t.local.position.y
+                    visible = true
+                }
+                pulse = (s.client.local_tick%32).to_u32()
+            } else {
+                s.local.world.visit({ mut v, mut _q =>
+                    game_logic.visit_actors(v,{ px,py => x = px; y = py; visible = true })
+                })
+                pulse = (s.local.world.tick()%32).to_u32()
+            }
+            aim = s.input.aim
+            0
+        }) != 0 { return -1 }
+    }
+    let cx = (width.to_f32()*(0.5+x*0.04)).to_i32()
+    let cy = (height.to_f32()*(0.5+y*0.07)).to_i32()
+    let ax = cx + (aim.yaw*12.0).to_i32()
+    let ay = cy + (aim.pitch*12.0).to_i32()
+    provide { std.Unsafe } {
+        for row in 0..height.to_u64() {
+            for col in 0..width.to_u64() {
+                let dx = col.to_i32()-cx
+                let dy = row.to_i32()-cy
+                let color = if row%32 == 0 || col%32 == 0 { 0xff382923u32 } else { 0xff231915u32 }
+                if visible && dx*dx+dy*dy < 81 { color = 0xffbbcc40u32 + pulse*256 }
+                if visible && col.to_i32() == ax && row.to_i32() == ay { color = 0xffffffffu32 }
+                out.write_at(row*width.to_u64()+col,color)
+            }
+        }
+    }
+    0
+}
+"#

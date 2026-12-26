@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn leb(bytes: [u8], mut at: u64) -> u64 fails { Error } {
+    let value = 0u64
+    for i in 0..5u64 {
+        if at == bytes.len { break }
+        let byte = bytes[at]
+        at += 1
+        if i == 4 && byte > 15 { break }
+        value += (byte & 127).to_u64() << (i*7)
+        if byte < 128 { return value }
+    }
+    fail problem("invalid Wasm LEB128")
+}
+fn require_browser_abi(bytes: [u8]) fails { Error } {
+    let bad = problem("invalid WebAssembly module")
+    if bytes.len < 8 || !std.bytes.eq(bytes[..4],"\0asm") || std.bytes.load_u32_le(bytes,4) != 1 { fail bad }
+    let required = std.BTreeSet.new<str>()
+    for name in ["mycelium_alloc","mycelium_free","mycelium_init","mycelium_input","mycelium_step",
+        "mycelium_render_frame","mycelium_net_recv","mycelium_net_poll"] { let _ = required.insert(name.clone()) }
+    let at = 8u64
+    while at < bytes.len {
+        let id = bytes[at]
+        at += 1
+        let size = leb(bytes,mut at)?
+        if size > bytes.len-at { fail bad }
+        let section = bytes[at..at+size]
+        at += size
+        if id != 7 { continue }
+        let pos = 0u64
+        let count = leb(section,mut pos)?
+        for _ in 0..count {
+            let len = leb(section,mut pos)?
+            if len >= section.len-pos { fail bad }
+            let name = std.bytes.to_str(section[pos..pos+len]) ?? fail bad
+            pos += len
+            if section[pos] == 0 { let _ = required.remove(name) }
+            pos += 1
+            let _ = leb(section,mut pos)?
+        }
+        if pos != section.len { fail bad }
+        break
+    }
+    if required.pop_first() is .Some(missing) { fail problem("missing Wasm function export $missing") }
+}

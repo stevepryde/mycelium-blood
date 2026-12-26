@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+fn check_distribution(dir: str, server: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError, mycelium.schema.BundleError } {
+    let bytes = std.sys.Fs.read("$dir/game.bundle")?
+    let reader = mycelium.schema.BundleReader.from_bytes(bytes)?
+    reader.verify_hashes()?
+    for item in reader.entries() { assert item.offset % 64 == 0 }
+    for file in ["engine.ron","world/regions/start.region.ron","world/prefabs/sample.prefab.ron","world/tuning/sub/stats.ron"] {
+        assert reader.get(file).is_some()
+    }
+    for file in ["assets/sound.wav","shaders/effect.wgsl"] { assert reader.get(file).is_some() != server }
+    assert reader.entries().len == (if server { 4u64 } else { 6u64 })
+    let notices = read("$dir/THIRD_PARTY_NOTICES.txt")?
+    for value in ["Mycelium Engine for Blood","SGL for Blood","stevepryde/sgl-blood","sgl.physics 0.1.0","anomalyco/blood",
+        "sound.wav","CC-BY-4.0","A. Composer","https://example.org/sound","Looped and trimmed"] {
+        assert notices.contains(value)
+    }
+}
+
+fn check_executable(path: str, dir: str, server: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o755
+    let cmd = std.sys.command(path)
+    cmd.args = if server { ["--port","0","--max-ticks","3"] } else { ["--ticks","3"] }
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail std.sys.io(.Invalid,result.stderr) }
+    assert result.stdout.contains("prefabs=1 regions=1")
+    // Same authoritative first barrier as the verified starter replay.
+    assert result.stdout.contains("tick=1 entities=1 digest=0832106194c51f315927064b851a2b77ea06bcf82b4e2f2f11b7dfd7d17adf57")
+    assert result.stdout.contains("tick=3 entities=1 digest=") && !result.stdout.contains("tick=4 ")
+    if server { assert result.stdout.starts_with("port=") && !result.stdout.starts_with("port=0") }
+    let file = "$dir/game.bundle"
+    let bytes = std.sys.Fs.read(file)?
+    std.sys.Fs.remove(file)?
+    let missing = std.sys.Process.run_status(cmd)?
+    assert missing.status != .Code(0) && missing.stderr.contains("game.bundle")
+    let damaged = bytes.clone()
+    damaged[damaged.len()-1] ^= 1
+    std.sys.Fs.write_atomic(file,damaged)?
+    let corrupt = std.sys.Process.run_status(cmd)?
+    assert corrupt.status != .Code(0) && corrupt.stderr.contains("game.bundle")
+    std.sys.Fs.write_atomic(file,bytes)?
+}
+
+test "starter export builds native app web and headless distributions and preserves good releases" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = "${tmp.path()}/demo"
+        let _ = dispatch(tmp.path(),["new","demo","--engine",resolve(".")?])?
+        let wave: Vec<u8> = b"RIFF"
+        wave.push_u32_le(40)
+        wave.push_str("WAVEfmt ")
+        for word in [16u32,65537,48000,96000,0x100002] { wave.push_u32_le(word) }
+        wave.push_str("data")
+        wave.push_u32_le(4)
+        wave.push_u32_le(0)
+        std.sys.Fs.write_atomic("$root/assets/sound.wav",wave)?
+        let licenses = "$root/assets/LICENSES.ron"
+        std.sys.Fs.write_atomic(licenses,r#"[Attribution(asset:"sound.wav",license:"CC-BY-4.0",author:"A. Composer",
+            source:"https://example.org/sound",notice:"Looped and trimmed")]"#)?
+        std.sys.Fs.write_atomic("$root/shaders/effect.wgsl","@fragment fn main() -> @location(0) vec4f { return vec4f(1.0); }")?
+        std.sys.Fs.write_atomic("$root/tapes/test.tape.ron","private")?
+        std.sys.Fs.write_atomic("$root/world.annotations.json","[]")?
+        std.sys.Fs.make_dir_all("$root/world/tuning/sub")?
+        std.sys.Fs.write_atomic("$root/world/tuning/sub/stats.ron","(health: 12)")?
+        let dir = "$root/export"
+        let _ = dispatch(root,["export","native"])?
+        check_executable("$dir/native/demo","$dir/native",false)?
+        check_distribution("$dir/native",false)?
+        let binary = std.sys.Fs.read("$dir/native/demo")?
+        let archive = std.sys.Fs.read("$dir/native/game.bundle")?
+        let notices = read("$dir/native/THIRD_PARTY_NOTICES.txt")?
+        let prefab = "$root/world/prefabs/sample.prefab.ron"
+        let authored = read(prefab)?
+        std.sys.Fs.write_atomic(prefab,authored.replace("sample_actor","unknown_actor"))?
+        assert rejection(root,["export","server"]).contains("unknown_actor")
+        std.sys.Fs.write_atomic(prefab,authored)?
+        let client = "$root/shells/client/src/main.blood"
+        let source = read(client)?
+        std.sys.Fs.write_atomic(client,"namespace client\npub fn main() { missing_symbol() }")?
+        assert rejection(root,["export","native"]).contains("missing_symbol")
+        std.sys.Fs.write_atomic(client,source)?
+        assert entries(dir)?.len() == 2 && entries("$dir/native")?.len() == 3
+        assert std.sys.Fs.read("$dir/native/demo")? == binary
+        assert std.sys.Fs.read("$dir/native/game.bundle")? == archive
+        assert read("$dir/native/THIRD_PARTY_NOTICES.txt")? == notices
+
+        let previous = std.sys.Fs.resolve("$dir/native")?
+        std.sys.Fs.create_dir("$previous/readonly")?
+        std.sys.Fs.write_atomic("$previous/readonly/old","old")?
+        set_mode("$previous/readonly",0o555)?
+        let region_file = "$root/world/regions/start.region.ron"
+        let empty = read(region_file)?
+        std.sys.Fs.write_atomic(region_file,r#"(slug:"start",stamps:[(key:"actor",shape:Sphere(center:(2,2,2),radius:1),op:SpawnPrefab(prefab:"sample"))])"#)?
+        let _ = dispatch(root,["export","native"])?
+        assert !std.sys.Fs.exists(previous)? && !entries(dir)?.any({ e => e.name.starts_with(".old-") })
+        let play = std.sys.command("$dir/native/demo")
+        play.args = ["--max-ticks","1"]
+        let stamped = std.sys.Process.run_status(play)?
+        assert stamped.status == .Code(0) && stamped.stdout.contains("tick=1 entities=2 ")
+        std.sys.Fs.write_atomic(region_file,empty)?
+        let _ = dispatch(root,["export","server"])?
+        check_executable("$dir/server/demo-server","$dir/server",true)?
+        check_distribution("$dir/server",true)?
+        let manifest = "$root/engine.ron"
+        std.sys.Fs.write_atomic(manifest,read(manifest)?.replace("demo","Demo & <Co>"))?
+        let _ = dispatch(root,["export","macos-app"])?
+        let app = "$dir/macos-app/Demo & <Co>.app"
+        check_executable("$app/Contents/MacOS/demo-co","$app/Contents/Resources",false)?
+        check_distribution("$app/Contents/Resources",false)?
+        if std.os.target() == .MacOs {
+            let plist = std.sys.command("plutil")
+            plist.args = ["-lint","$app/Contents/Info.plist"]
+            assert std.sys.Process.run_status(plist)?.status == .Code(0)
+            plist.args = ["-convert","json","-o","-","$app/Contents/Info.plist"]
+            let value = std.json.Value.parse(std.sys.Process.run_status(plist)?.stdout)?
+            assert value.get("CFBundleDisplayName")? == .Str("Demo & <Co>")
+            assert value.get("CFBundleExecutable")? == .Str("demo-co")
+            assert value.get("CFBundlePackageType")? == .Str("APPL")
+            assert value.get("NSHighResolutionCapable")? == .Bool(true)
+            let verify = std.sys.command("codesign")
+            verify.args = ["--verify","--deep","--strict",app.clone()]
+            assert std.sys.Process.run_status(verify)?.status == .Code(0)
+        }
+        let web = "$root/shells/client/src/web.blood"
+        let original = read(web)?
+        let permissions = "$root/shells/client/package.blood"
+        let grants = read(permissions)?
+        std.sys.Fs.write_atomic(permissions,grants.replace("mycelium_*","mycelium_*\", \"other"))?
+        std.sys.Fs.write_atomic(web,original.replace("mycelium_init","other"))?
+        assert rejection(root,["export","web"]).contains("mycelium_init")
+        assert kind("$dir/web")?.is_none()
+        std.sys.Fs.write_atomic(web,original)?
+        std.sys.Fs.write_atomic(permissions,grants)?
+        let _ = dispatch(root,["export","web"])?
+        check_distribution("$dir/web",false)?
+        let wasm = std.sys.Fs.read("$dir/web/demo-co.wasm")?
+        assert std.bytes.eq(wasm[..4],"\0asm")
+        assert read("$dir/web/index.html")?.contains("Demo &amp; &lt;Co&gt;")
+        let headers = read("$dir/web/_headers")?
+        assert headers.contains("Cross-Origin-Opener-Policy: same-origin")
+        assert headers.contains("Cross-Origin-Embedder-Policy: require-corp")
+        let node = std.sys.command("node")
+        node.cwd = "$dir/web"
+        node.args = ["--input-type=module","-e",WEB_TEST.clone(),"$dir/server/demo-server"]
+        let result = std.sys.Process.run_status(node)?
+        if result.status != .Code(0) { std.sys.Stdio.eprintln(result.stderr); assert false }
+    }
+}
+
+test "export refuses invalid credits, symlinks, failed ingestion and direct or indirect release boundary violations" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = "${tmp.path()}/demo"
+        let _ = dispatch(tmp.path(),["new","demo","--engine",resolve(".")?])?
+        let path = "$root/shells/client/package.blood"
+        let original = read(path)?
+        for dep in ["mycelium.protocol","mycelium.director"] {
+            std.sys.Fs.write_atomic(path,original.replace("deps: [","deps: [Dep { name: \"$dep\" }\n"))?
+            assert rejection(root,["export","native"]).contains("ARCH-7")
+        }
+        std.sys.Fs.write_atomic(path,original)?
+        let game = "$root/pkg/game_logic/package.blood"
+        let clean = read(game)?
+        for dep in ["sgl.gpu","mycelium.protocol","mycelium.loader"] {
+            std.sys.Fs.write_atomic(game,clean.replace("deps: [","deps: [Dep { name: \"$dep\" }\n"))?
+            assert rejection(root,["export","server"]).contains(dep)
+        }
+        std.sys.Fs.write_atomic(game,clean.replace("caps: []","caps: []\n ffi: Ffi {}"))?
+        assert rejection(root,["export","server"]).contains("FFI")
+        std.sys.Fs.write_atomic(game,clean)?
+        let file = "$root/assets/LICENSES.ron"
+        for bad in ["[(","(license: 3)","[(asset: \"abc\",license: 4)]","[(author: \"anonymous\")]"] {
+            std.sys.Fs.write_atomic(file,bad)?
+            assert rejection(root,["export","native"]).contains("LICENSES.ron")
+        }
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.write_atomic("${tmp.path()}/outside.ron","(secret:42)")?
+        for link in ["world/link.ron","shaders/link.wgsl","assets/icon.icns","export"] {
+            std.sys.Fs.symlink("${tmp.path()}/outside.ron","$root/$link")?
+            assert rejection(root,["export","native"]).contains("symlink")
+            std.sys.Fs.remove("$root/$link")?
+        }
+        for shader in ["@fragment fn f(){ break; }","@vertex fn v() -> vec4f { return vec4f(1.0); }"] {
+            std.sys.Fs.write_atomic("$root/shaders/error.wgsl",shader)?
+            assert rejection(root,["export","native"]).contains("shaders/error.wgsl")
+            assert kind("$root/export/native")?.is_none()
+        }
+        for bad in ["shaders/error.wgsl","assets/error.wav","world/regions/error.region.ron"] {
+            std.sys.Fs.write_atomic("$root/$bad","(unknown:42)")?
+            assert rejection(root,["export","server"]).contains(bad)
+            std.sys.Fs.remove("$root/$bad")?
+        }
+    }
+}
+
+// Drive the actual Wasm and browser module. The live leg below also proves
+// that the emitted hello, welcome and input packets work with the server.
+const WEB_TEST: str = r#"
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+const WebSocketImpl = WebSocket;
+let schedule, presented, deviceUsed, canvas2dUsed = 0, bad = false;
+globalThis.fetch = async url => {
+  const bytes = await readFile(url);
+  if (bad && url.pathname.endsWith("game.bundle")) bytes[bytes.length - 1] ^= 1;
+  return new Response(bytes);
+};
+const handlers = new Map();
+globalThis.addEventListener = (event, cb) => handlers.set(event, cb);
+globalThis.requestAnimationFrame = cb => { schedule = cb; return 1; };
+globalThis.cancelAnimationFrame = () => { schedule = undefined; };
+globalThis.GPUTextureUsage = { COPY_DST: 2, RENDER_ATTACHMENT: 16 };
+const texture = {};
+const device = { queue: { writeTexture(target, pixels, layout, size) {
+  assert.equal(target.texture, texture);
+  assert.equal(layout.bytesPerRow, 320 * 4);
+  assert.deepEqual(size, [320,180]);
+  presented = pixels.slice();
+} } };
+const gpu = { requestAdapter: async () => ({ requestDevice: async () => device }) };
+Object.defineProperty(globalThis, "navigator", { value: { gpu } });
+const canvas = { width:320, height:180, addEventListener, getContext(kind) {
+  if (kind === "webgpu") return { configure({ device }) { deviceUsed = device; }, getCurrentTexture: () => texture };
+  assert.equal(kind, "2d");
+  return { createImageData: (w,h) => ({ data:new Uint8ClampedArray(w*h*4) }),
+    putImageData: image => { canvas2dUsed++; presented = image.data.slice(); } };
+} };
+globalThis.document = { body: {}, querySelector: () => canvas };
+let generation = 0;
+async function boot(connect = "") {
+  globalThis.location = new URL("https://example.org/?connect=" + encodeURIComponent(connect) + "&name=Jo%20%26%20Sam");
+  return (await import("./mycelium-web.mjs?" + ++generation)).ready;
+}
+function draw(time) {
+  presented = null;
+  schedule(time);
+  assert.ok(presented, document.body.textContent);
+  assert.equal(presented.length, canvas.width*canvas.height*4);
+}
+bad = true;
+await assert.rejects(boot(), /Invalid game.bundle/);
+bad = false;
+document.body.textContent = "";
+const opened = [];
+globalThis.WebSocket = class {
+  static OPEN = 1;
+  readyState = 1;
+  constructor(url, protocol) { opened.push(this); this.url = url; this.protocol = protocol; }
+  send(data) { this.sent = data.slice(); }
+  close() {}
+};
+const gpuModes = [
+  gpu,
+  { requestAdapter: async () => ({ requestDevice: async () => { throw new Error("denied"); } }) },
+];
+let modeIndex = 0;
+for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["ws://host:9010/game", "ws://host:9010/game"]]) {
+  deviceUsed = null;
+  const prev2d = canvas2dUsed;
+  navigator.gpu = gpuModes[modeIndex];
+  const game = await boot(connect);
+  const ws = opened.at(-1);
+  assert.equal(ws.url, expected);
+  ws.onopen();
+  draw(0);
+  const empty = presented;
+  draw(20);
+  assert.equal(game.instance.exports.mycelium_step(0), 1);
+  assert.notDeepEqual(presented, empty);
+  assert.ok(new TextDecoder().decode(ws.sent).includes("Jo & Sam"));
+  const actor = () => new Uint32Array(presented.buffer).indexOf(0xffffffff);
+  const start = actor();
+  assert.ok(start > 0);
+  handlers.get("keydown")({code:"KeyD",preventDefault(){}});
+  draw(100);
+  assert.ok(actor() > start && actor() < start + 32);
+  handlers.get("keyup")({code:"KeyD",preventDefault(){}});
+  const moved = actor();
+  draw(130);
+  assert.equal(actor(), moved);
+  handlers.get("pointermove")({movementX:60,movementY:0});
+  draw(150);
+  assert.ok(actor() > moved);
+  if (modeIndex === 0) assert.equal(deviceUsed, device);
+  else { assert.equal(deviceUsed, null); assert.ok(canvas2dUsed > prev2d); }
+  modeIndex++;
+  game.stop();
+}
+navigator.gpu = undefined;
+const server = spawn(process.argv[1], ["--port","0","--max-ticks","300"]);
+const exit = once(server,"exit");
+try {
+  const [line] = await once(server.stdout,"data");
+  const port = Number(/port=(\d+)/.exec(line)[1]);
+  assert.ok(port > 0);
+  const sent = [], received = [];
+  globalThis.WebSocket = class extends WebSocketImpl {
+    constructor(url, protocol) {
+      super(url, { protocols:[protocol], headers:{Origin:"http://localhost"} });
+      this.addEventListener("message", event => received.push(event.data));
+    }
+    send(bytes) { sent.push(bytes.slice()); super.send(bytes); }
+  };
+  const session = await boot("ws://127.0.0.1:" + port);
+  let i = 0;
+  for (; i < 150 && sent.length < 3; i++) {
+    await delay(15);
+    draw(i*17);
+  }
+  // The SGL client sends once before a welcome. Only a decoded welcome
+  // allows it to begin publishing the continuous stream of player input.
+  assert.ok(received.length > 0 && sent.length >= 3, document.body.textContent);
+  handlers.get("keydown")({code:"KeyD",preventDefault(){}});
+  const center = 90*320 + 160;
+  for (; i < 180 && new Uint32Array(presented.buffer).indexOf(0xffffffff) <= center; i++) {
+    await delay(16);
+    draw(i*17);
+  }
+  assert.ok(new Uint32Array(presented.buffer).indexOf(0xffffffff) > center);
+  session.stop();
+} finally {
+  server.kill("SIGTERM");
+  assert.deepEqual(await exit, [0,null]);
+}
+"#

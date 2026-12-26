@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+// Blood's package records use braces, dotted variants and newline separators.
+// Translate only punctuation outside literals/comments, then let the RON
+// parser enforce nesting, decode strings and reject ambiguous duplicate fields.
+pub fn read_manifest(path: str) -> mycelium.ron.Node needs { std.sys.Fs } fails { Error } {
+    let s = read_text(path)?
+    let i = 0u64
+    let out = ""
+    let separator = false
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < s.len() {
+            if s.byte(i + 1) == '/' {
+                i = s.find_from("\n", i) ?? s.len()
+                continue
+            }
+            if s.byte(i + 1) == '*' {
+                let end = s.find_from("*/", i + 2) ?? fail problem("unterminated comment in $path")
+                i = end + 2
+                continue
+            }
+        }
+        if separator && c != '}' && c != ']' && c != ',' && c != ':' && c != '{' { out.push(",") }
+        separator = false
+        let start = i
+        i += 1
+        if c == '{' { out.push("(") }
+        else if c == '}' { out.push(")"); separator = true }
+        else if c == '[' || c == ']' || c == ',' || c == ':' {
+            out.push(s[start..i])
+            separator = c == ']'
+        } else if c == '"' {
+            while i < s.len() {
+                let b = s.byte(i)
+                i += 1
+                if b == '"' { break }
+                if b == '\\' && i < s.len() { i += 1 }
+            }
+            out.push(s[start..i])
+            separator = true
+        } else {
+            let begin = if c == '.' { i } else { start }
+            while i < s.len() {
+                let b = s.byte(i)
+                if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { break }
+                i += 1
+            }
+            if c >= 128 || begin == i { fail problem("invalid token in $path") }
+            out.push(s[begin..i])
+            separator = true
+        }
+    }
+    let doc = try { mycelium.ron.parse(out)? } catch { e => fail problem("$path: ${e.message} at ${e.span.col}") }
+    doc.root
+}
+
+// Blood workspace member globs end in /* (one level) or /** (recursive).
+fn discover(dir: str, recursive: bool, mut paths: std.BTreeSet<str>) needs { std.sys.Fs } fails { Error } {
+    let list = try { std.sys.Fs.list(dir)? } catch { e => fail io(e) }
+    for entry in list {
+        if entry.kind != .Dir || entry.name.starts_with(".") { continue }
+        let child = "$dir/${entry.name}"
+        if member_kind("$child/package.blood")? == .Some(.File) { let _ = paths.insert(child.clone()) }
+        if recursive { discover(child, true, mut paths)? }
+    }
+}
+
+pub fn workspace_paths(root: str) -> std.BTreeSet<str> needs { std.sys.Fs } fails { Error } {
+    let ws = read_manifest("$root/workspace.blood")?
+    let invalid = problem("invalid workspace members")
+    let .Some(field) = ws.field("members") else { fail invalid }
+    let .Some(items) = field.as_list() else { fail invalid }
+    let paths = std.BTreeSet.new<str>()
+    for item in items {
+        let .Some(raw) = item.as_str() else { fail invalid }
+        let pattern = raw.to_owned()
+        let path = std.path.normalize(std.path.join(root, pattern))
+        if !path.starts_with("$root/") && path != root { fail invalid }
+        if path.ends_with("/*") || path.ends_with("/**") {
+            let dir = std.path.parent(path) ?? fail invalid
+            if member_kind(dir)? == .Some(.Dir) { discover(dir, path.ends_with("/**"), mut paths)? }
+        } else { let _ = paths.insert(path.clone()) }
+    }
+    paths
+}
+
+fn member_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { Error } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch {
+        e => if e.kind == .NotFound { .None } else { fail io(e) },
+    }
+}
+
+fn record_string(n: mycelium.ron.Node, key: str) -> str {
+    if n.field(key) is .Some(f) && f.as_str() is .Some(s) { return s.to_owned() }
+    ""
+}
+
+fn dependency_name(n: mycelium.ron.Node) -> str fails { Error } {
+    if n.as_str() is .Some(name) { return name.to_owned() }
+    let name = record_string(n,"name")
+    if name.is_empty() { fail problem("missing package name") }
+    name
+}
+
+fn forbidden_release(name: str, server: bool) -> bool {
+    match name {
+        "mycelium.director" | "mycelium.client_dev" | "mycelium.loader" | "mycelium.protocol" |
+        "mycelium.dev" | "sgl.gpu_mock" | "watch" => true,
+        "sgl.gpu" | "sgl.r3d" | "sgl.r2d" | "sgl.host" | "sgl.audio" | "sgl.input" => server,
+        _ => false,
+    }
+}
+
+fn server_ffi(n: mycelium.ron.Node, name: str) fails { Error } {
+    if n.field("ffi").is_some() || (n.field("allow_ffi") is .Some(f) && f.as_bool() != .Some(false)) {
+        fail problem("ARCH-7: server dependency $name permits FFI")
+    }
+}
+
+fn release_graph(root: str, server: bool, locked: std.BTreeMap<str,mycelium.ron.Node>) needs { std.sys.Fs } fails { Error } {
+    let shell = if server { "server" } else { "client" }
+    let _ = safe_kind(root,"workspace.blood")?
+    let paths = workspace_paths(root)?
+    let members = std.BTreeMap.new<str,mycelium.ron.Node>()
+    let selected = "$root/shells/$shell"
+    if !paths.contains(selected) { fail problem("ARCH-7: missing shells/$shell/package.blood") }
+    while paths.pop_first() is .Some(path) {
+        let file = "$path/package.blood"
+        let _ = safe_kind(root,file[root.len()+1..].clone())?
+        let package = read_manifest(file)?
+        let name = dependency_name(package)?
+        if members.contains(name) || locked.contains(name) { fail problem("duplicate package $name") }
+        if path == selected && name != shell { fail problem("expected package $shell at $file") }
+        members.insert(move name,move package)
+    }
+    let queue: Vec<str> = [shell.clone()]
+    let seen = std.BTreeSet.new<str>()
+    while queue.try_pop() is .Some(name) {
+        if !seen.insert(name.clone()) || name == "std" { continue }
+        if forbidden_release(name,server) { fail problem("ARCH-7: $shell depends on $name") }
+        let n = members.get_view(name) ?? locked.get_view(name) ?? fail problem("ARCH-7: unresolved dependency $name")
+        if server { server_ffi(n,name)? }
+        let .Some(field) = n.field("deps") else { continue }
+        let deps = field.as_list() ?? fail problem("invalid dependencies for $name")
+        for dep in deps {
+            let child = dependency_name(dep)?
+            if server { server_ffi(dep,child)? }
+            queue.push(move child)
+        }
+    }
+    if !seen.contains("game_logic") { fail problem("ARCH-7: $shell must link game_logic") }
+}
