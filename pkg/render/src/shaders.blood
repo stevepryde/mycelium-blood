@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+fn wgsl(assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId) -> str fails { sgl.r3d.SceneError } {
+    let .Some(bytes) = assets.resolve_bytes(key) else { fail .UnknownShader }
+    std.text.from_utf8(std.slice.to_vec(bytes)) ?? fail sgl.r3d.SceneError.Shader(.Validate {message:"WGSL must be UTF-8"})
+}
+/// Compile a replacement before touching scene references. Keep diagnostics
+/// (including the validator's line and column) in the SGL error.
+pub fn RenderBridge.load_sky(mut b:RenderBridge,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    let id = b.scene.add_sky_layer(wgsl(assets,key)?)?
+    errdefer { let _ = try b.scene.remove_sky_layer(id) }
+    if b.sky is .Some(old) { b.scene.remove_sky_layer(old)? }
+    b.sky = .Some(id)
+}
+pub fn RenderBridge.load_effect(mut b:RenderBridge,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    let id = b.scene.add_hdr_effect(wgsl(assets,key)?,[])?
+    errdefer { let _ = try b.scene.remove_hdr_effect(id) }
+    let layout = b.scene.hdr_effect_parameters_layout(id)?
+    if b.views[0].input.hdr_effect is .Some(old) { b.scene.remove_hdr_effect(old.effect)? }
+    b.views[0].input.hdr_effect = .Some(sgl.r3d.HdrEffect {effect:id,parameters:Vec.zeroed_u8(layout.size.to_u64())})
+}
+pub fn RenderBridge.load_emission(mut b:RenderBridge,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId,size:[u32;2]) -> sgl.r3d.RayEmissionId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    b.scene.add_ray_emission_shader(wgsl(assets,key)?,size)?
+}
+/// Select a material variant for the next prepare, leaving other actors untouched.
+pub fn RenderBridge.bind_emission(mut b:RenderBridge,id:mycelium.schema.EntityId,emission:Option<sgl.r3d.RayEmissionId>) fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    if emission is .Some(key) { let _ = b.scene.ray_emission_parameters_layout(key)? }
+    let i = slot(id)
+    if i >= b.objects.slots.len() { fail .UnknownInstance }
+    let .Some(obj) = b.objects.slots[i].take() else { fail .UnknownInstance }
+    defer b.objects.slots[i] = .Some(move obj)
+    if obj.actor.id != id { fail .UnknownInstance }
+    obj.emission = emission
+}
+pub fn RenderBridge.remove_ray_emission(mut b:RenderBridge,id:sgl.r3d.RayEmissionId) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    for cell in b.objects.slots {
+        if cell is .Some(obj) && obj.emission == .Some(id) { fail .ShaderResourceInUse }
+    }
+    b.scene.remove_ray_emission_shader(id)?
+}
+fn shaded_model(mut s:sgl.r3d.Scene,asset:sgl.r3d.Asset,key:mycelium.schema.AssetId,shader:mycelium.schema.AssetId,
+    assets:mycelium.render.AssetSource,displacement:f32,mut written:u64) -> Model needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let id = s.add_shader(wgsl(assets,shader)?,[])?
+    errdefer { let _ = try s.remove_shader(id) }
+    let textures = Vec.new<sgl.r3d.TextureId>()
+    errdefer { for i in 0..textures.len() { let _ = try s.remove_texture(textures[i]) } }
+    for image in asset.images {
+        let bytes = image_upload_bytes(image)
+        textures.push(s.add_texture(image)?)
+        written += bytes
+    }
+    let materials = Vec.new<sgl.r3d.MaterialId>()
+    errdefer { for i in 0..materials.len() { let _ = try s.remove_material(materials[i]) } }
+    for mat in asset.materials {
+        let surface = sgl.r3d.SurfaceMaterial.authored(mat)
+        surface.shader = .Some(sgl.r3d.MaterialShader {shader:id,displacement_bound:displacement})
+        materials.push(s.add_material(mat,surface,textures)?)
+    }
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    for m in asset.meshes {
+        if m.material >= materials.len() { fail .MissingMaterial }
+        meshes.push(sgl.r3d.ModelMesh {vertices:m.vertices.clone(),indices:m.indices.clone(),material:materials[m.material],deformation:m.deformation.clone()})
+    }
+    let prepared = sgl.r3d.PreparedModel.new(move meshes)?
+    let model = if displacement > 0.0 { s.add_model(sgl.r3d.PreparedModel.with_ray_displacement(move prepared)?)? }
+        else { s.add_model(move prepared)? }
+    Model {key,shader,program:.Some(id),textures:move textures,ids:sgl.r3d.AssetIds {materials:move materials,model,instanced:[]}}
+}

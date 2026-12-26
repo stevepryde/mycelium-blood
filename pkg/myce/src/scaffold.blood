@@ -3,7 +3,7 @@ namespace myce
 
 const ENGINE_URL: str = "https://github.com/stevepryde/mycelium-blood.git"
 const DEV_CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]"
-const SGL_REV: str = "bc1f074a2ec9f19f359fa7be2ffc1b4b17e2d3ed"
+const SGL_REV: str = "33772305aa8dc74f6102d3d5db9a18a450f1e2d8"
 
 fn workspace(local: bool) -> str {
     let http = r#"        Grant { via: ["http", "schedule"], caps: [.Clock] }
@@ -23,6 +23,107 @@ fn workspace(local: bool) -> str {
     "Workspace {\n    toolchain: \"0.0.22\"\n    members: [\"pkg/*\", \"shells/*\"]\n    grants: [\n$grants\n    ]\n}\n"
 }
 
+struct LockedEntry { name: str, deps: Vec<str> = [], source: str }
+struct LockReader { text: str, at: u64 = 0, start: u64 = 0 }
+
+// Keep the original record bytes so grants, hashes and source metadata survive.
+fn LockReader.token(mut r: LockReader) -> str fails { Error } {
+    let s = r.text
+    while r.at < s.len() {
+        let c = s.byte(r.at)
+        if std.text.is_ascii_space(c) || c == ',' { r.at += 1; continue }
+        if c == '/' && r.at+1 < s.len() {
+            if s.byte(r.at+1) == '/' { r.at = s.find_from("\n",r.at) ?? s.len(); continue }
+            if s.byte(r.at+1) == '*' {
+                r.at += 2
+                let depth = 1u64
+                while depth > 0 {
+                    if r.at+1 >= s.len() { fail problem("unterminated package.lock comment") }
+                    if s.byte(r.at) == '/' && s.byte(r.at+1) == '*' { depth += 1; r.at += 2 }
+                    else if s.byte(r.at) == '*' && s.byte(r.at+1) == '/' { depth -= 1; r.at += 2 }
+                    else { r.at += 1 }
+                }
+                continue
+            }
+        }
+        r.start = r.at
+        r.at += 1
+        if c == '"' {
+            while r.at < s.len() {
+                let b = s.byte(r.at)
+                r.at += 1
+                if b == '"' { return s[r.start..r.at] }
+                if b == '\\' && r.at < s.len() { r.at += 1 }
+            }
+            fail problem("unterminated package.lock string")
+        }
+        if std.text.is_ascii_alpha(c) || c == '_' {
+            while r.at < s.len() && (std.text.is_ascii_alnum(s.byte(r.at)) || s.byte(r.at) == '_') { r.at += 1 }
+        }
+        if c >= 128 { fail problem("invalid package.lock token") }
+        return s[r.start..r.at]
+    }
+    fail problem("unexpected end of package.lock")
+}
+fn LockReader.expect(mut r: LockReader, expected: str) fails { Error } {
+    if r.token()? != expected { fail problem("expected $expected in package.lock") }
+}
+fn lock_name(token: str) -> str fails { Error } {
+    if !token.starts_with("\"") { fail problem("expected dependency name in package.lock") }
+    token[1..token.len()-1].clone()
+}
+fn LockReader.entries(mut r: LockReader) -> Vec<LockedEntry> fails { Error } {
+    for t in ["Lock","{","deps",":","["] { r.expect(t)? }
+    let entries = Vec.new<LockedEntry>()
+    loop {
+        let tag = r.token()?
+        if tag == "]" { break }
+        if tag != "LockedDep" { fail problem("expected LockedDep in package.lock") }
+        let start = r.start
+        r.expect("{")?
+        let name = ""
+        let deps = Vec.new<str>()
+        let depth = 1u64
+        while depth > 0 {
+            let t = r.token()?
+            if t == "{" || t == "[" { depth += 1 }
+            else if t == "}" || t == "]" { depth -= 1 }
+            else if depth == 1 && t == "name" { r.expect(":")?; name = lock_name(r.token()?)? }
+            else if depth == 1 && t == "deps" {
+                r.expect(":")?
+                r.expect("[")?
+                loop {
+                    let dep = r.token()?
+                    if dep == "]" { break }
+                    deps.push(lock_name(dep)?)
+                }
+            }
+        }
+        if name.is_empty() { fail problem("missing LockedDep name") }
+        entries.push(LockedEntry {name:move name,deps:move deps,source:r.text[start..r.at].clone()})
+    }
+    r.expect("}")?
+    move entries
+}
+fn filter_lock(move text: str, roots: [str]) -> str fails { Error } {
+    let reader = LockReader {text:move text}
+    let entries = reader.entries()?
+    let keep = std.BTreeSet.new<str>()
+    for root in roots { let _ = keep.insert(root.clone()) }
+    let changed = true
+    while changed {
+        changed = false
+        for entry in entries {
+            if !keep.contains(entry.name) { continue }
+            for dep in entry.deps { if keep.insert(dep.clone()) { changed = true } }
+        }
+    }
+    let out = "Lock {\n  deps: [\n"
+    for entry in entries { if keep.contains(entry.name) { out.push("    ${entry.source}\n") } }
+    out.push("  ]\n}\n")
+    out
+}
+
 // Blood 0.0.22 only resolves .Path to real directories in this workspace.
 // Materialize the selected checkout's runtime sources, without its tests or CLI.
 fn snapshot_engine(mut p: ProjectFiles, engine: str) needs { std.sys.Fs } fails { Error } {
@@ -38,7 +139,10 @@ fn snapshot_engine(mut p: ProjectFiles, engine: str) needs { std.sys.Fs } fails 
         }
     }
     p.create("pkg/loader/loader_shim.c", read("$engine/pkg/loader/loader_shim.c")?)?
-    p.create("package.lock", read("$engine/package.lock")?)?
+    let lock = filter_lock(read("$engine/package.lock")?, [
+        "http", "math", "sgl.core", "sgl.physics", "watch",
+    ])?
+    p.create("package.lock", move lock)?
 }
 
 fn dependency(url: str, member: str, extra: str = "") -> str {

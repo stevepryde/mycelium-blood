@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+pub struct Camera3d {
+    pub pose: mycelium.api.WorldTransform3d = mycelium.api.WorldTransform3d {},
+    pub lens: mycelium.api.Camera3d = mycelium.api.Camera3d {},
+}
+pub struct Actor {
+    pub id: mycelium.schema.EntityId, pub lineage: mycelium.schema.LineageId = mycelium.schema.LineageId.DYNAMIC,
+    pub pose: mycelium.api.WorldTransform3d = mycelium.api.WorldTransform3d {},
+    pub mesh: mycelium.api.Mesh3d, pub mobility: sgl.r3d.Mobility = .Static,
+}
+pub struct Lamp { pub id:mycelium.schema.EntityId, pub pose:mycelium.api.WorldTransform3d, pub light:mycelium.api.PointSpotLight3d }
+@derive(Copy)
+pub struct Sprite { pub pose:mycelium.api.Transform2d, pub sprite:mycelium.api.Sprite2d }
+@derive(Copy, Eq)
+pub struct Sun { pub rotation:math.Quat, pub light:mycelium.api.DirectionalLight3d }
+/// Persistent staging shared by the simulation reader, renderer and mixer.
+pub struct Presentation {
+    pub size:f32 = 32.0, pub tick:u64 = 0, pub primary:Camera3d = Camera3d {},
+    pub environment:mycelium.api.Environment3d = mycelium.api.Environment3d {},
+    pub graphics:Option<mycelium.api.GraphicsSettings3d> = .None, pub sun:Option<Sun> = .None,
+    pub actors:Vec<Actor> = [], pub lights:Vec<Lamp> = [], pub sprites:Vec<Sprite> = [],
+    pub emitters:Vec<mycelium.render.Emitter> = [], pub sounds:Vec<mycelium.api.PlaySoundEvent> = [],
+    priv history:Vec<History> = [], priv last_sound_tick:Option<u64> = .None, priv sound_cursor:u64 = 0,
+}
+fn world_pose(h: mycelium.world.HierarchyTransformCache, id:mycelium.schema.EntityId) -> mycelium.api.WorldTransform3d {
+    let .Some(p) = h.pose(id) else { return mycelium.api.WorldTransform3d {} }
+    mycelium.api.WorldTransform3d { chunk:p.position.chunk, local:mycelium.api.Transform3d { position:p.position.local,rotation:p.rotation,scale:p.scale } }
+}
+fn Presentation.pose(mut f:Presentation, h:mycelium.world.HierarchyTransformCache, id:mycelium.schema.EntityId,
+    flags:mycelium.schema.EntityFlags, alpha:f32, cut:bool) -> mycelium.api.WorldTransform3d {
+    let value = world_pose(h,id)
+    if flags.value & mycelium.schema.EntityFlags.STATIC.value != 0 { return value }
+    let i = slot(id)
+    if i >= f.history.len() {
+        f.history.reserve(i+1-f.history.len())
+        while i >= f.history.len() { f.history.push(History {}) }
+    }
+    sample(mut f.history[i],id,f.tick,value,cut,alpha,f.size)
+}
+fn flags_of(v:mycelium.ecs.SystemView,id:mycelium.schema.EntityId) -> mycelium.schema.EntityFlags { v.entity_flags(id) ?? mycelium.schema.EntityFlags.NONE }
+fn visible(flags:mycelium.schema.EntityFlags) -> bool {
+    (flags.value & mycelium.schema.EntityFlags.DEFAULT_ACTOR.value) == mycelium.schema.EntityFlags.DEFAULT_ACTOR.value
+}
+pub fn Presentation.extract(mut f:Presentation, mut sim:mycelium.sim.Simulation, paused:bool) {
+    f.size = sim.world.chunk_size()
+    sim.hierarchy.update(mut sim.world,f.size)
+    let alpha = if paused { 1.0f32 } else { sim.clock.alpha }
+    f.read_world(mut sim.world,sim.hierarchy,alpha)
+}
+pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World, hierarchy:mycelium.world.HierarchyTransformCache, alpha:f32) {
+    f.tick = world.tick()
+    f.size = world.chunk_size()
+    f.actors.clear()
+    f.lights.clear()
+    f.sprites.clear()
+    f.emitters.clear()
+    f.sounds.clear()
+    f.environment = mycelium.api.Environment3d {}
+    f.sun = .None
+    f.graphics = .None
+    f.primary = Camera3d {}
+    let camera_found = false
+    world.visit({ mut v, _ =>
+        if v.component_id("camera3d") is .Some(cid) {
+            v.read_pages(cid,{ ids,rows =>
+                let n = mycelium.api.Camera3d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let flags = flags_of(v,id)
+                    let value = mycelium.api.Camera3d.read_bytes(rows[i*n..(i+1)*n])
+                    if value.active && visible(flags) && (!camera_found || value.priority > f.primary.lens.priority) {
+                        f.primary = Camera3d {pose:f.pose(hierarchy,id,flags,alpha,value.camera_cut),lens:value}
+                        camera_found = true
+                    }
+                }
+            })
+        }
+        if v.component_id("mesh3d") is .Some(cid) {
+            v.read_pages(cid,{ ids,rows =>
+                let n = mycelium.api.Mesh3d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let flags = flags_of(v,id)
+                    let value = mycelium.api.Mesh3d.read_bytes(rows[i*n..(i+1)*n])
+                    let mesh = value
+                    mesh.visible = mesh.visible && visible(flags)
+                    let mobility = if (flags.value & mycelium.schema.EntityFlags.STATIC.value) != 0 { sgl.r3d.Mobility.Static }
+                        else if mesh.moving_structure { sgl.r3d.Mobility.MovingStructure } else { sgl.r3d.Mobility.Moving }
+                    f.actors.push(Actor {id,pose:f.pose(hierarchy,id,flags,alpha,false),mesh,mobility})
+                }
+            })
+        }
+        if v.component_id("light3d") is .Some(cid) {
+            v.read_pages(cid,{ ids,rows =>
+                let n = mycelium.api.PointSpotLight3d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let flags = flags_of(v,id)
+                    let value = mycelium.api.PointSpotLight3d.read_bytes(rows[i*n..(i+1)*n])
+                    if value.visible && visible(flags) { f.lights.push(Lamp {id,pose:f.pose(hierarchy,id,flags,alpha,false),light:value}) }
+                }
+            })
+        }
+        if v.component_id("directional_light3d") is .Some(cid) {
+            v.read_pages(cid,{ ids,rows =>
+                let n = mycelium.api.DirectionalLight3d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let flags = flags_of(v,id)
+                    let value = mycelium.api.DirectionalLight3d.read_bytes(rows[i*n..(i+1)*n])
+                    if value.visible && visible(flags) { f.sun = .Some(Sun { rotation:world_pose(hierarchy,id).local.rotation, light:value }) }
+                }
+            })
+        }
+        if v.component_id("audio_emitter3d") is .Some(cid) {
+            v.read_pages(cid,{ ids,rows =>
+                let n = mycelium.api.AudioEmitter3d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let flags = flags_of(v,id)
+                    let value = mycelium.api.AudioEmitter3d.read_bytes(rows[i*n..(i+1)*n])
+                    if (flags.value & mycelium.schema.EntityFlags.ENABLED.value) != 0 {
+                        f.emitters.push(mycelium.render.Emitter {id,position:hierarchy.world_pos(id) ?? mycelium.api.WorldPos3d {},sound:value})
+                    }
+                }
+            })
+        }
+        if v.component_id("sprite2d") is .Some(cid) {
+            v.read_pages(cid,{ ids,rows =>
+                let n = mycelium.api.Sprite2d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let flags = flags_of(v,id)
+                    let value = mycelium.api.Sprite2d.read_bytes(rows[i*n..(i+1)*n])
+                    if value.visible && visible(flags) && v.component_id("transform2d") is .Some(tid) {
+                        let data = [0u8;24]
+                        if v.read_component(id,tid,mut data) { f.sprites.push(Sprite {pose:mycelium.api.Transform2d.read_bytes(data),sprite:value}) }
+                    }
+                }
+            })
+        }
+        if v.component_id("environment3d") is .Some(cid) {
+            v.read_pages(cid,{ ids,rows =>
+                let n = mycelium.api.Environment3d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let flags = flags_of(v,id)
+                    let value = mycelium.api.Environment3d.read_bytes(rows[i*n..(i+1)*n])
+                    if visible(flags) { f.environment = value }
+                }
+            })
+        }
+        if v.component_id("graphics_settings3d") is .Some(cid) {
+            v.read_pages(cid,{ ids,rows =>
+                let n = mycelium.api.GraphicsSettings3d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let flags = flags_of(v,id)
+                    let value = mycelium.api.GraphicsSettings3d.read_bytes(rows[i*n..(i+1)*n])
+                    if visible(flags) { f.graphics = .Some(value) }
+                }
+            })
+        }
+    })
+    if f.last_sound_tick != .Some(f.tick) {
+        let rewind = f.last_sound_tick is .Some(last) && f.tick < last
+        f.sound_cursor = world.visit_sounds_since(f.sound_cursor,{ event => if !rewind { f.sounds.push(event) } })
+        f.last_sound_tick = .Some(f.tick)
+    }
+    for a in mut f.actors { if world.header(a.id) is .Some(header) { a.lineage = header.lineage } }
+}
+pub fn Presentation.new() -> Presentation { Presentation {} }

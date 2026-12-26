@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render
+
+fn action(b:InputBridge, name:str) -> PlayerAction {
+    let hash = mycelium.schema.fnv1a_64(name)
+    for a in b.actions() { if a.hash == hash { return a } }
+    assert false
+    PlayerAction {hash}
+}
+@budget(max_heap_allocs: 0)
+fn input_frames(mut input:InputBridge) {
+    for _ in 0..20 {
+        input.begin_frame()
+        input.motion(1.0,1.0)
+        let _ = input.button(.Key(.Space),true)
+        let _ = input.button(.Key(.Space),false)
+        input.gamepad(.None,0.016)
+    }
+}
+test "lock, activation, duplicate bindings, focus and input edges" {
+    let b = InputBridge.new(mycelium.schema.InputConfig {mouse_sensitivity:0.25},mycelium.schema.default_action_bindings())?
+    assert !b.button(.MouseButton(.Left),true)
+    b.capture(true)
+    b.capture(true)
+    b.motion(999.0,999.0)
+    assert b.aim.yaw == 0.0
+    b.begin_frame()
+    b.motion(1.0,-50.0)
+    assert b.aim.yaw == -0.25 && b.aim.pitch == mycelium.api.MAX_AIM_PITCH_RAD
+    assert b.button(.Key(.KeyW),true) && action(b,"move_forward").pressed
+    b.begin_frame()
+    assert b.button(.Key(.ArrowUp),true) && b.button(.Key(.KeyW),false)
+    assert action(b,"move_forward").held && !action(b,"move_forward").pressed
+    b.focus(false)
+    assert !b.locked && action(b,"move_forward").released && !action(b,"move_forward").held
+    b.focus(true)
+    b.capture(true)
+    let _ = b.button(.Key(.Escape),true)
+    assert !b.locked
+    b.capture(true)
+    let before = std.perf.heap_allocs()
+    input_frames(mut b)
+    assert std.perf.heap_allocs() == before
+    assert action(b,"jump").pressed && action(b,"jump").released && !action(b,"jump").held
+    let _ = b.button(.Key(.Tab),true)
+    assert !b.locked
+}
+@budget(max_heap_allocs: 0)
+fn audio_frames(mut b:AudioBridge,a:AssetSource,l:Listener3d,e:[Emitter],mut out:[f32]) {
+    for _ in 0..20 { b.sync(a,l,32.0,e,[],0.016); b.mix(mut out) }
+}
+fn offline(chunk:mycelium.schema.ChunkCoord,mut pcm:[f32]) fails { sgl.audio.PcmError } {
+    let .Some(id) = mycelium.schema.EntityId.new(7,1) else { assert false; return }
+    let a = AssetSource {}
+    let b = AudioBridge {}
+    let clip = mycelium.schema.AssetId {value:7}
+    b.load_pcm(clip,[0.5,-0.5,0.3,0.1],.Mono,48000)?
+    let listener = Listener3d { pose:mycelium.api.WorldTransform3d {chunk} }
+    let emitters = [Emitter {id,position:mycelium.api.WorldPos3d {chunk,local:math.Vec3.X},sound:mycelium.api.AudioEmitter3d {clip}}]
+    let event = mycelium.api.PlaySoundEvent {clip,chunk,local_position:math.Vec3.NEG_Z,spatial:true}
+    b.sync(a,listener,32.0,emitters,[event],0.016)
+    b.mix(mut pcm)
+    let scratch = [0.0f32;64]
+    let before = std.perf.heap_allocs()
+    audio_frames(mut b,a,listener,emitters,mut scratch)
+    assert std.perf.heap_allocs() == before
+    assert scratch[0] != 0.0 || scratch[1] != 0.0
+    b.sync(a,listener,32.0,[],[],0.016)
+    assert b.engine.emitter_mix(id.raw()).is_none()
+}
+test "stereo one-shots and emitters are invariant under chunk translation" {
+    let near = [0.0f32;64]
+    let far = [0.0f32;64]
+    offline(mycelium.schema.ChunkCoord.ZERO,mut near)?
+    offline(mycelium.schema.ChunkCoord.new(30000,0,-30000),mut far)?
+    assert near == far && near[0] != 0.0 && near[1] != near[0]
+}
+@budget(max_heap_allocs: 0)
+fn copies(mut ring:StagingRing,texture:u64) needs { sgl.gpu.Driver } fails { sgl.r3d.ReadbackError } {
+    for i in 0..10 {
+        let .Some(index) = ring.acquire_slot() else { fail .InvalidTexture }
+        let handle = ring.encode_copy(index,i+1,texture)?
+        assert ring.poll_completed().is_none()
+        ring.mapped(handle,true)
+        let .Some((slot_id,buffer)) = ring.poll_completed() else { fail .InvalidTexture }
+        assert handle == buffer
+        ring.recycle_slot(slot_id)
+    }
+}
+test "staging uses padded rows, stalls only when full and reuses all three buffers" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let tex = sgl.gpu.Driver.texture(1,65,4,1,1,1,sgl.gpu.TEX_COPY_SRC)
+        let ring = StagingRing.new(1,[65,4],4)?
+        errdefer StagingRing.release(move ring)
+        for _ in 0..3 { assert ring.acquire_slot().is_some() }
+        assert ring.acquire_slot().is_none()
+        for i in 0..3 { ring.recycle_slot(i) }
+        let count = sgl.gpu_mock.Record.created()
+        let heap = std.perf.heap_allocs()
+        ring.resize(1,[65,4],4)?
+        copies(mut ring,tex)?
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.created() == count
+        let row = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(0,mut row)
+        assert row.pitch == 512 && row.rows == 4 && row.w == 65 && row.src == tex
+        let first = row.dst
+        sgl.gpu_mock.Record.copy_region(1,mut row)
+        assert first != row.dst
+        sgl.gpu_mock.Record.copy_region(3,mut row)
+        assert first == row.dst
+        ring.resize(1,[129,4],4)?
+        assert ring.pitch == 768 && sgl.gpu_mock.Record.created() == count+3
+        StagingRing.release(move ring)
+        sgl.gpu.Driver.release(sgl.gpu.TEXTURE,tex)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+fn crossing(cross:bool,mut pcm:[f32]) fails { sgl.audio.PcmError } {
+    let b = AudioBridge.offline()
+    let a = AssetSource.new()
+    let clip = mycelium.schema.AssetId {value:44}
+    b.load_pcm(clip,[0.3f32;128],.Mono,48000)?
+    let listener = Listener3d {}
+    listener.pose.local.position.x = if cross { 31.0 } else { 1.0 }
+    let point = math.Vec3.new(listener.pose.local.position.x+3.0,0.0,-1.0)
+    b.sync(a,listener,32.0,[],[mycelium.api.PlaySoundEvent {clip,local_position:point,spatial:true}],0.016)
+    let first = [0.0f32;32]
+    b.mix(mut first)
+    if cross { listener.pose.chunk.x = 1; listener.pose.local.position.x = 0.0 }
+    else { listener.pose.local.position.x = 2.0 }
+    b.sync(a,listener,32.0,[],[],0.016)
+    b.mix(mut pcm)
+}
+test "active spatial one-shot sounds identical across a listener chunk crossing" {
+    let near = [0.0f32;64]
+    let across = [0.0f32;64]
+    crossing(false,mut near)?
+    crossing(true,mut across)?
+    assert near == across && near[1] != 0.0 && near[0] != near[1]
+}

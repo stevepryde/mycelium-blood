@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+fn test_bridge() -> RenderBridge needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let settings = mycelium.api.GraphicsSettings3d {preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:0}
+    RenderBridge.new(sgl.r3d.UploadContext {device:1,queue:2},.Rgba8Unorm,[64;2],settings)?
+}
+fn test_frame() -> Frame {
+    Frame {encoder:1,target:sgl.r3d.ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm}}
+}
+fn triangle(x:i32) -> mycelium.api.ChunkVisualMesh {
+    mycelium.api.ChunkVisualMesh {chunk:mycelium.schema.ChunkCoord.new(x,0,0),
+        positions:[math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y],indices:[0,1,2]}
+}
+fn populated(mut b:RenderBridge) -> Presentation needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let f = Presentation {}
+    let key = mycelium.schema.AssetId {value:123}
+    b.register_mesh(key,triangle(0))?
+    let .Some(id) = mycelium.schema.EntityId.new(1,1) else { fail .InvalidFrame }
+    let .Some(other) = mycelium.schema.EntityId.new(2,1) else { fail .InvalidFrame }
+    let pose = mycelium.api.WorldTransform3d {}
+    pose.local.position.z = -3.0
+    let mesh = mycelium.api.Mesh3d {asset:key}
+    f.actors.push(Actor {id,pose,mesh,lineage:mycelium.schema.LineageId {value:17}})
+    pose.local.position.x = -1.0
+    f.actors.push(Actor {id:other,pose,mesh,mobility:.Moving})
+    f.lights.push(Lamp {id,pose,light:mycelium.api.PointSpotLight3d {shape:2}})
+    f.sprites.push(Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {}})
+    move f
+}
+test "one submission covers primary and active cameras, cuts survive rollback, sources retire" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer RenderBridge.release(move b)
+        let f = populated(mut b)?
+        let a = mycelium.render.AssetSource.new()
+        let frame = test_frame()
+        let agent = AgentView {camera:Camera3d {},target:sgl.r3d.ViewTarget {view_id:52,size:[64;2],format:.Rgba8Unorm}}
+        let agents = Vec.new<AgentView>()
+        agents.push(move agent)
+        b.render_frame(f,a,[],frame,agents)?
+        assert b.render_status().views == 2 && b.diagnostic_target(1,.SourceId).is_some()
+        assert b.diagnostic_target(1,.Depth).is_some() && b.diagnostic_target(1,.Normal).is_some()
+        assert b.finish_frame() && !b.finish_frame()
+        let .Some(id) = b.instance(f.actors[0].id) else { assert false; return }
+        assert b.source(id) is .Some(source) && source.entity == f.actors[0].id && source.lineage.value == 17
+        assert b.scene.instance(id)?.mobility == .Static
+        let sources = Sources.new()
+        b.captures.push(mycelium.render.StagingRing.new(1,[64,64],8)?)
+        b.snapshot_sources(mut sources)
+        assert sources.resolve(0).is_none() && sources.resolve(1) is .Some(hit) && hit.instance == id
+        agents[0].active = false
+        f.primary.lens.camera_cut = true
+        b.render_frame(f,a,[],frame,agents)?
+        assert b.render_status().views == 1 && !b.views[0].view.stats().history_valid
+        assert b.discard_frame() && b.status.frame == 1
+        b.render_frame(f,a,[],frame,agents)?
+        assert !b.views[0].view.stats().history_valid && b.status.instance_edits == 0
+        assert b.finish_frame()
+        f.actors[1].pose.local.position.x += 0.25
+        b.render_frame(f,a,[],frame,[])?
+        assert b.views[0].view.stats().history_valid && b.status.instance_edits == 1
+        assert b.finish_frame()
+        f.actors.clear()
+        b.prepare(f,a,[],frame,[])?
+        assert b.source(id).is_none() && b.pick(1).is_none() && sources.resolve(1) is .Some(prior) && prior.lineage.value == 17
+        RenderBridge.release(move b)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "chunk admission prioritizes distance, evicts, and retries invalid geometry" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let f = Presentation {}
+        let a = mycelium.render.AssetSource.new()
+        let frame = test_frame()
+        let chunks = Vec.new<mycelium.api.ChunkVisualMesh>()
+        for i in 0..25 { chunks.push(triangle(24-i.to_i32())) }
+        b.budget.max_chunk_uploads_per_frame = 4
+        b.prepare(f,a,chunks,frame,[])?
+        assert b.status.admitted == 4 && b.status.pending == 21
+        for i in 0..4 { assert b.stream.residents[i].chunk.x == i.to_i32() }
+        chunks[20].indices[2] = 999
+        b.prepare(f,a,chunks[0..21],frame,[])?
+        assert b.status.evicted == 4 && b.status.failed_uploads == 1 && b.status.admitted == 4
+        chunks[20].indices[2] = 2
+        chunks[20].generation += 1
+        b.budget.max_upload_bytes_per_frame = 1
+        b.prepare(f,a,chunks[0..21],frame,[])?
+        assert b.status.admitted == 0 && b.status.pending == 17
+        b.budget.max_upload_bytes_per_frame = 1024
+        b.prepare(f,a,chunks[0..21],frame,[])?
+        assert b.status.failed_uploads == 0 && b.stream.residents[4].chunk.x == 4
+    }
+}
+test "camera and stationary object rebase at the second boundary without resubmission" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let f = populated(mut b)?
+        let a = mycelium.render.AssetSource.new()
+        let frame = test_frame()
+        for i in 0..101 {
+            f.primary.pose.chunk.x = i.to_i32()
+            f.actors[1].pose.chunk.x = i.to_i32()
+            b.prepare(f,a,[],frame,[])?
+            assert b.views[0].input.camera.eye.x.abs() <= 32.0
+            let .Some(id) = b.instance(f.actors[1].id) else { assert false; return }
+            let instance = b.scene.instance(id)?
+            assert instance.mobility == .Moving
+            assert (instance.pose.w_axis.x-b.views[0].input.camera.eye.x) == -1.0
+            assert b.status.instance_edits <= 1
+        }
+        assert b.scene.render_origin()[0] == 3200.0
+    }
+}
+test "cross chunk interpolation and cut use fixed tick endpoints" {
+    let .Some(id) = mycelium.schema.EntityId.new(4,1) else { assert false; return }
+    let h = History {}
+    let p = mycelium.api.WorldTransform3d {}
+    p.local.position.x = 31.0
+    let _ = sample(mut h,id,0,p,false,1.0,32.0)
+    p.chunk.x = 1
+    p.local.position.x = 1.0
+    p.local.scale.x = 3.0
+    p.local.rotation = math.Quat.from_rotation_y(1.0)
+    assert sample(mut h,id,1,p,false,0.0,32.0).local.position.x == -1.0
+    let mid = sample(mut h,id,1,p,false,0.5,32.0)
+    assert mid.local.position.x == 0.0 && mid.local.scale.x == 2.0
+    assert (mid.local.rotation.mul_vec3(math.Vec3.X).z+std.f32.sin(0.5)).abs() < 0.0001
+    assert sample(mut h,id,1,p,false,1.0,32.0) == p
+    p.chunk.x = 500
+    assert sample(mut h,id,2,p,true,0.0,32.0) == p
+}
+test "loading compiles without advancing simulation and probe refresh commits one face per submission" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let f = populated(mut b)?
+        let a = mycelium.render.AssetSource.new()
+        let frame = test_frame()
+        frame.loading_gate = true
+        b.prepare(f,a,[],frame,[])?
+        assert b.status.pipelines > 0 && b.status.frame == 0
+        frame.loading_gate = false
+        let probe = LiveSpecularProbe3d {position:mycelium.api.WorldPos3d {},half_extent:math.Vec3.ONE.scale(2.0),blend:math.Vec3.ONE,face_size:64}
+        let .Ok(id) = try b.add_probe(probe,32.0) else { assert false; return }
+        for _ in 0..6 {
+            assert (try b.render_frame(f,a,[],frame,[])).is_ok()
+            assert b.finish_frame() && b.scene.probe_needs_refresh(id)?
+        }
+        assert (try b.render_frame(f,a,[],frame,[])).is_ok()
+        assert b.finish_frame() && !b.scene.probe_needs_refresh(id)?
+        f.environment.sky_color.x += 0.2
+        b.prepare(f,a,[],frame,[])?
+        assert b.scene.probe_needs_refresh(id)?
+        for _ in 0..6 {
+            b.render_frame(f,a,[],frame,[])?
+            assert b.finish_frame() && b.scene.probe_needs_refresh(id)?
+        }
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && !b.scene.probe_needs_refresh(id)?
+        b.invalidate_probes()
+        b.prepare(f,a,[],frame,[])?
+        assert b.scene.probe_needs_refresh(id)?
+        b.remove_probe(id)?
+        for _ in 0..16 { let _ = b.add_probe(probe,32.0)? }
+        assert (try b.add_probe(probe,32.0)) is .Err(.DeviceLimit)
+    }
+}
+test "audio extraction reads committed cues once after PostSim" {
+    let sim = mycelium.sim.Simulation.new(42,60,.Standalone,32.0)
+    defer mycelium.sim.Simulation.release(move sim)
+    let _ = sim.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems:[mycelium.api.SystemDescriptor {slug:"sound"}]
+    })?
+    let f = Presentation.new()
+    f.extract(mut sim,false)
+    sim.world.step_with({ _,_,_,_,mut q =>
+        let row = [0u8;48]
+        mycelium.api.PlaySoundEvent {clip:mycelium.schema.AssetId {value:52}}.write_bytes(mut row)
+        q.emit_event(mycelium.schema.fnv1a_64("play_sound"),row)
+    })
+    f.extract(mut sim,false)
+    assert f.sounds.len() == 1 && f.sounds[0].clip.value == 52
+    f.extract(mut sim,true)
+    assert f.sounds.is_empty()
+}
+
+fn submit_frames(mut b:RenderBridge,f:Presentation,a:mycelium.render.AssetSource,count:u64)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for _ in 0..count {
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame()
+    }
+}
+test "sky edit during the second probe finishes both fresh captures in bounded submissions" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer RenderBridge.release(move b)
+        let f = Presentation {}
+        let a = mycelium.render.AssetSource.new()
+        let p = LiveSpecularProbe3d {position:mycelium.api.WorldPos3d {},half_extent:math.Vec3.ONE,face_size:64}
+        let first = b.add_probe(p,f.size)?
+        p.position.local.x = 4.0
+        let second = b.add_probe(p,f.size)?
+        submit_frames(mut b,f,a,10)?
+        assert !b.scene.probe_needs_refresh(first)? && b.scene.probe_needs_refresh(second)?
+        f.environment.sky_color.x += 0.2
+        submit_frames(mut b,f,a,4)?
+        submit_frames(mut b,f,a,7)?
+        assert !b.scene.probe_needs_refresh(first)? && b.scene.probe_needs_refresh(second)?
+        submit_frames(mut b,f,a,7)?
+        assert !b.scene.probe_needs_refresh(first)? && !b.scene.probe_needs_refresh(second)?
+        RenderBridge.release(move b)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "a sky edit on publication requires six new faces and a new publication" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let f = Presentation {}
+        let a = mycelium.render.AssetSource.new()
+        let id = b.add_probe(LiveSpecularProbe3d {position:mycelium.api.WorldPos3d {},half_extent:math.Vec3.ONE,face_size:64},f.size)?
+        submit_frames(mut b,f,a,6)?
+        f.environment.sky_color.x += 0.2
+        submit_frames(mut b,f,a,1)?
+        for _ in 0..6 {
+            submit_frames(mut b,f,a,1)?
+            assert b.scene.probe_needs_refresh(id)?
+        }
+        submit_frames(mut b,f,a,1)?
+        assert !b.scene.probe_needs_refresh(id)?
+    }
+}

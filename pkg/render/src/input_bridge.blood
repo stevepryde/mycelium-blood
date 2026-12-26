@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render
+
+@derive(Copy)
+pub struct PlayerAction {
+    pub hash: u64, pub held: bool = false, pub pressed: bool = false,
+    pub released: bool = false, pub value: f32 = 0.0,
+}
+@derive(Copy)
+struct Binding { input: mycelium.schema.InputBinding, action: u64, value: f32 = 0.0 }
+pub struct InputBridge {
+    pub config: mycelium.schema.InputConfig, pub aim: mycelium.api.PlayerAim = mycelium.api.PlayerAim {},
+    pub locked: bool = false, priv focused: bool = true, priv warp: bool = false,
+    priv bindings: Vec<Binding> = [], priv actions: Vec<PlayerAction> = [],
+}
+pub fn InputBridge.new(config: mycelium.schema.InputConfig, actions: std.BTreeMap<str, Vec<str>>) -> InputBridge fails { mycelium.schema.BindingError } {
+    let b = InputBridge { config: config.sanitized() }
+    mycelium.schema.validate_action_bindings(actions)?
+    actions.for_each { name, tokens =>
+        let action = b.actions.len()
+        b.actions.push(PlayerAction { hash:mycelium.schema.fnv1a_64(name) })
+        for token in tokens {
+            let .Some(input) = mycelium.schema.InputBinding.parse(token) else { continue }
+            b.bindings.push(Binding { input, action })
+        }
+    }
+    move b
+}
+pub fn InputBridge.actions(b: InputBridge) -> [PlayerAction] { b.actions.view_of() }
+pub fn InputBridge.begin_frame(mut b: InputBridge) {
+    for a in mut b.actions { a.pressed = false; a.released = false }
+    b.aim.delta_pitch = 0.0
+    b.aim.delta_yaw = 0.0
+    b.warp = false
+}
+pub fn InputBridge.capture(mut b: InputBridge, locked: bool) {
+    if locked && b.locked { return }
+    b.warp = locked && !b.locked && b.focused
+    b.locked = locked && b.focused
+}
+fn InputBridge.combine(mut b: InputBridge) {
+    for i in 0..b.actions.len() {
+        let value = 0.0f32
+        for k in b.bindings {
+            if k.action == i && k.value.abs() > value.abs() { value = k.value }
+        }
+        let held = value != 0.0
+        if held != b.actions[i].held {
+            if held { b.actions[i].pressed = true } else { b.actions[i].released = true }
+        }
+        b.actions[i].held = held
+        b.actions[i].value = value
+    }
+}
+pub fn InputBridge.focus(mut b: InputBridge, focused: bool) {
+    b.focused = focused
+    if !focused {
+        b.capture(false)
+        for k in mut b.bindings { k.value = 0.0 }
+        b.combine()
+    }
+}
+/// False leaves an activation click with the uncaptured menu or Director.
+pub fn InputBridge.button(mut b: InputBridge, input: mycelium.schema.InputBinding, down: bool) -> bool {
+    if !b.focused || (!b.locked && down && input is .MouseButton {..}) { return false }
+    if down && input is .Key(key) && (key == .Escape || key == .Tab) { b.capture(false) }
+    let handled = false
+    for k in mut b.bindings {
+        if k.input == input { k.value = if down { 1.0 } else { 0.0 }; handled = true }
+    }
+    b.combine()
+    handled
+}
+fn InputBridge.look(mut b: InputBridge, dx: f32, dy: f32) {
+    let old = b.aim.pitch
+    b.aim.pitch = mycelium.api.PlayerAim.clamp_pitch(old + if b.config.invert_y { dy } else { -dy })
+    b.aim.yaw = mycelium.api.PlayerAim.canonical_yaw(b.aim.yaw - dx)
+    b.aim.delta_yaw = mycelium.api.PlayerAim.wrap_angle_pi(b.aim.delta_yaw - dx)
+    b.aim.delta_pitch += b.aim.pitch - old
+}
+pub fn InputBridge.motion(mut b: InputBridge, x: f32, y: f32) {
+    if b.locked && !b.warp { b.look(x*b.config.mouse_sensitivity, y*b.config.mouse_sensitivity) }
+}
+fn pad_button(t: mycelium.schema.GamepadButtonToken) -> sgl.input.Button {
+    match t { .South => .South, .East => .East, .West => .West, .North => .North, .DPadUp => .DPadUp, .DPadDown => .DPadDown, .DPadLeft => .DPadLeft, .DPadRight => .DPadRight, .LeftTrigger => .LeftTrigger, .RightTrigger => .RightTrigger, .LeftTrigger2 => .LeftTrigger2, .RightTrigger2 => .RightTrigger2, .LeftThumb => .LeftThumb, .RightThumb => .RightThumb, .Select => .Select, .Start => .Start, .Mode => .Mode, }
+}
+fn pad_axis(t: mycelium.schema.GamepadAxisToken) -> sgl.input.Axis {
+    match t { .LeftStickX => .LeftStickX, .LeftStickY => .LeftStickY, .RightStickX => .RightStickX, .RightStickY => .RightStickY, .LeftTrigger => .LeftTrigger, .RightTrigger => .RightTrigger, }
+}
+fn analog(p: sgl.input.Gamepad, axis: sgl.input.Axis, c: mycelium.schema.InputConfig) -> f32 {
+    let v = p.value(axis)
+    let min = if axis is .LeftTrigger | .RightTrigger { c.trigger_threshold } else { c.stick_deadzone }
+    if v.abs() <= min { 0.0 } else { v }
+}
+/// Supply the selected player's polled pad, or None on disconnect.
+pub fn InputBridge.gamepad(mut b: InputBridge, pad: Option<view sgl.input.Gamepad>, dt: f32) {
+    if !b.focused { return }
+    for k in mut b.bindings {
+        match k.input {
+            .GamepadButton(t) => { k.value = if pad is .Some(p) && p.is_pressed(pad_button(t)) { 1.0 } else { 0.0 } }
+            .GamepadAxis { axis, dir } => {
+                let v = if pad is .Some(p) { analog(p,pad_axis(axis),b.config) } else { 0.0 }
+                k.value = match dir { .Signed => v, .Positive => std.num.max(v,0.0), .Negative => std.num.max(-v,0.0) }
+            }
+            _ => {}
+        }
+    }
+    b.combine()
+    if pad is .Some(p) {
+        let scale = dt*b.config.gamepad_look_speed
+        b.look(analog(p,.RightStickX,b.config)*scale,-analog(p,.RightStickY,b.config)*scale)
+    }
+}
+pub fn InputBridge.apply(b: InputBridge, mut world: mycelium.ecs.World, player: u32) {
+    for a in b.actions { world.set_action(player,mycelium.ecs.Action {hash:a.hash, held:a.held, value:a.value}) }
+    world.set_aim(player,b.aim)
+}

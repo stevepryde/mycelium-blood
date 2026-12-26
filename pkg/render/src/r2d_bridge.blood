@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+@derive(Copy)
+pub struct Camera2d { pub center:math.Vec2 = math.Vec2.ZERO, pub zoom:f32 = 1.0, pub rotation:f32 = 0.0 }
+struct Canvas {
+    assets:sgl.r2d.Assets<sgl.r2d.Texture> = sgl.r2d.Assets.new<sgl.r2d.Texture>(),
+    handles:Map<mycelium.schema.AssetId,sgl.r2d.Handle<sgl.r2d.Texture>> = Map.new<mycelium.schema.AssetId,sgl.r2d.Handle<sgl.r2d.Texture>>(),
+    draws:sgl.r2d.DrawList = sgl.r2d.DrawList.new(),
+}
+fn Canvas.texture(mut c:Canvas,mut r:sgl.r2d.Renderer,id:mycelium.schema.AssetId,assets:mycelium.render.AssetSource,
+    budget:UploadBudget,mut status:RenderStatus) -> Option<sgl.r2d.Handle<sgl.r2d.Texture>> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if c.handles.lookup(id) is .Some(h) { return .Some(h) }
+    let handle = if id == mycelium.schema.AssetId.NONE {
+        if 4 > budget.max_upload_bytes_per_frame-status.upload_bytes { status.pending += 1; return .None }
+        let h = try { r.white_texture(mut c.assets)? } catch { _ => fail .GpuAllocation }
+        status.upload_bytes += 4
+        h
+    } else {
+        let .Some(bytes) = assets.resolve_bytes(id) else { fail .MissingImage }
+        let path = "${id.value}"
+        let .Ok(tex) = try sgl.r2d.Texture.decode(path,bytes) else { fail .MissingDecodedImage }
+        let cost = tex.width.to_u64()*tex.height.to_u64()*4
+        if cost > budget.max_upload_bytes_per_frame-status.upload_bytes { status.pending += 1; return .None }
+        status.upload_bytes += cost
+        let h = c.assets.insert(path,move tex)
+        let .Some(image) = c.assets.get(h) else { fail .MissingImage }
+        if (try r.upload_texture(h,image)) is .Err(_) { fail .GpuAllocation }
+        h
+    }
+    c.handles.insert(id,handle)
+    .Some(handle)
+}
+fn Canvas.prepare(mut c:Canvas,mut r:sgl.r2d.Renderer,assets:mycelium.render.AssetSource,sprites:[Sprite],camera:Camera2d,size:[u32;2],
+    budget:UploadBudget,mut status:RenderStatus) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    c.draws.clear()
+    let cam = sgl.r2d.Camera.new(size[0],size[1])
+    cam.center = camera.center
+    cam.zoom = camera.zoom
+    cam.rotation = camera.rotation
+    for row in sprites {
+        let v = row.sprite
+        if !v.visible { continue }
+        let .Some(h) = c.texture(mut r,v.texture,assets,budget,mut status)? else { continue }
+        let .Some(tex) = c.assets.get(h) else { fail .MissingImage }
+        let t = row.pose
+        let draw = sgl.r2d.SpriteInstance.new(h,t.position)
+        draw.color = rgba(v.color)
+        draw.rot = t.rotation
+        draw.scale = v.size.mul(t.scale).mul(math.Vec2.new(1.0/tex.width.to_f32(),1.0/tex.height.to_f32()))
+        draw.z = t.z_order
+        if !v.screen_space {
+            draw.pos = cam.world_to_screen(t.position)
+            draw.rot -= camera.rotation
+            draw.scale = draw.scale.scale(camera.zoom)
+        }
+        c.draws.push_screen(draw)
+    }
+}

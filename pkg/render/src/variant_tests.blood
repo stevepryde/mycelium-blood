@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+fn glb() -> Vec<u8> {
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":360}],
+      "bufferViews":[{"buffer":0,"byteLength":360}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":30,"type":"VEC3"}],
+      "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":0}],"material":0}]}],"materials":[{}]}"#
+    let bytes:Vec<u8> = b"glTF"
+    for word in [2u32,0,0] { bytes.push_u32_le(word) }
+    bytes.push_bytes(b"JSON")
+    bytes.push_bytes(json)
+    while bytes.len()%4 != 0 { bytes.push(32) }
+    bytes.put_u32_le(12,(bytes.len()-20).to_u32())
+    bytes.push_u32_le(360)
+    bytes.push_u32_le(0x004e4942)
+    for i in 0..10 {
+        let x = i.to_f32()
+        for v in [x,0.0,0.0,x+1.0,0.0,0.0,x,1.0,0.0] { bytes.push_u32_le(v.to_bits()) }
+    }
+    bytes.put_u32_le(8,bytes.len().to_u32())
+    move bytes
+}
+fn asset_actor(mut a:mycelium.render.AssetSource) -> Presentation fails { sgl.r3d.SceneError } {
+    let f = Presentation {}
+    let .Some(id) = mycelium.schema.EntityId.new(3,1) else { fail .InvalidFrame }
+    let key = mycelium.schema.AssetId {value:1}
+    a.put(key,glb())
+    f.actors.push(Actor {id,mobility:.Moving,mesh:mycelium.api.Mesh3d {asset:key}})
+    move f
+}
+test "repeated nonempty deformation samples skip SGL posing until a weight changes" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let f = asset_actor(mut a)?
+        b.prepare(f,a,[],test_frame(),[])?
+        let id = f.actors[0].id
+        let .Some(instance) = b.instance(id) else { assert false; return }
+        let joints = [math.Mat4.IDENTITY]
+        b.deform(id,joints,[0.25])?
+        let first = b.scene.instance(instance)?.local_bounds[1].x
+        let heap = std.perf.heap_allocs()
+        for _ in 0..20 { b.deform(id,joints,[0.25])? }
+        assert std.perf.heap_allocs() == heap
+        b.deform(id,joints,[0.5])?
+        assert b.scene.instance(instance)?.local_bounds[1].x > first
+    }
+}
+test "decoded sprite and mesh bytes govern admission even when the file fits" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let sprites = Presentation {}
+        let texture = mycelium.schema.AssetId {value:42}
+        a.put(texture,png()?)
+        sprites.sprites.push(Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {texture}})
+        b.budget.max_upload_bytes_per_frame = 1
+        b.prepare(sprites,a,[],test_frame(),[])?
+        assert b.status.pending == 1 && b.status.upload_bytes == 0 && b.canvas.draws.screen.is_empty()
+        b.budget.max_upload_bytes_per_frame = 4096
+        b.prepare(sprites,a,[],test_frame(),[])?
+        assert b.status.upload_bytes == 4096 && b.canvas.draws.screen.len() == 1
+        let f = asset_actor(mut a)?
+        b.budget.max_upload_bytes_per_frame = glb().len()
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.pending == 1 && b.status.upload_bytes == 0 && b.instance(f.actors[0].id).is_none()
+        b.budget.max_upload_bytes_per_frame = 8192
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.upload_bytes > glb().len() && b.instance(f.actors[0].id).is_some()
+    }
+}
+const SURFACE:str = r#"struct ShaderParams { offset:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {return v;}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {return s;}"#
+test "live GLB surface edits commit on success and preserve the last variant on either shader failure" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let f = asset_actor(mut a)?
+        let id = f.actors[0].id
+        let key = mycelium.schema.AssetId {value:2}
+        f.actors[0].mesh.shader = key
+        a.put(key,std.slice.to_vec<u8>(SURFACE))
+        validated(SURFACE)
+        b.prepare(f,a,[],test_frame(),[])?
+        let .Some(first) = b.instance(id) else { assert false; return }
+        b.deform(id,[],[0.5])?
+        let posed = b.scene.instance(first)?.local_bounds
+        let before = b.scene.instance(first)?.model
+        let edited = "$SURFACE\n// revised"
+        a.put(key,std.slice.to_vec<u8>(edited))
+        validated(edited)
+        b.prepare(f,a,[],test_frame(),[])?
+        let .Some(second) = b.instance(id) else { assert false; return }
+        let working = b.scene.instance(second)?.model
+        assert b.scene.instance(second)?.local_bounds == posed
+        assert working != before && b.source(first).is_none()
+        for shader in [key,mycelium.schema.AssetId {value:3}] {
+            a.put(shader,b"fn broken(")
+            f.actors[0].mesh.shader = shader
+            f.actors[0].pose.local.position.x += 2.0
+            f.actors[0].lineage = mycelium.schema.LineageId {value:shader.value.to_u32()}
+            parse_failure()
+            b.render_frame(f,a,[],test_frame(),[])?
+            assert b.finish_frame() && b.instance(id) == .Some(second) && b.scene.instance(second)?.model == working
+            assert b.scene.instance(second)?.pose.w_axis.x == f.actors[0].pose.local.position.x
+            assert b.source(second) is .Some(hit) && hit.lineage == f.actors[0].lineage
+            assert b.shader_diagnostics().len() == 1 && b.shader_diagnostics()[0].asset == shader
+            assert b.shader_diagnostics()[0].error is .Shader(.Parse {line:3,column:7,..})
+        }
+        b.budget.max_upload_bytes_per_frame = 0
+        f.actors[0].mesh.visible = false
+        f.actors[0].mesh.base_color.x = 0.25
+        f.actors[0].pose.local.position.x = 6.0
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.pending == 1 && b.instance(id) == .Some(second)
+        assert b.scene.instance(second)?.pose.w_axis.x == 6.0 && !b.scene.instance(second)?.placement.visible
+        assert b.scene.instance(second)?.placement.material_override is .Some(m) && m.tint[0] == 0.25
+        RenderBridge.release(move b)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "procedural ray positions and live material displacement can be enabled and cleared" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let .Some(id) = mycelium.schema.EntityId.new(1,1) else { assert false; return }
+        let key = mycelium.schema.AssetId {value:2}
+        let shader = mycelium.schema.AssetId {value:3}
+        let m = triangle(0)
+        m.ray_displacement = true
+        b.register_mesh(key,m)?
+        f.actors.push(Actor {id,mesh:mycelium.api.Mesh3d {asset:key}})
+        b.prepare(f,a,[],test_frame(),[])?
+        let .Some(first) = b.instance(id) else { assert false; return }
+        let points = [[0.0f32,0.0,1.0],[1.0,0.0,1.0],[0.0,1.0,1.0]]
+        let chunks = Vec.new<mycelium.api.ChunkVisualMesh>()
+        chunks.push(m.clone())
+        b.prepare(f,a,chunks,test_frame(),[])?
+        b.chunk_ray_positions(m,.Some(points))?
+        assert b.scene.ray_displacement(b.stream.residents[0].instance)? != .Rest
+        m.generation += 1
+        assert (try b.chunk_ray_positions(m,.Some(points))) is .Err(.UnknownInstance)
+        b.ray_positions(id,.Some(points))?
+        assert b.scene.ray_displacement(first)? != .Rest
+        b.ray_positions(id,.None)?
+        assert b.scene.ray_displacement(first)? == .Rest
+        a.put(shader,std.slice.to_vec<u8>(SURFACE))
+        validated(SURFACE)
+        b.displacement_bound(shader,0.5)
+        f.actors[0].mesh.shader = shader
+        b.prepare(f,a,[],test_frame(),[])?
+        let .Some(second) = b.instance(id) else { assert false; return }
+        f.actors[0].mesh.gpu_ray_displacement = true
+        validated(SURFACE)
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.instance(id) == .Some(second) && b.scene.ray_displacement(second)? != .Rest
+        f.actors[0].mesh.gpu_ray_displacement = false
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.instance(id) == .Some(second) && b.scene.ray_displacement(second)? == .Rest
+    }
+}
+test "ray emission separates previously shared actors and retires after unbinding" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let f = populated(mut b)?
+        b.prepare(f,a,[],test_frame(),[])?
+        let id = f.actors[0].id
+        let .Some(other) = b.instance(f.actors[1].id) else { assert false; return }
+        let original = b.scene.instance(other)?.model
+        let shader = mycelium.schema.AssetId {value:44}
+        let source = "struct RayEmissionParams { gain:vec4f } fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f {return p.gain.rgb;}"
+        a.put(shader,std.slice.to_vec<u8>(source))
+        validated(source)
+        let emission = b.load_emission(a,shader,[4,4])?
+        b.bind_emission(id,.Some(emission))?
+        b.prepare(f,a,[],test_frame(),[])?
+        let .Some(variant) = b.instance(id) else { assert false; return }
+        assert b.scene.instance(variant)?.model != original && b.scene.instance(other)?.model == original
+        assert (try b.scene.remove_ray_emission_shader(emission)) is .Err(.ShaderResourceInUse)
+        b.bind_emission(id,.None)?
+        b.prepare(f,a,[],test_frame(),[])?
+        b.remove_ray_emission(emission)?
+    }
+}
+
+fn textured_triangle() -> Vec<u8> fails { image.Error } {
+    let pixels = png()?
+    let size = 60+pixels.len()
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":SIZE}],
+      "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":LENGTH}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
+      "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}],
+      "images":[{"bufferView":2,"mimeType":"image/png"}],"textures":[{"source":0}],
+      "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]}"#.replace("SIZE","$size").replace("LENGTH","${pixels.len()}")
+    let bytes:Vec<u8> = b"glTF"
+    for word in [2u32,0,0] { bytes.push_u32_le(word) }
+    bytes.push_bytes(b"JSON")
+    bytes.push_bytes(json)
+    while bytes.len()%4 != 0 { bytes.push(32) }
+    bytes.put_u32_le(12,(bytes.len()-20).to_u32())
+    bytes.push_u32_le(((size+3)/4*4).to_u32())
+    bytes.push_u32_le(0x004e4942)
+    for v in [0.0f32,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0] { bytes.push_u32_le(v.to_bits()) }
+    for v in [0.0f32,0.0,1.0,0.0,0.0,1.0] { bytes.push_u32_le(v.to_bits()) }
+    bytes.push_bytes(pixels)
+    while bytes.len()%4 != 0 { bytes.push(0) }
+    bytes.put_u32_le(8,bytes.len().to_u32())
+    move bytes
+}
+test "a textured GLB defers both mip chains before any texture write" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let f = asset_actor(mut a)?
+        a.put(f.actors[0].mesh.asset,textured_triangle()?)
+        let uploads = sgl.gpu_mock.Record.uploads()
+        let bytes = sgl.gpu_mock.Record.upload_bytes()
+        b.budget.max_upload_bytes_per_frame = 9000
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.pending == 1 && b.status.upload_bytes == 0 && b.instance(f.actors[0].id).is_none()
+        assert sgl.gpu_mock.Record.uploads() == uploads
+        b.budget.max_upload_bytes_per_frame = 11000
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.instance(f.actors[0].id).is_some() && b.status.pending == 0
+        assert sgl.gpu_mock.Record.upload_bytes()-bytes == 10920
+        assert b.status.upload_bytes == sgl.gpu_mock.Record.upload_bytes()-bytes
+        RenderBridge.release(move b)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "default white sprites defer on zero bytes and share a single four byte upload" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let sprite = Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {}}
+        f.sprites.push(sprite)
+        b.budget.max_upload_bytes_per_frame = 0
+        let uploads = sgl.gpu_mock.Record.uploads()
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.pending == 1 && b.canvas.draws.screen.is_empty() && b.status.upload_bytes == 0
+        assert sgl.gpu_mock.Record.uploads() == uploads
+        f.sprites.push(sprite)
+        b.budget.max_upload_bytes_per_frame = 4
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.canvas.draws.screen.len() == 2 && b.status.upload_bytes == 4
+        assert sgl.gpu_mock.Record.uploads() == uploads+1
+    }
+}
+test "displacement validation diagnoses both initial admission and a live toggle without blocking motion" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let f = asset_actor(mut a)?
+        let shader = mycelium.schema.AssetId {value:3}
+        a.put(shader,std.slice.to_vec<u8>(SURFACE))
+        f.actors[0].mesh.shader = shader
+        f.actors[0].mesh.gpu_ray_displacement = true
+        validated(SURFACE)
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.instance(f.actors[0].id).is_none() && b.status.failed_uploads == 1
+        assert b.shader_diagnostics().len() == 1 && b.shader_diagnostics()[0].asset == shader
+        assert b.shader_diagnostics()[0].error is .InvalidRayDisplacement
+        f.actors[0].mesh.gpu_ray_displacement = false
+        validated(SURFACE)
+        b.prepare(f,a,[],test_frame(),[])?
+        let .Some(id) = b.instance(f.actors[0].id) else { assert false; return }
+        f.actors[0].mesh.gpu_ray_displacement = true
+        f.actors[0].pose.local.position.x = 2.0
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.instance(id)?.pose.w_axis.x == 2.0 && b.status.failed_uploads == 1
+        assert b.shader_diagnostics().len() == 1 && b.shader_diagnostics()[0].asset == shader
+        assert b.shader_diagnostics()[0].error is .InvalidRayDisplacement
+        RenderBridge.release(move b)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "rejected material displacement still charges uploaded GLB texture writes against the frame budget" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let key = mycelium.schema.AssetId {value:88}
+        a.put(key,textured_triangle()?)
+        let shader = mycelium.schema.AssetId {value:89}
+        a.put(shader,std.slice.to_vec<u8>(SURFACE))
+        b.displacement_bound(shader,-1.0)
+        let f = Presentation {}
+        f.actors.push(Actor {
+            id:mycelium.schema.EntityId.new(1,1).get()?,
+            pose:mycelium.api.WorldTransform3d {},
+            mesh:mycelium.api.Mesh3d {asset:key,shader},
+        })
+        f.sprites.push(Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {}})
+        b.budget.max_upload_bytes_per_frame = 10920
+        validated(SURFACE)
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.failed_uploads == 1 && b.status.upload_bytes == 10920
+        assert b.status.pending == 1 && b.canvas.draws.screen.is_empty()
+        RenderBridge.release(move b)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

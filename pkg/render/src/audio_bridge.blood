@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render
+
+@derive(Copy)
+pub struct Listener3d { pub pose: mycelium.api.WorldTransform3d = mycelium.api.WorldTransform3d {} }
+@derive(Copy)
+pub struct Emitter {
+    pub id: mycelium.schema.EntityId, pub position: mycelium.api.WorldPos3d, pub sound: mycelium.api.AudioEmitter3d,
+}
+pub struct AudioBridge {
+    priv origin: Option<mycelium.schema.ChunkCoord> = .None,
+    priv engine: sgl.audio.AudioEngine = sgl.audio.AudioEngine.offline(48000),
+    priv clips: Map<mycelium.schema.AssetId,sgl.audio.ClipId> = Map.new<mycelium.schema.AssetId,sgl.audio.ClipId>(),
+}
+pub fn AudioBridge.load_pcm(mut b: AudioBridge, id: mycelium.schema.AssetId, samples: [f32], channels: sgl.audio.PcmChannels, rate: u32) fails { sgl.audio.PcmError } {
+    let clip = b.engine.load_pcm("${id.value}",samples,channels,rate)?
+    b.clips.insert(id,clip)
+}
+fn AudioBridge.clip(mut b: AudioBridge, id: mycelium.schema.AssetId, assets: AssetSource) -> Option<sgl.audio.ClipId> {
+    if b.clips.lookup(id) is .Some(clip) { return .Some(clip) }
+    let bytes = assets.resolve_bytes(id)?
+    let clip = b.engine.load_clip("${id.value}",bytes)
+    b.clips.insert(id,clip)
+    .Some(clip)
+}
+/// Pass the current batch of fresh one-shots once.
+pub fn AudioBridge.sync(mut b: AudioBridge, assets: AssetSource, listener: Listener3d, size: f32,
+    emitters: [Emitter], events: [mycelium.api.PlaySoundEvent], dt: f32) {
+    let pose = listener.pose
+    // SGL retains one-shot coordinates without exposing voice handles.
+    let origin = b.origin ?? pose.chunk
+    b.origin = .Some(origin)
+    let position = mycelium.api.WorldPos3d {chunk:pose.chunk,local:pose.local.position}
+    let rot = pose.local.rotation
+    b.engine.set_listener(sgl.audio.Listener3d { position:position.relative_to(origin,size),forward:rot.mul_vec3(math.Vec3.NEG_Z),up:rot.mul_vec3(math.Vec3.Y) })
+    b.engine.retain_emitters_by({ id =>
+        for e in emitters { if e.id.raw() == id && e.sound.playing { break true } } else { false }
+    })
+    for e in emitters {
+        if !e.sound.playing { continue }
+        let .Some(clip) = b.clip(e.sound.clip,assets) else { b.engine.remove_emitter(e.id.raw()); continue }
+        b.engine.sync_emitter(e.id.raw(),sgl.audio.EmitterState { clip, position:.Some(e.position.relative_to(origin,size)),
+            range:e.sound.range, volume:e.sound.volume, playing:true, looping:e.sound.looping })
+    }
+    for sound in events {
+        if b.clip(sound.clip,assets) is .Some(clip) {
+            let options = sgl.audio.Oneshot {volume:sound.volume}
+            if sound.spatial {
+                let p = mycelium.api.WorldPos3d {chunk:sound.chunk,local:sound.local_position}
+                options.spatial = .Some((p.relative_to(origin,size),sound.range))
+            }
+            let _ = b.engine.play_oneshot_with(clip,options)
+        }
+    }
+
+    b.engine.update(dt)
+}
+pub fn AudioBridge.mix(mut b: AudioBridge, mut stereo: [f32]) { b.engine.render_frames(mut stereo) }
+/// Live output is opt-in. Drop a failed sink and skip missed cues on restart.
+pub fn AudioBridge.open_output() -> Option<sgl.audio.Output> needs { sgl.audio.Driver } {
+    match try sgl.audio.Output.open(48000) {
+        .Ok(out) => .Some(move out)
+        .Err(_) => .None
+    }
+}
+pub fn AudioBridge.pump(mut b: AudioBridge, move output: Option<sgl.audio.Output>) -> Option<sgl.audio.Output> needs { sgl.audio.Driver } {
+    if move output is .Some(device) {
+        if device.pump(mut b.engine) { return .Some(move device) }
+        device.release()
+    }
+    // Drain offline while disconnected so one-shots cannot pile up for reconnect.
+    let scratch = [0.0f32;1600]
+    b.mix(mut scratch)
+    .None
+}
+pub fn AudioBridge.offline() -> AudioBridge { AudioBridge {} }

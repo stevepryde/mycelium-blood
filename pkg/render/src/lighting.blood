@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+pub fn graphics(g:mycelium.api.GraphicsSettings3d) -> sgl.r3d.Settings {
+    let s = sgl.r3d.Settings.default()
+    s.preset = match g.preset { .Low => .Low, .Medium => .Medium, .High => .High }
+    s.scene_resolution = match g.scene_resolution { .Preset => .Preset, .Full => .Full, .FullHd => .FullHd, .Hd => .Hd, .ThreeQuarter => .ThreeQuarter, .Half => .Half }
+    s.upscaling = match g.upscaling { .Off => .Off, .On => .On }
+    s.antialiasing = match g.antialiasing { .Preset => .Preset, .Off => .Off, .Smaa => .Smaa, .Taa => .Taa, .Fsr3 => .Fsr3 }
+    s.fsr_quality = match g.fsr_quality { .NativeAa => .NativeAa, .Quality => .Quality, .Balanced => .Balanced, .Performance => .Performance, .UltraPerformance => .UltraPerformance, .Preset => .Preset }
+    s.sharpening = match g.sharpening { .Preset => .Preset, .Off => .Off, .On => .On }
+    s.smaa_quality = match g.smaa_quality { .Low => .Low, .Medium => .Medium, .High => .High, .Ultra => .Ultra }
+    s.tone_mapping = match g.tone_mapping { .KhronosPbrNeutral => .KhronosPbrNeutral, .AcesFilmic => .AcesFilmic, .Agx => .Agx }
+    s.dynamic_gi = match g.dynamic_gi { .Off => .Off, .Low => .Low, .Medium => .Medium, .High => .High, .Preset => .Preset }
+    s.sharpness = g.sharpness
+    s.shadow_quality = match g.shadow_quality { 0 => .Preset, 1 => .Low, _ => .High }
+    s.fog_quality = match g.fog_quality { 0 => .Preset, 1 => .Low, _ => .High }
+    s.ambient_occlusion = match g.ambient_occlusion { 0 => .Off, 1 => .Low, 2 => .Medium, 3 => .High, 4 => .Ultra, _ => .Preset }
+    s.hardware_ray_tracing = g.hardware_ray_tracing
+    s.ray_traced_shadows = g.ray_traced_shadows
+    s.occlusion_culling = g.occlusion_culling
+    s.atmosphere = g.atmosphere
+    s.fog_filter = g.fog_filter
+    s
+}
+fn illuminate(mut input:sgl.r3d.FrameInput, env:mycelium.api.Environment3d, sun:Option<Sun>) {
+    input.hemisphere_light = sgl.r3d.HemisphereLight { sky_color:rgb(env.sky_color),ground_color:rgb(env.ground_color),intensity:env.hemisphere_intensity }
+    input.exposure.stops = env.exposure_stops
+    if env.auto_exposure { input.exposure.automatic = .Some(sgl.r3d.AutoExposure.default()) }
+    input.fog.density = env.fog_density
+    input.mist.opacity = env.mist_opacity
+    input.atmosphere = env.atmosphere
+    if env.procedural_sky {
+        let sky = sgl.r3d.Sky.default()
+        sky.ground_albedo = rgb(env.ground_color)
+        input.environment = .Sky(move sky)
+    } else { input.backdrop = .Color(rgb(env.sky_color)) }
+    input.bloom.intensity = env.bloom_intensity
+    input.ambient_occlusion_radius = env.ambient_occlusion_radius
+    input.shadow_softness = env.shadow_softness
+    input.color_grading.global.post_saturation = env.cg_post_saturation
+    input.color_grading.agx_look = match env.cg_agx_look { .None => .None, .Punchy => .Punchy, .Golden => .Golden }
+    if sun is .Some(d) {
+        let light = sgl.r3d.DirectionalLight.default()
+        light.direction = d.rotation.mul_vec3(math.Vec3.NEG_Z)
+        light.color = rgb(d.light.color)
+        light.illuminance = d.light.illuminance
+        light.fog_energy = d.light.fog_energy
+        if d.light.shadow_cascades > 0 {
+            light.shadow = .Some(sgl.r3d.DirectionalShadow { distance:d.light.shadow_distance,cascades:d.light.shadow_cascades })
+        }
+        input.directional_lights[0] = .Some(move light)
+    }
+}
+fn local_light(l:Lamp,cookie:Option<sgl.r3d.DecalImageId>,origin:mycelium.schema.ChunkCoord,size:f32) -> sgl.r3d.Light {
+    let v = l.light
+    let rotation = l.pose.local.rotation
+    let direction = rotation.mul_vec3(math.Vec3.NEG_Z)
+    let rad = std.f32.PI/180.0
+    let shape = match v.shape {
+        1 => sgl.r3d.LightShape.Spot { direction,inner_angle:v.inner_angle_deg*rad,outer_angle:v.outer_angle_deg*rad,radius:v.radius }
+        2 => sgl.r3d.LightShape.Rect { direction,width_axis:rotation.mul_vec3(math.Vec3.X),width:v.rect_size.x,height:v.rect_size.y }
+        _ => sgl.r3d.LightShape.Point { radius:v.radius }
+    }
+    let projection:Option<sgl.r3d.LightCookie> = if cookie is .Some(image_id) {
+        .Some(sgl.r3d.LightCookie {image:image_id,up:rotation.mul_vec3(math.Vec3.Y)})
+    } else { .None }
+    sgl.r3d.Light { position:relative(l.pose,origin,size),shape:move shape,color:rgb(v.color),intensity:v.intensity,
+        range:v.range,specular:v.specular,fog_energy:v.fog_energy,casts_shadow:v.casts_shadow,
+        shadow_opacity:v.shadow_opacity,emits_into_gi:v.emits_into_gi,cookie:move projection }
+}
+@derive(Copy)
+struct Cookie { key:mycelium.schema.AssetId, image_id:sgl.r3d.DecalImageId, tile:[u64;2], refs:u32 = 0 }
+// SGL repacks every referenced cookie on admission. Tiles have a four-texel
+// gutter on each edge and the shared atlas uploads its first three levels.
+fn cookie_atlas_bytes(cookies:[Cookie],lights:[Lamp],key:mycelium.schema.AssetId,tile:[u64;2],limit:u64) -> u64 {
+    let tiles = Vec.new<[u64;2]>()
+    tiles.push(tile)
+    for c in cookies {
+        if c.key != key && (c.refs > 0 || lights.any({ l => l.light.cookie == c.key })) { tiles.push(c.tile) }
+    }
+    tiles.sort_unstable_by { a,b => if a[1] != b[1] { b[1].cmp(a[1]) } else { b[0].cmp(a[0]) } }
+    let x = 0u64
+    let y = 0u64
+    let width = 0u64
+    let height = 0u64
+    for t in tiles {
+        if x+t[0] > limit { x = 0; y = height }
+        x += t[0]
+        width = std.num.max(width,x)
+        height = std.num.max(height,y+t[1])
+    }
+    width*height*4 + width*height + width*height/4
+}
+fn adjust_cookie_ref(mut cookies:Vec<Cookie>,key:mycelium.schema.AssetId,add:bool) {
+    if key == mycelium.schema.AssetId.NONE { return }
+    for c in mut cookies {
+        if c.key == key {
+            if add { c.refs += 1 } else if c.refs > 0 { c.refs -= 1 }
+            return
+        }
+    }
+}
+fn resolve_cookie(mut cookies:Vec<Cookie>,mut scene:sgl.r3d.Scene,key:mycelium.schema.AssetId,
+    assets:mycelium.render.AssetSource,budget:UploadBudget,mut status:RenderStatus,lights:[Lamp],
+    mut atlas_bytes:u64) -> Option<sgl.r3d.DecalImageId> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if key == mycelium.schema.AssetId.NONE { return .None }
+    for c in cookies {
+        if c.key == key {
+            if c.refs == 0 {
+                let limit = std.num.min(sgl.gpu.Driver.limit(scene.gpu.device,0),sgl.r3d.MAX_IMAGE_SIDE.to_u64())
+                let cost = cookie_atlas_bytes(cookies,lights,key,c.tile,limit)
+                if cost > budget.max_upload_bytes_per_frame-status.upload_bytes+atlas_bytes {
+                    status.pending += 1
+                    return .None
+                }
+                status.upload_bytes = status.upload_bytes-atlas_bytes+cost
+                atlas_bytes = cost
+            }
+            return .Some(c.image_id)
+        }
+    }
+    let .Some(bytes) = assets.resolve_bytes(key) else { fail .MissingImage }
+    let .Ok(pixels) = try image.decode(bytes,image.Caps.default()) else { fail .MissingDecodedImage }
+    let tile = [(pixels.w.to_u64()+11)/4*4,(pixels.h.to_u64()+11)/4*4]
+    let limit = std.num.min(sgl.gpu.Driver.limit(scene.gpu.device,0),sgl.r3d.MAX_IMAGE_SIDE.to_u64())
+    let cost = cookie_atlas_bytes(cookies,lights,key,tile,limit)
+    if cost > budget.max_upload_bytes_per_frame-status.upload_bytes+atlas_bytes { status.pending += 1; return .None }
+    let image_id = scene.add_decal_image(.Rgba8(move pixels))?
+    status.upload_bytes = status.upload_bytes-atlas_bytes+cost
+    atlas_bytes = cost
+    cookies.push(Cookie {key,image_id,tile})
+    .Some(image_id)
+}
+struct LampSlot { needs_rebase:bool = false, id:sgl.r3d.LightId, value:Lamp, live:bool = false }
+fn reset_visits(mut slots:Vec<Option<LampSlot>>) {
+    for cell in mut slots { if cell.take() is .Some(l) { l.live = false; cell = .Some(move l) } }
+}
+fn sync_light_pass(mut slots:Vec<Option<LampSlot>>,mut scene:sgl.r3d.Scene,f:Presentation,origin:mycelium.schema.ChunkCoord,
+    mut cookies:Vec<Cookie>,assets:mycelium.render.AssetSource,budget:UploadBudget,mut status:RenderStatus,
+    mut atlas_bytes:u64,acquire_only:bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for l in f.lights {
+        let i = slot(l.id)
+        let prev = if i < slots.len() && slots[i] is .Some(old) { old.value.light.cookie } else { mycelium.schema.AssetId.NONE }
+        let is_acquire = l.light.cookie != mycelium.schema.AssetId.NONE && (prev == mycelium.schema.AssetId.NONE || prev == l.light.cookie)
+        if is_acquire != acquire_only { continue }
+        let cookie = resolve_cookie(mut cookies,mut scene,l.light.cookie,assets,budget,mut status,f.lights,mut atlas_bytes)?
+        if l.light.cookie != mycelium.schema.AssetId.NONE && cookie.is_none() { continue }
+        if i >= slots.len() {
+            slots.reserve(i+1-slots.len())
+            while i >= slots.len() { slots.push(.None) }
+        }
+        if slots[i].take() is .Some(old) {
+            defer slots[i] = .Some(move old)
+            if old.needs_rebase || old.value.pose != l.pose || old.value.light != l.light {
+                scene.set_light(old.id,local_light(l,cookie,origin,f.size))?
+                if old.value.light.cookie != l.light.cookie {
+                    adjust_cookie_ref(mut cookies,old.value.light.cookie,false)
+                    adjust_cookie_ref(mut cookies,l.light.cookie,true)
+                }
+                old.needs_rebase = false
+            }
+            old.value = l.clone()
+            old.live = true
+        } else {
+            let id = scene.add_light(local_light(l,cookie,origin,f.size))?
+            adjust_cookie_ref(mut cookies,l.light.cookie,true)
+            slots[i] = .Some(LampSlot { id,value:l.clone(),live:true })
+        }
+    }
+}
+fn sync_lights(mut slots:Vec<Option<LampSlot>>,mut scene:sgl.r3d.Scene, f:Presentation,origin:mycelium.schema.ChunkCoord,
+    mut cookies:Vec<Cookie>,assets:mycelium.render.AssetSource,budget:UploadBudget,mut status:RenderStatus) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    errdefer reset_visits(mut slots)
+    let atlas_bytes = 0u64
+    // Acquire/retain cookies before detaching them from other lights so
+    // transferring a cached cookie keeps its SGL refcount nonzero.
+    sync_light_pass(mut slots,mut scene,f,origin,mut cookies,assets,budget,mut status,mut atlas_bytes,true)?
+    sync_light_pass(mut slots,mut scene,f,origin,mut cookies,assets,budget,mut status,mut atlas_bytes,false)?
+    for cell in mut slots {
+        if cell.take() is .Some(l) {
+            if !l.live {
+                scene.remove_light(l.id)?
+                adjust_cookie_ref(mut cookies,l.value.light.cookie,false)
+            } else { l.live = false; cell = .Some(move l) }
+        }
+    }
+    let j = cookies.len()
+    while j > 0 {
+        j -= 1
+        if cookies[j].refs == 0 && !f.lights.any({ lamp => lamp.light.cookie == cookies[j].key }) {
+            scene.remove_decal_image(cookies[j].image_id)?
+            if (try cookies.swap_remove(j)).is_err() { fail .InvalidFrame }
+        }
+    }
+}
+@derive(Copy)
+pub struct LiveSpecularProbe3d {
+    pub position:mycelium.api.WorldPos3d, pub half_extent:math.Vec3, pub blend:math.Vec3 = math.Vec3.ZERO,
+    pub face_size:u32 = 128, pub hidden_groups:u32 = 0,
+}
+pub fn RenderBridge.add_probe(mut b:RenderBridge,p:LiveSpecularProbe3d,size:f32) -> sgl.r3d.LiveSpecularProbeId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    if b.probes.len() >= 16 { fail .DeviceLimit }
+    let id = b.scene.add_live_specular_probe(probe_desc(p,b.render_origin_chunk,size))?
+    b.probes.push(ProbeSlot {id,p})
+    id
+}
+struct ProbeSlot { id:sgl.r3d.LiveSpecularProbeId, p:LiveSpecularProbe3d, dirty_epoch:u64 = 0, flight_epoch:u64 = 0 }
+@derive(Eq)
+struct ProbeLighting { env:mycelium.api.Environment3d, sun:Option<Sun>, sky:Option<sgl.r3d.SkyLayerId> }
+pub fn RenderBridge.invalidate_probes(mut b:RenderBridge) { b.lighting_epoch += 1 }
+fn RenderBridge.sync_probes(mut b:RenderBridge,f:Presentation) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let lighting = ProbeLighting {env:f.environment,sun:f.sun,sky:b.sky}
+    if !(b.lighting is .Some(old) && old == lighting) {
+        b.invalidate_probes()
+        b.lighting = .Some(move lighting)
+    }
+    for probe in mut b.probes {
+        if probe.dirty_epoch != b.lighting_epoch {
+            b.scene.set_live_specular_probe(probe.id,probe_desc(probe.p,b.render_origin_chunk,f.size))?
+            probe.dirty_epoch = b.lighting_epoch
+        }
+    }
+}
+fn probe_desc(p:LiveSpecularProbe3d,origin:mycelium.schema.ChunkCoord,size:f32) -> sgl.r3d.LiveSpecularProbe {
+    let center = p.position.relative_to(origin,size)
+    sgl.r3d.LiveSpecularProbe { center,world_to_local:math.Mat4.from_translation(center.scale(-1.0)),
+        influence:sgl.r3d.SpecularProbeBox {min:p.half_extent.scale(-1.0),max:p.half_extent},blend:p.blend,
+        proxy:.None,face_size:p.face_size,hidden_groups:p.hidden_groups }
+}
+pub fn RenderBridge.remove_probe(mut b:RenderBridge,id:sgl.r3d.LiveSpecularProbeId) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    b.scene.remove_live_specular_probe(id)?
+    if b.refresh_probe == .Some(id) { b.refresh_probe = .None }
+    for i in 0..b.probes.len() { if b.probes[i].id == id { if (try b.probes.swap_remove(i)) is .Err(_) { fail .InvalidFrame }; break } }
+}

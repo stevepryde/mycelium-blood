@@ -1,0 +1,68 @@
+# mycelium.render
+
+The client owns the device, queue, target textures, encoder, submission, native
+gamepad polling and audio device. The bridge never opens a window or submits
+an encoder.
+
+## Frame order
+
+1. Create `mycelium.render.gpu.RenderBridge` with the host upload context,
+   non-sRGB output format, size and graphics settings. Keep a
+   `mycelium.render.gpu.Presentation` and `mycelium.render.AssetSource` across
+   frames. Admit GLB bytes by asset ID or register a procedural mesh before
+   its first appearance.
+2. Call `InputBridge.begin_frame` before dispatching host events. Feed lock
+   acknowledgments through `capture`, and pass a borrowed polled gamepad to
+   `gamepad`. Apply the state to the world before fixed ticks.
+3. Call `Presentation.extract` after simulation. Pass true when paused or
+   stepping. Supply the current listener transform to `AudioBridge.sync`
+   with the presentation's emitters and fresh sounds. `AudioBridge.offline`
+   and `mix` need no device. The native host can opt into `open_output`
+   and retain the output returned by `pump`.
+4. Call `render_frame` with the complete desired chunk mesh set, primary
+   target and optional offscreen views. Change the chunk generation when
+   geometry or its material changes. The loading gate can reuse a frozen
+   presentation and call `prepare` to compile without submitting a frame.
+   The primary pass composites sprites through the retained 2D renderer.
+5. Encode any diagnostic copies before submission. Commit with
+   `finish_frame` after submitting, or call `discard_frame` when abandoning
+   the encoder. Keep target handles alive until settlement.
+6. Drain and unmap readbacks. Release the bridge and any independently
+   owned rings before releasing the host device.
+
+## Live edits
+
+Replace WGSL bytes with `AssetSource.put`. After preparation, inspect
+`shader_diagnostics()` for the asset ID and SGL error. Failed replacements
+keep the previous instance. Call `invalidate_probes()` for room edits.
+Sky and sun edits automatically schedule a refresh.
+
+`bind_emission` selects a separate material variant at the next preparation.
+Unbind with `.None` and prepare before calling `remove_ray_emission`.
+
+## Capture
+
+Use one `mycelium.render.StagingRing` per stream. Rings placed in
+`bridge.captures` are released by the bridge. Acquire a slot and encode
+the copy, then request mapping on the host after submission. Signal
+`mapped(buffer, ok)` from the completion path. Poll ready slots, consume
+the padded bytes, unmap and recycle. A full ring returns no slot. Resize
+only while idle.
+
+For picking, save `snapshot_sources` alongside each pending readback.
+Resolve the first Rg32Uint word against that snapshot, so later slot reuse
+cannot change the result. The pinned raster shader writes the stable object
+index plus one in the first word and zero in the second. Primitive IDs are
+unavailable. The bridge tracks SGL's lowest-vacant-slot order for every
+insertion and removal.
+The mock records commands but does not rasterize pixels.
+
+## Allocation boundary
+
+The guarded test suite measures extraction/preparation and complete submitted
+frames (including `sgl.r3d`, `sgl.r2d`, `sgl.audio`, `sgl.input`, and
+`StagingRing` readback) under `@budget(max_heap_allocs: 0)` and
+`sgl.gpu_mock.Record.resources()`, requiring zero CPU heap allocations and zero
+GPU resource creations once warmed, plus zero leaked GPU handles on release.
+Extraction visits the borrowed ECS sound ring and reuses the event batch,
+including on ticks with fresh one-shots.
