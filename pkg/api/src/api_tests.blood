@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.api
+
+@budget(max_heap_allocs: 0)
+priv fn spatial_step(chunk: mycelium.schema.ChunkCoord) {
+    let t = WorldTransform3d { chunk, local: Transform3d.from_xyz(-0.125, -64.0, 96.25) }
+    t.normalize(32.0)
+    assert t.chunk == mycelium.schema.ChunkCoord.new(9999, -2, -9997)
+    assert t.local.position == math.Vec3.new(31.875, 0.0, 0.25)
+    assert t.relative_to_chunk(chunk, 32.0) == math.Vec3.new(-0.125, -64.0, 96.25)
+    let p = WorldPos3d.from_chunk_and_local_normalized(chunk, math.Vec3.new(32.0, -0.5, -32.25), 32.0)
+    assert p.chunk == mycelium.schema.ChunkCoord.new(10001, -1, -10002)
+    assert p.local == math.Vec3.new(0.0, 31.5, 31.75)
+    let next = p.add_offset(math.Vec3.new(-0.00048828125, 0.0, 0.25), 32.0)
+    assert next.relative_to(p.chunk, 32.0) == math.Vec3.new(-0.00048828125, 31.5, 32.0)
+    assert p.delta_to(next, 32.0) == math.Vec3.new(-0.00048828125, 0.0, 0.25)
+    assert next.distance_squared_to(p, 32.0) == 0.0625002384185791
+}
+test "large-world carry, negative exact multiples and submillimetre seam deltas" {
+    spatial_step(mycelium.schema.ChunkCoord.new(10000, 0, -10000))
+    let t = Transform3d.from_xyz(2.0, 3.0, -4.0)
+    t.scale = math.Vec3.new(3.0, 1.0, 1.0)
+    t.rotation = math.Quat.from_rotation_y(std.f32.HALF_PI)
+    assert t.to_mat4().transform_point3(math.Vec3.X).sub(math.Vec3.new(2.0, 3.0, -7.0)).length() < 0.00001
+}
+
+test "finite canonical radians, positive zero and signed half turns" {
+    for angle in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -0.0f32, -std.f32.TAU] {
+        assert PlayerAim.canonical_yaw(angle).to_bits() == 0
+    }
+    for angle in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -0.0f32] {
+        assert PlayerAim.clamp_pitch(angle).to_bits() == 0
+    }
+    assert PlayerAim.canonical_yaw(std.f32.PI) == std.f32.PI
+    assert PlayerAim.canonical_yaw(-std.f32.PI) == std.f32.PI
+    assert std.f32.abs(PlayerAim.canonical_yaw(std.f32.TAU + 0.25) - 0.25) < 0.000001
+    assert std.f32.abs(PlayerAim.canonical_yaw(-std.f32.TAU + 0.25) - 0.25) < 0.000001
+    assert std.f32.abs(PlayerAim.wrap_angle_pi(-std.f32.TAU - 0.25) + 0.25) < 0.000001
+    assert std.f32.abs(PlayerAim.clamp_pitch(2.0) * 180.0 / std.f32.PI - 89.0) < 0.00001
+    assert std.f32.abs(PlayerAim.clamp_pitch(-2.0) * 180.0 / std.f32.PI + 89.0) < 0.00001
+}
+@budget(max_heap_allocs: 0)
+priv fn check_look(aim: PlayerAim) {
+    assert aim.look_quat().mul_vec3(math.Vec3.NEG_Z).sub(aim.forward()).length() < 0.00001
+    assert aim.yaw_quat().mul_vec3(math.Vec3.X).sub(aim.flat_right()).length() < 0.00001
+}
+test "Y-up yaw and local pitch agree with the rotated camera basis" {
+    let zero = PlayerAim {}
+    assert zero.forward() == math.Vec3.NEG_Z && zero.flat_forward() == math.Vec3.NEG_Z
+    assert zero.flat_right() == math.Vec3.X
+    let turn = PlayerAim { yaw: std.f32.HALF_PI, pitch: std.f32.PI / 6.0 }
+    assert turn.flat_forward().add(math.Vec3.X).length() < 0.00001
+    assert turn.forward().sub(math.Vec3.new(-0.8660254, 0.5, 0.0)).length() < 0.00001
+    check_look(turn)
+    check_look(PlayerAim { yaw: -1.37, pitch: -0.65 })
+}
+
+test "compatible hosts accept the module and reject each incompatible header" {
+    let host = LogicModuleHeader.current()
+    let candidate = LogicModuleHeader.current()
+    candidate.verify_compatible(host)?
+    candidate.magic = 0
+    assert (try candidate.verify_compatible(host)) is .Err(.BadMagic)
+    candidate = host
+    candidate.abi_version += 1
+    assert (try candidate.verify_compatible(host)) is .Err(.VersionMismatch)
+    candidate = host
+    candidate.compiler_version_hash = candidate.compiler_version_hash ^ 1
+    assert (try candidate.verify_compatible(host)) is .Err(.CompilerMismatch)
+    candidate = host
+    candidate.engine_api_hash[31] = candidate.engine_api_hash[31] ^ 1
+    assert (try candidate.verify_compatible(host)) is .Err(.ApiMismatch)
+}
+
+test "normal and replay scheduling in standalone, server and client worlds" {
+    let domains = [SystemDomain.Authority, SystemDomain.Predicted, SystemDomain.Presentation]
+    let roles = [SimRole.Standalone, SimRole.Server, SimRole.Client]
+    let normal = [[true, true, true], [true, true, false], [false, true, true]]
+    let replay = [false, true, false]
+    for i in 0..3 {
+        for j in 0..3 {
+            assert domains[j].runs_in_role(roles[i], false) == normal[i][j]
+            assert domains[j].runs_in_role(roles[i], true) == replay[j]
+        }
+    }
+}
+
+test "schema slots resolve against each world's table and reject missing bindings" {
+    let m = ModuleManifest { components: [Transform3d.schema(), GameplayPause.schema()] }
+    let ids = [mycelium.schema.ComponentId.UNBOUND; 2]
+    m.bind_ids({ name => .Some(mycelium.schema.ComponentId { value: if name == "gameplay_pause" { 7 } else { 21 } }) }, mut ids)?
+    assert ids[0].value == 21 && ids[1].value == 7
+    m.bind_ids({ name => .Some(mycelium.schema.ComponentId { value: if name == "transform3d" { 1 } else { 2 } }) }, mut ids)?
+    assert ids[0].value == 1 && ids[1].value == 2
+    assert (try m.bind_ids({ _ => .None }, mut ids)) is .Err(.UnknownComponent(_))
+}
+
+test "capsule stops against world solids and passes excluded layers" {
+    let world = sgl.physics.ColliderSet.new<math.Vec3>(4.0)
+    let wall = sgl.physics.Collider.new<math.Vec3>(7, .Box { half: math.Vec3.new(0.5, 4.0, 4.0) }, math.Vec3.new(3.0, 0.0, 0.0))
+    let _ = world.insert(wall.with_layers(LAYER_WORLD_SOLID))
+    let m = Mover3d { velocity: math.Vec3.new(8.0, 0.0, 0.0), collision_mask: LAYER_WORLD_SOLID }
+    let config = sgl.physics.MoverConfig.new(m.settings(0.0001))
+    let blocked = m.state(math.Vec3.ZERO, .None)
+    let contacts = sgl.physics.move_and_slide(mut blocked, m.body(), 0.5, world, config, m.options())?
+    assert contacts.wall && contacts.last_wall_id == .Some(7)
+    assert blocked.position.x > 2.0 && blocked.position.x <= 2.1
+    m.collision_mask = LAYER_SENSOR
+    let free = m.state(math.Vec3.ZERO, .None)
+    let _ = sgl.physics.move_and_slide(mut free, m.body(), 0.5, world, config, m.options())?
+    assert free.position.x == 4.0
+}
+
+@derive(Copy)
+priv struct TestWorld {
+    entities: [mycelium.schema.EntityId; 1],
+    pause: [u8; 1] = [0],
+    player_ids: [u32; 0] = [],
+    rng: sgl.core.Rng = sgl.core.Rng.from_seed(71),
+}
+
+impl WorldView for TestWorld {
+    fn is_alive(w: TestWorld, entity: mycelium.schema.EntityId) -> bool { entity == w.entities[0] }
+    fn entity_flags(w: TestWorld, entity: mycelium.schema.EntityId) -> Option<mycelium.schema.EntityFlags> {
+        if w.is_alive(entity) { .Some(mycelium.schema.EntityFlags.ENABLED) } else { .None }
+    }
+    fn component_id(w: TestWorld, slug: str) -> Option<mycelium.schema.ComponentId> {
+        if slug == "gameplay_pause" { .Some(mycelium.schema.ComponentId { value: 23 }) } else { .None }
+    }
+    fn read_component(w: TestWorld, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, mut row: [u8]) -> bool {
+        if !w.is_alive(entity) || id.value != 23 { return false }
+        row[0] = w.pause[0]
+        true
+    }
+    fn read_pages(w: TestWorld, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], [u8]) -> ()) {
+        if id.value == 23 { visit(w.entities, w.pause) }
+    }
+    fn write_pages(mut w: TestWorld, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], mut [u8]) -> ()) {
+        if id.value == 23 { visit(w.entities, mut w.pause) }
+    }
+    fn read_events(w: TestWorld, slug_hash: u64, visit: [u8] -> ()) {}
+    fn read_intents(w: TestWorld, slug_hash: u64, visit: (u32, [u8]) -> ()) {}
+    fn read_tuner(w: TestWorld, slug_hash: u64, mut row: [u8]) -> bool { false }
+    fn resolve_symbol(w: TestWorld, id: mycelium.schema.SymbolId) -> Option<view str> { .None }
+    fn read_blob(w: TestWorld, id: mycelium.schema.BlobId) -> Option<[u8]> { .None }
+    fn players(w: TestWorld) -> [u32] { w.player_ids }
+    fn player_aim(w: TestWorld, player: u32) -> PlayerAim { PlayerAim {} }
+    fn action_held(w: TestWorld, player: u32, action: u64) -> bool { false }
+    fn action_value(w: TestWorld, player: u32, action: u64) -> f32 { 0.0 }
+    fn presentation_input(w: TestWorld) -> mycelium.schema.PresentationInput { mycelium.schema.PresentationInput {} }
+    fn random_u64(mut w: TestWorld) -> u64 { w.rng.u64(0, std.u64.MAX) }
+}
+
+@derive(Copy)
+priv struct TestQueue {
+    spawn_id: mycelium.schema.EntityId,
+    spawned_flags: mycelium.schema.EntityFlags = mycelium.schema.EntityFlags.NONE,
+    inserted: Option<mycelium.schema.EntityId> = .None,
+    pause: GameplayPause = GameplayPause {},
+    removed: Option<mycelium.schema.EntityId> = .None,
+    component: mycelium.schema.ComponentId = mycelium.schema.ComponentId.UNBOUND,
+}
+
+impl CommandQueue for TestQueue {
+    fn spawn(mut q: TestQueue, flags: mycelium.schema.EntityFlags) -> mycelium.schema.EntityId {
+        q.spawned_flags = flags
+        q.spawn_id
+    }
+    fn despawn(mut q: TestQueue, entity: mycelium.schema.EntityId) {}
+    fn insert(mut q: TestQueue, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) {
+        q.inserted = .Some(entity)
+        q.component = id
+        q.pause = GameplayPause.read_bytes(row)
+    }
+    fn remove(mut q: TestQueue, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) {
+        q.removed = .Some(entity)
+        q.component = id
+    }
+    fn emit_event(mut q: TestQueue, slug_hash: u64, row: [u8]) {}
+    fn send_intent(mut q: TestQueue, player: u32, slug_hash: u64, row: [u8]) {}
+    fn write_tuner(mut q: TestQueue, slug_hash: u64, row: [u8]) {}
+    fn intern_symbol(mut q: TestQueue, text: str) -> mycelium.schema.SymbolId { mycelium.schema.SymbolId.EMPTY }
+    fn alloc_blob(mut q: TestQueue, bytes: [u8]) -> mycelium.schema.BlobId { mycelium.schema.BlobId.EMPTY }
+    fn set_bot_action(mut q: TestQueue, player: u32, action: u64, held: bool, value: f32) {}
+    fn set_bot_aim(mut q: TestQueue, player: u32, aim: PlayerAim) {}
+}
+
+priv fn toggle<W: WorldView, Q: CommandQueue>(id: mycelium.schema.ComponentId, mut world: W, mut commands: Q) {
+    world.write_pages(id, { entities, row =>
+        let pause = GameplayPause.read_bytes(row)
+        pause.active = !pause.active
+        pause.write_bytes(mut row)
+        if !pause.active { commands.remove(entities[0], id) }
+    })
+}
+
+@derive(Copy)
+priv struct Landscape<W, Q> { world: W, commands: Q }
+impl<W: WorldView, Q: CommandQueue> LogicModule for Landscape<W, Q> {
+    fn run_system(mut module: Landscape<W, Q>, index: u64, frame: SystemFrame,
+        ids: [mycelium.schema.ComponentId]) {
+        if index != 0 { return }
+        toggle(ids[0], mut module.world, mut module.commands)
+    }
+    fn step_probe(mut module: Landscape<W, Q>, index: u64, step: u64, frame: SystemFrame,
+        ids: [mycelium.schema.ComponentId]) -> Option<ProbeOutcome> {
+        if index != 0 || step == 0 { return .None }
+        let resumed = false
+        module.world.read_pages(ids[0], { _, row => resumed = !GameplayPause.read_bytes(row).active })
+        .Some(ProbeOutcome { passed: resumed, ticks_run: step })
+    }
+    fn manifest(module: Landscape<W, Q>) -> ModuleManifest {
+        ModuleManifest {
+            components: [GameplayPause.schema()],
+            systems: [SystemDescriptor { slug: "toggle" }],
+            probes: [ProbeDescriptor { slug: "resumed" }],
+            procgen_stages: [ProcGenDescriptor { slug: "terrain" }, ProcGenDescriptor { slug: "biome" }],
+        }
+    }
+    fn generate(module: Landscape<W, Q>, index: u64, mut ctx: ChunkGenCtx, mut output: ChunkGenOutput) {
+        output.height_samples.push(TerrainSample { height: ctx.rng.f32(), material_id: index.to_u16() })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sample_stage<M: LogicModule>(game: M, manifest: ModuleManifest, index: u64,
+    chunk: mycelium.schema.ChunkCoord, mut output: ChunkGenOutput) {
+    let hash = mycelium.schema.fnv1a_64(manifest.procgen_stages[index].slug)
+    let ctx = ChunkGenCtx.new(37, chunk, 32.0, hash)
+    game.generate(index, mut ctx, mut output)
+}
+test "static module dispatch separates chunk and stage streams across scheduling orders" {
+    let .Some(entity) = mycelium.schema.EntityId.new(4, 2) else { assert false; return }
+    let game = Landscape { world: TestWorld { entities: [entity] }, commands: TestQueue { spawn_id: entity } }
+    let manifest = game.manifest()
+    let directory = manifest.logic_vtable()
+    let output = ChunkGenOutput { height_samples: Vec.with_capacity<TerrainSample>(5) }
+    let c = mycelium.schema.ChunkCoord.new(-1, 0, 2)
+    for i in 0..directory.procgen_stages { sample_stage(game, manifest, i, c, mut output) }
+    sample_stage(game, manifest, 0, mycelium.schema.ChunkCoord.new(2, 0, -1), mut output)
+    sample_stage(game, manifest, 1, c, mut output)
+    sample_stage(game, manifest, 0, c, mut output)
+    let samples = output.height_samples
+    assert samples[0].height != samples[1].height && samples[0].height != samples[2].height
+    assert samples[0] == samples[4] && samples[1] == samples[3]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn replay(m: ModuleManifest, frame: SystemFrame) -> u64 {
+    let count = 0u64
+    let ids: [mycelium.schema.ComponentId; 0] = []
+    for i in 0..m.systems.len() {
+        m.run_system(i, frame, ids, { index, _, _ => count += 1u64 << index })
+    }
+    count
+}
+test "prediction dispatch excludes presentation and systems from a later phase" {
+    let m = ModuleManifest { systems: [
+        SystemDescriptor { slug: "hud", domain: .Presentation },
+        SystemDescriptor { slug: "move", domain: .Predicted },
+        SystemDescriptor { slug: "contact", phase: .PostSim, domain: .Predicted },
+    ] }
+    let frame = SystemFrame { tick: 21, fixed_dt: 0.016, chunk_size: 32.0,
+        role: .Client, phase: .Gameplay, system_index: 0, lane: 0, is_prediction_step: true }
+    assert replay(m, frame) == 2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dispatch_toggle<M: LogicModule>(mut game: M, m: ModuleManifest, frame: SystemFrame,
+    ids: [mycelium.schema.ComponentId]) {
+    m.run_system(0, frame, ids, { index, f, bound => game.run_system(index, f, bound) })
+}
+
+priv fn probe_resume<M: LogicModule>(mut game: M, m: ModuleManifest, step: u64, frame: SystemFrame,
+    ids: [mycelium.schema.ComponentId]) -> Option<ProbeOutcome> {
+    m.step_probe(0, step, frame, ids, { index, tick, f, bound => game.step_probe(index, tick, f, bound) })
+}
+
+test "bound system updates a host page, queues removal and exposes the resulting state to a probe" {
+    let .Some(entity) = mycelium.schema.EntityId.new(7, 3) else { assert false; return }
+    let game = Landscape { world: TestWorld { entities: [entity] }, commands: TestQueue { spawn_id: entity } }
+    let m = game.manifest()
+    let ids = [mycelium.schema.ComponentId.UNBOUND]
+    m.bind_ids({ slug => game.world.component_id(slug) }, mut ids)?
+    let frame = SystemFrame { tick: 4, fixed_dt: 0.016, chunk_size: 32.0, role: .Server,
+        phase: .Gameplay, system_index: 0, lane: 0 }
+    assert probe_resume(mut game, m, 0, frame, ids) is .None
+    dispatch_toggle(mut game, m, frame, ids)
+    assert game.world.pause[0] == 1 && game.commands.removed is .None
+    let .Some(paused) = probe_resume(mut game, m, 1, frame, ids) else { assert false; return }
+    assert !paused.passed
+    frame.tick += 1
+    dispatch_toggle(mut game, m, frame, ids)
+    assert game.world.pause[0] == 0
+    assert game.commands.removed == .Some(entity) && game.commands.component.value == 23
+    let .Some(resumed) = probe_resume(mut game, m, 2, frame, ids) else { assert false; return }
+    assert resumed.passed && resumed.ticks_run == 2
+}
+
+test "normalization applies the full signed shift and retains overflow at both chunk limits" {
+    let p = WorldPos3d.from_chunk_and_local_normalized(mycelium.schema.ChunkCoord.new(-1, 0, 7),
+        math.Vec3.new(68719476736.0, -68719476736.0, -0.0000001), 32.0)
+    assert p.chunk == mycelium.schema.ChunkCoord.new(std.i32.MAX, std.i32.MIN, 7)
+    assert p.local == math.Vec3.ZERO
+    let outside = p.add_offset(math.Vec3.new(64.0, -64.0, 0.0), 32.0)
+    assert outside.chunk == p.chunk
+    assert outside.local == math.Vec3.new(64.0, -64.0, 0.0)
+    let partial = WorldPos3d.from_chunk_and_local_normalized(
+        mycelium.schema.ChunkCoord.new(std.i32.MAX - 1, std.i32.MIN + 1, 0),
+        math.Vec3.new(65.0, -65.0, 0.0), 32.0)
+    assert partial.chunk == mycelium.schema.ChunkCoord.new(std.i32.MAX, std.i32.MIN, 0)
+    assert partial.local == math.Vec3.new(33.0, -33.0, 0.0)
+}
+
+test "hot headers reject different compiler commits, store vintages and reserved bits on either side" {
+    let host = LogicModuleHeader.for_compiler("blood 0.0.22 (#609f4152, store vintage #97d9c993)")
+    let commit = LogicModuleHeader.for_compiler("blood 0.0.22 (#609f4153, store vintage #97d9c993)")
+    let store = LogicModuleHeader.for_compiler("blood 0.0.22 (#609f4152, store vintage #97d9c994)")
+    assert (try commit.verify_compatible(host)) is .Err(.CompilerMismatch)
+    assert (try store.verify_compatible(host)) is .Err(.CompilerMismatch)
+    let reserved = host
+    reserved.reserved = 1
+    assert (try reserved.verify_compatible(host)) is .Err(.BadReserved)
+    assert (try host.verify_compatible(reserved)) is .Err(.BadReserved)
+    assert (try reserved.verify_compatible(reserved)) is .Err(.BadReserved)
+}
+
+test "manifest UTF-8 preserves binding and dispatch order, dependencies and signed priorities" {
+    let m = ModuleManifest {
+        components: [Transform3d.schema(), GameplayPause.schema()],
+        events: [PlaySoundEvent.schema()], tuners: builtin_tuner_descriptors(), intents: [Transform2d.schema()],
+        systems: [SystemDescriptor { slug: "move", domain: .Predicted, before: ["aim"], after: ["input"] },
+            SystemDescriptor { slug: "aim", phase: .PostSim }],
+        procgen_stages: [ProcGenDescriptor { slug: "terrain", priority: -2 }],
+        probes: [ProbeDescriptor { slug: "walk", description: "walk \"north\" →" }],
+    }
+    let directory = m.logic_vtable()
+    let wire = m.to_json().encode()
+    let json = std.json.Value.parse_bytes(wire[..directory.manifest_bytes])?
+    let components = json.get("components")?
+    assert components.at(0)?.get("descriptor")?.get("slug")?.as_str() == .Some("transform3d")
+    assert components.at(1)?.get("default_bytes")?.as_str() == .Some("00")
+    assert json.get("events")?.at(0)?.get("descriptor")?.get("slug")?.as_str() == .Some("play_sound")
+    assert json.get("tuners")?.at(0)?.get("descriptor")?.get("tuneable")?.as_bool() == .Some(true)
+    assert json.get("intents")?.at(0)?.get("descriptor")?.get("slug")?.as_str() == .Some("transform2d")
+    let systems = json.get("systems")?
+    assert systems.at(0)?.get("domain")?.as_str() == .Some("Predicted")
+    assert systems.at(0)?.get("before")?.at(0)?.as_str() == .Some("aim")
+    assert systems.at(0)?.get("after")?.at(0)?.as_str() == .Some("input")
+    assert systems.at(1)?.get("phase")?.as_str() == .Some("PostSim")
+    assert json.get("procgen_stages")?.at(0)?.get("priority")?.as_i64() == .Some(-2)
+    assert json.get("probes")?.at(0)?.get("description")?.as_str() == .Some("walk \"north\" →")
+}
+
+// Exercise the copied schema as a decoder. The payload tag, field offsets,
+// padding and array stride must agree with these independently authored rows.
+test "manifest reconstructs nested layouts, defaults and dispatch metadata from UTF-8" {
+    let speed = mycelium.schema.FieldDescriptor.new("speed", .U16, 4)
+    speed.tune = .Some(mycelium.schema.TuneRange { min: -1.25, max: 1024.5, step: 0.1, unit: "m/s" })
+    let mode: mycelium.schema.FieldKind = .Enum { slug: "mode", size: 8, variants: [
+        mycelium.schema.VariantDescriptor { name: "Idle", discriminant: 9, fields: [] },
+        mycelium.schema.VariantDescriptor { name: "Run", discriminant: 513, fields: [speed] },
+    ] }
+    let sample: mycelium.schema.FieldKind = .Record { slug: "sample", size: 8, fields: [
+        mycelium.schema.FieldDescriptor.new("mode", mode, 0),
+    ] }
+    let samples: mycelium.schema.FieldKind = .Array { elem: Box.new(sample), len: 2, stride: 12 }
+    let d = mycelium.schema.Descriptor.new("motion", 4, [
+        mycelium.schema.FieldDescriptor.new("samples", samples, 0),
+    ], [9,0,0,0, 0,0,0,0, 0,0,0,0, 1,2,0,0, 44,1,0,0, 0,0,0,0])
+    d.flags = mycelium.schema.ComponentFlags { value: 0x800b }
+    let m = ModuleManifest {
+        header: LogicModuleHeader.for_compiler("test compiler"), components: [d],
+        events: [PlaySoundEvent.schema()], tuners: builtin_tuner_descriptors(), intents: [Transform2d.schema()],
+        systems: [SystemDescriptor { slug: "move", phase: .Physics, domain: .Predicted,
+            before: ["aim", "draw"], after: ["input"] }, SystemDescriptor { slug: "aim" }],
+        procgen_stages: [ProcGenDescriptor { slug: "terrain", priority: -8 }],
+        probes: [ProbeDescriptor { slug: "walk", description: "walk →" }],
+    }
+    let loaded = ModuleManifest.from_json(m.to_json())?
+    assert loaded.header == m.header
+    let row = loaded.components[0]
+    assert row.layout_hash() == m.components[0].layout_hash()
+    assert row.fields == m.components[0].fields && row.flags == m.components[0].flags
+    assert std.bytes.eq(row.default_bytes, m.components[0].default_bytes)
+    let wire = loaded.to_json().encode()
+    let copied = ModuleManifest.from_json(std.json.Value.parse_bytes(wire)?)?
+    let sample_row = copied.components[0]
+    let symbols = mycelium.schema.SymbolTable.new()
+    let decoded = mycelium.schema.encode_component_json(sample_row, sample_row.default_bytes, symbols)?
+    assert decoded == std.json.Value.parse(r#"{"samples":[{"mode":"Idle"},{"mode":{"Run":{"speed":300}}}]}"#)?
+    let .Array { elem, .. } = sample_row.fields[0].kind else { assert false; return }
+    let .Record { fields, .. } = elem.view() else { assert false; return }
+    let .Enum { variants, .. } = fields[0].kind else { assert false; return }
+    let .Some(tune) = variants[1].fields[0].tune else { assert false; return }
+    assert tune.min == -1.25 && tune.max == 1024.5 && tune.step == 0.1 && tune.unit == "m/s"
+    assert loaded.events[0].layout_hash() == m.events[0].layout_hash()
+    assert loaded.tuners[0].fields == m.tuners[0].fields
+    assert loaded.intents[0].layout_hash() == m.intents[0].layout_hash()
+    assert loaded.systems.len() == m.systems.len()
+    for i in 0..loaded.systems.len() {
+        let a = loaded.systems[i]
+        let b = m.systems[i]
+        assert a.slug == b.slug && a.phase == b.phase && a.domain == b.domain
+        assert a.before == b.before && a.after == b.after
+    }
+    assert loaded.procgen_stages[0].slug == "terrain" && loaded.procgen_stages[0].priority == -8
+    assert loaded.probes[0].slug == "walk" && loaded.probes[0].description == "walk →"
+}
+
+test "manifest rejects a substituted layout digest and invalid defaults outside the digest" {
+    let m = ModuleManifest { intents: [GameplayPause.schema()] }
+    let wire = m.to_json().encode()
+    let swapped = wire.replace(m.intents[0].layout_hash().to_hex(), Transform3d.schema().layout_hash().to_hex())
+    assert (try ModuleManifest.from_json(std.json.Value.parse(swapped)?)) is .Err(.LayoutMismatch)
+    m.intents[0].default_bytes[0] = 2
+    assert (try ModuleManifest.from_json(m.to_json())) is .Err(.InvalidDescriptor)
+    assert (try ModuleManifest.from_json(.Null)) is .Err(.Malformed)
+}
+
+// Test loader for a world with one registered row type. Only buffers and
+// flat values are visible to the caller. The host context owns both traits.
+@budget(max_heap_allocs: 0)
+priv fn host_call<W: WorldView, Q: CommandQueue>(mut ctx: Landscape<W, Q>, call: AbiHostCall,
+    input: [u8], mut output: [u8]) -> AbiHostResult {
+    let bad = AbiHostResult { status: .BadArg, value0: 0, value1: 0, out_len: 0 }
+    if call.in_len != input.len() || call.out_cap != output.len() { return bad }
+    let result = AbiHostResult { status: .Ok, value0: 0, value1: 0, out_len: 0 }
+    match call.op {
+        .ReadComponent | .Insert => {
+            let .Some(entity) = mycelium.schema.EntityId.from_raw(call.arg0) else { return bad }
+            let .Some(id) = ctx.world.component_id("gameplay_pause") else { return bad }
+            if call.arg1 != id.value.to_u64() { result.status = .NotBound; return result }
+            if call.op == .Insert {
+                if call.in_len != GameplayPause.ROW_SIZE { return bad }
+                ctx.commands.insert(entity, id, input)
+            } else if call.out_cap < GameplayPause.ROW_SIZE {
+                result.status = .BufferTooSmall
+                result.out_len = GameplayPause.ROW_SIZE
+            } else if ctx.world.read_component(entity, id, mut output[..GameplayPause.ROW_SIZE]) {
+                result.out_len = GameplayPause.ROW_SIZE
+            } else { result.status = .NotBound }
+        },
+        .Spawn => {
+            if call.arg0 > 65535 { return bad }
+            result.value0 = ctx.commands.spawn(mycelium.schema.EntityFlags { value: call.arg0.to_u16() }).raw()
+        },
+        .RandomU64 => result.value0 = ctx.world.random_u64(),
+        _ => return bad,
+    }
+    result
+}
+
+test "host callback copies a live component into a queued spawn and advances the host random stream" {
+    let .Some(source) = mycelium.schema.EntityId.new(11, 7) else { assert false; return }
+    let .Some(target) = mycelium.schema.EntityId.new_local(17, 3) else { assert false; return }
+    let ctx = Landscape {
+        world: TestWorld { entities: [source], pause: [1] },
+        commands: TestQueue { spawn_id: target },
+    }
+    let .Some(id) = ctx.world.component_id("gameplay_pause") else { assert false; return }
+    let empty: [u8; 0] = []
+    let bytes = [0xa5u8; 2]
+    let read = AbiHostCall { op: .ReadComponent, arg0: source.raw(), arg1: id.value.to_u64(), in_len: 0, out_cap: 0 }
+    let short = host_call(mut ctx, read, [], mut empty)
+    assert short.status == .BufferTooSmall && short.out_len == GameplayPause.ROW_SIZE
+    read.out_cap = bytes.len()
+    let copied = host_call(mut ctx, read, [], mut bytes)
+    assert copied.status == .Ok && copied.out_len == 1 && bytes[1] == 0xa5
+    let spawn = AbiHostCall { op: .Spawn, arg0: mycelium.schema.EntityFlags.DEFAULT_ACTOR.value.to_u64(),
+        arg1: 0, in_len: 0, out_cap: 0 }
+    let spawned = host_call(mut ctx, spawn, [], mut empty)
+    assert spawned.status == .Ok && ctx.commands.spawned_flags == mycelium.schema.EntityFlags.DEFAULT_ACTOR
+    let insert = AbiHostCall { op: .Insert, arg0: spawned.value0, arg1: id.value.to_u64(), in_len: copied.out_len, out_cap: 0 }
+    assert host_call(mut ctx, insert, bytes, mut empty).status == .BadArg
+    assert ctx.commands.inserted is .None
+    assert host_call(mut ctx, insert, bytes[..copied.out_len], mut empty).status == .Ok
+    bytes[0] = 0
+    assert ctx.commands.inserted == .Some(target) && ctx.commands.component == id && ctx.commands.pause.active
+    let reference = ctx.world
+    let draw = AbiHostCall { op: .RandomU64, arg0: 0, arg1: 0, in_len: 0, out_cap: 0 }
+    for _ in 0..2 {
+        let random = host_call(mut ctx, draw, [], mut empty)
+        assert random.status == .Ok && random.value0 == reference.random_u64()
+    }
+}
+
+priv fn nested_record_descriptor(depth: u32) -> mycelium.schema.Descriptor {
+    let kind: mycelium.schema.FieldKind = .U32
+    for i in 0..depth {
+        kind = .Record {
+            slug: "lvl_${i}",
+            size: 4,
+            fields: [mycelium.schema.FieldDescriptor.new("inner", move kind, 0)],
+        }
+    }
+    mycelium.schema.Descriptor.new("nested", 4, [mycelium.schema.FieldDescriptor.new("root", move kind, 0)], Vec.filled(4, 0u8))
+}
+
+test "manifest JSON enforces MAX_MANIFEST_FIELD_DEPTH without hitting Blood's JSON parse cap" {
+    let deep_ok = ModuleManifest { components: [nested_record_descriptor(MAX_MANIFEST_FIELD_DEPTH)] }
+    let wire = deep_ok.to_json().encode()
+    let parsed_json = std.json.Value.parse(wire)?
+    let roundtrip = ModuleManifest.from_json(parsed_json)?
+    assert roundtrip.components[0].layout_hash() == deep_ok.components[0].layout_hash()
+
+    let too_deep = ModuleManifest { components: [nested_record_descriptor(MAX_MANIFEST_FIELD_DEPTH + 1)] }
+    let crafted = too_deep.to_json()
+    assert (try ModuleManifest.from_json(crafted)) is .Err(.MaxDepthExceeded)
+}

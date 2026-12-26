@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.api
+
+pub const LOGIC_MODULE_MAGIC: u64 = 0x4d5943454c4f4749
+pub const LOGIC_ABI_VERSION: u32 = 2
+
+/// HOT-1 exports resolved by mycelium.loader for each native generation.
+pub const LOGIC_ENTRY_SYMBOL: str = "mycelium_logic_entry"
+pub const LOGIC_MANIFEST_SYMBOL: str = "mycelium_logic_manifest"
+pub const LOGIC_BIND_IDS_SYMBOL: str = "mycelium_logic_bind_ids"
+pub const LOGIC_RUN_SYSTEM_SYMBOL: str = "mycelium_logic_run_system"
+pub const LOGIC_STEP_PROBE_SYMBOL: str = "mycelium_logic_step_probe"
+pub const LOGIC_GENERATE_CHUNK_SYMBOL: str = "mycelium_logic_generate_chunk"
+
+/// Hash the complete blood --version identity, including commit and store vintage.
+pub fn compiler_version_hash_for(compiler_identity: str) -> u64 {
+    mycelium.schema.fnv1a_64(compiler_identity)
+}
+/// Static builds only. Native dev-hot hosts and wrappers must use for_compiler.
+pub fn compiler_version_hash() -> u64 {
+    compiler_version_hash_for("Blood 0.0.22/abi-${LOGIC_ABI_VERSION}")
+}
+priv fn hash_registry(mut h: sgl.core.StateHasher, rows: [mycelium.schema.Descriptor]) {
+    h.u64(rows.len())
+    for d in rows {
+        h.bytes(d.layout_hash().bytes)
+        h.u16(d.flags.value)
+    }
+}
+/// Registration-time work only. Registry order is part of the ABI.
+pub fn engine_api_hash() -> sgl.core.Digest {
+    let h = sgl.core.StateHasher.new()
+    h.bytes("mycelium.api")
+    h.u32(LOGIC_ABI_VERSION)
+    hash_registry(mut h, builtin_component_descriptors())
+    hash_registry(mut h, builtin_event_descriptors())
+    hash_registry(mut h, builtin_tuner_descriptors())
+    h.finish()
+}
+
+@derive(Copy, Eq, Show)
+pub enum AbiError { BadMagic, VersionMismatch, BadReserved, CompilerMismatch, ApiMismatch }
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct LogicModuleHeader {
+    pub magic: u64,
+    pub abi_version: u32,
+    pub reserved: u32 = 0,
+    pub compiler_version_hash: u64,
+    pub engine_api_hash: [u8; 32],
+}
+priv fn module_header(compiler_hash: u64) -> LogicModuleHeader {
+    LogicModuleHeader {
+        magic: LOGIC_MODULE_MAGIC, abi_version: LOGIC_ABI_VERSION,
+        compiler_version_hash: compiler_hash, engine_api_hash: engine_api_hash().bytes,
+    }
+}
+/// For statically linked modules only.
+pub fn LogicModuleHeader.current() -> LogicModuleHeader {
+    module_header(compiler_version_hash())
+}
+/// Native dev-hot hosts and generated wrappers must each supply their exact
+/// blood --version string, including commit and store vintage.
+pub fn LogicModuleHeader.for_compiler(compiler_identity: str) -> LogicModuleHeader {
+    module_header(compiler_version_hash_for(compiler_identity))
+}
+pub fn LogicModuleHeader.verify_compatible(candidate: LogicModuleHeader, host: LogicModuleHeader) fails { AbiError } {
+    if candidate.magic != LOGIC_MODULE_MAGIC || candidate.magic != host.magic { fail .BadMagic }
+    if candidate.abi_version != host.abi_version { fail .VersionMismatch }
+    if candidate.reserved != 0 || host.reserved != 0 { fail .BadReserved }
+    if candidate.compiler_version_hash != host.compiler_version_hash { fail .CompilerMismatch }
+    if candidate.engine_api_hash != host.engine_api_hash { fail .ApiMismatch }
+}
+
+@repr(C, u32)
+@derive(Copy, Eq)
+pub enum SimRole { Standalone, Server, Client }
+pub fn SimRole.is_authority(role: SimRole) -> bool { role != .Client }
+pub fn SimRole.has_presentation(role: SimRole) -> bool { role != .Server }
+
+@repr(C, u32)
+@derive(Copy, Eq)
+pub enum SystemPhase { PreSim, Gameplay, Physics, PostSim }
+
+@repr(C, u32)
+@derive(Copy, Eq)
+pub enum SystemDomain { Authority, Predicted, Presentation }
+pub fn SystemDomain.runs_in_role(domain: SystemDomain, role: SimRole, is_prediction_step: bool) -> bool {
+    match domain {
+        .Authority => !is_prediction_step && role.is_authority(),
+        .Predicted => true,
+        .Presentation => !is_prediction_step && role.has_presentation(),
+    }
+}
+
+pub struct SystemDescriptor {
+    pub slug: str,
+    pub phase: SystemPhase = .Gameplay,
+    pub domain: SystemDomain = .Authority,
+    pub before: Vec<str> = [],
+    pub after: Vec<str> = [],
+}
+pub struct ProcGenDescriptor { pub slug: str, pub priority: i32 = 0 }
+pub struct ProbeDescriptor { pub slug: str, pub description: str = "" }
+pub struct ProbeOutcome {
+    pub passed: bool, pub ticks_run: u64, pub message: str = "",
+    pub metrics: std.json.Value = .Null,
+}
+
+/// Owned by one generation. The host copies registration data before unload.
+/// Dispatch indices refer to declaration order, even after schedule sorting.
+pub struct ModuleManifest {
+    pub header: LogicModuleHeader = LogicModuleHeader.current(),
+    pub components: Vec<mycelium.schema.Descriptor> = [],
+    pub events: Vec<mycelium.schema.Descriptor> = [],
+    pub tuners: Vec<mycelium.schema.Descriptor> = [],
+    pub intents: Vec<mycelium.schema.Descriptor> = [],
+    pub systems: Vec<SystemDescriptor> = [],
+    pub procgen_stages: Vec<ProcGenDescriptor> = [],
+    pub probes: Vec<ProbeDescriptor> = [],
+}
+
+/// Blood 0.0.22 assigns tags in declaration order. Ok is 0 through Trapped at 5.
+@repr(C, u32)
+@derive(Copy, Eq, Show)
+pub enum AbiStatus {
+    Ok, BadArg, BufferTooSmall, OutOfBounds, NotBound, Trapped,
+}
+
+/// Tag 0 is invalid (BadArg). Never reorder tags 1 (IsAlive) to 29 (SubmitProbeOutcome).
+@repr(C, u32)
+@derive(Copy, Eq, Show)
+pub enum HostOp {
+    Reserved, IsAlive, EntityFlags, ComponentId, ReadComponent, ReadPages,
+    WritePages, ReadEvents, ReadIntents, ReadTuner, ResolveSymbol,
+    ReadBlob, Players, PlayerAim, ActionHeld, ActionValue,
+    PresentationInput, RandomU64, Spawn, Despawn, Insert,
+    Remove, EmitEvent, SendIntent, WriteTuner, InternSymbol,
+    AllocBlob, SetBotAction, SetBotAim, SubmitProbeOutcome,
+}
+
+/// The host borrows disjoint byte buffers for one synchronous call. Lengths
+/// are bytes. Unused slots are zero. Scalar results use value0, then value1.
+/// IDs and flags are zero-extended, entities use EntityId.raw(), bools use
+/// 0/1, floats use f32 bits. Buffer scalars are little endian. Text is UTF-8.
+///
+/// Arguments in order (arg0, arg1), followed by any input and result:
+/// - IsAlive(entity), EntityFlags(entity) return bool or flags respectively.
+/// - ComponentId takes slug text as input and returns the dense u16 ID.
+/// - ReadComponent(entity, id), ReadTuner(slug_hash) copy one row to output.
+/// - ReadPages(id, page) returns entity count and row size, with u64 entity
+///   IDs then contiguous rows in output. WritePages(id, page) replaces the
+///   rows only, in the same order, from input after host copy-on-write.
+/// - ReadEvents(hash, index), ReadIntents(hash, index) copy one row to
+///   output. ReadIntents also returns the player ID. Indices start at zero.
+/// - ResolveSymbol(id), ReadBlob(id) copy text or bytes to output.
+/// - Players returns count and outputs u32 IDs. PlayerAim(player) outputs
+///   yaw, pitch, delta_yaw, delta_pitch. PresentationInput outputs viewport
+///   x/y, cursor x/y and frame_time_ms. Both use packed f32 lanes.
+/// - ActionHeld(player, action), ActionValue(player, action) return bool
+///   or f32 bits respectively. RandomU64 returns the next host draw.
+/// - Spawn(flags) returns the reserved entity. Despawn(entity), Remove(entity,
+///   id) have no payload. Insert(entity, id), EmitEvent(hash), SendIntent(player,
+///   hash) and WriteTuner(hash) consume one input row.
+/// - InternSymbol takes text, AllocBlob takes bytes. Both return the new ID.
+/// - SetBotAction(player, action) takes a u8 held flag then f32 value.
+///   SetBotAim(player) takes the same bytes as PlayerAim outputs.
+/// - SubmitProbeOutcome delivers a finished ProbeOutcome UTF-8 JSON payload
+///   directly into host-owned storage during step_probe (eliminating
+///   BufferTooSmall retries after host state mutation).
+@repr(C)
+@derive(Copy, Eq)
+pub struct AbiHostCall {
+    pub op: HostOp, pub arg0: u64, pub arg1: u64, pub in_len: u64, pub out_cap: u64,
+}
+
+/// Ok reports bytes written. BufferTooSmall reports required bytes without
+/// writing. BadArg denotes invalid input, NotBound a missing resource or
+/// binding, and OutOfBounds an invalid index (including end of iteration).
+@repr(C)
+@derive(Copy, Eq)
+pub struct AbiHostResult {
+    pub status: AbiStatus, pub value0: u64, pub value1: u64, pub out_len: u64,
+}
+
+/// HOT-1 C declarations shared by mycelium.loader and the generated wrapper.
+/// AbiStatus and HostOp are uint32_t. Structs use natural C alignment.
+///
+///     typedef AbiHostResult (*HostCall)(void *host_ctx, AbiHostCall call,
+///         const uint8_t *in_bytes, uint8_t *out_bytes);
+///     const LogicVTable *mycelium_logic_entry(void);
+///     AbiStatus mycelium_logic_manifest(uint8_t *out, uint64_t cap);
+///     AbiStatus mycelium_logic_bind_ids(void *host_ctx, HostCall host_call,
+///         uint16_t *out_ids, uint64_t count);
+///     AbiStatus mycelium_logic_run_system(uint64_t index, const SystemFrame *frame,
+///         const uint16_t *ids, uint64_t count, void *host_ctx, HostCall host_call);
+///     AbiStatus mycelium_logic_step_probe(uint64_t index, uint64_t step,
+///         const SystemFrame *frame, const uint16_t *ids, uint64_t count,
+///         void *host_ctx, HostCall host_call);
+///     AbiStatus mycelium_logic_generate_chunk(uint64_t index, uint64_t world_seed,
+///         int32_t x, int32_t y, int32_t z, float chunk_size,
+///         uint8_t *out, uint64_t cap, uint64_t *out_len);
+///
+/// Only the entry result is generation-owned. Verify its header before copying
+/// manifest_bytes of UTF-8 JSON without a NUL. Counts and zero-based indices
+/// follow manifest order. bind_ids resolves each component slug via ComponentId
+/// into a host-owned table for this world. count must equal components. Pass
+/// that table back on dispatch. Never retain caller pointers or the callback.
+///
+/// All output buffers use byte capacities except out_ids (u16 elements).
+/// Zero-length buffers may be null. A pending probe returns Ok without calling
+/// SubmitProbeOutcome; a finished probe delivers its UTF-8 JSON ProbeOutcome
+/// via HostOp.SubmitProbeOutcome so step_probe never returns BufferTooSmall
+/// or requires re-execution after mutating host state. generate_chunk is pure
+/// and deterministic from its arguments, so retrying after BufferTooSmall with
+/// a buffer of out_len bytes is safe and idempotent. Generate derives the stage
+/// hash from the indexed slug. Check blood_last_trap_code() immediately after
+/// each export. A nonzero code overrides the return value with Trapped, even
+/// if it appears to be Ok.
+@repr(C)
+pub struct LogicVTable {
+    pub header: LogicModuleHeader,
+    pub components: u64, pub events: u64, pub tuners: u64, pub intents: u64,
+    pub systems: u64, pub procgen_stages: u64, pub probes: u64,
+    pub manifest_bytes: u64,
+}
+/// Build once at registration. Measuring the canonical manifest allocates.
+pub fn ModuleManifest.logic_vtable(m: ModuleManifest) -> LogicVTable {
+    LogicVTable {
+        header: m.header, components: m.components.len(), events: m.events.len(),
+        tuners: m.tuners.len(), intents: m.intents.len(), systems: m.systems.len(),
+        procgen_stages: m.procgen_stages.len(), probes: m.probes.len(),
+        manifest_bytes: m.to_json().encode().len(),
+    }
+}
+
+@derive(Copy, Show)
+pub enum BindingError { WrongSlotCount, UnknownComponent(u64) }
+
+/// Bind per world and generation, never globally. Resolve by slug, including
+/// after migration when a host can assign different dense IDs to the same rows.
+pub fn ModuleManifest.bind_ids(m: ModuleManifest, resolve: str -> Option<mycelium.schema.ComponentId>,
+    mut ids: [mycelium.schema.ComponentId]) fails { BindingError } {
+    if ids.len() != m.components.len() { fail .WrongSlotCount }
+    for i in 0..ids.len() {
+        let d = m.components[i]
+        let .Some(id) = resolve(d.slug) else { fail .UnknownComponent(d.slug_hash) }
+        if id == mycelium.schema.ComponentId.UNBOUND { fail .UnknownComponent(d.slug_hash) }
+        ids[i] = id
+    }
+}
+
+/// Static hosts and native wrappers use the same declaration indices. Blood
+/// 0.0.22 does not support method generics on traits. Implement LogicModule
+/// for a game adapter parameterized by W: WorldView and Q: CommandQueue.
+/// The mutable receiver supplies those host adapters for the duration of a
+/// system or probe call. Authoritative state stays in the host.
+pub trait LogicModule {
+    fn manifest(module: Self) -> ModuleManifest
+    fn run_system(mut module: Self, index: u64, frame: SystemFrame,
+        ids: [mycelium.schema.ComponentId])
+    fn step_probe(mut module: Self, index: u64, step: u64, frame: SystemFrame,
+        ids: [mycelium.schema.ComponentId]) -> Option<ProbeOutcome>
+    fn generate(module: Self, index: u64, mut ctx: ChunkGenCtx, mut output: ChunkGenOutput)
+}
+
+/// Gate the scheduled call before invoking the module's indexed system switch.
+/// The inline callback can borrow the module for this call only.
+pub fn ModuleManifest.run_system(
+    m: ModuleManifest, index: u64, frame: SystemFrame, ids: [mycelium.schema.ComponentId],
+    run: (u64, SystemFrame, [mycelium.schema.ComponentId]) -> (),
+) {
+    let system = m.systems[index]
+    if system.phase == frame.phase && system.domain.runs_in_role(frame.role, frame.is_prediction_step) {
+        run(index, frame, ids)
+    }
+}
+
+/// A pending probe returns None. Only the final outcome owns a message and metrics.
+pub fn ModuleManifest.step_probe(
+    m: ModuleManifest, index: u64, step: u64, frame: SystemFrame, ids: [mycelium.schema.ComponentId],
+    run: (u64, u64, SystemFrame, [mycelium.schema.ComponentId]) -> Option<ProbeOutcome>,
+) -> Option<ProbeOutcome> {
+    assert index < m.probes.len()
+    run(index, step, frame, ids)
+}

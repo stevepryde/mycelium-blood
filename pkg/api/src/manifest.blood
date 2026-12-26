@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.api
+
+priv fn header_json(h: LogicModuleHeader) -> std.json.Value {
+    let o = std.json.object()
+    o.push("magic", std.json.Value.from_u64(h.magic))
+    o.push("abi_version", std.json.Value.from_u64(h.abi_version.to_u64()))
+    o.push("reserved", std.json.Value.from_u64(h.reserved.to_u64()))
+    o.push("compiler_version_hash", std.json.Value.from_u64(h.compiler_version_hash))
+    o.push("engine_api_hash", .Str(std.enc.hex_32(h.engine_api_hash)))
+    o.finish()
+}
+
+priv fn schemas_json(rows: [mycelium.schema.Descriptor]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for d in rows {
+        let item = std.json.object()
+        item.push("descriptor", descriptor_json(d))
+        item.push("layout_hash", .Str(d.layout_hash().to_hex()))
+        item.push("default_bytes", .Str(std.enc.hex_str(d.default_bytes)))
+        items.push(item.finish())
+    }
+    .List(items)
+}
+
+priv fn slugs_json(slugs: [str]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for slug in slugs { items.push(.Str(slug.clone())) }
+    .List(items)
+}
+
+priv fn systems_json(systems: [SystemDescriptor]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for system in systems {
+        let o = std.json.object()
+        o.push("slug", .Str(system.slug.clone()))
+        o.push("phase", .Str(match system.phase {
+            .PreSim => "PreSim", .Gameplay => "Gameplay", .Physics => "Physics", .PostSim => "PostSim",
+        }))
+        o.push("domain", .Str(match system.domain {
+            .Authority => "Authority", .Predicted => "Predicted", .Presentation => "Presentation",
+        }))
+        o.push("before", slugs_json(system.before))
+        o.push("after", slugs_json(system.after))
+        items.push(o.finish())
+    }
+    .List(items)
+}
+
+/// HOT-1 registration data in declaration order. The native wrapper copies
+/// to_json().encode() as UTF-8 bytes. Digests and default rows are hex strings.
+/// Array offsets are binding slots and dispatch indices, never schedule order.
+pub fn ModuleManifest.to_json(m: ModuleManifest) -> std.json.Value {
+    let o = std.json.object()
+    o.push("header", header_json(m.header))
+    o.push("components", schemas_json(m.components))
+    o.push("events", schemas_json(m.events))
+    o.push("tuners", schemas_json(m.tuners))
+    o.push("intents", schemas_json(m.intents))
+    o.push("systems", systems_json(m.systems))
+    let stages = std.buf.new<std.json.Value>()
+    for stage in m.procgen_stages {
+        let item = std.json.object()
+        item.push("slug", .Str(stage.slug.clone()))
+        item.push("priority", std.json.Value.from_i64(stage.priority.to_i64()))
+        stages.push(item.finish())
+    }
+    o.push("procgen_stages", .List(stages))
+    let probes = std.buf.new<std.json.Value>()
+    for probe in m.probes {
+        let item = std.json.object()
+        item.push("slug", .Str(probe.slug.clone()))
+        item.push("description", .Str(probe.description.clone()))
+        probes.push(item.finish())
+    }
+    o.push("probes", .List(probes))
+    o.finish()
+}
+
+/// Maximum composite FieldKind nesting depth supported on the manifest JSON wire.
+/// Bounded at 20 so even worst-case nested Enum descriptors stay below Blood's
+/// 128-container std.json parse limit while preventing stack exhaustion on crafted JSON.
+pub const MAX_MANIFEST_FIELD_DEPTH: u32 = 20
+
+@derive(Copy, Eq, Show)
+pub enum ManifestError { Malformed, InvalidDescriptor, LayoutMismatch, MaxDepthExceeded }
+
+// Borrow nested values directly. A repeated member must not shadow a different
+// layout or binding in another reader.
+priv fn member(v: std.json.Value, key: str) -> view std.json.Value from { v } fails { ManifestError } {
+    let .Object { keys, values } = v else { fail .Malformed }
+    if keys.len() != values.len() { fail .Malformed }
+    let found = keys.len()
+    for i in 0..keys.len() {
+        if keys.view_of()[i] == key {
+            if found != keys.len() { fail .Malformed }
+            found = i
+        }
+    }
+    if found == keys.len() { fail .Malformed }
+    let entries = values.view_of()
+    entries[found]
+}
+
+priv fn list_member(v: std.json.Value, key: str) -> [std.json.Value] from { v } fails { ManifestError } {
+    match member(v, key)? { .List(items) => items.view_of(), _ => fail .Malformed }
+}
+
+priv fn string_member(v: std.json.Value, key: str) -> str fails { ManifestError } {
+    let .Str(s) = member(v, key)? else { fail .Malformed }
+    s.clone()
+}
+priv fn unsigned_member(v: std.json.Value, key: str) -> u64 fails { ManifestError } {
+    let .Some(n) = member(v, key)?.as_u64() else { fail .Malformed }
+    n
+}
+priv fn u32_member(v: std.json.Value, key: str) -> u32 fails { ManifestError } {
+    let n = unsigned_member(v, key)?
+    if n > std.u32.MAX_U64 { fail .Malformed }
+    n.to_u32()
+}
+priv fn hex_member(v: std.json.Value, key: str) -> Vec<u8> fails { ManifestError } {
+    let s = string_member(v, key)?
+    try { std.enc.hex_decode_vec(s)? } catch { std.Malformed { .. } => fail .Malformed }
+}
+
+priv fn read_header(v: std.json.Value) -> LogicModuleHeader fails { ManifestError } {
+    let bytes = hex_member(v, "engine_api_hash")?
+    let digest: [u8; 32] = [0; 32]
+    if bytes.len() != digest.len() { fail .Malformed }
+    let _ = std.slice.copy_bytes(mut digest, bytes)
+    LogicModuleHeader {
+        magic: unsigned_member(v, "magic")?, abi_version: u32_member(v, "abi_version")?,
+        reserved: u32_member(v, "reserved")?, compiler_version_hash: unsigned_member(v, "compiler_version_hash")?,
+        engine_api_hash: digest,
+    }
+}
+
+priv fn read_slugs(v: std.json.Value, key: str) -> Vec<str> fails { ManifestError } {
+    let slugs = Vec.new<str>()
+    for item in list_member(v, key)? {
+        let .Str(s) = item else { fail .Malformed }
+        slugs.push(s.clone())
+    }
+    slugs
+}
+priv fn read_system(v: std.json.Value) -> SystemDescriptor fails { ManifestError } {
+    let phase: SystemPhase = match string_member(v, "phase")? {
+        "PreSim" => .PreSim, "Gameplay" => .Gameplay, "Physics" => .Physics, "PostSim" => .PostSim,
+        _ => fail .Malformed,
+    }
+    let domain: SystemDomain = match string_member(v, "domain")? {
+        "Authority" => .Authority, "Predicted" => .Predicted, "Presentation" => .Presentation,
+        _ => fail .Malformed,
+    }
+    SystemDescriptor {
+        slug: string_member(v, "slug")?, phase, domain,
+        before: read_slugs(v, "before")?, after: read_slugs(v, "after")?,
+    }
+}
+
+/// Copy the registration into host-owned storage. Header compatibility depends
+/// on the loading host and is checked separately with verify_compatible.
+pub fn ModuleManifest.from_json(v: std.json.Value) -> ModuleManifest fails { ManifestError } {
+    let systems = Vec.new<SystemDescriptor>()
+    for item in list_member(v, "systems")? { systems.push(read_system(item)?) }
+    let stages = Vec.new<ProcGenDescriptor>()
+    for item in list_member(v, "procgen_stages")? {
+        let .Some(n) = member(item, "priority")?.as_i64() else { fail .Malformed }
+        if n.to_i32().to_i64() != n { fail .Malformed }
+        stages.push(ProcGenDescriptor { slug: string_member(item, "slug")?, priority: n.to_i32() })
+    }
+    let probes = Vec.new<ProbeDescriptor>()
+    for item in list_member(v, "probes")? {
+        probes.push(ProbeDescriptor { slug: string_member(item, "slug")?, description: string_member(item, "description")? })
+    }
+    ModuleManifest {
+        header: read_header(member(v, "header")?)?,
+        components: read_schemas(v, "components")?, events: read_schemas(v, "events")?,
+        tuners: read_schemas(v, "tuners")?, intents: read_schemas(v, "intents")?,
+        systems, procgen_stages: stages, probes,
+    }
+}
+
+// Descriptor.to_json is an inspection summary. The reload wire format needs
+// the complete layout, including inactive variants and array padding.
+priv fn descriptor_json(d: mycelium.schema.Descriptor) -> std.json.Value {
+    let o = std.json.object()
+    o.push("slug", .Str(d.slug.clone()))
+    o.push("slug_hash", std.json.Value.from_u64(d.slug_hash))
+    o.push("size", std.json.Value.from_u64(d.size))
+    o.push("align", std.json.Value.from_u64(d.align))
+    o.push("flags", std.json.Value.from_u64(d.flags.value.to_u64()))
+    o.push("replicated", .Bool(d.flags.contains(mycelium.schema.ComponentFlags.REPLICATED)))
+    o.push("predicted", .Bool(d.flags.contains(mycelium.schema.ComponentFlags.PREDICTED)))
+    o.push("spatial", .Bool(d.flags.contains(mycelium.schema.ComponentFlags.SPATIAL)))
+    o.push("tuneable", .Bool(d.flags.contains(mycelium.schema.ComponentFlags.TUNEABLE)))
+    o.push("is_pod", .Bool(d.is_pod))
+    o.push("fields", fields_json(d.fields))
+    o.finish()
+}
+
+// JSON numbers cannot represent non-finite values. Preserve their IEEE bits
+// and negative zero even when a JSON reader would normalize them.
+priv fn tune_number(x: f64) -> std.json.Value {
+    if std.f64.is_finite(x) && x.to_bits() != 0x8000000000000000 { return std.json.Value.from_f64(x) }
+    let bits = std.json.object()
+    bits.push("bits", std.json.Value.from_u64(x.to_bits()))
+    bits.finish()
+}
+
+priv fn fields_json(fields: [mycelium.schema.FieldDescriptor]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for f in fields {
+        let o = std.json.object()
+        o.push("name", .Str(f.name.clone()))
+        o.push("kind", kind_json(f.kind))
+        o.push("offset", std.json.Value.from_u64(f.offset))
+        o.push("size", std.json.Value.from_u64(f.size))
+        if f.tune is .Some(t) {
+            let range = std.json.object()
+            range.push("min", tune_number(t.min))
+            range.push("max", tune_number(t.max))
+            range.push("step", tune_number(t.step))
+            range.push("unit", .Str(t.unit.clone()))
+            o.push("tune", range.finish())
+        } else { o.push("tune", .Null) }
+        items.push(o.finish())
+    }
+    .List(items)
+}
+
+priv fn kind_json(kind: mycelium.schema.FieldKind) -> std.json.Value {
+    let o = std.json.object()
+    o.push("tag", .Str(kind.tag()))
+    match kind {
+        .Array { elem, len, stride } => {
+            o.push("elem", kind_json(elem.view()))
+            o.push("len", std.json.Value.from_u64(len))
+            o.push("stride", std.json.Value.from_u64(stride))
+        },
+        .Record { slug, size, fields } => {
+            o.push("slug", .Str(slug.clone()))
+            o.push("size", std.json.Value.from_u64(size))
+            o.push("fields", fields_json(fields))
+        },
+        .Enum { slug, size, variants } => {
+            o.push("slug", .Str(slug.clone()))
+            o.push("size", std.json.Value.from_u64(size))
+            let items = std.buf.new<std.json.Value>()
+            for variant in variants {
+                let item = std.json.object()
+                item.push("name", .Str(variant.name.clone()))
+                item.push("discriminant", std.json.Value.from_u64(variant.discriminant.to_u64()))
+                item.push("fields", fields_json(variant.fields))
+                items.push(item.finish())
+            }
+            o.push("variants", .List(items))
+        },
+        _ => {},
+    }
+    o.finish()
+}
+
+priv fn read_tune_number(v: std.json.Value, key: str) -> f64 fails { ManifestError } {
+    let n = member(v, key)?
+    if n.as_f64() is .Some(x) { return x }
+    std.f64.from_bits(unsigned_member(n, "bits")?)
+}
+
+priv fn read_fields(v: std.json.Value, depth: u32) -> Vec<mycelium.schema.FieldDescriptor> fails { ManifestError } {
+    if depth > MAX_MANIFEST_FIELD_DEPTH { fail .MaxDepthExceeded }
+    let fields = Vec.new<mycelium.schema.FieldDescriptor>()
+    for f in list_member(v, "fields")? {
+        let t = member(f, "tune")?
+        let tune: Option<mycelium.schema.TuneRange> = if t is .Null { .None } else {
+            .Some(mycelium.schema.TuneRange {
+                min: read_tune_number(t, "min")?, max: read_tune_number(t, "max")?,
+                step: read_tune_number(t, "step")?, unit: string_member(t, "unit")?,
+            })
+        }
+        fields.push(mycelium.schema.FieldDescriptor {
+            name: string_member(f, "name")?, kind: read_kind(member(f, "kind")?, depth)?,
+            offset: unsigned_member(f, "offset")?, size: unsigned_member(f, "size")?, tune,
+        })
+    }
+    fields
+}
+
+priv fn read_kind(v: std.json.Value, depth: u32) -> mycelium.schema.FieldKind fails { ManifestError } {
+    if depth > MAX_MANIFEST_FIELD_DEPTH { fail .MaxDepthExceeded }
+    match string_member(v, "tag")? {
+        "bool" => .Bool, "u8" => .U8, "u16" => .U16, "u32" => .U32, "u64" => .U64,
+        "i8" => .I8, "i16" => .I16, "i32" => .I32, "i64" => .I64, "f32" => .F32, "f64" => .F64,
+        "Vec2" => .Vec2, "Vec3" => .Vec3, "Vec4" => .Vec4, "IVec2" => .IVec2, "IVec3" => .IVec3,
+        "Quat" => .Quat, "Mat4" => .Mat4, "ChunkCoord" => .ChunkCoord, "EntityId" => .EntityId,
+        "SymbolId" => .SymbolId, "AssetId" => .AssetId, "BlobId" => .BlobId, "SliceId" => .SliceId,
+        "Array" => {
+            if depth >= MAX_MANIFEST_FIELD_DEPTH { fail .MaxDepthExceeded }
+            .Array {
+                elem: Box.new(read_kind(member(v, "elem")?, depth + 1)?),
+                len: unsigned_member(v, "len")?, stride: unsigned_member(v, "stride")?,
+            }
+        },
+        "Record" => {
+            if depth >= MAX_MANIFEST_FIELD_DEPTH { fail .MaxDepthExceeded }
+            .Record {
+                slug: string_member(v, "slug")?, size: unsigned_member(v, "size")?,
+                fields: read_fields(v, depth + 1)?,
+            }
+        },
+        "Enum" => {
+            if depth >= MAX_MANIFEST_FIELD_DEPTH { fail .MaxDepthExceeded }
+            let variants = Vec.new<mycelium.schema.VariantDescriptor>()
+            for item in list_member(v, "variants")? {
+                variants.push(mycelium.schema.VariantDescriptor {
+                    name: string_member(item, "name")?, discriminant: u32_member(item, "discriminant")?,
+                    fields: read_fields(item, depth + 1)?,
+                })
+            }
+            .Enum { slug: string_member(v, "slug")?, size: unsigned_member(v, "size")?, variants }
+        },
+        _ => fail .Malformed,
+    }
+}
+
+priv fn read_schemas(v: std.json.Value, key: str) -> Vec<mycelium.schema.Descriptor> fails { ManifestError } {
+    let rows = Vec.new<mycelium.schema.Descriptor>()
+    for item in list_member(v, key)? {
+        let data = member(item, "descriptor")?
+        let flags = unsigned_member(data, "flags")?
+        if flags > 65535 { fail .Malformed }
+        let .Bool(is_pod) = member(data, "is_pod")? else { fail .Malformed }
+        let d = mycelium.schema.Descriptor {
+            slug: string_member(data, "slug")?, slug_hash: unsigned_member(data, "slug_hash")?,
+            size: unsigned_member(data, "size")?, align: unsigned_member(data, "align")?,
+            flags: mycelium.schema.ComponentFlags { value: flags.to_u16() }, is_pod,
+            fields: read_fields(data, 0)?, default_bytes: hex_member(item, "default_bytes")?,
+        }
+        try { d.validate()? } catch { mycelium.schema.CodecError { .. } => fail .InvalidDescriptor }
+        if d.layout_hash().to_hex() != string_member(item, "layout_hash")? { fail .LayoutMismatch }
+        rows.push(d)
+    }
+    rows
+}
