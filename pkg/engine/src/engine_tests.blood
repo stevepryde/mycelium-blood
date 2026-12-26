@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.engine
+
+fn game() -> mycelium.api.ModuleManifest {
+    mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "turn" }] }
+}
+
+test "full and partial manifests drive live frames, invalid reloads are atomic" {
+    let full = RuntimeManifest.from_ron_str(r#"(
+        title:"Arena", mcp_port:7801, watchdog_ms:500, clear_color:(0.1,0.2,0.3),
+        roles:{"client":(package:"client",args:["--connect","localhost"])},
+        chunk_size:64, sim_radius:1, render_radius:4, tick_hz:60, world_seed:91,
+        canvas:(800,600), actions:{"jump":["Space"]}, input:(stick_deadzone:2.0,invert_y:true),
+    )"#)?
+    assert full.input.stick_deadzone == 0.94 && full.input.invert_y
+    assert full.canvas_width == 800 && full.canvas_height == 600 && full.actions.contains("jump")
+    let rt = Runtime.new(.Standalone, move full)
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game())?
+    for invalid_text in ["(chunk_size:24)", "(chunk_size:8)", "(chunk_size:256)", "(tick_hz:0)",
+        "(render_radius:1,sim_radius:2)", "(sim_radius:-1)", "(canvas:(0,600))",
+        r#"(actions:{"jump":["Gamepad:InvalidButton"]})"#] {
+        assert (try rt.reload_manifest_ron(invalid_text)) is .Err(_)
+        assert rt.manifest.title == "Arena" && rt.input_config_generation == 0
+    }
+    let sizes = Vec.new<f32>()
+    rt.step_once({ _, frame, _, mut _v, mut _q => sizes.push(frame.chunk_size) })
+    rt.reload_manifest_ron(r#"(title:"Updated")"#)?
+    assert rt.manifest.title == "Updated" && rt.input_config_generation == 1
+    rt.step_once({ _, frame, _, mut _v, mut _q => sizes.push(frame.chunk_size) })
+    assert sizes.len() == 2 && sizes[0] == 64.0 && sizes[1] == 32.0
+}
+
+fn advance_empty(mut rt: Runtime, seconds: f64) -> u64 {
+    rt.advance(seconds, { _, _, _, mut _v, mut _q => {} })
+}
+
+test "clock preserves partial frames and scales elapsed time without advancing during pause" {
+    let rt = Runtime.new(.Server, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    assert advance_empty(mut rt, 1.0) == 60
+    assert advance_empty(mut rt, 1.0 / 120.0) == 0
+    assert rt.alpha() > 0.49 && rt.alpha() < 0.51
+    assert advance_empty(mut rt, -1.0) == 0
+    assert advance_empty(mut rt, std.f64.from_bits(0x7ff8000000000000)) == 0
+    rt.paused = true
+    assert advance_empty(mut rt, 1.0) == 0 && rt.alpha() == 1.0
+    rt.paused = false
+    assert advance_empty(mut rt, 1.0 / 120.0) == 1
+    rt.time_scale = 0.5
+    assert advance_empty(mut rt, 0.1) == 3 && rt.tick() == 64
+}
+
+fn turn(mut v: mycelium.ecs.SystemView) {
+    if v.action_held(2, mycelium.schema.fnv1a_64("dash")) { let _ = v.random_u64() }
+    if v.player_aim(2).yaw < 0.0 { let _ = v.random_u64() }
+    if v.presentation_input().cursor_position.x > 0.0 { let _ = v.random_u64() }
+}
+
+@budget(max_heap_allocs: 0)
+fn warmed(mut rt: Runtime) {
+    for i in 0..24 {
+        rt.set_player_action(2, "long_action_name_for_held_input", i % 2 == 0, 0.75)
+        rt.set_player_aim(2, -0.5, 0.25)
+        rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+        assert rt.advance(1.0 / 30.0, { _, _, _, mut v, mut _q => turn(mut v) }) == 2
+    }
+}
+
+test "warmed simulation with and without recording reuses action and clock storage" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game())?
+    rt.set_player_action(2, "long_action_name_for_held_input", false, 0.0)
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    let before = std.perf.heap_allocs()
+    warmed(mut rt)
+    assert std.perf.heap_allocs() == before
+    rt.recording_inputs = true
+    rt.set_player_action(2, "long_action_name_for_held_input", true, 0.75)
+    let recording = std.perf.heap_allocs()
+    warmed(mut rt)
+    assert std.perf.heap_allocs() == recording
+}
+
+test "recorded action, canonical aim and presentation reconstruct 30 ticks and localize drift" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest { world_seed: 73, tick_hz: 120 })
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game())?
+    rt.recording_inputs = true
+    let checkpoints = Vec.new<TapeCheckpoint>()
+    for tick in 1..=30 {
+        if tick == 3 { rt.set_player_action(2, "dash", true, 0.5) }
+        if tick >= 3 && tick < 11 { rt.set_player_action(2, "dash", true, 0.75) }
+        if tick == 6 { rt.set_player_aim(2, 1.0, 0.0) }
+        if tick >= 6 && tick < 15 { rt.set_player_aim(2, 5.0, 9.0) }
+        if tick == 11 { rt.set_player_action(2, "dash", false, 0.0) }
+        if tick == 15 { rt.set_player_aim(2, 0.25, 0.0) }
+        if tick == 21 { rt.set_presentation_input(mycelium.schema.PresentationInput { cursor_position: math.Vec2.new(23.0, 75.0) }) }
+        rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+        if tick % 10 == 0 { checkpoints.push(TapeCheckpoint { tick, blake3_hex: rt.state_digest().to_hex() }) }
+    }
+    let text = rt.export_tape_ron("turn", checkpoints)?
+    let saved = mycelium.ron.parse(text)?
+    assert saved.root.field("inputs").get()?.as_list().get()?.len == 2
+    assert saved.root.field("aims").get()?.as_list().get()?.len == 2
+    let report = replay_tape_ron(text, RuntimeManifest {}, .Standalone, true, { _, frame, _, mut v, mut _q =>
+        assert frame.fixed_dt == 1.0 / 120.0
+        assert v.action_held(2, mycelium.schema.fnv1a_64("dash")) == (frame.tick >= 3 && frame.tick < 11)
+        if frame.tick == 3 { assert v.action_value(2, mycelium.schema.fnv1a_64("dash")) == 0.75 }
+        if frame.tick == 6 { assert v.player_aim(2).yaw < -1.0 && v.player_aim(2).pitch < 1.58 }
+        assert (v.presentation_input().cursor_position.y == 75.0) == (frame.tick >= 21)
+        turn(mut v)
+    })?
+    assert report.final_digest == rt.state_digest() && report.verified_checkpoints == 3
+    let bad = text.replace(checkpoints[1].blake3_hex, checkpoints[0].blake3_hex)
+    let result = try replay_tape_ron(bad, RuntimeManifest {}, .Standalone, true,
+        { _, _, _, mut v, mut _q => turn(mut v) })
+    let .Err(.DigestMismatch { tick, expected, actual }) = result else { assert false; return }
+    assert tick == 20 && expected == checkpoints[0].blake3_hex && actual == checkpoints[1].blake3_hex
+}
+
+test "legacy seed tape replays the prefix and applies edges before their scheduled tick" {
+    let legacy = r#"(name:"dash",world_seed:73,tick_hz:60,start_tick:2,total_ticks:5,
+        inputs:[(tick:4,player:2,action:"dash",held:true,value:0.75)],checkpoints:[])"#
+    let first = 0u64
+    let report = replay_tape_ron(legacy, RuntimeManifest {}, .Standalone, true, { _, frame, _, mut v, mut _q =>
+        if first == 0 && v.action_value(2, mycelium.schema.fnv1a_64("dash")) == 0.75 { first = frame.tick }
+    })?
+    assert first == 4 && report.final_tick == 7
+}
+
+test "rewind and a detached fork reproduce history without changing the live simulation" {
+    let rt = Runtime.new(.Server, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game())?
+    let entity = rt.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    rt.enable_rewind(4, 12)
+    let past = rt.state_digest()
+    for tick in 1..=22 {
+        rt.set_player_action(2, "dash", tick % 3 != 0, 1.0)
+        rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+        if tick == 13 { past = rt.state_digest() }
+    }
+    let live = rt.state_digest()
+    let .Some(ring) = rt.rewind else { assert false; return }
+    let history = ring.reconstruct_tick(13, { mut w =>
+        w.step_with({ _, _, _, mut v, mut _q => turn(mut v) })
+    }).get()?
+    defer mycelium.ecs.World.release(move history)
+    assert history.state_digest() == past
+    let branch = rt.fork_isolated()
+    defer Runtime.release(move branch)
+    assert branch.state_digest() == live
+    let snap = branch.snapshot()
+    defer RuntimeSnapshot.release(move snap)
+    assert branch.world.despawn(entity)
+    assert branch.state_digest() != live && rt.state_digest() == live
+    branch.restore(snap)
+    assert branch.state_digest() == live
+}
+
+test "release drops both current and rewind page references" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    let entity = rt.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let _ = rt.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let .Some(id) = rt.world.resolve_id("gameplay_pause") else { Runtime.release(move rt); assert false; return }
+    assert rt.world.insert_raw(entity, id, [0u8])
+    rt.enable_rewind(1, 8)
+    rt.enable_rewind(2, 4)
+    rt.enable_rewind(2, 4)
+    for i in 0..6 { rt.step_once({ _, _, _, mut _v, mut _q => {} }) }
+    let survivor = rt.world.fork()
+    defer mycelium.ecs.World.release(move survivor)
+    Runtime.release(move rt)
+    // A stale reference would force the sole remaining owner to allocate a
+    // fresh CoW page for this overwrite. No spare component pages were warmed.
+    let before = std.perf.heap_allocs()
+    assert survivor.insert_raw(entity, id, [1u8])
+    assert std.perf.heap_allocs() == before
+}
+
+@budget(max_heap_allocs: 0)
+fn short_frames(mut rt: Runtime) {
+    for i in 0..8 { assert advance_empty(mut rt, 0.001) == 0 }
+}
+
+test "warmed short frames allocate nothing and fork clocks accumulate independently" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    assert advance_empty(mut rt, 0.001) == 0
+    let before = std.perf.heap_allocs()
+    short_frames(mut rt)
+    assert std.perf.heap_allocs() == before
+    let branch = rt.fork_isolated()
+    defer Runtime.release(move branch)
+    assert advance_empty(mut branch, 0.008) == 1
+    assert rt.tick() == 0 && rt.alpha() > 0.5
+    assert advance_empty(mut rt, 0.025) == 2
+    assert branch.tick() == 1 && branch.alpha() < 0.03
+}
+
+fn mixed_turn(mut v: mycelium.ecs.SystemView) {
+    let players = v.players()
+    assert players.len == 2 && players[0] == 1 && players[1] == 2
+    assert v.action_held(players[0], mycelium.schema.fnv1a_64("dash"))
+    assert v.player_aim(players[1]).yaw == -0.5
+    turn(mut v)
+}
+
+test "aim arriving before a lower player's action gives the same order and digest on replay" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game())?
+    rt.recording_inputs = true
+    rt.set_player_aim(2, -0.5, 0.25)
+    rt.set_player_action(1, "dash", true, 1.0)
+    rt.step_once({ _, _, _, mut v, mut _q => mixed_turn(mut v) })
+    let report = replay_tape_ron(rt.export_tape_ron("mixed", [])?, RuntimeManifest {}, .Standalone, true,
+        { _, _, _, mut v, mut _q => mixed_turn(mut v) })?
+    assert report.final_tick == 1 && report.final_digest == rt.state_digest()
+}
+
+test "restore at zero retains pending inputs and discards later changes and clock debt" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game())?
+    rt.recording_inputs = true
+    rt.set_player_action(2, "dash", true, 0.75)
+    rt.set_player_aim(2, -0.5, 0.25)
+    rt.set_presentation_input(mycelium.schema.PresentationInput { cursor_position: math.Vec2.new(20.0, 10.0) })
+    let snap = rt.snapshot()
+    defer RuntimeSnapshot.release(move snap)
+    rt.set_player_action(2, "dash", false, 0.0)
+    rt.set_player_aim(2, 0.5, 0.0)
+    rt.set_presentation_input(mycelium.schema.PresentationInput {})
+    assert advance_empty(mut rt, 0.03) == 1
+    rt.set_player_action(3, "jump", true, 1.0)
+    rt.reload_manifest_ron("(chunk_size:64)")?
+    rt.restore(snap)
+    assert advance_empty(mut rt, 0.005) == 0
+    rt.step_once({ _, frame, _, mut v, mut _q =>
+        assert frame.tick == 1 && frame.chunk_size == 32.0
+        turn(mut v)
+    })
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    let report = replay_tape_ron(rt.export_tape_ron("restored", [])?, rt.manifest, .Standalone, true,
+        { _, _, _, mut v, mut _q =>
+            assert v.players().len == 1
+            assert v.action_held(2, mycelium.schema.fnv1a_64("dash"))
+            assert v.action_value(2, mycelium.schema.fnv1a_64("dash")) == 0.75
+            assert v.player_aim(2).pitch == 0.25 && v.presentation_input().cursor_position.x == 20.0
+            turn(mut v)
+        })?
+    assert report.final_tick == 2 && report.final_digest == rt.state_digest()
+}
+
+test "seed export refuses unrecorded input, missing ticks and detached nonzero forks" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    rt.recording_inputs = true
+    rt.step_once({ _, _, _, mut _v, mut _q => {} })
+    let branch = rt.fork_isolated()
+    defer Runtime.release(move branch)
+    branch.recording_inputs = true
+    assert (try branch.export_tape_ron("branch", [])) is .Err(.IncompleteRecording)
+    rt.recording_inputs = false
+    rt.step_once({ _, _, _, mut _v, mut _q => {} })
+    rt.recording_inputs = true
+    assert (try rt.export_tape_ron("gap", [])) is .Err(.IncompleteRecording)
+    assert (try rt.export_snapshot_tape_ron("gap", "early.snap", 1, [])) is .Err(.IncompleteRecording)
+    let pending = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move pending)
+    pending.set_player_action(1, "jump", true, 1.0)
+    pending.recording_inputs = true
+    assert (try pending.export_tape_ron("pending", [])) is .Err(.IncompleteRecording)
+}
+
+test "checkpoint structure and tick overflow are rejected before unverified replay" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    rt.recording_inputs = true
+    assert advance_empty(mut rt, 0.05) == 3
+    let digest = rt.state_digest().to_hex()
+    let bad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg"
+    let fixture = r#"(name:"test",world_seed:1,tick_hz:60,start_tick:2,total_ticks:1,
+        inputs:[],checkpoints:[(tick:3,blake3_hex:"HASH")])"#.replace("HASH", digest)
+    let ok = replay_tape_ron(fixture, rt.manifest, .Standalone, false, { _, _, _, mut _v, mut _q => {} })?
+    assert ok.final_tick == 3 && ok.verified_checkpoints == 0
+    for invalid_text in [fixture.replace("(tick:3", "(tick:1"), fixture.replace("(tick:3", "(tick:4"),
+        fixture.replace(digest, bad), fixture.replace(digest, "abc"),
+        fixture.replace("total_ticks:1", "total_ticks:18446744073709551615")] {
+        let result = try replay_tape_ron(invalid_text, rt.manifest, .Standalone, false,
+            { _, _, _, mut _v, mut _q => assert false })
+        assert result is .Err(.Invalid { .. })
+    }
+    for cp in [TapeCheckpoint { tick: 4, blake3_hex: digest.clone() },
+        TapeCheckpoint { tick: 3, blake3_hex: bad }, TapeCheckpoint { tick: 3, blake3_hex: "abc" }] {
+        assert (try rt.export_tape_ron("bad", [cp.clone()])) is .Err(.Invalid { .. })
+        assert (try rt.export_snapshot_tape_ron("bad", "base.snap", 2, [cp.clone()])) is .Err(.Invalid { .. })
+    }
+    assert (try rt.export_snapshot_tape_ron("bad", "base.snap", 2,
+        [TapeCheckpoint { tick: 1, blake3_hex: digest }])) is .Err(.Invalid { .. })
+}
+
+test "snapshot replay uses only the recorded suffix and leaves both source worlds intact" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest { world_seed: 321 })
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game())?
+    let _ = rt.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert advance_empty(mut rt, 0.05) == 3
+    let base = rt.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move base)
+    let initial = rt.state_digest()
+    rt.recording_inputs = true
+    rt.set_player_aim(2, -0.5, 0.25)
+    rt.set_player_action(1, "dash", true, 1.0)
+    for i in 0..2 { rt.step_once({ _, _, _, mut v, mut _q => mixed_turn(mut v) }) }
+    let live = rt.state_digest()
+    assert (try rt.export_tape_ron("late", [])) is .Err(.IncompleteRecording)
+    assert (try rt.export_snapshot_tape_ron("clip", "", 3, [])) is .Err(.Invalid { .. })
+    let text = rt.export_snapshot_tape_ron("clip", "base.snap", 3, [
+        TapeCheckpoint { tick: 3, blake3_hex: std.text.ascii_upper_str(initial.to_hex()) },
+        TapeCheckpoint { tick: 5, blake3_hex: live.to_hex() },
+    ])?
+    let calls = 0u64
+    let report = replay_tape_from_snapshot(text, base, rt.manifest, .Standalone, true,
+        { _, frame, _, mut v, mut _q =>
+            calls += 1
+            assert frame.tick == 3 + calls
+            assert rt.state_digest() == live
+            mixed_turn(mut v)
+        })?
+    assert calls == 2 && report.final_tick == 5 && report.verified_checkpoints == 2 && report.final_digest == live
+    let mismatch = try replay_tape_from_snapshot(text.replace(live.to_hex(), initial.to_hex()),
+        base, rt.manifest, .Standalone, true, { _, _, _, mut v, mut _q => mixed_turn(mut v) })
+    assert mismatch is .Err(.DigestMismatch { tick: 5, .. })
+    let wrong = rt.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move wrong)
+    assert (try replay_tape_from_snapshot(text, wrong, rt.manifest, .Standalone, false,
+        { _, _, _, mut _v, mut _q => {} })) is .Err(.Invalid { .. })
+    for invalid_text in [text.replace("base.snap", ""), text.replace(live.to_hex(), "bad")] {
+        assert (try replay_tape_from_snapshot(invalid_text, base, rt.manifest, .Standalone, false,
+            { _, _, _, mut _v, mut _q => {} })) is .Err(.Invalid { .. })
+    }
+    let original = base.fork()
+    defer mycelium.ecs.World.release(move original)
+    assert original.state_digest() == initial && rt.state_digest() == live
+}
+
+test "restored suffix replays pending release and presentation reset from an unrecorded base" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game())?
+    rt.set_player_action(2, "dash", true, 1.0)
+    rt.set_presentation_input(mycelium.schema.PresentationInput { cursor_position: math.Vec2.new(12.0, 15.0) })
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    let base = rt.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move base)
+    rt.recording_inputs = true
+    rt.set_player_action(2, "dash", false, 0.0)
+    rt.set_presentation_input(mycelium.schema.PresentationInput {})
+    let pending = rt.snapshot()
+    defer RuntimeSnapshot.release(move pending)
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    let live = rt.state_digest()
+    rt.recording_inputs = false
+    rt.set_player_action(2, "dash", true, 1.0)
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    rt.restore(pending)
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    assert rt.state_digest() == live
+    assert (try rt.export_tape_ron("missing prefix", [])) is .Err(.IncompleteRecording)
+    assert (try rt.export_snapshot_tape_ron("early", "early.snap", 0, [])) is .Err(.IncompleteRecording)
+    let text = rt.export_snapshot_tape_ron("suffix", "base.snap", base.tick(), [])?
+    let report = replay_tape_from_snapshot(text, base, rt.manifest, .Standalone, true,
+        { _, _, _, mut v, mut _q =>
+            assert !v.action_held(2, mycelium.schema.fnv1a_64("dash"))
+            assert v.presentation_input() == mycelium.schema.PresentationInput {}
+            turn(mut v)
+        })?
+    assert report.final_digest == live
+}
+
+test "restoring across timelines replaces the seed, clock and recording even at the same tick" {
+    let source = Runtime.new(.Standalone, RuntimeManifest { world_seed: 73, tick_hz: 120 })
+    defer Runtime.release(move source)
+    let _ = source.apply_module_manifest(game())?
+    source.recording_inputs = true
+    source.set_player_action(2, "dash", true, 1.0)
+    source.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    let snap = source.snapshot()
+    defer RuntimeSnapshot.release(move snap)
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    rt.recording_inputs = true
+    rt.set_player_aim(2, 1.0, 0.0)
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    rt.restore(snap)
+    let fork = snap.fork_world()
+    defer mycelium.ecs.World.release(move fork)
+    assert rt.state_digest() == fork.state_digest()
+    assert rt.advance(1.0 / 120.0, { _, _, _, mut v, mut _q => turn(mut v) }) == 1
+    let report = replay_tape_ron(rt.export_tape_ron("source", [])?, rt.manifest, .Standalone, true,
+        { _, _, _, mut v, mut _q => turn(mut v) })?
+    assert report.final_tick == snap.tick() + 1 && report.final_digest == rt.state_digest()
+}
+
+test "disabled and raw snapshots cannot inherit a complete recording from the destination" {
+    let source = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move source)
+    let _ = source.apply_module_manifest(game())?
+    source.set_player_action(2, "dash", true, 1.0)
+    let disabled = source.snapshot()
+    defer RuntimeSnapshot.release(move disabled)
+    let raw = source.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move raw)
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    rt.recording_inputs = true
+    rt.set_player_action(1, "jump", true, 1.0)
+    let complete = rt.snapshot()
+    defer RuntimeSnapshot.release(move complete)
+    rt.restore(disabled)
+    assert !rt.recording_inputs
+    rt.recording_inputs = true
+    rt.step_once({ _, _, _, mut _v, mut _q => {} })
+    assert (try rt.export_tape_ron("disabled", [])) is .Err(.IncompleteRecording)
+    rt.restore(complete)
+    rt.restore_world_snapshot(raw)
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    assert (try rt.export_tape_ron("raw", [])) is .Err(.IncompleteRecording)
+    let text = rt.export_snapshot_tape_ron("raw", "raw.snap", 0, [])?
+    let report = replay_tape_from_snapshot(text, raw, rt.manifest, .Standalone, true,
+        { _, _, _, mut v, mut _q =>
+            assert !v.action_held(1, mycelium.schema.fnv1a_64("jump"))
+            turn(mut v)
+        })?
+    assert report.final_digest == rt.state_digest()
+}
+
+test "protocol snapshot tape without a seed replays only from its base" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest { world_seed: 91 })
+    defer Runtime.release(move rt)
+    assert advance_empty(mut rt, 2.0) == 120
+    let base = rt.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move base)
+    let text = r#"(name:"from_snap",base_snapshot:Some("snapshots/boss.snap"),
+        tick_hz:60,start_tick:120,total_ticks:30,inputs:[],checkpoints:[])"#
+    assert advance_empty(mut rt, 0.5) == 30
+    let report = replay_tape_from_snapshot(text, base, rt.manifest, .Standalone, true,
+        { _, _, _, mut _v, mut _q => {} })?
+    assert report.final_digest == rt.state_digest()
+    for invalid_text in [text, text.replace("Some(\"snapshots/boss.snap\")", "None"),
+        text.replace("base_snapshot:Some(\"snapshots/boss.snap\"),", "")] {
+        assert (try replay_tape_ron(invalid_text, rt.manifest, .Standalone, false,
+            { _, _, _, mut _v, mut _q => {} })) is .Err(.Invalid { .. })
+    }
+}
+
+test "empty snapshot replay checks role and rate without a system or tick" {
+    let rt = Runtime.new(.Server, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    let base = rt.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move base)
+    let text = r#"(name:"empty",base_snapshot:Some("empty.snap"),world_seed:1,
+        tick_hz:60,start_tick:0,total_ticks:0,inputs:[],checkpoints:[])"#
+    let report = replay_tape_from_snapshot(text, base, rt.manifest, .Server, false,
+        { _, _, _, mut _v, mut _q => {} })?
+    assert report.final_digest == rt.state_digest()
+    assert (try replay_tape_from_snapshot(text, base, rt.manifest, .Standalone, false,
+        { _, _, _, mut _v, mut _q => {} })) is .Err(.Invalid { .. })
+    assert (try replay_tape_from_snapshot(text.replace("tick_hz:60", "tick_hz:120"), base, rt.manifest,
+        .Server, false, { _, _, _, mut _v, mut _q => {} })) is .Err(.Invalid { .. })
+}
+
+test "unrecorded input after base snapshot rejects snapshot export at the base tick" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest {})
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(game())?
+    rt.recording_inputs = true
+    rt.set_player_action(2, "dash", true, 1.0)
+    for i in 0..5 { rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) }) }
+    let base = rt.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move base)
+    rt.recording_inputs = false
+    rt.set_player_action(2, "dash", false, 0.0)
+    rt.recording_inputs = true
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    assert (try rt.export_snapshot_tape_ron("gap", "base.snap", 5, [])) is .Err(.IncompleteRecording)
+    let fresh = rt.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move fresh)
+    rt.step_once({ _, _, _, mut v, mut _q => turn(mut v) })
+    let text = rt.export_snapshot_tape_ron("after", "fresh.snap", 6, [])?
+    let report = replay_tape_from_snapshot(text, fresh, rt.manifest, .Standalone, true,
+        { _, _, _, mut v, mut _q => turn(mut v) })?
+    assert report.final_digest == rt.state_digest()
+}
+
+test "raw snapshot restore syncs chunk size and resets rewind history across timelines" {
+    let src = Runtime.new(.Standalone, RuntimeManifest { world_seed: 42, chunk_size: 64 })
+    defer Runtime.release(move src)
+    let _ = src.apply_module_manifest(game())?
+    assert advance_empty(mut src, 10.0 / 60.0) == 10
+    let snap = src.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move snap)
+    let dst = Runtime.new(.Standalone, RuntimeManifest { world_seed: 99, chunk_size: 32 })
+    defer Runtime.release(move dst)
+    let _ = dst.apply_module_manifest(game())?
+    dst.enable_rewind(2, 30)
+    assert advance_empty(mut dst, 10.0 / 60.0) == 10
+    dst.restore_world_snapshot(snap)
+    assert dst.manifest.chunk_size == 64
+    let .Some(ring) = dst.rewind else { assert false; return }
+    if ring.reconstruct_tick(9, { mut w => w.step_with({ _, _, _, mut _v, mut _q => {} }) }) is .Some(w) {
+        mycelium.ecs.World.release(move w)
+        assert false
+    }
+    dst.recording_inputs = true
+    let seen = Vec.new<f32>()
+    dst.step_once({ _, frame, _, mut v, mut _q => seen.push(frame.chunk_size); turn(mut v) })
+    assert seen.len() == 1 && seen[0] == 64.0
+    let text = dst.export_snapshot_tape_ron("cs64", "snap.bin", 10, [])?
+    let report = replay_tape_from_snapshot(text, snap, dst.manifest, .Standalone, true,
+        { _, frame, _, mut v, mut _q => assert frame.chunk_size == 64.0; turn(mut v) })?
+    assert report.final_digest == dst.state_digest()
+    assert (try replay_tape_from_snapshot(text, snap, RuntimeManifest { chunk_size: 32 }, .Standalone, false,
+        { _, _, _, mut _v, mut _q => {} })) is .Err(.Invalid { .. })
+}
