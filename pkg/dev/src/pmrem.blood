@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn radiance(pixels: [u8], w: u64, h: u64, dir: math.Vec3) -> math.Vec3 {
+    let u = 0.5f32+std.f32.atan2(dir.z,dir.x)/(2.0*std.f32.PI)
+    let v = std.f32.atan2(std.f32.sqrt(dir.x*dir.x+dir.z*dir.z),dir.y)/std.f32.PI
+    let i = 4*(std.num.min(h-1,(v*h.to_f32()).to_u64())*w+(u*w.to_f32()).to_u64()%w)
+    let e = pixels[i+3].to_u32()
+    if e == 0 { return math.Vec3.ZERO }
+    // Mantissas are bytes. Scale by 2^(exponent - 128 - 8).
+    let scale = if e == 255 { std.f32.from_bits(254u32 << 23)/256.0 } else { std.f32.from_bits(e << 23)/512.0 }
+    math.Vec3.new(pixels[i].to_f32(),pixels[i+1].to_f32(),pixels[i+2].to_f32()).scale(scale)
+}
+
+fn face_dir(face: u64, u: f32, v: f32) -> math.Vec3 {
+    let d = match face {
+        0 => math.Vec3.new(1.0,-v,-u), 1 => math.Vec3.new(-1.0,-v,u),
+        2 => math.Vec3.new(u,1.0,v), 3 => math.Vec3.new(u,-1.0,-v),
+        4 => math.Vec3.new(u,-v,1.0), _ => math.Vec3.new(-u,-v,-1.0),
+    }
+    d.normalize_or_zero()
+}
+
+// Importance sample GGX half vectors with a deterministic spiral sequence.
+fn convolve(pixels: [u8], w: u64, h: u64, n: math.Vec3, rough: f32) -> math.Vec3 {
+    if rough == 0.0 { return radiance(pixels,w,h,n) }
+    let up = if n.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+    let t = up.cross(n).normalize_or_zero()
+    let b = n.cross(t)
+    let sum = math.Vec3.ZERO
+    let weight = 0.0f32
+    for i in 0..32 {
+        let u = (i.to_f32()+0.5)/32.0
+        let phi = i.to_f32()*2.399963f32
+        let slope = rough*rough*std.f32.sqrt(u/(1.0-u))
+        let half = n.add(t.scale(slope*std.f32.cos(phi))).add(b.scale(slope*std.f32.sin(phi))).normalize_or_zero()
+        let l = half.scale(2.0*n.dot(half)).sub(n)
+        let cosine = n.dot(l)
+        if cosine <= 0.0 { continue }
+        let sample = radiance(pixels,w,h,l)
+        weight += cosine
+        sum = sum.add(sample.sub(sum).scale(cosine/weight))
+    }
+    sum
+}
+
+// MPM1: base edge and level count, then six RGB32F faces per level.
+fn prefilter(pixels: [u8], w: u64, h: u64, edge: u64, levels: u64, mut out: Vec<u8>) {
+    out.push_str("MPM1")
+    out.push_u32_le(edge.to_u32())
+    out.push_u32_le(levels.to_u32())
+    let size = edge
+    for level in 0..levels {
+        for face in 0..6 {
+            for y in 0..size {
+                for x in 0..size {
+                    let dir = face_dir(face,(2*x+1).to_f32()/size.to_f32()-1.0,(2*y+1).to_f32()/size.to_f32()-1.0)
+                    let rgb = convolve(pixels,w,h,dir,level.to_f32()/(levels-1).to_f32())
+                    for c in [rgb.x,rgb.y,rgb.z] { out.push_u32_le(c.to_bits()) }
+                }
+            }
+        }
+        size /= 2
+    }
+}

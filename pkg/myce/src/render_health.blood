@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+@derive(std.Json)
+struct RenderHealth {
+    mode: str = "headless", vertices: u64 = 0, triangles: u64 = 0, materials: u64 = 0,
+    draws: u64 = 0, instances: u64 = 0, lights: u64 = 0, probes: u64 = 0,
+    textures: u64 = 0, shaders: u64 = 0, errors: Vec<str> = [],
+    frame: Option<u64> = .None, live_instances: Option<u64> = .None,
+    pending: Option<u64> = .None, failed_uploads: Option<u64> = .None, gpu_ms: Option<f64> = .None,
+}
+
+// Director counters are frame-wide, even for a sparse selection.
+fn live_render(root: str, c: mycelium.schema.ChunkCoord) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error } {
+    let session = mycelium.dev.read_session(root) ?? fail problem("no active session")
+    let args = std.json.Value.parse("{\"center_chunk\":[${c.x},${c.y},${c.z}],\"radius_chunks\":0}") ?? fail problem("invalid audit arguments")
+    let reply = call_tool(session.mcp_addr,"audit_region",args,3000000000)?
+    if reply.get_view("structuredContent") is .Some(data) { return data.to_owned() }
+    let content = reply.get("content") ?? fail problem("missing live audit")
+    let first = content.at(0) ?? fail problem("missing live audit text")
+    let text = first.get("text") ?? fail problem("missing audit data")
+    std.json.Value.parse(text.as_str() ?? "") ?? fail problem("invalid live audit")
+}
+fn RenderHealth.telemetry(mut h: RenderHealth, status: std.json.Value) {
+    let .Some(failures) = status.get_view("failed_uploads") else { return }
+    h.failed_uploads = failures.as_u64()
+    if h.failed_uploads.is_none() { return }
+    h.mode = "live"
+    if status.get_view("gpu_ms") is .Some(ms) { h.gpu_ms = ms.as_f64() }
+    if status.get_view("frame") is .Some(frame) { h.frame = frame.as_u64() }
+    if status.get_view("instances") is .Some(n) { h.live_instances = n.as_u64() }
+    if status.get_view("pending") is .Some(n) { h.pending = n.as_u64() }
+    if (h.failed_uploads ?? 0) > 0 { h.errors.push("GPU upload failures") }
+}
+fn RenderHealth.asset(mut h: RenderHealth, id: mycelium.schema.AssetId, kind: mycelium.dev.AssetKind,
+    files: [mycelium.dev.CompiledAsset], entity: mycelium.schema.EntityId) {
+    if id.is_none() {
+        if kind == .Model { h.draws += 1 }
+        return
+    }
+    for a in files {
+        if a.kind != kind || mycelium.schema.AssetId.from_path(a.rel_path) != id { continue }
+        if kind == .Model {
+            let meta = std.json.Value.parse(a.metadata_json) ?? std.json.Value.Null
+            if meta.get_view("vertices") is .Some(v) { h.vertices += v.as_u64() ?? 0 }
+            if meta.get_view("indices") is .Some(v) { h.triangles += (v.as_u64() ?? 0)/3 }
+            if meta.get_view("draws") is .Some(v) { h.draws += v.as_u64() ?? 0 }
+            if meta.get_view("materials") is .Some(v) { h.materials += v.as_u64() ?? 0 }
+        }
+        return
+    }
+    h.errors.push("EntityId=${entity.raw()} missing or invalid $kind asset ${id.value}")
+}
+fn AuditReport.render_health(mut report: AuditReport, root: str, world: mycelium.ecs.World,
+    hierarchy: mycelium.world.HierarchyTransformCache, selected: Vec<mycelium.schema.ChunkCoord>, game: mycelium.api.ModuleManifest)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let h = RenderHealth {}
+    for a in report.compiled {
+        if a.kind == .Texture { h.textures += 1 }
+        if a.kind == .Shader { h.shaders += 1 }
+    }
+    let ds = mycelium.api.builtin_component_descriptors()
+    for d in game.components {
+        if d.slug == "live_specular_probe3d" || d.slug == "probe3d" { ds.push(d.clone()) }
+    }
+    let ids = world.entities()
+    for d in ds {
+        match d.slug {
+            "mesh3d" | "sprite2d" | "light3d" | "directional_light3d" | "hdr_effect3d" | "live_specular_probe3d" | "probe3d" => (),
+            _ => continue,
+        }
+        let .Some(key) = world.resolve_id(d.slug) else { continue }
+        let row = Vec.zeroed_u8(d.size)
+        for id in ids {
+            let .Some(pos) = hierarchy.world_pos(id) else { continue }
+            if !selected.contains(pos.chunk) || !world.read_raw(id,key,mut row) { continue }
+            match d.slug {
+                "mesh3d" => {
+                    let mesh = mycelium.api.Mesh3d.read_bytes(row)
+                    if !mesh.visible { continue }
+                    h.instances += 1
+                    h.asset(mesh.asset,.Model,report.compiled,id)
+                    h.asset(mesh.shader,.Shader,report.compiled,id)
+                },
+                "sprite2d" => {
+                    let sprite = mycelium.api.Sprite2d.read_bytes(row)
+                    if !sprite.visible { continue }
+                    h.instances += 1
+                    h.draws += 1
+                    h.asset(sprite.texture,.Texture,report.compiled,id)
+                },
+                "light3d" => {
+                    h.lights += 1
+                    h.asset(mycelium.api.PointSpotLight3d.read_bytes(row).cookie,.Texture,report.compiled,id)
+                },
+                "directional_light3d" => h.lights += 1,
+                "hdr_effect3d" => h.asset(mycelium.api.HdrEffect3d.read_bytes(row).shader,.Shader,report.compiled,id),
+                _ => h.probes += 1,
+            }
+        }
+    }
+    let center = if selected.len() > 0 { selected[0] } else { mycelium.schema.ChunkCoord.ZERO }
+    if (try live_render(root,center)) is .Ok(status) { h.telemetry(status) }
+    if h.lights > 16 { h.errors.push("light budget exceeded (16)") }
+    if h.probes > 16 { h.errors.push("live probe budget exceeded (16)") }
+    if h.vertices > 4000000 || h.triangles > 4000000 { h.errors.push("geometry budget exceeded") }
+    if h.draws > 65536 || h.instances > 65536 || (h.live_instances ?? 0) > 65536 { h.errors.push("draw or instance budget exceeded") }
+    report.errors += h.errors.len()
+    report.text.push("{\"render_health\":${std.json.encode(h)}}\n")
+}

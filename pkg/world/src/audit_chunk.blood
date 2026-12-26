@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+/// Build the static inputs for an authored-world audit with the same placement,
+/// terrain sampling and collider transforms used by the simulation.
+pub fn audit_chunk_data(chunk: mycelium.schema.ChunkCoord, world: mycelium.ecs.World,
+    hierarchy: HierarchyTransformCache, regions: RegionRegistry, mut lineage: LineageTable)
+    -> ChunkPhysicsData fails { Error } {
+    let size = world.chunk_size()
+    let data = ChunkPhysicsData.new(chunk)
+    let terrain = EvaluatedChunk { chunk, generation: 0 }
+    for stamp in regions.stamps_for_chunk(chunk) {
+        try { terrain_stamp(mut terrain,stamp,size,mut lineage)? } catch {
+            _ => fail Error { path:stamp.file.clone(),line:1,col:1,message:"terrain lineage overflow" },
+        }
+    }
+    try { finish_terrain(mut terrain,size)? } catch {
+        _ => fail Error { path:"world/regions",line:1,col:1,message:"invalid stamped terrain" },
+    }
+    data.terrain_field = move terrain.terrain_field
+    if data.terrain_field.is_some() {
+        data.metadata.insert(terrain.terrain_lineage.value.to_u64(),ColliderOwner { lineage:terrain.terrain_lineage })
+    }
+    for bank in [hierarchy.authority.view_of(),hierarchy.local.view_of()] {
+        for slot in bank {
+            let .Some(id) = slot.id.get() else { continue }
+            let .Some(h) = world.header(id) else { continue }
+            if !h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
+            let .Some(b) = entity_body(world,slot,size) else { continue }
+            if b.chunk != chunk { continue }
+            let _ = data.static_primitives.insert(b.collider)
+            data.metadata.insert(b.collider.id,b.owner)
+        }
+    }
+    data
+}

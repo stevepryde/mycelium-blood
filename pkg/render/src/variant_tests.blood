@@ -324,3 +324,51 @@ test "rejected material displacement still charges uploaded GLB texture writes a
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
+
+test "GLB revisions swap live geometry only after admission and reuse the warmed model" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer RenderBridge.release(move b)
+        let assets = mycelium.render.AssetSource.new()
+        let key = mycelium.schema.AssetId.from_path("assets/prop.glb")
+        let .Some(id) = mycelium.schema.EntityId.new(3,1) else { fail sgl.r3d.SceneError.InvalidFrame }
+        let f = Presentation {actors:[Actor {id,mobility:.Moving,mesh:mycelium.api.Mesh3d {asset:key}}]}
+        assets.put(key,glb())
+        b.render_frame(f,assets,[],test_frame(),[])?
+        assert b.finish_frame()
+        let first = b.instance(id) ?? fail sgl.r3d.SceneError.UnknownInstance
+        let before = b.scene.instance(first)?.model
+        assert b.scene.instance(first)?.local_bounds[1].x == 10.0
+        assets.put(key,b"broken")
+        b.render_frame(f,assets,[],test_frame(),[])?
+        assert b.finish_frame() && b.status.failed_uploads == 1 && b.instance(id) == .Some(first)
+        let edited = glb()
+        // Move the last triangle's rightmost vertex.
+        edited.put_u32_le(edited.len()-24,14.0f32.to_bits())
+        assets.put(key,move edited)
+        let budget = b.budget.max_upload_bytes_per_frame
+        b.budget.max_upload_bytes_per_frame = 0
+        b.prepare(f,assets,[],test_frame(),[])?
+        assert b.status.pending == 1 && b.scene.instance(first)?.model == before
+        b.budget.max_upload_bytes_per_frame = budget
+        b.render_frame(f,assets,[],test_frame(),[])?
+        assert b.finish_frame() && b.status.failed_uploads == 0
+        let after = b.instance(id) ?? fail sgl.r3d.SceneError.UnknownInstance
+        assert b.scene.instance(after)?.model != before && b.scene.instance(after)?.local_bounds[1].x == 14.0
+        assert (try b.scene.instance(first)).is_err() && b.source(first).is_none() && b.objects.models.len() == 1
+        for _ in 0..4 {
+            b.render_frame(f,assets,[],test_frame(),[])?
+            assert b.finish_frame()
+        }
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        for _ in 0..10 {
+            b.render_frame(f,assets,[],test_frame(),[])?
+            assert b.finish_frame()
+        }
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        RenderBridge.release(move b)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

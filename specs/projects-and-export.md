@@ -44,7 +44,7 @@ my-game/
   - `myce status` and `myce stop` inspect or stop only this checkout's supervised session without invoking a rebuild.
   - `myce check` runs `blood check` + `blood lint`, validates `game_logic` dependency boundaries (`ARCH-2`), parses all `.ron` files against registered schemas, and validates `.wgsl` shaders.
   - `myce test [filter]` runs `blood test` + replays all `tapes/*.tape.ron` digest checks headlessly.
-  - `myce audit [--region <slug> | --chunks <min..max>]` boots headless offscreen rendering, runs `audit_region` QA lints, and exits non-zero on failure.
+  - `myce audit [--region <slug> | --chunks <min..max>]` runs spatial QA. In headless CI it validates compiled assets, shaders, material references and render budgets without a GPU. With a reachable local dev session it also requests `audit_region` over loopback MCP for live upload status and available GPU timing. `render_health` identifies the source and leaves unavailable telemetry null. Spatial, asset, budget or upload errors exit non-zero.
   - `myce export <native | macos-app | web | server>`.
 
 ## Automated Asset Ingestion Daemon (`D-28`)

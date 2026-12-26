@@ -139,3 +139,74 @@ test "stationary RMB look and keyboard focus publish the changed camera directio
         assert s.outgoing.any({ m => m is .DirectorFocus { inner } && inner.camera_forward.sub(math.Vec3.X).length() < 0.0001 })
     }
 }
+
+priv fn prop_glb(width:f32) -> Vec<u8> {
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+        "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#
+    let data:Vec<u8> = b"glTF"
+    for word in [2u32,0,0] { data.push_u32_le(word) }
+    data.push_str("JSON")
+    data.push_str(json)
+    while data.len()%4 != 0 { data.push(32) }
+    data.put_u32_le(12,(data.len()-20).to_u32())
+    data.push_u32_le(36)
+    data.push_u32_le(0x004e4942)
+    for x in [0.0f32,0.0,0.0,width,0.0,0.0,0.0,1.0,0.0] { data.push_u32_le(x.to_bits()) }
+    data.put_u32_le(8,data.len().to_u32())
+    move data
+}
+
+test "FilesChanged replaces a live prop using loadable model bytes and retains it on bad edits" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let path = "assets/prop.glb"
+        let asset = mycelium.schema.AssetId.from_path(path)
+        std.sys.Fs.make_dir_all("$root/assets")?
+        std.sys.Fs.write_atomic("$root/$path",prop_glb(1.0))?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        errdefer DevSession.release(move s)
+        s.tools.root = root.clone()
+        let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+        mycelium.api.Mesh3d {asset}.write_bytes(mut mesh)
+        assert s.session.sim.world.resolve_id("mesh3d") is .Some(cid) && s.session.sim.world.insert_raw(id,cid,mesh)
+        host_message(mut s,.FilesChanged([path.clone()]))
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut s,[])?
+        let previous = s.session.bridge.instance(id) ?? fail error("missing prop")
+        let dir = ".mycelium/cache/assets"
+        std.sys.Fs.make_dir_all("$root/$dir")?
+        for (width,artifact,expected) in [(2.0f32,std.slice.to_vec<u8>(b"MMD1"),2.0f32),(3.0f32,prop_glb(4.0),4.0f32)] {
+            let source = prop_glb(width)
+            let input = std.enc.hex_str(std.hash.blake3(source))
+            let hash = std.enc.hex_str(std.hash.blake3(artifact))
+            let file = "$dir/$hash.mmodel"
+            std.sys.Fs.write_atomic("$root/$path",source)?
+            std.sys.Fs.write_atomic("$root/$file",artifact)?
+            std.sys.Fs.write_atomic("$root/$dir/index.json","{\"assets\":[{\"rel_path\":\"$path\",\"kind\":\"Model\",\"input_hash\":\"$input\",\"cache_path\":\"$file\",\"artifact_hash\":\"$hash\"}]}")?
+            host_message(mut s,.FilesChanged([path.clone()]))
+            cycle(mut s,[])?
+            let next = s.session.bridge.instance(id) ?? fail error("lost prop")
+            assert next != previous && s.session.bridge.source(previous).is_none()
+            assert s.session.bridge.source(next) is .Some(hit) && hit.entity == id
+            assert s.session.bridge.render_status().failed_uploads == 0 && !s.outgoing.any({ m => m is .Diagnostic(_) })
+            let bytes = s.session.assets.resolve_bytes(asset) ?? fail error("missing GLB")
+            let model = sgl.r3d.load_slice(bytes)?
+            assert model.meshes[0].vertices.any({ v => v.position[0] == expected })
+            previous = next
+        }
+        std.sys.Fs.write_atomic("$root/$path","broken")?
+        host_message(mut s,.FilesChanged([path.clone()]))
+        cycle(mut s,[])?
+        assert s.outgoing.any({ m => m is .Diagnostic(_) }) && s.session.bridge.instance(id) == .Some(previous)
+        assert s.session.bridge.render_status().failed_uploads == 0
+        DevSession.release(move s)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

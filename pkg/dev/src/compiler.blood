@@ -14,6 +14,7 @@ pub struct BuildStatus {
     pub last_dylib_path: Option<str> = .None,
     pub last_compile_ms: u64 = 0,
     pub last_build_ok: bool = true,
+    pub asset_diagnostics: Vec<AssetDiagnostic> = [],
     pub diagnostics: Vec<mycelium.protocol.WireDiagnostic> = [],
     pub last_content_reload_paths: Vec<str> = [],
     pub runtime_traps: Vec<RuntimeTrapRecord> = [],
@@ -29,7 +30,16 @@ pub fn BuildStatus.value(s: BuildStatus) -> std.json.Value {
             ("rolled_back", .Bool(t.rolled_back)),
         ]))
     }
+    let assets = std.buf.new<std.json.Value>()
+    for d in s.asset_diagnostics {
+        let level = if d.severity == .Error { "error" } else { "warning" }
+        assets.push(obj([("path",.Str(d.path.clone())),("severity",.Str(level)),
+            ("line",match d.line { .Some(n) => num(n.to_u64()), _ => .Null }),
+            ("column",match d.column { .Some(n) => num(n.to_u64()), _ => .Null }),
+            ("code",.Str(d.code.clone())),("message",.Str(d.message.clone()))]))
+    }
     obj([
+        ("asset_diagnostics",.List(assets)),
         ("generation", num(s.generation)),
         ("last_dylib_path", match s.last_dylib_path { .Some(p) => std.json.Value.Str(p.clone()), _ => .Null }),
         ("last_compile_ms", num(s.last_compile_ms)), ("last_build_ok", .Bool(s.last_build_ok)),
@@ -56,6 +66,7 @@ struct Inputs {
     root: str,
     package: str,
     previous: Snapshot,
+    published_hashes: std.BTreeMap<str,str>,
 }
 
 pub struct Compiler {
@@ -67,9 +78,12 @@ pub fn Compiler.new(root: str, package: str = "game_logic_hot") -> Compiler need
     let previous = snapshot(root)?
     // The first sync must compile even if the checkout hasn't changed since startup.
     previous.code.clear()
+    let initial = AssetDaemon.ingest_all(root)?
+    let published_hashes = std.BTreeMap.new<str,str>()
+    for a in initial.assets { published_hashes.insert(a.rel_path.clone(),"${a.source_hash}:${a.artifact_hash}") }
     Compiler {
-        inputs: std.sync.Mutex.new(Inputs { root: root.clone(), package: package.clone(), previous }),
-        status: std.sync.Mutex.new(BuildStatus {}),
+        inputs: std.sync.Mutex.new(Inputs { root: root.clone(), package: package.clone(), published_hashes, previous }),
+        status: std.sync.Mutex.new(BuildStatus { asset_diagnostics:initial.diagnostics.clone() }),
     }
 }
 
@@ -78,7 +92,16 @@ pub fn Compiler.release(move c: Compiler) {
     let _ = std.sync.Mutex.into_inner(move c.status)
 }
 
-pub fn Compiler.build_status(c: Compiler) -> BuildStatus { c.status.with { mut s => s.clone() } }
+pub fn Compiler.build_status(c: Compiler) -> BuildStatus {
+    c.status.with { mut s =>
+        let out = s.clone()
+        for d in s.asset_diagnostics {
+            if d.severity == .Error { out.last_build_ok = false }
+            out.diagnostics.push(mycelium.protocol.WireDiagnostic { severity:d.severity,line:d.line,column:d.column,file:.Some(d.path.clone()),message:"${d.code}: ${d.message}" })
+        }
+        out
+    }
+}
 
 fn bounded<T>(mut items: Vec<T>, move item: T, limit: u64) {
     if items.len() == limit { let _ = items.try_remove(0) }
@@ -172,7 +195,40 @@ pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys
             try { scan(inputs.root, "pkg/game_logic_hot/hot_shim.c", ".c", mut fresh.code)? } catch { e => fail io(e) }
         }
         let paths = changes(inputs.previous.content, fresh.content)
-        let files = payloads(inputs.root, paths, fresh)?
+        let published: Option<std.BTreeMap<str,str>> = .None
+        let dirty = Vec.new<str>()
+        for p in paths {
+            if p == "assets" || p == "shaders" || p.starts_with("assets/") || p.starts_with("shaders/") { dirty.push(p.clone()) }
+        }
+        if !dirty.is_empty() || paths.contains("engine.ron") {
+            // Retry failures too: a previously missing external buffer may now exist.
+            c.status.with { mut s =>
+                for d in s.asset_diagnostics { if d.severity == .Error { dirty.push(d.path.clone()) } }
+            }
+            let result = if paths.contains("engine.ron") { AssetDaemon.ingest_all(inputs.root)? }
+                else { AssetDaemon.ingest_paths(inputs.root,dirty)? }
+            c.status.with { mut s => s.asset_diagnostics = result.diagnostics.clone() }
+            paths.retain({ p => asset_kind(p).is_none() && !raw_dependency(p)
+                && !result.assets.any({ a => a.dependencies.contains(p) })
+                && !result.diagnostics.any({ d => d.path == p && d.severity == .Error }) })
+            let next = std.BTreeMap.new<str,str>()
+            for a in result.assets {
+                let hash = "${a.source_hash}:${a.artifact_hash}"
+                let prior = inputs.published_hashes.get_cloned(a.rel_path)
+                if result.diagnostics.any({ d => d.path == a.rel_path && d.severity == .Error }) {
+                    if prior is .Some(old) { next.insert(a.rel_path.clone(),old.clone()) }
+                    continue
+                }
+                if prior != .Some(hash.clone()) { paths.push(a.rel_path.clone()) }
+                next.insert(a.rel_path.clone(),hash)
+            }
+            for old in inputs.published_hashes.keys_cloned() {
+                if !next.contains(old) { paths.push(old.clone()) }
+            }
+            published = .Some(move next)
+        }
+        let files = if paths.is_empty() { Vec.new<mycelium.protocol.ContentFile>() } else { payloads(inputs.root, paths, fresh)? }
+        if move published is .Some(next) { inputs.published_hashes = move next }
         if !paths.is_empty() { c.status.with { mut s => s.last_content_reload_paths = paths.clone() } }
         let changed = !changes(inputs.previous.code, fresh.code).is_empty()
         let code = if changed { c.compile(inputs) } else { CodeSyncResult.Unchanged }

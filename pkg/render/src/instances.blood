@@ -6,7 +6,7 @@ pub struct Source { pub entity:mycelium.schema.EntityId, pub lineage:mycelium.sc
 pub struct ShaderDiagnostic { pub asset:mycelium.schema.AssetId, pub error:sgl.r3d.SceneError }
 pub fn RenderBridge.shader_diagnostics(b:RenderBridge) -> [ShaderDiagnostic] { b.objects.diagnostics.view_of() }
 struct Model {
-    revision:u64 = 0, emission:Option<sgl.r3d.RayEmissionId> = .None,
+    asset_revision:u64 = 0, shader_revision:u64 = 0, emission:Option<sgl.r3d.RayEmissionId> = .None,
     registered:Option<mycelium.api.ChunkVisualMesh> = .None,
     shader:mycelium.schema.AssetId = mycelium.schema.AssetId.NONE, program:Option<sgl.r3d.ShaderId> = .None,
     textures:Vec<sgl.r3d.TextureId> = [],
@@ -23,8 +23,12 @@ struct Objects {
     models:Vec<Model> = [], slots:Vec<Option<Object>> = [],
     reverse:Map<sgl.r3d.InstanceId,Source> = Map.new<sgl.r3d.InstanceId,Source>(),
 }
-fn Objects.model(o:Objects, key:mycelium.schema.AssetId,shader:mycelium.schema.AssetId,revision:u64,emission:Option<sgl.r3d.RayEmissionId>) -> Option<sgl.r3d.ModelId> {
-    for m in o.models { if m.key == key && m.shader == shader && m.revision == revision && m.emission == emission { return .Some(m.ids.model) } }
+fn Objects.model(o:Objects, key:mycelium.schema.AssetId,asset_rev:u64,
+    shader:mycelium.schema.AssetId,shader_rev:u64,emission:Option<sgl.r3d.RayEmissionId>) -> Option<sgl.r3d.ModelId> {
+    for m in o.models {
+        if m.key == key && m.asset_revision == asset_rev && m.shader == shader &&
+            m.shader_revision == shader_rev && m.emission == emission { return .Some(m.ids.model) }
+    }
     .None
 }
 fn Objects.sweep(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, actors:[Actor]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -202,8 +206,9 @@ fn Objects.update(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, f:Prese
         let i = slot(a.id)
         let emission:Option<sgl.r3d.RayEmissionId> = if o.slots[i] is .Some(obj) { obj.emission } else { .None }
         let shader = a.mesh.shader
-        let revision = if shader == mycelium.schema.AssetId.NONE { 0u64 } else { assets.revision(shader) }
-        let selected = o.model(a.mesh.asset,shader,revision,emission)
+        let asset_rev = assets.revision(a.mesh.asset)
+        let shader_rev = if shader == mycelium.schema.AssetId.NONE { 0u64 } else { assets.revision(shader) }
+        let selected = o.model(a.mesh.asset,asset_rev,shader,shader_rev,emission)
         if selected.is_none() {
             match try o.stage(mut s,a.mesh,assets,budget,mut status) {
                 .Err(e) => {
@@ -212,7 +217,8 @@ fn Objects.update(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, f:Prese
                 }
                 .Ok(.None) => { status.pending += 1 }
                 .Ok(.Some(m)) => {
-                    m.revision = revision
+                    m.asset_revision = asset_rev
+                    m.shader_revision = shader_rev
                     m.emission = emission
                     selected = .Some(m.ids.model)
                     o.models.push(move m)
@@ -267,7 +273,7 @@ pub fn RenderBridge.instance(b:RenderBridge,id:mycelium.schema.EntityId) -> Opti
 }
 pub fn RenderBridge.source(b:RenderBridge,id:sgl.r3d.InstanceId) -> Option<Source> { b.objects.reverse.lookup(id) }
 pub fn RenderBridge.register_mesh(mut b:RenderBridge,key:mycelium.schema.AssetId,m:mycelium.api.ChunkVisualMesh) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    if b.recording || b.objects.model(key,mycelium.schema.AssetId.NONE,0,.None).is_some() { fail .InvalidFrame }
+    if b.recording || b.objects.models.any({ m => m.key == key && m.shader == mycelium.schema.AssetId.NONE && m.emission.is_none() }) { fail .InvalidFrame }
     let ids = upload_mesh(mut b.scene,m)?
     b.objects.models.push(Model {key,ids:move ids,registered:.Some(m.clone())})
 }

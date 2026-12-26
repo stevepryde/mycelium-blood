@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+test "audit measures authored props, selects chunks and reports source paths" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron","(title:\"QA\",chunk_size:16)")?
+        std.sys.Fs.make_dir_all("$root/world/prefabs")?
+        std.sys.Fs.make_dir_all("$root/world/regions")?
+        std.sys.Fs.write_atomic("$root/world/prefabs/floor.prefab.ron",
+            r#"(slug:"floor",components:{"collider3d":(half_extents:(4,0.5,4))})"#)?
+        std.sys.Fs.write_atomic("$root/world/prefabs/crate.prefab.ron",
+            r#"(slug:"crate",components:{"world_transform3d":(),"collider3d":(),"mesh3d":(),"nav_agent3d":()})"#)?
+        let scene = r#"(slug:"yard",stamps:[
+            (key:"base",shape:Sphere(center:(20,0.5,5),radius:0.25),op:SpawnPrefab(prefab:"floor")),
+            (key:"box",shape:Sphere(center:(20,1.75,5),radius:0.25),op:SpawnPrefab(prefab:"crate"))])"#
+        let file = "$root/world/regions/yard.region.ron"
+        std.sys.Fs.write_atomic(file,scene)?
+        let error = rejection(root,["audit","--region","yard"])
+        assert error.contains("FloatingProp") && error.contains("0.25") && error.contains("EntityId=")
+        assert error.contains("yard.region.ron#box") && error.contains("chunk=(1,0,0)")
+        let _ = dispatch(root,["audit","--chunks","0,0,0..0,0,0"])?
+        assert rejection(root,["audit","--chunks","1,0,0..1,0,0"]).contains("FloatingProp")
+        std.sys.Fs.write_atomic(file,scene.replace("1.75","1.25"))?
+        assert rejection(root,["audit"]).contains("SolidPenetration depth=0.25")
+        assert rejection(root,["audit","--region","missing"]).contains("missing.region.ron")
+        assert rejection(root,["audit","--chunks","0,0,0..1000000,1000000,1000000"]).contains("exceeds")
+        std.sys.Fs.write_atomic(file,"(slug:\"yard\",stamps:[(key:\"bad\")])")?
+        assert rejection(root,["audit","--region","yard"]).contains("yard.region.ron")
+        assert rejection(root,["check"]).contains("shape")
+        std.sys.Fs.write_atomic(file,scene.replace("20,0.5","5,-0.5").replace("20,1.75","5,0.75"))?
+        let seam = rejection(root,["audit","--chunks","0,0,0..0,0,0"])
+        assert seam.contains("FloatingProp gap=0.25") && !seam.contains("chunk=(0,-1,0)")
+        std.sys.Fs.make_dir_all("$root/world/regions/sub")?
+        let crypt = "$root/world/regions/sub/crypt.region.ron"
+        std.sys.Fs.write_atomic(crypt,r#"(slug:"vault",stamps:[])"#)?
+        assert dispatch(root,["audit","--region","vault"])?.contains("0 chunks, 0 errors")
+        std.sys.Fs.write_atomic(crypt,r#"(stamps:[
+            (key:"near",shape:Sphere(center:(5,2,5),radius:0.1),op:SpawnPrefab(prefab:"crate")),
+            (key:"far",shape:Sphere(center:(1605,2,5),radius:0.1),op:SpawnPrefab(prefab:"crate"))])"#)?
+        std.sys.Fs.write_atomic("$root/world/prefabs/crate.prefab.ron",r#"(slug:"crate",components:{"mesh3d":()})"#)?
+        assert dispatch(root,["audit","--region","sub/crypt"])?.contains("2 chunks, 0 errors")
+    }
+}
+test "audit region uses sibling floors across the chunk boundary without reporting the halo" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:16)")?
+        std.sys.Fs.make_dir_all("$root/world/prefabs")?
+        std.sys.Fs.make_dir_all("$root/world/regions")?
+        std.sys.Fs.write_atomic("$root/world/prefabs/floor.prefab.ron",
+            r#"(slug:"floor",components:{"collider3d":(half_extents:(4,0.5,4))})"#)?
+        std.sys.Fs.write_atomic("$root/world/prefabs/crate.prefab.ron",
+            r#"(slug:"crate",components:{"collider3d":()})"#)?
+        std.sys.Fs.write_atomic("$root/world/regions/floor_region.region.ron",r#"(slug:"floor_region",stamps:[
+            (key:"base",shape:Sphere(center:(5,-0.5,5),radius:0.1),op:SpawnPrefab(prefab:"floor"))])"#)?
+        std.sys.Fs.write_atomic("$root/world/regions/crate_region.region.ron",r#"(slug:"crate_region",stamps:[
+            (key:"box",shape:Sphere(center:(5,0.75,5),radius:0.1),op:SpawnPrefab(prefab:"crate"))])"#)?
+        let err = rejection(root,["audit","--region","crate_region"])
+        assert err.contains("FloatingProp gap=0.25 m") && err.contains("crate_region.region.ron#box")
+        assert err.contains("chunk=(0,0,0)") && !err.contains("chunk=(0,-1,0)")
+    }
+}
+
+test "check and audit reject broken shaders and media before game compilation" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron","(tick_hz:60)")?
+        std.sys.Fs.make_dir_all("$root/assets")?
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        std.sys.Fs.write_atomic("$root/assets/fx.wav","RIFF")?
+        std.sys.Fs.write_atomic("$root/shaders/fx.wgsl","// mycelium: (x:\nfn effect() {}")?
+        for command in ["check","audit"] {
+            let errors = rejection(root,[command.clone()])
+            assert errors.contains("fx.wav") && errors.contains("fx.wgsl")
+        }
+        for (bad,offset) in [("fn x() { this is not WGSL; }","1:10:"),("fn x() { let a: u32 = false; }","1:23:")] {
+            std.sys.Fs.write_atomic("$root/shaders/fx.wgsl",bad)?
+            let err = rejection(root,["check"])
+            assert err.contains("fx.wgsl") && err.contains(offset)
+        }
+    }
+}
+
+test "audit finds stamped terrain gaps and identifies missing prefab references" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:16)")?
+        std.sys.Fs.make_dir_all("$root/world/regions")?
+        std.sys.Fs.make_dir_all("$root/world/prefabs")?
+        let path = "$root/world/regions/hill.region.ron"
+        let scene = r#"(slug:"hill",stamps:[
+            (key:"shelf",shape:Box3d(center:(8,0,8),half_extents:(7,1,7)),op:Flatten(target_y:1)),
+            (key:"prop",shape:Sphere(center:(8,1.75,8),radius:0.1),op:SpawnPrefab(prefab:"crate"))])"#
+        std.sys.Fs.write_atomic(path,scene)?
+        assert rejection(root,["audit"]).contains("hill.region.ron#prop: unknown prefab crate")
+        std.sys.Fs.write_atomic("$root/world/prefabs/crate.prefab.ron",r#"(slug:"crate",components:{"collider3d":{}})"#)?
+        assert rejection(root,["audit"]).contains("FloatingProp gap=0.25")
+    }
+}
+
+test "audit enforces scoped render budgets and asset references offline" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        std.sys.Fs.make_dir_all("$root/world/regions")?
+        std.sys.Fs.make_dir_all("$root/world/prefabs")?
+        let path = "$root/world/prefabs/lamp.prefab.ron"
+        std.sys.Fs.write_atomic(path,r#"(slug:"lamp",components:{"world_transform3d":(),"light3d":()})"#)?
+        let stamps = Vec.new<str>()
+        for i in 0..17 {
+            stamps.push("(key:\"lamp$i\",shape:Sphere(center:(${i+1},2,3),radius:0.1),op:SpawnPrefab(prefab:\"lamp\"))")
+        }
+        std.sys.Fs.write_atomic("$root/world/regions/lights.region.ron","(slug:\"lights\",stamps:[${std.text.join(stamps,",")}])")?
+        let err = rejection(root,["audit"])
+        assert err.contains("render_health") && err.contains("light budget exceeded")
+        let empty = dispatch(root,["audit","--chunks","1,0,0..1,0,0"])?
+        assert empty.contains("headless") && empty.contains("0 errors")
+        std.sys.Fs.write_atomic(path,r#"(slug:"lamp",components:{"world_transform3d":(),"mesh3d":(shader:"shaders/missing.wgsl",asset:"assets/lamp.glb")})"#)?
+        let refs = rejection(root,["audit"])
+        assert refs.contains("invalid AssetKind.Shader") && refs.contains("invalid AssetKind.Model")
+    }
+}

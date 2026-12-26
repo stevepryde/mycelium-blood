@@ -9,10 +9,40 @@ pub fn DevSession.connect(mut s: DevSession, title: str)
     if move previous is .Some(old) { mycelium.director.ControlClient.close(move old) }
     s.tools.process_id = std.sys.Env.var(mycelium.protocol.ENV_PROCESS_ID) ?? ""
 }
+@derive(std.Json)
+struct CachedAsset { rel_path:str, input_hash:str, cache_path:str, artifact_hash:str }
+@derive(std.Json)
+struct CachedAssets { assets:Vec<CachedAsset> }
+
+priv fn cached_asset(root:str,path:str,source:[u8],glb:bool) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let dir = ".mycelium/cache/assets"
+    let index = mycelium.director.project_path(root,"$dir/index.json") ?? return .None
+    let text = std.sys.Fs.read_text(index) ?? return .None
+    let entries = std.json.decode<CachedAssets>(text) ?? return .None
+    for e in entries.assets {
+        if e.rel_path != path { continue }
+        if !e.cache_path.starts_with("$dir/") || e.input_hash != std.enc.hex_str(std.hash.blake3(source)) { return .None }
+        // Unconverted media are byte-identical. MMD1, MTEX and PMREM are
+        // build products, not formats accepted by the live source loaders.
+        if !glb && e.input_hash != e.artifact_hash { return .None }
+        let file = mycelium.director.project_path(root,e.cache_path) ?? return .None
+        let data = std.sys.Fs.read(file) ?? return .None
+        if std.enc.hex_str(std.hash.blake3(data)) != e.artifact_hash { return .None }
+        if glb && (try sgl.r3d.load_slice(data)).is_err() { return .None }
+        return .Some(move data)
+    }
+    .None
+}
+
 priv fn DevSession.reload(mut s: DevSession,path: str) needs { std.sys.Fs,sgl.gpu.Driver } fails { mycelium.director.Error } {
     if path.starts_with("/") || path.contains("..") { fail error("invalid content path") }
     let bytes = std.sys.Fs.read(mycelium.director.project_path(s.tools.root,path)?) ?? fail error("cannot read $path")
     let id = mycelium.schema.AssetId.from_path(path)
+    if path.starts_with("assets/") {
+        let glb = std.text.ascii_lower_str(path).ends_with(".glb")
+        if cached_asset(s.tools.root,path,bytes,glb) is .Some(cached) { bytes = move cached }
+        else if glb && (try sgl.r3d.load_slice(bytes)).is_err() { fail error("invalid GLB in $path") }
+    }
     if path.ends_with(".ron") {
         let text = std.text.from_utf8_slice(bytes) ?? fail error("invalid UTF-8 in $path")
         if (try mycelium.ron.parse(text)).is_err() { fail error("invalid RON in $path") }

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+struct AuditReport { compiled: Vec<mycelium.dev.CompiledAsset> = [], text: str = "", errors: u64 = 0 }
+fn AuditReport.assets(mut report: AuditReport, root: str) needs { std.sys.Fs } fails { Error } {
+    let assets = try { mycelium.dev.AssetDaemon.ingest_all(root)? } catch { e => fail problem(e.message) }
+    report.compiled = move assets.assets
+    for d in assets.diagnostics {
+        let severity = if d.severity == .Error { report.errors += 1; "error" } else { "warning" }
+        report.text.push("$severity ${d.path} [${d.code}] ${d.message}\n")
+    }
+}
+
+fn world_files(root: str, dir: str, suffix: str, mut files: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if kind("$root/$dir")?.is_none() { return }
+    if kind("$root/$dir")? != .Some(.Dir) { fail problem("expected directory $dir") }
+    for entry in entries("$root/$dir")? {
+        let path = "$dir/${entry.name}"
+        if entry.kind == .Dir { world_files(root,path,suffix,mut files)? }
+        else if entry.kind == .Symlink { fail problem("symlink in $path") }
+        else if entry.name.ends_with(suffix) { files.push(path.clone()) }
+    }
+    files.sort()
+}
+fn authored_error(path: str, e: mycelium.world.Error) -> Error {
+    problem("$path:${e.line}:${e.col}: ${e.message}")
+}
+fn project_manifest(root: str) -> mycelium.api.ModuleManifest needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    if kind("$root/pkg/game_logic/package.blood")?.is_none() { return mycelium.api.ModuleManifest {} }
+    ensure_lock(root)?
+    let cmd = blood_command(root,["run","client.main","--","--module-manifest"])
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io(e) }
+    if out.status != .Code(0) { fail problem("cannot load game_logic manifest: ${out.stderr}") }
+    let value = std.json.Value.parse(out.stdout) ?? fail problem("client.main did not return the game_logic manifest")
+    mycelium.api.ModuleManifest.from_json(value) ?? fail problem("invalid game_logic module manifest")
+}
+
+fn load_prefabs(root: str, game: mycelium.api.ModuleManifest) -> mycelium.world.PrefabRegistry needs { std.sys.Fs } fails { Error } {
+    let registry = mycelium.world.PrefabRegistry.new()
+    let ds = mycelium.api.builtin_component_descriptors()
+    for d in game.components {
+        if !ds.any({ known => known.slug == d.slug }) { ds.push(d.clone()) }
+    }
+    let symbols = mycelium.schema.SymbolTable.new()
+    let files = Vec.new<str>()
+    world_files(root,"world/prefabs",".prefab.ron",mut files)?
+    // A base or child may be declared later in filename order.
+    while !files.is_empty() {
+        let pending = Vec.new<str>()
+        let reason = ""
+        for file in files {
+            let text = read("$root/$file")?
+            if (try registry.load_prefab_ron(file,text,ds,mut symbols)) is .Err(e) {
+                if !e.message.starts_with("unknown prefab ") { fail authored_error(file,e) }
+                reason = authored_error(file,e).message
+                pending.push(file.clone())
+            }
+        }
+        if files.len() == pending.len() { fail problem(reason) }
+        files = move pending
+    }
+    registry
+}
+fn load_regions(root: str, slug: str, size: f32, mut registry: mycelium.world.RegionRegistry)
+    -> Vec<mycelium.schema.ChunkCoord> needs { std.sys.Fs } fails { Error } {
+    let files = Vec.new<str>()
+    world_files(root,"world/regions",".region.ron",mut files)?
+    let selected = std.BTreeSet.new<mycelium.schema.ChunkCoord>()
+    let matched = false
+    for file in files {
+        let text = read("$root/$file")?
+        let doc = mycelium.ron.parse(text) ?? fail problem("$file: invalid region")
+        let name = if doc.root.field("slug") is .Some(node) {
+            let .Some(value) = node.as_str() else { fail problem("$file: invalid region slug") }
+            value.to_owned()
+        } else {
+            // The registry requires a canonical slug even for nested path stems.
+            let stem = file["world/regions/".len()..file.len()-".region.ron".len()].clone()
+            let at = doc.root.span.start+1
+            text = "${text[0..at]}slug:\"region_${mycelium.schema.fnv1a_64(stem)}\",${text[at..text.len()]}"
+            stem
+        }
+        // Index siblings for halo queries. Only the selected chunks drive admission and reporting.
+        let affected = try { registry.load_region_ron(file,text,size)? } catch { e => fail authored_error(file,e) }
+        if !slug.is_empty() && name != slug { continue }
+        matched = true
+        for c in affected { let _ = selected.insert(c) }
+    }
+    if !slug.is_empty() && !matched { fail problem("missing region $slug.region.ron") }
+    selected.to_vec_cloned()
+}
+
+fn audit_chunks(o: Options, move selected: Vec<mycelium.schema.ChunkCoord>) -> Vec<mycelium.schema.ChunkCoord> fails { Error } {
+    if o.chunks is .Some(range) {
+        let a = range.min
+        let b = range.max
+        let volume = (b.x.to_f64()-a.x.to_f64()+1.0)*(b.y.to_f64()-a.y.to_f64()+1.0)*(b.z.to_f64()-a.z.to_f64()+1.0)
+        selected.clear()
+        if volume > 512.0 || !range.collect_chunks(mut selected) { fail problem("audit range exceeds 512 chunks") }
+    }
+    if selected.len() > 512 { fail problem("audit exceeds 512 chunks") }
+    selected
+}
+
+fn with_halo(chunks: [mycelium.schema.ChunkCoord]) -> Vec<mycelium.schema.ChunkCoord> {
+    let loaded = std.BTreeSet.new<mycelium.schema.ChunkCoord>()
+    for c in chunks {
+        for x in std.num.max(-2147483648i64,c.x.to_i64()-1)..=std.num.min(2147483647i64,c.x.to_i64()+1) {
+            for y in std.num.max(-2147483648i64,c.y.to_i64()-1)..=std.num.min(2147483647i64,c.y.to_i64()+1) {
+                for z in std.num.max(-2147483648i64,c.z.to_i64()-1)..=std.num.min(2147483647i64,c.z.to_i64()+1) {
+                    let _ = loaded.insert(mycelium.schema.ChunkCoord.new(x.to_i32(),y.to_i32(),z.to_i32()))
+                }
+            }
+        }
+    }
+    loaded.to_vec_cloned()
+}
+fn AuditReport.finding(mut report: AuditReport, f: mycelium.world.AuditFinding, regions: mycelium.world.RegionRegistry) {
+    let measure = match f.kind {
+        .FloatingProp => "FloatingProp gap=${f.metric} m",
+        .SolidPenetration => "SolidPenetration depth=${f.metric} m",
+        .ZFighting => "ZFighting separation=${f.metric} m",
+        .NavIsland => "NavIsland cells=${f.metric}",
+        .ChokePoint => "ChokePoint width=${f.metric} m",
+    }
+    let c = f.chunk
+    let p = f.position.local
+    let source = match f.lineage {
+        .RegionStamp {file,stamp_key,..} => "$file#$stamp_key",
+        .Prefab {file,key_path,..} => "$file#$key_path",
+        _ => {
+            let paths = std.BTreeSet.new<str>()
+            for s in regions.stamps_for_chunk(c) { let _ = paths.insert(s.file.clone()) }
+            std.text.join(paths.to_vec_cloned(),",")
+        },
+    }
+    let entity = ""
+    if f.entity is .Some(id) { entity.push(" EntityId=${id.raw()}") }
+    if f.other_entity is .Some(id) { entity.push(" other_EntityId=${id.raw()}") }
+    report.errors += 1
+    report.text.push("error $measure$entity chunk=(${c.x},${c.y},${c.z}) local=(${p.x},${p.y},${p.z}) $source\n")
+}
+
+fn audit_game(root: str, o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { Error } {
+    let cfg = config(root)?
+    let _ = validate_tree("$root/tapes",true)?
+    let _ = validate_tree("$root/world",false)?
+    let size = cfg.chunk_size.to_f32()
+    let report = AuditReport {}
+    report.assets(root)?
+    let regions = mycelium.world.RegionRegistry.new()
+    let selected = audit_chunks(o,load_regions(root,o.region_slug,size,mut regions)?)?
+    let chunks = with_halo(selected)
+    let game = project_manifest(root)?
+    let prefabs = load_prefabs(root,game)?
+    let world = mycelium.ecs.World.new(cfg.world_seed,cfg.tick_hz,.Standalone)
+    defer mycelium.ecs.World.release(move world)
+    world.configure(size,false)
+    if (try world.apply_module_manifest(game)) is .Err(_) { fail problem("failed to register game components") }
+    let lineage = mycelium.world.LineageTable.new()
+    let hierarchy = mycelium.world.HierarchyTransformCache.new()
+    let physics = mycelium.world.PhysicsPartition.new(size)
+    let nav = mycelium.world.NavMeshWorld.new(size,mycelium.world.NavAgentProfile {})
+    for c in chunks {
+        if (try regions.admit_stamped_prefabs(c,mut prefabs,mut world,mut lineage)) is .Err(e) {
+            for s in regions.stamps_for_chunk(c) {
+                if s.stamp.op is .SpawnPrefab {prefab,..} && prefab == e.path {
+                    fail problem("${s.file}#${s.stamp.key}: ${e.message} $prefab")
+                }
+            }
+            fail authored_error(e.path,e)
+        }
+    }
+    hierarchy.update(mut world,size)
+    for c in chunks {
+        let data = try { mycelium.world.audit_chunk_data(c,world,hierarchy,regions,mut lineage)? } catch { e => fail authored_error(e.path,e) }
+        if !data.static_primitives.is_empty() || data.terrain_field.is_some() {
+            let tile = mycelium.world.bake_chunk_nav_tile(c,size,data,nav.profile) ?? fail problem("NavMesh bake exceeded query budget")
+            nav.admit_tile(move tile)
+        }
+        physics.admit_chunk(c,move data)
+    }
+    physics.sync_dynamic_colliders(world,hierarchy)
+    let range = mycelium.world.ChunkRange {
+        min:mycelium.schema.ChunkCoord.new(std.i32.MIN,std.i32.MIN,std.i32.MIN),
+        max:mycelium.schema.ChunkCoord.new(std.i32.MAX,std.i32.MAX,std.i32.MAX),
+    }
+    let findings = mycelium.world.audit_region_cpu(world,hierarchy,physics,nav,lineage,range) ?? fail problem("audit exceeded physics query budget")
+    for f in mut findings {
+        if !selected.contains(f.chunk) { continue }
+        // Nav findings identify a walkable cell. Resolve the surface under that
+        // cell so the report can identify its stamped platform or terrain.
+        if f.kind == .NavIsland || f.kind == .ChokePoint {
+            let above = f.position
+            above.local.y += 0.01
+            if (try physics.ground_under_3d(above,0.02,mycelium.world.LAYER_ALL,.None)) is .Ok(.Some(hit)) {
+                f.entity = hit.entity
+                if lineage.origin(hit.lineage) is .Some(origin) { f.lineage = origin.to_owned() }
+            }
+        }
+        report.finding(f,regions)
+    }
+    report.render_health(root,world,hierarchy,selected,game)
+    let count = if selected.len() == 1 { "1 chunk" } else { "${selected.len()} chunks" }
+    let errors = if report.errors == 1 { "1 error" } else { "${report.errors} errors" }
+    report.text.push("${cfg.title}: $count, $errors")
+    if report.errors > 0 { fail problem(report.text) }
+    move report.text
+}

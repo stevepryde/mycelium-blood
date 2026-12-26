@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn texture_metadata(path: str, b: [u8], mut e: Entry, mut out: Vec<u8>) -> str fails { Error } {
+    let png = path.ends_with(".png")
+    let stem = path[0..path.len()-(if png { 4u64 } else { 5u64 })]
+    let space = "unspecified"
+    for suffix in ["_normal","_nrm","_roughness","_metallic","_metal","_ao","_orm","_height","_mask","_normal_dx"] {
+        if stem.ends_with(suffix) { space = "linear" }
+    }
+    for suffix in ["_albedo","_basecolor","_diffuse","_color","_emissive"] {
+        if stem.ends_with(suffix) { space = "sRGB" }
+    }
+    if stem.ends_with("_dx") { warn_dx(mut e) }
+    let w = 0u32
+    let h = 0u32
+    let levels = 1u64
+    if png {
+        if b.len < 24 || std.bytes.load_u32_be(b,0) != 0x89504e47 || std.bytes.load_u32_be(b,16) > 8192 || std.bytes.load_u32_be(b,20) > 8192 {
+            fail problem("invalid or oversized PNG")
+        }
+        let img = image.decode(b,image.Caps { max_pixels:67108864 }) ?? fail problem("invalid PNG data")
+        w = img.w
+        h = img.h
+        let tag = png_space(b)?
+        if space == "unspecified" { space = tag.clone() }
+        if tag != "unspecified" && tag != space {
+            e.warnings.push(Warning { code:"texture.color_space",message:"PNG tagged $tag but slot requires $space" })
+        }
+        levels = mip_chain(move img,space == "sRGB",mut out)
+    } else {
+        let reader = ktx2.Reader.new(b) ?? fail problem("invalid KTX2 container")
+        let info = reader.header()
+        w = info.pixel_width
+        h = info.pixel_height
+        if w > 8192 || h > 8192 || info.pixel_depth > 0 || info.layer_count > 1 || info.face_count != 1 {
+            fail problem("expected 2D KTX2 texture up to 8192")
+        }
+        let vk = info.format.vk_code()
+        let srgb = match vk { 43 | 50 | 132 | 134 | 136 | 138 | 146 => true, _ => false }
+        let tag = if srgb { "sRGB" } else { "linear" }
+        if space == "unspecified" { space = tag.clone() }
+        if space != tag {
+            e.warnings.push(Warning { code:"texture.color_space",message:"KTX2 tagged $tag but slot requires $space" })
+        }
+        levels = reader.level_count()
+        let x = w.to_u64()
+        let y = h.to_u64()
+        for i in 0..levels {
+            let data = reader.level_data(i,SOURCE_LIMIT) ?? fail problem("unsupported KTX2 supercompression or invalid mip $i")
+            if vk >= 131 && vk <= 146 {
+                let block = if vk <= 134 || vk == 139 || vk == 140 { 8u64 } else { 16u64 }
+                if data.len() != ((x+3)/4)*((y+3)/4)*block { fail problem("invalid BC block count at mip $i") }
+                for k in 0..data.len()/block {
+                    // bcdec decodes reserved modes as black. They are invalid input.
+                    let tag = data[k*block]
+                    if vk >= 145 && tag == 0 || (vk == 143 || vk == 144) && (tag & 19) == 19 {
+                        fail problem("reserved BC mode at block $k in mip $i")
+                    }
+                    try { check_block(vk,data[k*block..(k+1)*block])? } catch { _ => fail problem("invalid BC block $k at mip $i") }
+                }
+            } else {
+                let stride = match vk {
+                    9 => 1u64, 16 | 76 => 2, 37 | 43 | 44 | 50 | 83 | 100 => 4, 97 | 103 => 8, 109 => 16,
+                    _ => fail problem("unsupported KTX2 format"),
+                }
+                if data.len() != x*y*stride { fail problem("invalid KTX2 mip size") }
+            }
+            x = std.num.max(1u64,x/2)
+            y = std.num.max(1u64,y/2)
+        }
+    }
+    if w == 0 || h == 0 { fail problem("empty texture") }
+    "{\"width\":$w,\"height\":$h,\"mips\":$levels,\"color_space\":\"$space\"}"
+}
+
+fn png_space(b: [u8]) -> str fails { Error } {
+    let at = 8u64
+    let tag = "unspecified"
+    while at+12 <= b.len {
+        let n = std.bytes.load_u32_be(b,at).to_u64()
+        let kind = std.bytes.load_u32_be(b,at+4)
+        if at+12+n > b.len { fail problem("truncated PNG chunk") }
+        if kind == 0x73524742 {
+            if n != 1 || b[at+8] > 3 { fail problem("invalid PNG sRGB intent") }
+            tag = "sRGB"
+        }
+        if kind == 0x67414d41 {
+            if n != 4 { fail problem("invalid PNG gAMA") }
+            let gamma = std.bytes.load_u32_be(b,at+8)
+            if gamma == 0 { fail problem("invalid PNG gamma") }
+            if tag != "sRGB" { tag = if gamma == 100000 { "linear" } else { "sRGB" } }
+        }
+        at += 12+n
+    }
+    tag
+}
+
+// MTEX: sRGB flag and level count, then width, height and packed RGBA8 per level.
+fn mip_chain(move img: image.Image, srgb: bool, mut out: Vec<u8>) -> u64 {
+    out.push_str("MTEX")
+    out.push_u32_le(if srgb { 1 } else { 0 })
+    out.push_u32_le(0)
+    let levels = 0u64
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let pixels = move img.pixels
+    loop {
+        levels += 1
+        out.push_u32_le(w.to_u32())
+        out.push_u32_le(h.to_u32())
+        out.push_bytes(pixels)
+        if w == 1 && h == 1 { break }
+        let nw = std.num.max(1u64,w/2)
+        let nh = std.num.max(1u64,h/2)
+        let next = Vec.new<u8>()
+        for y in 0..nh {
+            for x in 0..nw {
+                let sum = [0u32;4]
+                let n = 0u32
+                for j in y*h/nh..(y+1)*h/nh {
+                    for i in x*w/nw..(x+1)*w/nw {
+                        for c in 0..4 { sum[c] += pixels[4*(j*w+i)+c].to_u32() }
+                        n += 1
+                    }
+                }
+                for value in sum { next.push(((value+n/2)/n).to_u8()) }
+            }
+        }
+        pixels = move next
+        w = nw
+        h = nh
+    }
+    out.put_u32_le(8,levels.to_u32())
+    levels
+}
+
+fn check_block(vk: u32, data: [u8]) fails { bcdec.Error } {
+    let rgba = [0u8;64]
+    match vk {
+        131 | 132 | 133 | 134 => bcdec.bc1(data,mut rgba,16)?,
+        135 | 136 => bcdec.bc2(data,mut rgba,16)?,
+        137 | 138 => bcdec.bc3(data,mut rgba,16)?,
+        139 | 140 => bcdec.bc4(data,mut rgba,4,vk == 140)?,
+        141 | 142 => bcdec.bc5(data,mut rgba,8,vk == 142)?,
+        143 | 144 => {
+            let floats = [0.0f32;48]
+            bcdec.bc6h_float(data,mut floats,12,vk == 144)?
+        },
+        _ => bcdec.bc7(data,mut rgba,16)?,
+    }
+}
