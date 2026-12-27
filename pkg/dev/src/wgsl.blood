@@ -1,17 +1,76 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.dev
 
+const MATERIAL_PRELUDE: str = r#"const SCENE_DEPTH_FAR: f32 = 1.0e30;
+struct MaterialVertex { position: vec3<f32>, normal: vec3<f32>, tangent: vec4<f32>, uv: vec2<f32>, color: vec4<f32>, shader_data: vec4<f32>, custom: vec4<f32>, }
+struct VertexContext { model: mat4x4<f32>, instance: vec4<f32>, time: f32, phase: f32, previous: bool, }
+struct MaterialSurface { base_color: vec4<f32>, emission: vec3<f32>, metallic: f32, roughness: f32, normal: vec3<f32>, occlusion: f32, specular: f32, clearcoat: f32, coat_roughness: f32, transmission: f32, thickness: f32, attenuation: vec3<f32>, ior: f32, dispersion: f32, }
+struct SurfaceContext { position: vec3<f32>, geometry_normal: vec3<f32>, view: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, custom: vec4<f32>, instance: vec4<f32>, model: mat4x4<f32>, model_scale: vec3<f32>, time: f32, phase: f32, front: bool, pixel: vec2<f32>, view_depth: f32, position_dx: vec3<f32>, position_dy: vec3<f32>, world_pixel_size: f32, sun_dir: vec3<f32>, sun_color: vec3<f32>, }
+struct VolumePath { length: f32, bound: u32, }
+const VOLUME_NONE: u32 = 0u;
+const VOLUME_EXIT: u32 = 1u;
+const VOLUME_OPAQUE: u32 = 2u;
+const VOLUME_HIDDEN: u32 = 3u;
+const VOLUME_ENTRY: u32 = 4u;
+const VOLUME_EYE: u32 = 5u;
+struct OceanSample { displacement: vec3<f32>, normal: vec3<f32>, slope: vec2<f32>, folding: f32, foam: f32, }
+fn scene_depth_available() -> bool { return false; }
+fn scene_depth_behind(ctx: SurfaceContext) -> f32 { return SCENE_DEPTH_FAR; }
+fn scene_volume_path(ctx: SurfaceContext) -> VolumePath { return VolumePath(0.0, VOLUME_NONE); }
+fn sgl_filter_roughness(roughness: f32, normal_variance: f32) -> f32 { return roughness; }
+"#
+
+const EFFECT_PRELUDE: str = r#"const SCENE_DEPTH_FAR: f32 = 1.0e30;
+struct EffectContext { uv: vec2<f32>, pixel: vec2<f32>, size: vec2<f32>, view_depth: f32, distance: f32, ray: vec3<f32>, exposure: f32, eye: vec3<f32>, time: f32, phase: f32, sun_dir: vec3<f32>, sun_color: vec3<f32>, }
+fn effect_color(uv: vec2<f32>) -> vec3<f32> { return vec3<f32>(0.0); }
+fn effect_view_depth(uv: vec2<f32>) -> f32 { return SCENE_DEPTH_FAR; }
+fn effect_distance(uv: vec2<f32>) -> f32 { return SCENE_DEPTH_FAR; }
+fn effect_normal(uv: vec2<f32>) -> vec3<f32> { return vec3<f32>(0.0); }
+fn effect_mask(uv: vec2<f32>) -> u32 { return 0u; }
+"#
+
+const GLOW_PRELUDE: str = r#"struct GlowContext { uv: vec2<f32>, pixel: vec2<f32>, view_depth: f32, time: f32, phase: f32, }
+"#
+
 fn shader_error(line: u32, col: u32, msg: str) -> Error {
     Error { message:"$line:$col: $msg",line:.Some(line),column:.Some(col) }
 }
+fn count_lines(text: str) -> u32 {
+    let n = 0u32
+    for i in 0..text.len() { if text.byte(i) == 10 { n += 1 } }
+    n
+}
+fn resource_stubs(resources: [str], material: bool) -> str {
+    let out = ""
+    for i in 0..resources.len() {
+        match resources[i] {
+            "water_field" => {
+                if material { out.push("fn shader_vertex_$i(ctx: VertexContext, index: u32) -> vec4<f32> { return vec4<f32>(0.0); }\n") }
+                out.push("fn shader_input_$i(index: u32) -> vec4<f32> { return vec4<f32>(0.0); }\n")
+            }
+            "water_shore" => {
+                out.push("fn shader_input_$i(cell: vec2<u32>) -> vec4<f32> { return vec4<f32>(0.0); }\n")
+            }
+            "ocean" => {
+                if material { out.push("fn shader_vertex_$i(ctx: VertexContext, point: vec3<f32>, spacing: f32) -> OceanSample { return OceanSample(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), vec2<f32>(0.0), 0.0, 0.0); }\n") }
+                out.push("fn shader_input_$i(point: vec3<f32>, spacing: f32) -> OceanSample { return OceanSample(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), vec2<f32>(0.0), 0.0, 0.0); }\n")
+            }
+            _ => {}
+        }
+    }
+    move out
+}
 fn wgsl_metadata(b: [u8]) -> str fails { Error } {
     let src = std.text.from_utf8_slice(b) ?? fail shader_error(1,1,"WGSL must be UTF-8")
-    try { wgsl.check(src)? } catch { e => fail shader_error(e.line,e.column,e.message) }
-    // SGL checks the module. Only the header and first function name go into the asset cache.
+    // Parse the optional leading RON header and detect the first function name.
     let entry = ""
     let after_fn = false
     let comments = 0u64
     let header = false
+    let resources = Vec.new<str>()
+    let has_material = false
+    let has_effect = false
+    let has_glow = false
     let row = 0u32
     for line in src.lines() {
         row += 1
@@ -34,16 +93,51 @@ fn wgsl_metadata(b: [u8]) -> str fails { Error } {
                     if header || !ron.starts_with("(") || doc.root.as_struct_fields().is_none() && !(doc.root.value is .Unit) {
                         fail shader_error(row,i.to_u32()+1,"expected one WGSL RON header record")
                     }
+                    if doc.root.field("resources") is .Some(node) {
+                        let items = node.as_list() ?? fail shader_error(row,i.to_u32()+1,"expected WGSL resources list")
+                        for item in items {
+                            let name = item.as_str() ?? fail shader_error(row,i.to_u32()+1,"expected WGSL resource name")
+                            resources.push(name.to_owned())
+                        }
+                    }
                     header = true
                 }
                 break
             }
             i += 1
-            if !entry.is_empty() || !(std.text.is_ascii_alpha(c) || c == '_') { continue }
+            if !(std.text.is_ascii_alpha(c) || c == '_') { after_fn = false; continue }
             while i < line.len() && (std.text.is_ascii_alnum(line.byte(i)) || line.byte(i) == '_') { i += 1 }
-            if after_fn { entry = line[start..i].clone() }
-            else { after_fn = line[start..i] == "fn" }
+            let ident = line[start..i]
+            if after_fn {
+                if entry.is_empty() { entry = ident.clone() }
+                if ident == "material_vertex" || ident == "material_surface" { has_material = true }
+                else if ident == "hdr_effect" { has_effect = true }
+                else if ident == "glow_fragment" { has_glow = true }
+                after_fn = false
+            } else {
+                after_fn = ident == "fn"
+            }
         }
     }
+    let prelude = if has_material {
+        let p = MATERIAL_PRELUDE.clone()
+        p.push(resource_stubs(resources,true))
+        move p
+    } else if has_effect {
+        let p = EFFECT_PRELUDE.clone()
+        p.push(resource_stubs(resources,false))
+        move p
+    } else if has_glow {
+        GLOW_PRELUDE.clone()
+    } else {
+        ""
+    }
+    let offset = count_lines(prelude)
+    let full = prelude
+    full.push(src)
+    try { wgsl.check(full)? } catch { e => {
+        let line = if e.line > offset { e.line - offset } else { 1u32 }
+        fail shader_error(line,e.column,e.message)
+    } }
     "{\"entry\":${std.json.encode(entry)}}"
 }
