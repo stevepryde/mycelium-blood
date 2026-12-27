@@ -27,7 +27,7 @@ fn pose_of(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> mycelium.api.
     mycelium.api.WorldTransform3d.read_bytes(row)
 }
 fn mover_of(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> mycelium.api.Mover3d {
-    let row = [0u8; 64]
+    let row = [0u8; 72]
     assert w.resolve_id("mover3d") is .Some(cid) && w.read_raw(id, cid, mut row)
     mycelium.api.Mover3d.read_bytes(row)
 }
@@ -38,7 +38,7 @@ fn place(mut w: mycelium.ecs.World, pos: math.Vec3) -> mycelium.schema.EntityId 
 }
 fn actor(mut w: mycelium.ecs.World, pos: math.Vec3, vel: math.Vec3) -> mycelium.schema.EntityId {
     let id = place(mut w, pos)
-    let row = [0u8; 64]
+    let row = [0u8; 72]
     mycelium.api.Mover3d { velocity: vel }.write_bytes(mut row)
     store(mut w, id, "mover3d", row)
     id
@@ -196,6 +196,31 @@ fn box2(mut w: mycelium.ecs.World, pos: math.Vec2, half: math.Vec2) -> mycelium.
 fn stationary_contact_ticks(mut s: Simulation) {
     for _ in 0..10 { idle(mut s) }
 }
+test "mover floor normal follows a ramp, clears on loss of support and rewinds with the row" {
+    let s = Simulation.new(28, 60, .Standalone, 16.0)
+    defer Simulation.release(move s)
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let ramp = mycelium.world.ChunkPhysicsData.new(chunk)
+    ramp.terrain_field = .Some(sgl.physics.HeightField.new([0.0f32, 4.0, 0.0, 4.0], 2, 2, 8.0, math.Vec3.ZERO, [1u64])?)
+    s.physics.admit_chunk(chunk, move ramp)
+    let id = actor(mut s.world, math.Vec3.new(4.0, 3.0, 2.0), math.Vec3.NEG_Y.scale(12.0))
+    for _ in 0..5 { idle(mut s) }
+    let before = std.perf.heap_allocs()
+    stationary_contact_ticks(mut s)
+    assert std.perf.heap_allocs() == before
+    // The height field rises four metres over eight metres along +X.
+    let normal = math.Vec3.new(-1.0, 2.0, 0.0).normalize_or_zero()
+    let m = mover_of(s.world, id)
+    assert s.world.tick() == 15 && m.grounded && m.floor_normal.sub(normal).length() < 0.001
+    let snap = s.world.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move snap)
+    s.physics.evict_chunk(chunk)
+    idle(mut s)
+    let airborne = mover_of(s.world, id)
+    assert !airborne.grounded && airborne.floor_normal == math.Vec3.Y && s.floor_normal_3d(id).is_none()
+    s.world.restore(snap)
+    assert s.floor_normal_3d(id) == .Some(m.floor_normal)
+}
 test "planar box slides down a wall, lands, and holds its floor without allocations" {
     let s = basic()
     defer Simulation.release(move s)
@@ -314,7 +339,7 @@ test "disabling a grounded rider mask cancels carry immediately" {
     let m = mover_of(s.world, id)
     assert m.floor_entity.get() == .Some(floor)
     m.collision_mask = 0
-    let row = [0u8; 64]
+    let row = [0u8; 72]
     m.write_bytes(mut row)
     store(mut s.world, id, "mover3d", row)
     ride(mut s, floor, math.Vec3.X, math.Quat.IDENTITY)
@@ -401,7 +426,7 @@ test "soft movers allow passage while rigid movers block in both dimensions" {
         let s = basic()
         defer Simulation.release(move s)
         let blocker = actor(mut s.world, math.Vec3.new(5.0, 2.0, 2.0), math.Vec3.ZERO)
-        let row = [0u8; 64]
+        let row = [0u8; 72]
         mycelium.api.Mover3d { soft_push_limit: limit }.write_bytes(mut row)
         store(mut s.world, blocker, "mover3d", row)
         let actor3 = actor(mut s.world, math.Vec3.new(3.0, 2.0, 2.0), math.Vec3.X.scale(240.0))
@@ -422,7 +447,7 @@ test "soft contact nudges an overlapping actor by at most the configured limit" 
     let s = basic()
     defer Simulation.release(move s)
     let soft = actor(mut s.world, math.Vec3.new(5.0, 2.0, 2.0), math.Vec3.ZERO)
-    let row = [0u8; 64]
+    let row = [0u8; 72]
     mycelium.api.Mover3d { soft_push_limit: 0.1, collision_mask: 0 }.write_bytes(mut row)
     store(mut s.world, soft, "mover3d", row)
     let id = actor(mut s.world, math.Vec3.new(4.4, 2.0, 2.0), math.Vec3.X.scale(6.0))
@@ -445,7 +470,7 @@ test "PostSim invalid mover and zero-scale rotated 2D collider fault transaction
     defer Simulation.release(move s)
     listeners(mut s)
     let id = actor(mut s.world, math.Vec3.new(2.0, 2.0, 2.0), math.Vec3.ZERO)
-    let row = [0u8; 64]
+    let row = [0u8; 72]
     mycelium.api.Mover3d { skin: 0.0 }.write_bytes(mut row)
     store(mut s.world, id, "mover3d", row)
     let m2 = at2(mut s.world, math.Vec2.new(2.0, 2.0))
@@ -455,7 +480,7 @@ test "PostSim invalid mover and zero-scale rotated 2D collider fault transaction
     idle(mut s)
     assert !s.faulted && s.world.tick() == 1
     // PostSim writing skin = -0.1 rolls back the same tick cleanly.
-    let bad = [0u8; 64]
+    let bad = [0u8; 72]
     mycelium.api.Mover3d { skin: -0.1 }.write_bytes(mut bad)
     s.step_tick({ _, frame, _, mut v, mut q =>
         if frame.phase == .PostSim {
@@ -481,7 +506,7 @@ test "translational platform carry passes through soft actor instead of treating
     idle(mut s)
     assert mover_of(s.world, rider).floor_entity.get() == .Some(plat)
     let soft = actor(mut s.world, math.Vec3.new(4.2, 1.9, 3.0), math.Vec3.ZERO)
-    let row = [0u8; 64]
+    let row = [0u8; 72]
     mycelium.api.Mover3d { soft_push_limit: 0.05, collision_mask: 0 }.write_bytes(mut row)
     store(mut s.world, soft, "mover3d", row)
     s.step_tick({ _, _, _, mut v, mut q =>

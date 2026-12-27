@@ -11,7 +11,7 @@ fn platform_body(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> Option<
     let h = w.header(id)?
     if h.flags.contains(mycelium.schema.EntityFlags.STATIC) || !h.flags.contains(mycelium.schema.EntityFlags.ENABLED) { return .None }
     let row = [0u8; 64]
-    if w.read_raw(id, w.resolve_id("mover3d")?, mut row) || !w.read_raw(id, w.resolve_id("collider3d")?, mut row) { return .None }
+    if mycelium.world.read_mover(w, id).is_some() || !w.read_raw(id, w.resolve_id("collider3d")?, mut row) { return .None }
     let c = mycelium.api.Collider3d.read_bytes(row)
     if c.active && !c.is_sensor { .Some(c) } else { .None }
 }
@@ -50,7 +50,7 @@ fn update_platforms(w: mycelium.ecs.World, hierarchy: mycelium.world.HierarchyTr
 // movers requesting soft contact, preserving authored shapes and layers.
 fn sync_soft_bodies(w: mycelium.ecs.World, mut physics: mycelium.world.PhysicsPartition,
     hierarchy: mycelium.world.HierarchyTransformCache, ids: [mycelium.schema.EntityId], mid: mycelium.schema.ComponentId) {
-    let row = [0u8; 64]
+    let row = [0u8; 72]
     for id in ids {
         if !w.read_raw(id, mid, mut row) { continue }
         let m = mycelium.api.Mover3d.read_bytes(row)
@@ -68,20 +68,25 @@ fn twist(q: math.Quat) -> math.Quat {
     if q.y * q.y + q.w * q.w <= 1e-8 { return math.Quat.IDENTITY }
     math.Quat.from_xyzw(0.0, q.y, 0.0, q.w).normalize_or_identity()
 }
-// Return true if the rotation already swept the forced displacement.
+// Rotation sweeps the arc here. Translation alone is swept with other
+// forced motion. Keep the platform's displacement separate from pushes.
+@derive(Copy)
+struct Carry {
+    swept: bool = false,
+    delta: math.Vec3 = math.Vec3.ZERO,
+}
 fn apply_carry(physics: mycelium.world.PhysicsPartition, platforms: [Platform], mut events: Vec<mycelium.api.CollisionEvent3d>,
-    id: mycelium.schema.EntityId, mut m: mycelium.api.Mover3d, mut t: mycelium.api.WorldTransform3d, dt: f32) -> bool fails { sgl.physics.Unanswered } {
-    if !m.grounded || m.floor_entity.is_none() { return false }
+    id: mycelium.schema.EntityId, mut m: mycelium.api.Mover3d, mut t: mycelium.api.WorldTransform3d, dt: f32) -> Carry fails { sgl.physics.Unanswered } {
+    if !m.grounded || m.floor_entity.is_none() { return Carry {} }
     for p in platforms {
         if p.id.raw() != m.floor_entity.value { continue }
         if (p.layers & m.collision_mask) == 0 {
-            m.grounded = false
-            m.floor_entity = mycelium.schema.PodEntityId.NONE
-            return false
+            m.clear_floor()
+            return Carry {}
         }
         if p.turn == math.Quat.IDENTITY {
             t.local.position = t.local.position.add(p.delta)
-            return false
+            return Carry { delta: p.delta }
         }
         // The platform already occupies its final pose. It cannot obstruct
         // its own rider at intermediate points along the turn.
@@ -96,6 +101,7 @@ fn apply_carry(physics: mycelium.world.PhysicsPartition, platforms: [Platform], 
         let steps = std.f32.max(1.0, std.f32.min(256.0, std.f32.ceil(angle / limit))).to_u64()
         let cfg = sgl.physics.MoverConfig.new(m.settings(0.00001))
         let interval = dt / steps.to_f32()
+        let delta = p.turn.mul_vec3(arm).sub(arm).add(p.delta)
         for i in 1..=steps {
             let fraction = i.to_f32() / steps.to_f32()
             let turn = math.Quat.IDENTITY.slerp(p.turn, fraction)
@@ -105,12 +111,13 @@ fn apply_carry(physics: mycelium.world.PhysicsPartition, platforms: [Platform], 
             t.local.position = state.position
             if hits.last_wall_id is .Some(raw) {
                 collision(mut events, id, mycelium.schema.PodEntityId { value: raw }, hits.last_wall_normal)
+                delta = math.Vec3.ZERO
                 break
             }
-            if hits.stuck || hits.crushed || hits.ceiling { break }
+            if hits.stuck || hits.crushed || hits.ceiling { delta = math.Vec3.ZERO; break }
         }
         t.local.rotation = twist(p.turn).mul(t.local.rotation).normalize_or_identity()
-        return true
+        return Carry { swept: true, delta }
     }
-    false
+    Carry {}
 }

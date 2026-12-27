@@ -28,9 +28,7 @@ struct Scratch {
     platforms: Vec<Platform> = [],
     planar: Planar = Planar {},
     previous: Map<u64, math.Vec2> = Map.new<u64, math.Vec2>(),
-    pending3: Map<mycelium.schema.EntityId, math.Vec3> = Map.new<mycelium.schema.EntityId, math.Vec3>(),
     pending2: Map<mycelium.schema.EntityId, math.Vec2> = Map.new<mycelium.schema.EntityId, math.Vec2>(),
-    floors3: Map<mycelium.schema.EntityId, math.Vec3> = Map.new<mycelium.schema.EntityId, math.Vec3>(),
     floors2: Map<mycelium.schema.EntityId, math.Vec2> = Map.new<mycelium.schema.EntityId, math.Vec2>(),
     collisions: Vec<mycelium.api.CollisionEvent3d> = [],
     crushes: Vec<mycelium.api.CrushEvent3d> = [],
@@ -103,7 +101,10 @@ pub fn Simulation.prewarm(mut s: Simulation, auth_slots: u64, local_slots: u64, 
     s.scratch.crushes.reserve(mover_cap)
     s.sync()
 }
-pub fn Simulation.floor_normal_3d(s: Simulation, id: mycelium.schema.EntityId) -> Option<math.Vec3> { s.scratch.floors3.lookup(id) }
+pub fn Simulation.floor_normal_3d(s: Simulation, id: mycelium.schema.EntityId) -> Option<math.Vec3> {
+    let m = mycelium.world.read_mover(s.world, id)?
+    if m.grounded { .Some(m.floor_normal) } else { .None }
+}
 pub fn Simulation.floor_normal_2d(s: Simulation, id: mycelium.schema.EntityId) -> Option<math.Vec2> { s.scratch.floors2.lookup(id) }
 
 fn collect(mut w: mycelium.ecs.World, slug: str, mut ids: Vec<mycelium.schema.EntityId>) {
@@ -148,12 +149,7 @@ pub fn Simulation.step_tick(mut s: Simulation, run_game_system: (u64, mycelium.a
     let dt = 1.0 / s.world.tick_hz().to_f32()
     let ran = dispatch(mut s.world, mut s.hierarchy, mut s.physics, mut s.scratch, s.teleport_clamp_distance, dt, run_game_system)
     s.faulted = s.world.tick() == tick
-    if !s.faulted {
-        if ran {
-            std.mem.swap(mut s.scratch.pending3, mut s.scratch.floors3)
-            std.mem.swap(mut s.scratch.pending2, mut s.scratch.floors2)
-        }
-    }
+    if !s.faulted && ran { std.mem.swap(mut s.scratch.pending2, mut s.scratch.floors2) }
     s.sync()
     s.world.edited = false
 }
@@ -180,9 +176,10 @@ fn valid_movers(mut w: mycelium.ecs.World) -> bool {
     w.visit({ mut v, _ =>
         if v.component_id("mover3d") is .Some(cid) {
             v.read_pages(cid, { ids, rows =>
+                let size = mycelium.api.Mover3d.ROW_SIZE
                 for i in 0..ids.len() {
                     if !(v.entity_flags(ids[i]) is .Some(flags) && flags.contains(mycelium.schema.EntityFlags.ENABLED)) { continue }
-                    let m = mycelium.api.Mover3d.read_bytes(rows[i * 64..i * 64 + 64])
+                    let m = mycelium.api.Mover3d.read_bytes(rows[i * size..(i + 1) * size])
                     if !(m.velocity.is_finite() && m.radius.is_finite() && m.radius > 0.0 && nonnegative(m.half_height)
                         && nonnegative(m.skin) && nonnegative(m.step_height) && nonnegative(m.snap_distance)
                         && nonnegative(m.soft_push_limit) && nonnegative(m.ledge_drop)

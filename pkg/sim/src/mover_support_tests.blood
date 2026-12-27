@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+fn store_mover(mut w: mycelium.ecs.World, id: mycelium.schema.EntityId, m: mycelium.api.Mover3d) {
+    let row = [0u8; 72]
+    m.write_bytes(mut row)
+    store(mut w, id, "mover3d", row)
+}
+
+test "mover support clears on the same tick a soft neighbour pushes a capsule off a ledge" {
+    let s = basic()
+    defer Simulation.release(move s)
+    let floor = solid(mut s.world, math.Vec3.new(4.0, 1.0, 5.0), math.Vec3.new(1.0, 0.5, 2.0))
+    let id = actor(mut s.world, math.Vec3.new(5.15, 2.5, 5.0), math.Vec3.NEG_Y.scale(12.0))
+    idle(mut s)
+    let contact = mover_of(s.world, id)
+    assert contact.floor_entity.get() == .Some(floor) && contact.floor_normal.x > 0.2
+    let at = pose_of(s.world, id).local.position
+    let other = place(mut s.world, at.sub(math.Vec3.X.scale(0.3)))
+    store_mover(mut s.world, other, mycelium.api.Mover3d { soft_push_limit: 0.4, collision_mask: 0 })
+    idle(mut s)
+    let after = mover_of(s.world, id)
+    // The platform ends at x=5 and the capsule has radius 0.4.
+    assert !s.faulted && pose_of(s.world, id).local.position.x > 5.4
+    assert !after.grounded && after.floor_entity.is_none() && after.floor_normal == math.Vec3.Y
+}
+
+test "mover support survives closing walls only when the retained pose has a matching floor" {
+    for masked in [false, true] {
+        let s = basic()
+        defer Simulation.release(move s)
+        listeners(mut s)
+        let floor = place(mut s.world, math.Vec3.new(5.0, 1.0, 5.0))
+        let row = [0u8; 64]
+        mycelium.api.Collider3d { half_extents: math.Vec3.new(2.0, 0.5, 2.0), layers: mycelium.api.LAYER_ACTOR }.write_bytes(mut row)
+        store(mut s.world, floor, "collider3d", row)
+        let half = math.Vec3.new(0.5, 2.0, 2.0)
+        let a = solid(mut s.world, math.Vec3.new(4.0, 3.0, 5.0), half)
+        let b = solid(mut s.world, math.Vec3.new(6.0, 3.0, 5.0), half)
+        let id = actor(mut s.world, math.Vec3.new(5.0, 2.5, 5.0), math.Vec3.NEG_Y.scale(12.0))
+        idle(mut s)
+        let rider = mover_of(s.world, id)
+        assert rider.floor_entity.get() == .Some(floor)
+        rider.snap_distance = 0.0
+        if masked { rider.collision_mask = mycelium.api.LAYER_WORLD_SOLID }
+        store_mover(mut s.world, id, rider)
+        let trapped = false
+        s.step_tick({ _, frame, _, mut v, mut q =>
+            if frame.phase != .PostSim {
+                change_pose(mut v, mut q, a, math.Vec3.X.scale(0.2), math.Quat.IDENTITY)
+                change_pose(mut v, mut q, b, math.Vec3.X.scale(-0.2), math.Quat.IDENTITY)
+                return
+            }
+            v.read_events(mycelium.schema.fnv1a_64("crush3d"), { bytes =>
+                if mycelium.api.CrushEvent3d.read_bytes(bytes).victim.get() == .Some(id) { trapped = true }
+            })
+        })
+        assert trapped && !s.faulted
+        let after = mover_of(s.world, id)
+        if masked {
+            assert !after.grounded && after.floor_entity.is_none() && s.floor_normal_3d(id).is_none()
+        } else {
+            assert after.grounded && after.floor_entity.get() == .Some(floor)
+        }
+    }
+}
+
+test "mover support with no snap keeps a contacting rider stationary relative to a moving floor" {
+    let s = basic()
+    defer Simulation.release(move s)
+    gameplay(mut s)
+    let floor = solid(mut s.world, math.Vec3.new(5.0, 1.0, 5.0), math.Vec3.new(2.0, 0.5, 2.0))
+    let id = actor(mut s.world, math.Vec3.new(5.0, 2.5, 5.0), math.Vec3.NEG_Y.scale(12.0))
+    idle(mut s)
+    let rider = mover_of(s.world, id)
+    assert rider.floor_entity.get() == .Some(floor)
+    rider.velocity = math.Vec3.NEG_Y.scale(2.0)
+    rider.snap_distance = 0.0
+    store_mover(mut s.world, id, rider)
+    ride(mut s, floor, math.Vec3.X.scale(0.05), math.Quat.IDENTITY)
+    let carried = mover_of(s.world, id)
+    assert !s.faulted && carried.grounded && carried.floor_entity.get() == .Some(floor)
+    assert carried.velocity.x.abs() < 0.001 && (pose_of(s.world, id).local.position.x - 5.05).abs() < 0.001
+    // A 2.5 mm down step is shorter than the 10 mm skin. Only the final contact probe sees the floor.
+    carried.velocity.y = -0.15
+    store_mover(mut s.world, id, carried)
+    ride(mut s, floor, math.Vec3.X.scale(0.05), math.Quat.IDENTITY)
+    let held = mover_of(s.world, id)
+    assert held.grounded && held.velocity == math.Vec3.ZERO
+    // Move up just beyond contact. A support probe must not follow the floor across a gap.
+    let pose = pose_of(s.world, id)
+    pose.local.position.y += 0.005
+    set_pose(mut s.world, id, pose)
+    idle(mut s)
+    assert !mover_of(s.world, id).grounded && pose_of(s.world, id).local.position.y == pose.local.position.y
+}
+
+test "mover support imparts linear and tangential speed once on an unblocked jump" {
+    for turn in [false, true] {
+        let s = basic()
+        defer Simulation.release(move s)
+        gameplay(mut s)
+        let floor = solid(mut s.world, math.Vec3.new(5.0, 1.0, 5.0), math.Vec3.new(2.0, 0.5, 2.0))
+        let id = actor(mut s.world, math.Vec3.new(6.0, 2.5, 5.0), math.Vec3.NEG_Y.scale(12.0))
+        idle(mut s)
+        let rider = mover_of(s.world, id)
+        assert rider.floor_entity.get() == .Some(floor)
+        rider.velocity = math.Vec3.Y.scale(6.0)
+        store_mover(mut s.world, id, rider)
+        // At a one metre radius, one radian per second contributes -1 m/s along Z.
+        let rotation = if turn { math.Quat.from_rotation_y(1.0 / 60.0) } else { math.Quat.IDENTITY }
+        ride(mut s, floor, math.Vec3.new(0.05, 0.025, 0.0), rotation)
+        let jump = mover_of(s.world, id)
+        let expected = math.Vec3.new(3.0, 7.5, if turn { -1.0 } else { 0.0 })
+        assert !jump.grounded && jump.velocity.sub(expected).length() < 0.02
+        assert (pose_of(s.world, id).local.position.x - 6.05).abs() < 0.001
+        idle(mut s)
+        assert !s.faulted && mover_of(s.world, id).velocity.sub(expected).length() < 0.02
+    }
+}
+
+test "mover support cannot launch a jumping rider into a blocking wall" {
+    let s = basic()
+    defer Simulation.release(move s)
+    gameplay(mut s)
+    let floor = solid(mut s.world, math.Vec3.new(5.0, 1.0, 5.0), math.Vec3.new(2.0, 0.5, 2.0))
+    let _ = solid(mut s.world, math.Vec3.new(6.0, 3.0, 5.0), math.Vec3.new(0.5, 2.0, 2.0))
+    let id = actor(mut s.world, math.Vec3.new(5.0, 2.5, 5.0), math.Vec3.NEG_Y.scale(12.0))
+    idle(mut s)
+    let rider = mover_of(s.world, id)
+    assert rider.floor_entity.get() == .Some(floor)
+    rider.velocity = math.Vec3.Y.scale(6.0)
+    store_mover(mut s.world, id, rider)
+    ride(mut s, floor, math.Vec3.X.scale(0.2), math.Quat.IDENTITY)
+    let jump = mover_of(s.world, id)
+    assert !s.faulted && !jump.grounded && jump.velocity.x.abs() < 0.001
+    assert pose_of(s.world, id).local.position.x <= 5.1
+}

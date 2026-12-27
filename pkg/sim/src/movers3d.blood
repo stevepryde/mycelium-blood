@@ -55,11 +55,10 @@ fn press(mut scratch: Scratch, id: mycelium.schema.EntityId, m: mycelium.api.Mov
 }
 // Sweep forced displacement before committing it. A carrier can press a
 // rider into the ceiling, while a horizontal ride just stops at a wall.
-fn blocked(physics: mycelium.world.PhysicsPartition, mut scratch: Scratch, id: mycelium.schema.EntityId,
+fn blocked(world: ContactWorld, mut scratch: Scratch, id: mycelium.schema.EntityId,
     m: mycelium.api.Mover3d, start: math.Vec3, first: u64, mut t: mycelium.api.WorldTransform3d) -> bool fails { sgl.physics.Unanswered } {
     let d = t.local.position.sub(start)
     if d == math.Vec3.ZERO { return false }
-    let world = ContactWorld { local: mycelium.world.LocalWorld { p: physics, base: t.chunk, ignore_a: .Some(id) } }
     let .Some(hit) = sgl.physics.cast(m.body(), start, d, world, m.collision_mask)? else { return false }
     let other = mycelium.schema.PodEntityId { value: hit.id }
     if !other.is_none() && other == m.floor_entity { return false }
@@ -83,71 +82,113 @@ fn blocked(physics: mycelium.world.PhysicsPartition, mut scratch: Scratch, id: m
     if approach > 0.0 { t.local.position = start.add(d.scale(std.f32.max(0.0, hit.t - m.skin / approach))) }
     false
 }
+// A disabled snap still permits contact at the collision skin. Project
+// the skin onto the up axis for the steepest walkable normal.
+fn contact_depth(m: mycelium.api.Mover3d, epsilon: f32) -> f32 {
+    std.f32.min(m.skin / m.normal_threshold, m.skin + m.radius) + epsilon
+}
+// A crush may retain the original pose. SGL also returns the input floor
+// unchanged on a stuck/crushed exit. Probe the retained position without
+// moving the actor or accepting a floor that would need a downward snap.
+fn retained_floor(world: ContactWorld, m: mycelium.api.Mover3d, position: math.Vec3,
+    cfg: sgl.physics.MoverConfig<math.Vec3>) -> Option<sgl.physics.Floor<math.Vec3>> fails { sgl.physics.Unanswered } {
+    let probe = m.settings(cfg.block_epsilon())
+    probe.snap_distance = contact_depth(m, cfg.block_epsilon())
+    let (d, hits) = sgl.physics.snap_to_ground(m.body(), position, world, m.collision_mask, sgl.physics.MoverConfig.new(probe))?
+    if d.y.abs() <= cfg.block_epsilon() && hits.last_floor_id is .Some(id) {
+        return .Some(sgl.physics.Floor { id, normal: hits.last_floor_normal })
+    }
+    .None
+}
+fn solve_mover_3d(physics: mycelium.world.PhysicsPartition, mut scratch: Scratch, id: mycelium.schema.EntityId,
+    mut m: mycelium.api.Mover3d, mut t: mycelium.api.WorldTransform3d, dt: f32) -> Option<sgl.physics.Floor<math.Vec3>> fails { sgl.physics.Unanswered } {
+    let size = physics.chunk_size
+    let original = t
+    let first = scratch.collisions.len()
+    let cfg = sgl.physics.MoverConfig.new(m.settings(0.00001))
+    let world = ContactWorld { local: mycelium.world.LocalWorld { p: physics, base: t.chunk, ignore_a: .Some(id) }, drop: m.drop_through }
+    // Separate against the tick's shared snapshot before computing the
+    // turntable arm, sliding, landing and resolving the final support.
+    let h = m.body().half_extents()
+    let at = t.local.position
+    let offset = math.Vec3.ZERO
+    mycelium.world.candidates(world.local, at.sub(h), at.add(h), math.Vec3.ZERO) { c, _, _ =>
+        if soft_nudge(m.body(), at.add(offset), c, m.collision_mask, m.skin) is .Some(d) { offset = offset.add(d) }
+    }?
+    if offset != math.Vec3.ZERO {
+        let (d, _) = sgl.physics.move_and_collide(m.body(), at, offset, world, m.collision_mask, cfg)?
+        t.local.position = at.add(d)
+    }
+    let start = t.local.position
+    let carry = apply_carry(physics, scratch.platforms, mut scratch.collisions, id, mut m, mut t, dt)?
+    if carry.swept { start = t.local.position }
+    if press(mut scratch, id, m, mut t, size) || blocked(world, mut scratch, id, m, start, first, mut t)? {
+        t = original
+        return retained_floor(world, m, t.local.position, cfg)?
+    }
+    // Carry is already applied, including the rotation about the pivot.
+    // A non-entity support preserves walking/step-up without a second ride.
+    let next = m.state(t.local.position, .Some(sgl.physics.Floor { id: 0, normal: m.floor_normal }))
+    let walking = m.grounded && m.velocity.y <= 0.0
+    let hits = sgl.physics.move_and_slide(mut next, m.body(), dt, world, cfg, m.options())?
+    let pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(t.chunk, next.position, size)
+    t.chunk = pos.chunk
+    t.local.position = pos.local
+    m.velocity = next.velocity
+    if hits.crushed {
+        let crusher = mycelium.schema.PodEntityId { value: hits.pushed_by ?? 0 }
+        scratch.crushes.push(mycelium.api.CrushEvent3d {
+            victim: mycelium.schema.PodEntityId.some(id), crusher, support_entity: m.floor_entity,
+            press_translation: hits.effective, from_carrier: crusher == m.floor_entity && !crusher.is_none(),
+        })
+    }
+    if hits.stuck || hits.crushed { return retained_floor(world, m, next.position, cfg)? }
+    if walking && next.floor.is_none() && m.snap_distance < contact_depth(m, cfg.block_epsilon()) {
+        next.floor = retained_floor(world, m, next.position, cfg)?
+        if next.floor is .Some(contact) {
+            // A downward step shorter than the skin missed SGL's velocity clipping.
+            m.velocity.y = std.f32.max(0.0, m.velocity.y)
+            hits.last_floor_id = .Some(contact.id)
+            hits.last_floor_normal = contact.normal
+        }
+    }
+    // Grounded velocities are relative to the support. Convert once on
+    // departure unless a wall blocked the carry or the rider's own motion.
+    if next.floor.is_none() && !hits.wall && carry.delta != math.Vec3.ZERO {
+        let obstructed = false
+        for i in first..scratch.collisions.len() {
+            if scratch.collisions[i].normal.y.abs() <= m.normal_threshold { obstructed = true }
+        }
+        if !obstructed { m.velocity = m.velocity.add(carry.delta.scale(1.0 / dt)) }
+    }
+    if hits.last_floor_id is .Some(raw) { collision(mut scratch.collisions, id, mycelium.schema.PodEntityId { value: raw }, hits.last_floor_normal) }
+    if hits.last_wall_id is .Some(raw) { collision(mut scratch.collisions, id, mycelium.schema.PodEntityId { value: raw }, hits.last_wall_normal) }
+    if hits.last_ceiling_id is .Some(raw) { collision(mut scratch.collisions, id, mycelium.schema.PodEntityId { value: raw }, hits.last_ceiling_normal) }
+    next.floor
+}
 fn step_movers_3d(mut w: mycelium.ecs.World, mut physics: mycelium.world.PhysicsPartition,
     hierarchy: mycelium.world.HierarchyTransformCache, mut scratch: Scratch, dt: f32) -> bool {
     let .Some(mid) = w.resolve_id("mover3d") else { return false }
     let .Some(tid) = w.resolve_id("world_transform3d") else { return false }
     collect(mut w, "mover3d", mut scratch.ids)
     sync_soft_bodies(w, mut physics, hierarchy, scratch.ids, mid)
-    scratch.pending3.clear()
     scratch.collisions.clear()
     scratch.crushes.clear()
-    let size = physics.chunk_size
     for i in 0..scratch.ids.len() {
         let id = scratch.ids[i]
         if scratch.predicted_avatar is .Some(owner) && id != owner { continue }
-        let row = [0u8; 64]
+        let row = [0u8; 72]
         let pose = [0u8; 52]
         if !w.read_raw(id, mid, mut row) || !w.read_raw(id, tid, mut pose) { continue }
         let m = mycelium.api.Mover3d.read_bytes(row)
         let t = mycelium.api.WorldTransform3d.read_bytes(pose)
-        let first = scratch.collisions.len()
-        let start = t.local.position
-        let carry = try apply_carry(physics, scratch.platforms, mut scratch.collisions, id, mut m, mut t, dt)
-        let .Ok(rotated) = carry else { return false }
-        if rotated { start = t.local.position }
-        if press(mut scratch, id, m, mut t, size) { continue }
-        let stop = try blocked(physics, mut scratch, id, m, start, first, mut t)
-        let .Ok(crushed) = stop else { return false }
-        if crushed { continue }
-        // Carry is already applied, including the rotation about the pivot.
-        // A non-entity support preserves walking/step-up without a second ride.
-        let next = m.state(t.local.position, .Some(sgl.physics.Floor { id: 0, normal: math.Vec3.Y }))
-        let cfg = sgl.physics.MoverConfig.new(m.settings(0.00001))
-        let world = ContactWorld { local: mycelium.world.LocalWorld { p: physics, base: t.chunk, ignore_a: .Some(id) } }
-        let result = try sgl.physics.move_and_slide(mut next, m.body(), dt, world, cfg, m.options())
-        let .Ok(hits) = result else { return false }
-        let h = m.body().half_extents()
-        let offset = math.Vec3.ZERO
-        let soft = try mycelium.world.candidates(world.local, next.position.sub(h), next.position.add(h), math.Vec3.ZERO) { c, _, _ =>
-            if soft_nudge(m.body(), next.position.add(offset), c, m.collision_mask, m.skin) is .Some(d) { offset = offset.add(d) }
-        }
-        if soft.is_err() { return false }
-        if offset != math.Vec3.ZERO {
-            let sweep = try sgl.physics.move_and_collide(m.body(), next.position, offset, world, m.collision_mask, cfg)
-            let .Ok((d, _)) = sweep else { return false }
-            next.position = next.position.add(d)
-        }
-        let pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(t.chunk, next.position, size)
-        t.chunk = pos.chunk
-        t.local.position = pos.local
-        m.velocity = next.velocity
-        m.grounded = next.floor.is_some()
-        if hits.crushed {
-            let crusher = mycelium.schema.PodEntityId { value: hits.pushed_by ?? 0 }
-            scratch.crushes.push(mycelium.api.CrushEvent3d {
-                victim: mycelium.schema.PodEntityId.some(id), crusher, support_entity: m.floor_entity,
-                press_translation: hits.effective, from_carrier: crusher == m.floor_entity && !crusher.is_none(),
-            })
-        }
-        m.floor_entity = mycelium.schema.PodEntityId.NONE
-        if next.floor is .Some(f) {
+        let result = try solve_mover_3d(physics, mut scratch, id, mut m, mut t, dt)
+        let .Ok(floor) = result else { return false }
+        if floor is .Some(f) {
+            m.grounded = true
             m.floor_entity = mycelium.schema.PodEntityId { value: f.id }
-            scratch.pending3.insert(id, f.normal)
-        }
-        if hits.last_floor_id is .Some(raw) { collision(mut scratch.collisions, id, mycelium.schema.PodEntityId { value: raw }, hits.last_floor_normal) }
-        if hits.last_wall_id is .Some(raw) { collision(mut scratch.collisions, id, mycelium.schema.PodEntityId { value: raw }, hits.last_wall_normal) }
-        if hits.last_ceiling_id is .Some(raw) { collision(mut scratch.collisions, id, mycelium.schema.PodEntityId { value: raw }, hits.last_ceiling_normal) }
+            m.floor_normal = f.normal
+        } else { m.clear_floor() }
         t.write_bytes(mut pose)
         m.write_bytes(mut row)
         if !w.insert_raw(id, tid, pose) || !w.insert_raw(id, mid, row) { return false }
@@ -161,6 +202,7 @@ fn step_movers_3d(mut w: mycelium.ecs.World, mut physics: mycelium.world.Physics
 @derive(Copy)
 struct ContactWorld {
     local: mycelium.world.LocalWorld,
+    drop: bool = false,
 }
 impl sgl.physics.World for ContactWorld {
     fn world_axes(w: ContactWorld) -> u64 { 3 }
@@ -171,7 +213,7 @@ impl sgl.physics.World for ContactWorld {
     fn colliders_along(w: ContactWorld, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3,
         visit: sgl.physics.Collider<math.Vec3> -> ()) fails { sgl.physics.Unanswered } {
         mycelium.world.candidates(w.local, lo, hi, delta) { c, owner, _ =>
-            if c.kind == .Sensor || c.push is .Soft(_) { return }
+            if c.kind == .Sensor || c.push is .Soft(_) || (w.drop && c.kind == .OneWay) { return }
             visit(sgl.physics.Collider { id: mycelium.schema.PodEntityId.from_option(owner.entity).value, ..c })
         }?
     }
