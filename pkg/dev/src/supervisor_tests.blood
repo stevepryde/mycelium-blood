@@ -194,7 +194,7 @@ test "native window close reserves the child until exit while transport loss all
         hello.pid = child.pid
         let login = mycelium.protocol.GameMessage.BrowserHello { hello, proof: server.host.test_ticket("demo") }
         scope {
-            let task = fork { server.run() }
+            let task = fork { server.accept_loop(server.control, true) }
             defer std.tasks.Task.join_ok(move task)
             defer server.host.shutdown()
             let addr = server.session.control_addr
@@ -206,7 +206,7 @@ test "native window close reserves the child until exit while transport loss all
             }
             let start = now_ms()
             while server.host.list_processes()[0].connected && now_ms() - start < 3000 {
-                std.sys.Clock.sleep(std.time.millis(2))
+                std.tasks.fiber_yield()
             }
             let dropped = server.host.list_processes()[0]
             assert !dropped.connected && dropped.state == "running" && dropped.pid == child.pid
@@ -231,9 +231,11 @@ test "native window close reserves the child until exit while transport loss all
                 }
             }
             // Keep the child alive past its heartbeat deadline, as during GPU teardown.
-            server.host.set_watchdog_timeout(1)
-            std.sys.Clock.sleep(std.time.millis(3))
-            server.host.watchdog_step(true)
+            let after_timeout = std.sys.Clock.now() + 6000000000
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.advance(std.time.Duration { ns: after_timeout.to_i64() })
+                server.host.watchdog_step(true)
+            }
             let stopping = server.host.list_processes()[0]
             assert !stopping.connected && stopping.state == "stopping" && stopping.pid == child.pid
             assert server.host.read_logs("demo", 1, false)?[0].message == "last frame"
@@ -242,7 +244,7 @@ test "native window close reserves the child until exit while transport loss all
             wait_file("${child.data_dir}/saved")?
             let before = now_ms()
             while server.host.list_processes()[0].pid.is_some() && now_ms() - before < 3000 {
-                std.sys.Clock.sleep(std.time.millis(5))
+                server.host.watchdog_step(false)
             }
             let exited = server.host.list_processes()[0]
             assert exited.state == "stopped" && exited.pid.is_none() && exited.exit_status == .Some("exit 0")
