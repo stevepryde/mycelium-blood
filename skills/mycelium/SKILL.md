@@ -9,13 +9,13 @@ Use the matching mycelium-blood checkout. The links here resolve from its `skill
 
 ## Start or attach
 
-1. Read the game’s `AGENTS.md` and `world.annotations.json` if present. For a new game, follow the [CLI guide](../../docs/README.md). Build `myce` in the engine with `blood build myce.main -o out/myce` after creating `out/`. Put that directory on PATH. Run `myce new <dir> --engine <checkout>` or `myce init` in the intended directory. Use `myce new <dir> --showcase` from the engine root for the lit courtyard, movement probe and replay. For an existing project, `init` refreshes integrations.
+1. Read the game’s `AGENTS.md` and `world.annotations.json` if present. For a new game, follow the [CLI guide](../../docs/README.md). Build `myce` in the engine with `blood build myce.main -o out/myce` after creating `out/`. Put that directory on PATH. Run `myce new <dir> --engine <checkout>` or `myce init` in the intended directory. Use `myce new <dir> --showcase` from the engine root for the lit courtyard, movement probe and replay. For an existing project, `init` refreshes integrations. When upgrading a game, follow the [upgrade notes](../../docs/README.md#updating-an-existing-game). Update both web shells and rebuild the server and clients together.
 2. Run `myce status` at the game root. Reuse the reported host. Choose `myce dev` for native, `myce dev --headless` for offscreen GPU work, `myce dev --web --no-open` for a browser URL or `myce dev --host-only` to supervise roles explicitly. Match the endpoint to `.mcp.json`.
 3. Call `list_annotations`, `list_processes` and `build_status`. Select the intended `process`. Work on the instruction delivered to this thread or explicitly selected by the user. A queued record may already be going to another thread. Report `working` with `update_annotation` and its current revision. Re-read after a conflict. Preserve human wording and anchors. Use `reply` and `needs_input` for a material blocker.
 
 ## Inspect and change
 
-- Read [Director tools](../../docs/mcp-and-director.md). Start with `get_director_focus`, `describe_schemas` and `inspect_entity` or `query_entities`. Follow lineage to the owning file. Use `observe_view` and `pick_pixel` without moving the player.
+- Read [Director tools](../../docs/mcp-and-director.md). On web, use `get_director_focus` and `present_tuners` with the host annotation tools. Use native for forks, captures and source commits. Start with `get_director_focus`, `describe_schemas` and `inspect_entity` or `query_entities`. Follow lineage to the owning file. Use `observe_view` and `pick_pixel` without moving the player.
 - Use the [gameplay API](../../docs/gameplay-api.md) for pure `pkg/game_logic` systems, probes and generators. Keep `caps: []` and zero FFI. Run `myce gen` after directive or layout edits. Leave generated files to the CLI.
 - Follow [world and content](../../docs/world-and-content.md) for chunk coordinates, authored RON, media and export. Check `build_status` after reload and use `read_logs` for failures.
 

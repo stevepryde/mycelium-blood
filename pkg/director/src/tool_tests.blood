@@ -7,8 +7,8 @@ linear struct Game {
     depth:f32 = 3.0,source_id:u32 = 1,
     sources: Vec<Option<mycelium.render.gpu.Pick>> = [],
 }
-priv fn Game.new(path: str) -> Game fails { mycelium.ecs.RegistrationError } {
-    let sim = mycelium.sim.Simulation.new(123,60,.Standalone,32.0)
+priv fn Game.new(path: str,role:mycelium.api.SimRole = .Standalone) -> Game fails { mycelium.ecs.RegistrationError } {
+    let sim = mycelium.sim.Simulation.new(123,60,role,32.0)
     errdefer mycelium.sim.Simulation.release(move sim)
     let _ = sim.apply_module_manifest(mycelium.api.ModuleManifest { probes:[mycelium.api.ProbeDescriptor { slug:"boundary" }] })?
     sim.world.trace.enabled = true
@@ -44,6 +44,21 @@ priv fn Game.call(mut g: Game,tool: str,args: std.json.Value) -> std.json.Value
     let .Ok(items) = response else { fail invalid("unhandled tool") }
     let .Text(text) = items[0] else { fail invalid("expected JSON") }
     json(text)?
+}
+test "tuner patches experiment on a client fork without writing the live replica" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let g = Game.new(".",.Client)?
+        defer Game.release(move g)
+        let original = g.sim.world.state_digest()
+        let fields = obj([("exposure_stops",uint(2))])
+        let fork = field(g.call("fork_world",obj([]))?,"fork_id")
+        let _ = g.call("patch_world",obj([("target",fork.clone()),("op",.Str("set_tuner")),
+            ("tuner",.Str("environment3d_tuner")),("fields",fields)]))?
+        let focus = g.call("get_director_focus",obj([("target",fork)]))?
+        let changes = values(field(focus,"dirty_tuners"))?
+        assert changes.len() == 1 && scalar(field(changes[0],"value"))? == 2.0
+        assert g.sim.world.state_digest() == original
+    }
 }
 test "forwarded forks stop at watchpoints, expire after five minutes and reject stale targets" {
     provide { std.sys.Host,std.tasks.PoolTasks } {
@@ -247,7 +262,7 @@ test "preview refuses live commands and reconstructs an edit made between keyfra
         assert p.world().header(id).is_some()
         g.d.mode = .HistoryPreview
         let before = g.sim.world.state_digest()
-        for tool in ["step_sim","run_sequence","patch_world","run_probe","commit_tuners","teleport","set_tuner"] {
+        for tool in ["step_sim","run_sequence","patch_world","run_probe","present_tuners","commit_tuners","teleport","set_tuner"] {
             assert g.invoke(tool,json("{\"target\":\"live\",\"op\":\"spawn\",\"steps\":[{\"step\":\"wait_ticks\",\"ticks\":2}]}")?) is .Error(msg) && msg.contains("preview")
         }
         assert g.sim.world.state_digest() == before
@@ -399,6 +414,29 @@ test "fork tape replays the inputs after a mid-run world patch without retained 
         let report = g.call("replay_tape",obj([("path",.Str("edited.tape.ron")),("verify_digests",.Bool(true))]))?
         assert field(report,"final_tick").as_u64() == .Some(3) && field(report,"verified_checkpoints").as_u64() == .Some(1)
         assert string(report,"digest") == string(final,"digest")
+    }
+}
+
+test "tuner commit refuses newly ambiguous ownership even after failed rediscovery" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let g = Game.new(tmp.path())?
+        defer Game.release(move g)
+        let sky = project_path(tmp.path(),"world/tuning/sky.ron",true)?
+        let extra = tmp.join("world/tuning/alt.ron")?
+        std.sys.Fs.write_atomic(sky,"(exposure_stops: 0.0)")?
+        g.drawer.discover(tmp.path(),mut g.sim.world)?
+        scrub(mut g.sim.world,.Director,"environment3d_tuner.exposure_stops",uint(2))?
+        std.sys.Fs.write_atomic(extra,"(exposure_stops: 1.0)")?
+        assert (try g.drawer.discover(tmp.path(),mut g.sim.world)).is_err()
+        assert g.invoke("commit_tuners",obj([])) is .Error(_)
+        assert std.sys.Fs.read_text(sky)? == "(exposure_stops: 0.0)" && std.sys.Fs.read_text(extra)? == "(exposure_stops: 1.0)"
+        assert g.drawer.dirty_values(g.sim.world).len() == 1
+        std.sys.Fs.rename(extra,tmp.join("world/tuning/alt.tape.ron")?)?
+        let _ = g.call("commit_tuners",obj([]))?
+        let saved = mycelium.ron.parse(std.sys.Fs.read_text(sky)?)?
+        assert saved.root.field("exposure_stops") is .Some(value) && value.as_finite_f64() == .Some(2.0)
     }
 }
 

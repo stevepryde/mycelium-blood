@@ -105,7 +105,7 @@ fn safe_dt(dt: f64) -> f64 {
 }
 
 pub fn Session.apply_events(mut s: Session, events: [Event],
-    pad: Option<view sgl.input.Gamepad>, dt_seconds: f64) {
+    pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) {
     let dt = safe_dt(dt_seconds).to_f32()
     s.input.begin_frame()
     for event in events {
@@ -113,6 +113,7 @@ pub fn Session.apply_events(mut s: Session, events: [Event],
         if s.closed { return }
     }
     s.input.gamepad(pad, dt)
+    if !bind_world { return }
     // Network prediction binds the server-assigned player when it ticks.
     if s.sim.world.role() != .Client { s.input.apply(mut s.sim.world, s.player_id) }
     s.pointer.viewport_size = math.Vec2.new(s.size[0].to_f32(), s.size[1].to_f32())
@@ -218,13 +219,15 @@ pub fn Session.sync_audio(mut s:Session,dt:f64) -> mycelium.render.AudioPreloads
 
 @derive(Copy)
 pub struct PresentOptions {
+    pub hide_hud:bool = false, pub hover:Option<mycelium.render.gpu.Pick> = .None,
     pub snap:bool = false, pub picking:bool = false, pub recover_visuals:bool = false,
 }
 
 pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
     fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>,
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
-    camera:Option<mycelium.render.gpu.Camera3d> = .None, scene:Option<view mycelium.render.gpu.Presentation> = .None,
+    camera:Option<mycelium.render.gpu.Camera3d> = .None,
+    history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
     options:PresentOptions = PresentOptions {}) -> FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
     if s.pending_frame { fail .InvalidState }
@@ -237,29 +240,33 @@ pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMe
         s.loading_hud = .Game
         return .LoadingGate
     }
-    s.presentation.extract(mut s.sim, s.paused || s.loading_gate || options.snap, .Clock, s.loading_gate)
     // Loading belongs to the live scene. The tick that requests it may
     // already have a Director view or history presentation queued.
     let live_load = s.loading_gate
-    // Stream from the camera produced by this tick, including the first setup
-    // tick. A caller supplying its own meshes owns that stream instead.
-    let origin = if !live_load && camera is .Some(c) { c.pose.chunk }
-        else if !live_load && scene is .Some(f) { f.primary.pose.chunk } else { s.presentation.primary.pose.chunk }
-    if chunks.is_empty() && !s.sim.stream_visuals(origin,generate,mycelium.sim.VISUAL_JOBS_PER_FRAME)
-        && (!options.recover_visuals || s.sim.visual_failure().is_none()) { fail .InvalidState }
-    if (!s.loading_gate || s.loading_hud == .Progress) && !s.presentation.has_camera &&
-        s.presentation.actors.is_empty() && s.presentation.sprites.is_empty() && s.presentation.texts.is_empty()
-        && fallback(mut s.sim.world) is .Some(sprite) {
-        s.presentation.sprites.push(sprite)
+    // A supplied presentation owns its stream, even if it has no meshes.
+    let preview = !live_load && history.is_some()
+    let audio = mycelium.render.AudioPreloads {}
+    if !preview {
+        s.presentation.extract(mut s.sim, s.paused || live_load || options.snap, .Clock, live_load)
+        let origin = if !live_load && camera is .Some(c) { c.pose.chunk } else { s.presentation.primary.pose.chunk }
+        if chunks.is_empty() && !s.sim.stream_visuals(origin,generate,mycelium.sim.VISUAL_JOBS_PER_FRAME)
+            && (!options.recover_visuals || s.sim.visual_failure().is_none()) { fail .InvalidState }
+        if (!live_load || s.loading_hud == .Progress) && !s.presentation.has_camera &&
+            s.presentation.actors.is_empty() && s.presentation.sprites.is_empty() && s.presentation.texts.is_empty()
+            && fallback(mut s.sim.world) is .Some(sprite) {
+            s.presentation.sprites.push(sprite)
+        }
+        audio = s.sync_audio(dt)
     }
-    let audio = s.sync_audio(dt)
-    let visible = if chunks.is_empty() { s.sim.visual_meshes.view_of() } else { chunks }
-    let f: view mycelium.render.gpu.Presentation = if !live_load && scene is .Some(preview) { preview } else { s.presentation }
+    let (f,source): (view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation) =
+        if !live_load && history is .Some(pair) { pair } else { (s.presentation,s.sim) }
+    let visible = if chunks.is_empty() { source.visual_meshes.view_of() } else { chunks }
 
     if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
     let render = mycelium.render.gpu.Frame {
         encoder: frame.encoder, target: frame.target, loading_gate: s.loading_gate, audio,
-        pending_chunks:if chunks.is_empty() { s.sim.visual_pending() } else { 0 },
+        pending_chunks:if chunks.is_empty() { source.visual_pending() } else { 0 },
+        hide_hud:options.hide_hud && !live_load,hover:if live_load { .None } else { options.hover },
         director:if live_load { .None } else { camera.clone() }, picking:options.picking && !live_load, camera2d: frame.camera2d, frame_time_ms: dt.to_f32() * 1000.0,
         elapsed_seconds: if frame.elapsed_seconds.to_f32().is_finite() && frame.elapsed_seconds >= 0.0 {
             frame.elapsed_seconds

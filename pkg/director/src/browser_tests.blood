@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+priv fn Browser.send(mut b:Browser,s:mycelium.sim.Simulation,input:str,
+    bridge:Option<view mycelium.render.gpu.RenderBridge> = .None) -> std.json.Value fails { Error } {
+    let out = Vec.zeroed_u8(8192)
+    let live = mycelium.render.gpu.Camera3d {}
+    live.lens.near = 0.4
+    let n = b.request(s,mycelium.render.AssetSource.new(),.Some(live),bridge,false,input,mut out,{ _,_,_,_,_ => })
+    if n < 0 { fail invalid("No browser response") }
+    json(std.bytes.to_str(out[..n.to_u64()]) ?? fail invalid("Invalid browser response"))?
+}
+priv fn Browser.act(mut b:Browser,s:mycelium.sim.Simulation,input:str) -> std.json.Value fails { Error } {
+    let response = b.send(s,input)?
+    if response.get_view("error") is .Some(e) { fail invalid(e.as_str() ?? "Director action failed") }
+    move response
+}
+priv fn Browser.frame(mut b:Browser,s:mycelium.sim.Simulation,ms:f32) {
+    b.advance(s,ms,{ _,_,_,_,_ => })
+}
+
+test "browser zone bounds span a chunk seam and give flat picks selectable volume" {
+    let start = mycelium.api.WorldPos3d {chunk:mycelium.schema.ChunkCoord.new(900000,0,0),local:math.Vec3.new(31.0,2.0,5.0)}
+    let end = mycelium.api.WorldPos3d {chunk:mycelium.schema.ChunkCoord.new(900001,0,0),local:math.Vec3.new(3.0,2.0,5.0)}
+    for cylinder in [false,true] {
+        let zone = zone_between(start,end,32.0,cylinder)
+        assert zone.center_chunk.x == 900001 && zone.center_local == math.Vec3.new(1.0,2.0,5.0)
+        assert zone.half_extents == math.Vec3.new(2.0,1.0,if cylinder { 2.0 } else { 0.25 })
+    }
+}
+
+test "browser navigation flies from a saved lens through a seam and parks without moving the player" {
+    let live = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+    defer live.release()
+    let b = Browser.new()
+    defer b.release()
+    let before = live.world.state_digest()
+    let _ = b.act(live,r#"{"action":"open"}"#)?
+    let _ = b.act(live,r#"{"action":"view","note":{"id":"seed","camera_chunk":{"x":9,"y":0,"z":0},"camera_local":[31,4,20],"camera_forward":[0,0,-1],"fov_y_degrees":45}}"#)?
+    let _ = b.act(live,r#"{"action":"fly"}"#)?
+    assert b.paused() && b.motion(8,0.0,0.0,0.0) == 0
+    b.frame(live,250.0)
+    let c = b.camera.clone().get()?
+    assert c.pose.chunk.x == 10 && c.pose.local.position == math.Vec3.new(0.5,4.0,20.0)
+    assert c.lens.near == 0.4 && c.lens.fov_y_degrees == 45.0
+    let heap = std.perf.heap_allocs()
+    assert b.motion(65,10.0,-5.0,1.0) == 0
+    b.frame(live,250.0)
+    assert std.perf.heap_allocs() == heap
+    let flown = b.camera.clone().get()?
+    let p = flown.pose.local.position
+    assert p.x > 0.5 && p.y > 4.0 && p.z < 13.0
+    let _ = b.act(live,r#"{"action":"park"}"#)?
+    assert b.motion(1,1.0,0.0,0.0) != 0
+    b.frame(live,250.0)
+    let held = b.act(live,r#"{"action":"state"}"#)?
+    assert vector(field(held,"camera_local"))? == p
+    let pin = mycelium.protocol.DirectorPin {chunk:flown.pose.chunk,local_pos:p.add(math.Vec3.X.scale(10.0))}
+    let _ = b.act(live,obj([("action",.Str("focus")),("pin",pin.value_json()?) ]).encode())?
+    b.frame(live,200.0)
+    b.frame(live,200.0)
+    let focused = b.camera.clone().get()?
+    assert focused.pose.local.position.sub(p).sub(math.Vec3.X.scale(6.5)).length() < 0.001
+    let _ = b.act(live,r#"{"action":"live"}"#)?
+    assert b.camera.is_none() && b.motion(1,0.0,0.0,0.0) != 0
+    let _ = b.act(live,r#"{"action":"pause","paused":true}"#)?
+    let _ = b.act(live,r#"{"action":"close"}"#)?
+    assert b.paused() && !b.active
+    let _ = b.act(live,r#"{"action":"pause","paused":false}"#)?
+    assert !b.paused() && live.world.state_digest() == before
+}
+
+test "browser navigation holds, seeks and plays an isolated timeline at fractional and double rates" {
+    let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+    defer s.release()
+    let _ = s.apply_module_manifest(mycelium.api.ModuleManifest {})?
+    s.world.trace.enabled = true
+    record_history(mut s)
+    let states = Vec.new<str>()
+    for i in 0..36 {
+        if i == 32 { let _ = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR); s.checkpoint() }
+        if i >= 31 { states.push(s.world.state_digest().to_hex()) }
+        s.step_tick({ _,_,_,_,_ => })
+        if i == 7 || i == 21 {
+            for _ in 0..2 { s.world.trace.record(s.world.tick(),.PreSim,"hit",.EventEmitted,.None,"impact",[],[]) }
+        }
+    }
+    let before = s.world.state_digest()
+    let b = Browser.new()
+    defer b.release()
+    let state = b.act(s,r#"{"action":"open","events":true}"#)?
+    let ticks = values(field(state,"events"))?
+    assert ticks.len() == 2 && ticks[0].as_u64() == .Some(8) && ticks[1].as_u64() == .Some(22)
+    let _ = b.act(s,r#"{"action":"replay","start_tick":31,"end_tick":36,"paused":true}"#)?
+    b.frame(s,100.0)
+    b.frame(s,100.0)
+    assert b.preview[0].world().state_digest().to_hex() == states[0]
+    let _ = b.act(s,r#"{"action":"playback","paused":false,"rate":1}"#)?
+    b.frame(s,17.0)
+    assert b.preview[0].world().state_digest().to_hex() == states[1]
+    b.frame(s,17.0)
+    assert b.preview[0].world().state_digest().to_hex() == states[2]
+    let _ = b.act(s,r#"{"action":"replay","start_tick":30,"end_tick":35}"#)?
+    b.frame(s,100.0)
+    b.frame(s,100.0)
+    assert b.preview[0].world().state_digest().to_hex() == states[4] && s.world.state_digest() == before
+    let _ = b.act(s,r#"{"action":"replay","start_tick":2,"end_tick":30,"rate":0.25}"#)?
+    b.frame(s,100.0)
+    b.frame(s,100.0)
+    assert b.preview_tick() == 3
+    let _ = b.act(s,r#"{"action":"playback","paused":true,"rate":0.5}"#)?
+    b.frame(s,200.0)
+    assert b.preview_tick() == 3
+    let _ = b.act(s,r#"{"action":"playback","paused":false,"rate":0.5}"#)?
+    b.frame(s,50.0)
+    assert b.preview_tick() == 5
+    let _ = b.act(s,r#"{"action":"playback","paused":false,"rate":2}"#)?
+    for bad in [r#"{"action":"playback","paused":true,"rate":0.3}"#,
+                r#"{"action":"replay","start_tick":5,"end_tick":12,"paused":0}"#] {
+        assert b.send(s,bad)?.get_view("error").is_some()
+    }
+    let heap = std.perf.heap_allocs()
+    b.frame(s,100.0)
+    assert b.preview_tick() == 17 && std.perf.heap_allocs() == heap
+    b.frame(s,200.0)
+    b.frame(s,200.0)
+    assert b.preview_tick() == 30 && b.scene.tick == 30
+    let _ = b.act(s,r#"{"action":"live"}"#)?
+    assert b.preview_tick() == -1 && s.world.state_digest() == before
+}
+
+test "browser navigation drops preview and stale input on network join then flies without pausing" {
+    let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+    defer s.release()
+    let client = mycelium.sim.Simulation.new(4,60,.Client,32.0)
+    defer client.release()
+    record_history(mut s)
+    let b = Browser.new()
+    defer b.release()
+    let _ = b.act(s,r#"{"action":"open"}"#)?
+    let _ = b.act(s,r#"{"action":"fly"}"#)?
+    assert b.motion(8,0.0,0.0,0.0) == 0
+    let _ = b.act(s,r#"{"action":"replay","start_tick":0,"end_tick":0}"#)?
+    assert b.preview_tick() == 0
+    b.frame(client,100.0)
+    assert b.preview_tick() == -1 && b.camera.is_none() && !b.paused()
+    assert b.send(client,r#"{"action":"pause","paused":true}"#)?.get_view("error").is_some()
+    assert b.send(client,r#"{"action":"replay","start_tick":0,"end_tick":0}"#)?.get_view("error").is_some()
+    let _ = b.act(client,r#"{"action":"fly"}"#)?
+    b.frame(client,100.0)
+    assert b.camera.clone().get()?.pose.local.position == math.Vec3.ZERO
+    assert b.motion(16,0.0,0.0,0.0) == 0
+    b.frame(client,100.0)
+    assert b.camera.clone().get()?.pose.local.position.y > 0.5 && !b.paused()
+    let _ = b.act(client,r#"{"action":"close"}"#)?
+    assert b.camera.is_none() && b.motion(16,0.0,0.0,0.0) != 0
+}
+
+test "browser navigation reads a paused historical pick from the rendered camera and despawned actor" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+        defer s.release()
+        let _ = s.apply_module_manifest(mycelium.api.ModuleManifest {})?
+        let actor = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let lens = Vec.zeroed_u8(mycelium.api.Camera3d.ROW_SIZE)
+        mycelium.api.Camera3d {fov_y_degrees:90.0}.write_bytes(mut lens)
+        assert s.world.insert_raw(actor,s.world.resolve_id("camera3d").get()?,lens)
+        let key = mycelium.schema.AssetId {value:7}
+        let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+        mycelium.api.Mesh3d {asset:key}.write_bytes(mut mesh)
+        assert s.world.insert_raw(actor,s.world.resolve_id("mesh3d").get()?,mesh)
+        record_history(mut s)
+        for _ in 0..2 { s.step_tick({ _,_,_,_,_ => }) }
+        assert s.world.despawn(actor)
+        s.checkpoint()
+        let b = Browser.new()
+        defer b.release()
+        let _ = b.act(s,r#"{"action":"open"}"#)?
+        let _ = b.act(s,r#"{"action":"replay","start_tick":1,"end_tick":2,"paused":true}"#)?
+        b.frame(s,100.0)
+        sgl.gpu_mock.Record.reset(67108864)
+        let bridge = mycelium.render.gpu.RenderBridge.new(sgl.r3d.UploadContext {device:1,queue:2},.Rgba8Unorm,[64;2],
+            mycelium.api.GraphicsSettings3d {preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:.Off})?
+        defer bridge.release()
+        bridge.register_mesh(key,mycelium.api.ChunkVisualMesh {
+            positions:[math.Vec3.ZERO,math.Vec3.X,math.Vec3.Y],indices:[0,1,2] })?
+        let frame = mycelium.render.gpu.Frame {encoder:1,picking:true,
+            target:sgl.r3d.ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm}}
+        bridge.render_frame(b.scene,mycelium.render.AssetSource.new(),[],frame,[])?
+        assert bridge.finish_frame()
+        let _ = b.rendered(0)
+        let sample = obj([("action",.Str("pick")),("x",uint(33)),("y",uint(30)),("object",uint(1)),
+            ("depth",uint((0.1f32/3.0).to_bits().to_u64())),("normal",uint(0x3c000000))]).encode()
+        let result = b.send(s,sample,.Some(bridge))?
+        let pin = mycelium.protocol.DirectorPin.read(field(result,"pin"))?
+        assert pin.components.get()?.get_view("mesh3d").is_some() && s.world.header(actor).is_none()
+        let point = mycelium.api.WorldPos3d {chunk:pin.chunk,local:pin.local_pos}
+        assert point.relative_to(mycelium.schema.ChunkCoord.ZERO,32.0).sub(math.Vec3.new(0.140625,0.140625,-3.0)).length() < 0.0001
+        // At 90 degrees the plane is 6 metres wide. A drag spanning
+        // 31 pixels crosses X=0 and has a 1.453125 metre half-width.
+        let out = [0u8;36]
+        let depth = (0.1f32/3.0).to_bits()
+        let start = [17u32,30,1,depth]
+        let end = [48u32,30,1,depth]
+        let source = bridge.diagnostic_target(0,.SourceId).get()?
+        let normals = bridge.diagnostic_target(0,.Normal).get()?
+        let plane = bridge.diagnostic_target(0,.Depth).get()?
+        let heap = std.perf.heap_allocs()
+        for _ in 0..4 {
+            assert b.target_bytes(s,.None,.Some(bridge),mut out) == 0
+            assert std.bytes.load_u64_le(out,0) == source.texture && std.bytes.load_u64_le(out,8) == normals.texture
+            assert std.bytes.load_u64_le(out,16) == plane.texture && std.bytes.load_u32_le(out,32) == 256
+            assert b.zone_bytes(s,.None,.Some(bridge),start,end,true,mut out) == 0
+            assert std.bytes.load_u32_le(out,8).to_i32() == -1
+            assert (std.f32.from_bits(std.bytes.load_u32_le(out,12))-0.09375).abs() < 0.0001
+            assert (std.f32.from_bits(std.bytes.load_u32_le(out,32))-1.453125).abs() < 0.0001
+            assert b.zone_bytes(s,.None,.Some(bridge),start,[48,30,0,depth],false,mut out) != 0
+        }
+        assert std.perf.heap_allocs() == heap
+        assert b.zone_bytes(s,.None,.Some(bridge),end,end,false,mut out) == 0
+        assert std.f32.from_bits(std.bytes.load_u32_le(out,24)) == 2.0
+        let _ = b.act(s,r#"{"action":"fly"}"#)?
+        assert b.motion(0,60.0,0.0,0.0) == 0
+        let _ = b.act(s,r#"{"action":"park"}"#)?
+        assert b.send(s,sample,.Some(bridge))?.get_view("error").is_some()
+        assert b.target_bytes(s,.None,.Some(bridge),mut out) != 0
+        assert b.zone_bytes(s,.None,.Some(bridge),start,end,false,mut out) != 0
+    }
+}
+
+priv fn ledge(_i:u64,_ctx:mycelium.api.ChunkGenCtx,_seed:u64,mut out:mycelium.api.ChunkGenOutput) -> bool {
+    let mesh = mycelium.api.ChunkVisualMesh {
+        positions:[math.Vec3.new(0.0,3.0,17.0),math.Vec3.new(2.0,3.0,17.0),math.Vec3.new(0.5,6.0,17.0)],indices:[0,1,2],
+    }
+    out.meshes.push(mycelium.api.ProcMeshData {tag:"ledge",mesh})
+    true
+}
+
+test "browser preview pins newly streamed terrain without replacing live chunks" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+        defer s.release()
+        s.configure_visuals(0,0)
+        let _ = s.apply_module_manifest(mycelium.api.ModuleManifest {
+            procgen_stages:[mycelium.api.ProcGenDescriptor {slug:"cliffs"}] })?
+        assert s.stream_visuals(mycelium.schema.ChunkCoord.ZERO,ledge)
+        record_history(mut s)
+        for _ in 0..2 { s.step_tick({ _,_,_,_,_ => }) }
+        let before = s.world.state_digest()
+        let b = Browser.new()
+        defer b.release()
+        let _ = b.act(s,r#"{"action":"open"}"#)?
+        let _ = b.act(s,r#"{"action":"view","note":{"id":"seed","camera_chunk":{"x":0,"y":0,"z":0},"camera_local":[31,4,20],"camera_forward":[0,0,-1],"fov_y_degrees":45}}"#)?
+        let _ = b.act(s,r#"{"action":"replay","start_tick":1,"end_tick":2,"paused":true}"#)?
+        let _ = b.act(s,r#"{"action":"fly"}"#)?
+        assert b.motion(8,0.0,0.0,0.0) == 0
+        b.frame(s,250.0)
+        let _ = b.act(s,r#"{"action":"park"}"#)?
+        assert b.stream_preview(ledge)
+        let heap = std.perf.heap_allocs()
+        assert b.stream_preview(ledge) && std.perf.heap_allocs() == heap
+        sgl.gpu_mock.Record.reset(67108864)
+        let bridge = mycelium.render.gpu.RenderBridge.new(sgl.r3d.UploadContext {device:1,queue:2},.Rgba8Unorm,[64;2],
+            mycelium.api.GraphicsSettings3d {preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:.Off})?
+        defer bridge.release()
+        let frame = mycelium.render.gpu.Frame {encoder:1,picking:true,director:b.camera.clone(),
+            target:sgl.r3d.ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm}}
+        let .Some((scene,preview)) = b.presentation() else { assert false; return }
+        bridge.render_frame(scene,mycelium.render.AssetSource.new(),preview.visual_meshes,frame,[])?
+        assert bridge.finish_frame() && bridge.render_status().primary.counters.opaque_draws > 0
+        let _ = b.rendered(0)
+        let sample = obj([("action",.Str("pick")),("x",uint(32)),("y",uint(32)),("object",uint(1)),
+            ("depth",uint((0.4f32/3.0).to_bits().to_u64())),("normal",uint(0x3c000000))]).encode()
+        let pin = mycelium.protocol.DirectorPin.read(field(b.send(s,sample,.Some(bridge))?,"pin"))?
+        assert pin.lineage is .ProcGen {stage_slug,chunk,rule_tag,..} &&
+            stage_slug == "cliffs" && rule_tag == "ledge" && chunk == pin.chunk && chunk.x == 1
+        let _ = b.act(s,r#"{"action":"live"}"#)?
+        assert s.world.state_digest() == before && s.visual_meshes.len() == 1 && s.visual_meshes[0].chunk.x == 0
+    }
+}

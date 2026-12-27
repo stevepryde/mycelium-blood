@@ -26,21 +26,59 @@ enum SceneBlocker {
 /// interpolation and sound cursors throughout an isolated replay.
 pub linear struct Browser {
     pub active:bool = false, priv network:bool = false,
+    priv paused_game:bool = false, priv pilot:Director = Director {}, priv ready:bool = false,
     pub camera:Option<mycelium.render.gpu.Camera3d> = .None,
     pub preview:Vec<HistoryPreview> = [],
     pub scene:mycelium.render.gpu.Presentation = mycelium.render.gpu.Presentation.new(),
+    priv picks:mycelium.render.gpu.PickScratch = mycelium.render.gpu.PickScratch.single_pixel(),
     priv blocker:Option<SceneBlocker> = .None,
     priv end:u64 = 0, priv debt:f64 = 0.0, priv first:bool = true,
+    priv held:bool = false, priv rate:f64 = 1.0,
+    priv cursor:u64 = 0, priv events:Vec<u64> = [],
 }
 
-pub fn Browser.new() -> Browser { Browser {} }
+pub fn Browser.new(tick_hz:u32 = 60) -> Browser {
+    Browser {events:Vec.with_capacity<u64>(60*tick_hz.to_u64()+1)}
+}
 pub fn Browser.release(move b:Browser) {
     let Browser { preview,.. } = move b
     for p in move preview { p.release() }
 }
 fn Browser.live(mut b:Browser) {
     if b.preview.try_pop() is .Some(p) { p.release() }
+    b.park()
     b.camera = .None
+    b.ready = false
+}
+
+fn Browser.park(mut b:Browser) {
+    b.pilot.mode = .Playing
+    b.pilot.flight = Flight {}
+}
+
+/// Invalidate readback after camera changes and seeks until the shell draws
+/// the corresponding view. The shell holds that frame while mapping a pick.
+pub fn Browser.rendered(mut b:Browser,outcome:i32) -> i32 {
+    b.ready = b.active && outcome == 0
+    outcome
+}
+
+pub fn Browser.motion(mut b:Browser,keys:u32,dx:f32,dy:f32,wheel:f32) -> i32 {
+    if b.pilot.mode != .Director || keys > 127 || !dx.is_finite() || !dy.is_finite() || !wheel.is_finite() { return -1 }
+    b.pilot.flight = Flight {forward:(keys&1)!=0,back:(keys&2)!=0,left:(keys&4)!=0,right:(keys&8)!=0,
+        up:(keys&16)!=0,down:(keys&32)!=0,boost:(keys&64)!=0}
+    if wheel != 0.0 { b.pilot.wheel(wheel) }
+    if dx != 0.0 || dy != 0.0 {
+        b.pilot.look(dx,dy)
+        b.camera = .Some(b.pilot.camera.clone())
+        b.ready = false
+    }
+    0
+}
+
+pub fn Browser.preview_tick(b:Browser) -> i32 {
+    if b.preview.is_empty() { return -1 }
+    b.preview[0].world().tick().to_i32()
 }
 
 // Poll only the identity each frame. Resolve paths and marshal text once
@@ -58,13 +96,26 @@ pub fn Browser.scene_changed(mut b:Browser,chunk:Option<mycelium.schema.ChunkCoo
 }
 
 pub fn Browser.paused(b:Browser) -> bool {
-    !b.network && (b.active || !b.preview.is_empty())
+    !b.network && (b.paused_game || b.active || !b.preview.is_empty())
 }
 
 fn Browser.join(mut b:Browser) {
     if b.network { return }
     b.live()
+    b.paused_game = false
+    b.events.clear()
     b.network = true
+}
+
+priv fn playback(a:std.json.Value,required:bool) -> (bool,f64) fails { Error } {
+    let held = if required || a.get_view("paused").is_some() {
+        field(a,"paused").as_bool() ?? fail invalid("Expected paused flag")
+    } else { false }
+    let rate = if required || a.get_view("rate").is_some() {
+        field(a,"rate").as_f64() ?? fail invalid("Expected playback rate")
+    } else { 1.0 }
+    if rate != 0.25 && rate != 0.5 && rate != 1.0 && rate != 2.0 { fail invalid("Invalid playback rate") }
+    (held,rate)
 }
 
 priv fn pixel_word(a:std.json.Value,key:str) -> u32 fails { Error } {
@@ -77,6 +128,26 @@ priv fn oldest(s:mycelium.sim.Simulation) -> u64 {
     std.num.max(r.oldest_tick() ?? tick,std.u64.saturating_sub(tick,r.window_ticks))
 }
 
+fn Browser.visible_camera(b:Browser,camera:Option<mycelium.render.gpu.Camera3d>) -> Option<mycelium.render.gpu.Camera3d> {
+    if !b.preview.is_empty() {
+        if b.camera.is_some() { return b.camera.clone() }
+        if b.scene.has_camera { return .Some(b.scene.primary.clone()) }
+        return .None
+    }
+    if camera.is_none() { return .None }
+    if b.camera.is_some() { b.camera.clone() } else { camera.clone() }
+}
+
+fn Browser.seek(mut b:Browser,s:mycelium.sim.Simulation,tick:u64,
+    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    fails { Error } {
+    let .Some(ring) = s.recording else { fail invalid("No local history") }
+    let p = reconstruct(s,ring,tick,run)?
+    p.snapshot.world.trace.enabled = false
+    if b.preview.try_pop() is .Some(old) { old.release() }
+    b.preview.push_linear(move p)
+}
+
 priv fn Browser.command(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.render.AssetSource,
     camera:Option<mycelium.render.gpu.Camera3d>,bridge:Option<view mycelium.render.gpu.RenderBridge>,loading:bool,a:std.json.Value,
     run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
@@ -85,9 +156,9 @@ priv fn Browser.command(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.
     if action == "network" || s.world.role() == .Client { b.join() }
     let tick = s.world.tick()
     if loading && (action == "view" || action == "replay") { fail invalid("Wait for the live scene to load") }
-    let spatial = !loading && camera.is_some() && (!b.network || s.world.role() == .Client)
-    let c = b.camera.clone() ?? camera.clone() ?? mycelium.render.gpu.Camera3d {}
-    if b.camera.is_none() && !b.preview.is_empty() { c = b.scene.primary.clone() }
+    let visible = b.visible_camera(camera)
+    let spatial = !loading && visible.is_some() && (!b.network || s.world.role() == .Client)
+    let c = visible ?? mycelium.render.gpu.Camera3d {}
     match action {
         "network" => (),
         "diagnostic" => {
@@ -100,34 +171,53 @@ priv fn Browser.command(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.
             return obj([("message",.Str(d.message.clone())),("file",if d.file is .Some(path) { .Str(path.clone()) } else { .Null })])
         },
         "close" => { b.active = false; b.live() },
+        "pause" => {
+            if b.network { fail invalid("Cannot pause a network game") }
+            b.paused_game = field(a,"paused").as_bool() ?? fail invalid("Expected paused flag")
+        },
+        "fly" | "focus" => {
+            if !b.active || !spatial { fail invalid("Open a 3D view") }
+            let d = Director {speed:b.pilot.speed}
+            d.toggle(s.world.role(),c)
+            if action == "focus" {
+                let pin = mycelium.protocol.DirectorPin.read(field(a,"pin")) ?? fail invalid("Invalid pin")
+                d.pins.push(move pin)
+                d.focus(s.world.chunk_size())
+                d.pins.clear()
+                b.ready = false
+            }
+            b.camera = .Some(d.camera.clone())
+            b.pilot = move d
+        },
+        "park" => b.park(),
         "open" | "state" => {
             if action == "open" { b.active = true }
             let p = c.pose
             let chunk = obj([("x",std.json.Value.from_i64(p.chunk.x.to_i64())),("y",std.json.Value.from_i64(p.chunk.y.to_i64())),
                 ("z",std.json.Value.from_i64(p.chunk.z.to_i64()))])
             let dir = if spatial { p.local.rotation.mul_vec3(math.Vec3.NEG_Z) } else { math.Vec3.ZERO }
-            return obj([("tick",uint(tick)),("oldest",uint(oldest(s))),("tick_hz",uint(s.world.tick_hz().to_u64())),
+            let first = oldest(s)
+            let events = std.buf.new<std.json.Value>()
+            if !b.network && field(a,"events").as_bool() == .Some(true) {
+                s.world.trace.event_ticks_into(mut b.cursor,first,mut b.events)
+                for t in b.events { if t <= tick { events.push(uint(t)) } }
+            }
+            return obj([("tick",uint(tick)),("oldest",uint(first)),("tick_hz",uint(s.world.tick_hz().to_u64())),
+                ("paused",.Bool(b.paused_game)),("events",.List(events)),
                 ("history",.Bool(!loading && !b.network && s.recording.is_some())),("spatial",.Bool(spatial)),
                 ("camera_chunk",chunk),("camera_local",vec_json(p.local.position)),("camera_forward",vec_json(dir)),
                 ("fov_y_degrees",number(if spatial { c.lens.fov_y_degrees } else { 0.0 })),
                 ("preview_tick",if b.preview.is_empty() { .Null } else { uint(b.preview[0].world().tick()) })])
         },
-        "targets" | "pick" => {
-            if !spatial || !b.preview.is_empty() { fail invalid("Select a live 3D view") }
-            let unavailable = invalid("Waiting for the next 3D frame")
-            let frame = bridge ?? fail unavailable
-            if action == "targets" {
-                let source = frame.diagnostic_target(0,.SourceId) ?? fail unavailable
-                let depth = frame.diagnostic_target(0,.Depth) ?? fail unavailable
-                let normal = frame.diagnostic_target(0,.Normal) ?? fail unavailable
-                let pitch = sgl.r3d.row_pitch(depth.size[0],depth.format) ?? fail unavailable
-                return obj([("source",uint(source.texture)),("normal",uint(normal.texture)),("depth",uint(depth.texture)),
-                    ("width",uint(depth.size[0].to_u64())),("height",uint(depth.size[1].to_u64())),("pitch",uint(pitch.to_u64()))])
-            }
+        "pick" => {
+            if !spatial || !b.pickable(s) { fail invalid("Hold a 3D view to pick") }
+            let frame = bridge ?? fail invalid("Waiting for the next 3D frame")
             let hit = frame.pick_sample(pixel_word(a,"x")?,pixel_word(a,"y")?,pixel_word(a,"object")?,
-                pixel_word(a,"depth")?,pixel_word(a,"normal")?,c,s.world.chunk_size()) ?? fail invalid("No surface at this point")
-            let d = Director {pins:[pin_at(s,hit)]}
-            d.enrich(s,assets)
+                pixel_word(a,"depth")?,.Some(pixel_word(a,"normal")?),c,s.world.chunk_size(),mut b.picks)
+                ?? fail invalid("No surface at this point")
+            let inspected:view mycelium.sim.Simulation = if b.preview.is_empty() { s } else { b.preview[0].simulation() }
+            let d = Director {pins:[pin_at(inspected,hit)]}
+            d.enrich(inspected,assets)
             let pin = d.pins[0].value_json() ?? fail invalid("Could not encode this pin")
             return obj([("pin",pin)])
         },
@@ -144,18 +234,23 @@ priv fn Browser.command(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.
         },
         "replay" => {
             if b.network { fail invalid("No local history") }
-            let .Some(ring) = s.recording else { fail invalid("No local history") }
             let start = count(a,"start_tick",std.u64.MAX,oldest(s),tick)?
             let end = count(a,"end_tick",std.u64.MAX,start,tick)?
-            if ring.crosses_checkpoint(start,end) { fail invalid("Clip crosses a world edit") }
-            let p = reconstruct(s,ring,start,run)?
-            p.snapshot.world.trace.enabled = false
-            if b.preview.try_pop() is .Some(old) { old.release() }
-            p.extract(mut b.scene,s.world.tick())
-            b.preview.push_linear(move p)
+            let (held,rate) = playback(a,false)?
+            b.seek(s,start,run)?
+            b.preview[0].extract(mut b.scene,s.world.tick())
             b.end = end
+            b.held = held || start == end
+            b.rate = rate
+            b.ready = false
             b.debt = 0.0
             b.first = true
+        },
+        "playback" => {
+            if b.preview.is_empty() { fail invalid("No active preview") }
+            let (held,rate) = playback(a,true)?
+            b.held = held || b.preview[0].world().tick() == b.end
+            b.rate = rate
         },
         "live" => b.live(),
         _ => fail invalid("Unknown Director action"),
@@ -179,22 +274,48 @@ pub fn Browser.request(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.r
 /// while previewing. Network sessions never install a recording.
 pub fn Browser.advance(mut b:Browser,s:mycelium.sim.Simulation,dt_ms:f32,
     run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
-    if s.world.role() == .Client { b.join(); return }
+    b.ready = false
+    if s.world.role() == .Client { b.join() }
+    if b.pilot.mode == .Director && dt_ms.is_finite() && dt_ms > 0.0 {
+        b.pilot.fly(std.num.min(dt_ms,250.0)*0.001,s.world.chunk_size())
+        b.camera = .Some(b.pilot.camera.clone())
+    }
+    if b.network { return }
+    s.world.trace.event_ticks_into(mut b.cursor,oldest(s),mut b.events)
     if b.preview.is_empty() { return }
     let .Some(ring) = s.recording else { b.live(); return }
     if b.first { b.first = false }
-    else if dt_ms.is_finite() && dt_ms > 0.0 {
-        b.debt += std.num.min(dt_ms,250.0).to_f64()*s.world.tick_hz().to_f64()
+    else if !b.held && dt_ms.is_finite() && dt_ms > 0.0 {
+        b.debt += std.num.min(dt_ms,250.0).to_f64()*s.world.tick_hz().to_f64()*b.rate
     }
-    while b.debt >= 1000.0 && b.preview[0].world().tick() < b.end {
-        if !ring.apply_next_input(mut b.preview[0].snapshot.world) { b.live(); return }
-        b.preview[0].snapshot.step_tick(run)
-        if b.preview[0].snapshot.faulted { b.live(); return }
-        b.debt -= 1000.0
+    if !b.held && b.debt >= 1000.0 {
+        let current = b.preview[0].world().tick()
+        let steps = std.num.min(b.end-current,(b.debt/1000.0).to_u64())
+        let target = current+steps
+        while b.preview[0].world().tick() < target {
+            if !ring.apply_next_input(mut b.preview[0].snapshot.world) {
+                // An edit lives in its checkpoint, outside the recorded inputs.
+                if (try b.seek(s,target,run)).is_err() { b.live(); return }
+                break
+            }
+            b.preview[0].snapshot.step_tick(run)
+            if b.preview[0].snapshot.faulted { b.live(); return }
+        }
+        b.debt -= steps.to_f64()*1000.0
+        if target == b.end { b.held = true }
     }
     b.preview[0].extract(mut b.scene,s.world.tick())
 }
 
-pub fn Browser.presentation(b:Browser) -> Option<view mycelium.render.gpu.Presentation> {
-    if b.preview.is_empty() { .None } else { .Some(b.scene) }
+/// Keep the rendered surfaces and their pick origins on the inspected world.
+pub fn Browser.stream_preview(mut b:Browser,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> bool {
+    if b.preview.is_empty() { return true }
+    let anchor = if b.camera is .Some(c) { c.pose.chunk } else { b.scene.primary.pose.chunk }
+    b.preview[0].snapshot.stream_visuals(anchor,generate,mycelium.sim.VISUAL_JOBS_PER_FRAME) ||
+        b.preview[0].snapshot.visual_failure().is_some()
+}
+
+pub fn Browser.presentation(b:Browser) -> Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> {
+    if b.preview.is_empty() { .None } else { .Some((b.scene,b.preview[0].simulation())) }
 }

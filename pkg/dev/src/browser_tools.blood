@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+const WEB_ACTION_STYLE: str = r#"
+<style>
+#mycelium-director details {margin:10px 0}
+#mycelium-director summary {cursor:pointer;font-weight:600;color:#9dcbff}
+#mycelium-director details > div {margin-top:6px}
+#mycelium-director input[type=checkbox] {display:inline;width:auto;accent-color:#54eeca}
+#director-inspection {overflow:auto;max-height:34dvh;white-space:pre-wrap;overflow-wrap:anywhere}
+#mycelium-director[data-clear] #director-bar {display:none}
+#mycelium-director[data-clear] #director-look {cursor:pointer}
+</style>
+"#
+
+const WEB_ACTION_HTML: str = r#"
+  <details id="director-menu">
+    <summary>Tools</summary>
+    <div class="row">
+      <button id="director-show-markers">Show pins</button>
+      <button id="director-inspect" aria-expanded="false" aria-controls="director-inspection">Inspect</button>
+      <button id="director-teleport">Teleport</button>
+    </div>
+    <pre id="director-inspection" tabindex="0" hidden></pre>
+    <div class="row">
+      <label><input id="director-markers" type="checkbox" checked> Annotation markers</label>
+      <label><input id="director-hud" type="checkbox" checked> Game HUD</label>
+    </div>
+    <div class="row">
+      <button id="director-diagnostics">Diagnostics</button>
+      <button id="director-hide">Hide controls</button>
+      <button id="director-help" aria-expanded="false" aria-controls="director-shortcuts">Help</button>
+    </div>
+    <p id="director-info" role="status"></p>
+    <div id="director-shortcuts" hidden>
+      <p>Tab opens Director. Esc goes back. F2 toggles live tuning.</p>
+      <p>Enter sends. Shift+Enter adds a line. Ctrl or ⌘ with S saves a note. Add Shift for a rule.</p>
+      <p>In Fly, use WASD to move, Q/E to descend or climb and Shift to boost. Right-drag to look. Scroll to change speed.</p>
+      <p>On the timeline, ←/→ steps a tick. Hold Shift for a second. Space plays or pauses.</p>
+      <p>Click or press Esc to restore hidden controls.</p>
+    </div>
+  </details>
+"#
+
+const WEB_ACTIONS: str = r#"
+  const tool = (action,values) => director(action,values,game.mycelium_director_tools);
+  const inspection = el("inspection"), hud = el("hud"), menu = el("menu");
+  let inspected;
+  function closeInspector() {
+    inspected = undefined;
+    inspection.hidden = true;
+    inspection.textContent = "";
+    el("inspect").setAttribute("aria-expanded","false");
+  }
+  function toolControls() {
+    const pin = firstPin();
+    if (inspected && (pin?.name !== inspected.name || JSON.stringify(pin?.entity) !== JSON.stringify(inspected.entity))) closeInspector();
+    el("show-markers").hidden = !spatial || !(records.some(n => n.pins?.length || n.zone) || pins.length || zone);
+    el("inspect").hidden = !pin?.entity;
+    el("teleport").hidden = !pin || network || previewTick != null;
+    el("teleport").disabled = !!pending;
+    hud.disabled = !device || game.mycelium_is_loading() !== 0;
+    markerControls();
+    tunerControls();
+  }
+  listen(el("show-markers"),"click",openMarkers);
+  listen(el("inspect"),"click",() => {
+    if (inspected) { closeInspector(); return; }
+    const pin = firstPin();
+    const row = tool("inspect",{pin,saved:!!selected});
+    if (!row) return;
+    inspected = pin;
+    inspection.textContent = JSON.stringify(row.entity,null,2);
+    inspection.hidden = false;
+    el("inspect").setAttribute("aria-expanded","true");
+    inspection.focus();
+  });
+  listen(el("teleport"),"click",() => {
+    if (!tool("teleport",{pin:firstPin()})) return;
+    latest();
+    closeInspector();
+    status.textContent = "Player moved";
+    controls();
+    publishFocus();
+  });
+  listen(hud,"change",() => {
+    if (!tool("hud",{visible:hud.checked})) hud.checked = !hud.checked;
+  });
+  function help() {
+    menu.open = true;
+    const info = el("shortcuts");
+    info.hidden = !info.hidden;
+    el("help").setAttribute("aria-expanded",String(!info.hidden));
+  }
+  listen(el("help"),"click",help);
+  listen(panel,"keydown",e => {
+    if (e.key !== "F1" || scene || e.isComposing) return;
+    e.preventDefault();
+    if (!e.repeat) help();
+  });
+  listen(el("hide"),"click",() => {
+    showScene("clear","Restore controls");
+    panel.toggleAttribute("data-clear",true);
+    look.hidden = false;
+    look.focus();
+  });
+  listen(look,"click",() => { if (scene === "clear") back(); });
+  listen(el("diagnostics"),"click",() => {
+    const s = director("state");
+    if (!s) return;
+    const state = network ? "Network" : "Standalone";
+    el("info").textContent = [state,device ? "WebGPU" : "Canvas 2D",
+      "Tick " + (s.preview_tick ?? s.tick) + " · " + s.tick_hz + " Hz",
+      s.history && "History " + s.oldest + "–" + s.tick,
+      "Input held by Director",el("build").textContent,el("blocker").textContent].filter(Boolean).join("\n");
+  });
+
+  // The page owns drafts. The game resolves saved pins against the inspected
+  // world and reports any live adjustments. A query can arrive mid-flight.
+  function focusState() {
+    const state = director("state");
+    if (!state) return;
+    const saved = records.flatMap(n => n.pins ?? []);
+    const anchors = saved.length ? tool("anchors",{pins:saved}) : {pins:[]};
+    const edits = tool("dirty");
+    if (!anchors || !edits) return;
+    const zones = records.flatMap(n => n.zone ? [n.zone] : []);
+    if (zone) zones.push(zone);
+    const clips = records.flatMap(n => n.clip ? [n.clip] : []);
+    for (const item of bookmarks) if (!clips.some(c => c.name === item.name)) clips.push(item);
+    const draftClip = pendingClip(state);
+    if (draftClip) clips.push(draftClip);
+    return {annotations:records, director_active:panel.open, paused:!network && (panel.open || state.paused),
+      tick:state.preview_tick ?? state.tick, ...pose(state), pins:anchors.pins.concat(pins),zones,clips,
+      dirty_tuners:edits.dirty_tuners};
+  }
+  function publishFocus() {
+    if (closed || !connected || ws.readyState !== WebSocket.OPEN) return;
+    const focus = focusState();
+    if (focus) ws.send(JSON.stringify({type:"director_focus",...focus}));
+    return focus;
+  }
+  function answer(message) {
+    const target = message.args?.target;
+    if (target && target !== "live" && target !== id) return {status:"error",message:"No browser simulation fork"};
+    let result;
+    if (message.tool === "get_director_focus") result = publishFocus();
+    else if (message.tool === "present_tuners") {
+      if (!Array.isArray(message.args?.fields)) return {status:"error",message:"Expected tuner fields"};
+      if (network || scene || previewTick != null || pending) return {status:"error",message:"Open a live standalone view first"};
+      open();
+      const fields = showTuners(message.args.fields);
+      if (fields != null) result = {ephemeral:true,fields};
+    } else return {status:"not_implemented"};
+    if (!result) return {status:"error",message:error.textContent || "Director unavailable"};
+    return {status:"ok",content:[{kind:"text",text:JSON.stringify(result)}]};
+  }
+"#

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+priv fn BrowserTools.send(mut t:BrowserTools,mut s:mycelium.sim.Simulation,b:Browser,input:str,loading:bool = false)
+    -> std.json.Value fails { Error } {
+    let out = Vec.zeroed_u8(8192)
+    let n = t.request(mut s,b,loading,input,mut out)
+    if n < 0 { fail invalid("No tool response") }
+    json(std.bytes.to_str(out[..n.to_u64()]) ?? fail invalid("Invalid tool response"))?
+}
+
+test "browser tools edit a pinned camera and resource together, checkpoint and revert both" {
+    let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+    defer s.release()
+    let b = Browser.new()
+    defer b.release()
+    let t = BrowserTools {}
+    let id = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let cid = s.world.resolve_id("camera3d") ?? fail invalid("No camera")
+    let row = Vec.zeroed_u8(mycelium.api.Camera3d.ROW_SIZE)
+    mycelium.api.Camera3d {fov_y_degrees:54.0}.write_bytes(mut row)
+    assert s.world.insert_raw(id,cid,row)
+    record_history(mut s)
+    s.step_tick({ _,_,_,_,_ => })
+    let before = s.world.state_digest()
+    let pin = mycelium.protocol.DirectorPin {entity:.Some(id.raw())}
+    let open = obj([("action",.Str("tune")),("pin",pin.value_json()?),
+        ("fields",list([.Str("camera3d.fov_y_degrees"),.Str("environment3d_tuner.exposure_stops")]))]).encode()
+    b.active = true
+    let controls = t.send(mut s,b,open)?
+    let rows = values(field(controls,"rows"))?
+    assert rows.len() == 2 && scalar(values(field(rows[0],"values"))?[0])? == 54.0
+    let widen = r#"{"action":"adjust","index":0,"channel":0,"fraction":1}"#
+    assert t.send(mut s,b,widen,true)?.get_view("error").is_some()
+    assert t.send(mut s,b,r#"{"action":"adjust","index":0,"channel":0,"fraction":1.00000001}"#)?.get_view("error").is_some()
+    assert s.world.state_digest() == before
+    let changed = t.send(mut s,b,widen)?
+    assert field(field(changed,"row"),"dirty") == .Bool(true) && s.world.read_raw(id,cid,mut row)
+    assert mycelium.api.Camera3d.read_bytes(row).fov_y_degrees == 120.0
+    assert s.recording is .Some(ring) && ring.crosses_checkpoint(0,1)
+    let _ = t.send(mut s,b,r#"{"action":"adjust","index":1,"channel":0,"fraction":0.75}"#)?
+    let reg = s.world.tuners()
+    let env = reg.read(mycelium.schema.fnv1a_64("environment3d_tuner")) ?? fail invalid("No environment")
+    assert mycelium.api.Environment3d.read_bytes(env).exposure_stops == 4.0
+    let edits = t.send(mut s,b,r#"{"action":"dirty"}"#)?
+    assert field(edits,"dirty_tuners").len() == 2
+    let .Some(history) = s.recording else { fail invalid("No history") }
+    b.preview.push_linear(reconstruct(s,history,0,{ _,_,_,_,_ => })?)
+    let old = t.send(mut s,b,r#"{"action":"dirty"}"#)?
+    assert values(field(old,"dirty_tuners"))?.is_empty()
+    assert t.send(mut s,b,r#"{"action":"revert"}"#)?.get_view("error").is_some()
+    b.live()
+    let restored = t.send(mut s,b,r#"{"action":"revert"}"#)?
+    assert field(restored,"dirty") == .Bool(false) && s.world.state_digest() == before
+}
+
+test "browser tools inspect saved pins in the viewed world and keep teleport out of replay and network games" {
+    let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+    defer s.release()
+    let b = Browser.new()
+    defer b.release()
+    let t = BrowserTools {}
+    let id = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    teleport(mut s.world,.Director,id,mycelium.api.WorldPos3d {})?
+    let cid = s.world.resolve_id("camera3d") ?? fail invalid("No camera")
+    assert s.world.insert_raw(id,cid,mycelium.api.Camera3d.schema().default_bytes)
+    record_history(mut s)
+    s.step_tick({ _,_,_,_,_ => })
+    let home = mycelium.protocol.DirectorPin {entity:.Some(id.raw())}
+    let surface = mycelium.protocol.DirectorPin {local_pos:math.Vec3.new(31.95,3.0,4.0),normal:math.Vec3.X}
+    let jump = obj([("action",.Str("teleport")),("pin",surface.value_json()?) ]).encode()
+    let look = obj([("action",.Str("inspect")),("pin",home.value_json()?),("saved",.Bool(true))]).encode()
+    let resolve = obj([("action",.Str("anchors")),("pins",list([home.value_json()?]))]).encode()
+    assert t.send(mut s,b,jump)?.get_view("error").is_some()
+    b.active = true
+    let _ = t.send(mut s,b,jump)?
+    let pos = s.hierarchy.world_pos(id) ?? fail invalid("No actor")
+    assert pos.chunk.x == 1 && pos.local.sub(math.Vec3.new(0.05,3.0,4.0)).length() < 0.001
+    assert t.send(mut s,b,look)?.get_view("error").is_some()
+    let latest = t.send(mut s,b,resolve)?
+    assert field(values(field(latest,"pins"))?[0],"entity").is_null()
+    let before = s.world.state_digest()
+    let .Some(ring) = s.recording else { fail invalid("No history") }
+    b.preview.push_linear(reconstruct(s,ring,0,{ _,_,_,_,_ => })?)
+    let old = t.send(mut s,b,look)?
+    let pose = field(field(old,"entity"),"world_pose")
+    assert point(field(pose,"position"))?.local == math.Vec3.ZERO
+    let past = t.send(mut s,b,resolve)?
+    assert field(values(field(past,"pins"))?[0],"entity") == uint(id.raw())
+    assert t.send(mut s,b,jump)?.get_view("error").is_some()
+    let _ = t.send(mut s,b,r#"{"action":"hud","visible":false}"#)?
+    assert !t.game_hud
+    b.join()
+    assert t.send(mut s,b,jump)?.get_view("error").is_some()
+    assert s.world.state_digest() == before
+}

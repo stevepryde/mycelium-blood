@@ -47,7 +47,7 @@ Only **Send**, **Reply** and **Retry** request delivery. The host accepts up to 
 
 ## Game routing and inspection
 
-All remaining tools accept optional `process` and `target`. Select a native development client for the [Director dispatcher](../pkg/director/src/dispatch.blood). The [browser inbox](#browser-director) uses host annotations and has no game tool dispatcher. `target` defaults to `"live"`. **Fork before experiments**, pass the returned `fork_id` as `target` on the same process, then dispose of it. History preview redirects live inspection to the inspected tick and blocks live changes.
+All remaining tools accept optional `process` and `target`. Select a native development client for the [Director dispatcher](../pkg/director/src/dispatch.blood). A [browser process](#browser-director) serves `get_director_focus` and `present_tuners` alongside the host annotation tools. Use a native process for forks, probes, captures and source commits. `target` defaults to `"live"`. **Fork before experiments**, pass the returned `fork_id` as `target` on the same process, then dispose of it. History preview redirects live inspection to the inspected tick and blocks live changes.
 
 A vector is `[x,y,z]` with finite numbers. A chunk is three signed i32s. A point is `{"chunk":[0,0,0],"local":[1,2,3]}`. Omitting `chunk` or passing a bare vector uses chunk zero. Use the object form in `patch_world.fields`.
 
@@ -58,8 +58,8 @@ A vector is `[x,y,z]` with finite numbers. A chunk is three signed i32s. A point
 | `query_entities` | `components?` (all required slugs), `without?` (excluded slugs), both arrays. `name?` and `lineage?` substring, `limit=100` (positive), `near?` e.g. `{"pin":"@1","radius":10}` or `{"chunk":[0,0,0],"local":[2,0,3],"radius":4}`. |
 | `inspect_entity` | `entity` or `pin` bound to an entity. Returns component values, hierarchy links, pose when available and `lineage_info`. |
 | `read_trace` | `entity?`, `component?`, `event?`, `system?`, `since_tick=0`, `limit=50` (positive), `kind?` from `spawned`, `despawned`, `component_mutated`, `event_emitted`, `logic_swapped`, `system_panicked`, `invalid_write`. Newest first. |
-| `present_tuners` | Live only. `fields:["movement.speed"]` or `fields:[]` for all. Opens the drawer. |
-| `commit_tuners` | Live only. `{}` writes all dirty values to registered sources. Inspect the full dirty set before committing. |
+| `present_tuners` | Live standalone. `fields:["movement.speed"]` or `fields:[]` opens the drawer. The first selected pin can also expose component fields such as `camera3d.fov_y_degrees`. |
+| `commit_tuners` | Native standalone. `{}` writes all dirty values to registered sources, including component defaults. Inspect the full dirty set before committing. |
 | `patch_world` | One ephemeral `op` per request. See below. |
 | `spatial_query` | One `kind` and `params` or a `queries` array. See below. |
 
@@ -205,11 +205,13 @@ Run `myce dev --web` or use `myce dev --web --no-open` and open the exact printe
 
 Press **Tab** or choose **Director** to open the [shared inbox](../pkg/dev/src/browser_shell.blood). Local play pauses and gameplay input is released. Use the same send, save and newline shortcuts as native. Select a record to edit or reply. **Copy thread** includes replies, the annotation ID and tick.
 
-- **Add pin** or **Zone** uses WebGPU object, depth and normal data to pick a visible opaque or masked surface, even without a collider. Click the scene or move the crosshair with the arrow keys and press **Enter**. Hold **Shift** for single-pixel steps. Repeat to add more pins. Adjust the cylindrical zone’s radius and height in metres.
-- New annotations record the tick and available camera pose and field of view. **View** restores the saved camera or approaches the first pin. View and replay wait for the live scene to finish loading.
-- In local play, choose **Clip** and set the first and last ticks before saving or sending. **Replay** uses this tab’s retained history. Reloading ends the recording. **Return live** or **Esc** exits the preview.
+- **Fly** moves independently with **WASD**, **Q/E**, **Shift** to boost, right-drag or arrows to look, and the wheel to change speed. **Done** holds that view while you work. **Player view** restores the gameplay camera. **Pause game** keeps a local game paused after closing the panel.
+- **Add pin** highlights and picks a visible opaque or masked WebGPU surface. Shift-click to toggle several targets. For keyboard selection, use arrows and **Enter**, holding **Shift** for single-pixel steps. **Zone** accepts a click or a drag between surfaces. Choose a cylinder or box and edit its size in metres.
+- **Tools** can show saved pins, inspect an entity, hide the game HUD, or teleport the local player to a selected surface in live standalone play. New annotations retain the inspected tick, camera and field of view. **View** restores the saved camera or approaches the first pin.
+- **Timeline** opens read-only local history. Step, scrub or play it at 0.25× to 2×. Choose **Clip start**, move to the other endpoint, then **Save clip** for a session bookmark or **Attach clip** for a draft. **Annotate** starts a note at the inspected tick. **Latest** returns to the live world. Replay requires this tab’s recording and the range to remain in history. A reload ends that recording.
+- **F2** or **Tune** shows live standalone controls. A pin can select one component instance. **Revert all** restores mounted resource values and the original instance fields. Browser edits are temporary. Use the native Director for source commits, screenshot comparison and archived tape playback.
 
-**Undo** reverses the last saved change in the connected session. **Cancel** discards the draft. **Close** or **Esc** from the inbox returns to play. A pending build reload waits for draft text and attachments to be saved or cancelled. Use native Director for screenshot comparison, archived tapes, timeline scrubbing and tuning.
+**Undo** reverses the last saved change in the connected session. **Cancel** discards the draft. **Close** or **Esc** from the inbox returns to play. A pending build reload waits for draft text and attachments to be saved or cancelled.
 
 ## Playbooks
 

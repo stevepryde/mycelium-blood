@@ -300,7 +300,7 @@ test "host-only delegation reuses the checkout host and runs a connected standal
         browser.args = ["--input-type=module","-e",DEV_BROWSER.clone(),output.split("\n")[1].clone()]
         std.sys.timeout(mut browser,90000000000)
         let result = std.sys.Process.run_status(browser)?
-        if result.status != .Code(0) { fail problem(result.stderr) }
+        if result.status != .Code(0) { std.sys.Stdio.eprintln(result.stderr); fail problem(result.stderr) }
         let both = processes(s.mcp_addr)?
         assert both.len() == 2
         let web = both.at(1)?
@@ -482,8 +482,9 @@ const canvas = {width:64,height:36,addEventListener,getContext:() => ({
   putImageData(image) { actor = new Uint32Array(image.data.buffer).indexOf(0xffffffff); }
 })};
 class Element extends EventTarget {
-  value = ""; open = false; dataset = {}; children = [];
+  value = ""; open = false; dataset = {}; children = []; style = {}; parentElement = {};
   get valueAsNumber() { return Number(this.value); }
+  set valueAsNumber(n) { this.value = String(n); }
   reportValidity() { return true; }
   toggleAttribute() {} setAttribute() {} focus() {}
   replaceChildren() { this.children = []; }
@@ -524,6 +525,12 @@ try {
   assert.equal(status.connected,true);
   assert.ok(status.last_tick > 0);
   const click = id => element("director-"+id).dispatchEvent(new Event("click"));
+  const call = (name,args = {}) => tool(name,{process:status.id,...args},AbortSignal.timeout(5000));
+  async function focus() {
+    const reply = await call("get_director_focus");
+    assert.equal(reply.isError,false,reply.structuredContent?.error);
+    return JSON.parse(reply.content[0].text);
+  }
   const api = session.instance.exports;
   const first = actor, start = api.mycelium_step(0);
   api.mycelium_input(258,1,0,0); // D
@@ -535,7 +542,7 @@ try {
   assert.ok(first > 0 && first < middle && middle < current);
   click("launch");
   if (!status.director_bound) assert.equal(element("director-agent").textContent,"Agent offline");
-  const unsupported = await tool("describe_schemas",{process:status.id},AbortSignal.timeout(5000));
+  const unsupported = await call("describe_schemas");
   assert.equal(unsupported.isError,true);
   assert.match(unsupported.structuredContent.error,/not implemented/);
   const draft = element("director-draft");
@@ -561,6 +568,49 @@ try {
   frame(400);
   assert.equal(actor,current);
   click("cancel");
+
+  // Drive the control created by the agent request. The committed Bonus
+  // value comes from the hot edit in verify_swaps, bundled for this page.
+  const present = () => call("present_tuners",{fields:["bonus.amount"]});
+  const shown = await present();
+  assert.equal(shown.isError,false,shown.structuredContent?.error);
+  function slider(node) {
+    if (node.type === "range") return node;
+    for (const child of node.children) {
+      const input = slider(child);
+      if (input) return input;
+    }
+  }
+  const amount = slider(element("director-tuner-list"));
+  assert.equal(amount.valueAsNumber,55);
+  amount.valueAsNumber = 75;
+  amount.dispatchEvent(new Event("input"));
+  const edited = await focus();
+  assert.equal(edited.tick,saved.tick);
+  assert.deepEqual(edited.dirty_tuners,[{target:"bonus",field:"amount",value:75}]);
+
+  // The previous tick range predates the edit. Both the rendered actor
+  // and the agent's view must follow the scrubber without changing live state.
+  click("timeline");
+  const scrub = element("director-scrub");
+  scrub.valueAsNumber = end;
+  scrub.dispatchEvent(new Event("input"));
+  frame(420);
+  assert.equal(actor,middle);
+  const preview = await focus();
+  assert.equal(preview.tick,end);
+  assert.deepEqual(preview.dirty_tuners,[]);
+  assert.equal((await present()).isError,true);
+  click("back");
+  frame(440);
+  assert.equal(actor,current);
+  const live = await focus();
+  assert.equal(live.tick,saved.tick);
+  assert.deepEqual(live.dirty_tuners,edited.dirty_tuners);
+  click("tune");
+  click("revert");
+  assert.deepEqual((await focus()).dirty_tuners,[]);
+
   draft.value = "Keep this browser note";
   draft.dispatchEvent(new Event("input"));
   await writeFile("world/tuning/browser.ron","(health:27)");

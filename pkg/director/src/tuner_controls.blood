@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+pub struct TunerRow {
+    pub label:str, pub options:Vec<str> = [], pub selected:u64 = 0, pub toggle:bool = false,
+    pub channels:Vec<str> = [], pub values:[f32;4] = [0.0;4], pub dirty:bool = false,
+    pub min:f32 = 0.0, pub max:f32 = 1.0, pub step:f32 = 0.0, pub slider:bool = false,
+    component:Option<ComponentField> = .None,
+}
+
+pub fn TunerDrawer.select(mut drawer:TunerDrawer,entity:Option<mycelium.schema.EntityId>) {
+    if drawer.selected != entity {
+        drawer.selected = entity
+        drawer.rows.clear()
+        drawer.fields.clear()
+        drawer.offset = 0.0
+    }
+}
+
+// Rebuild only when opening the drawer, changing selections or applying edits.
+// Keep the entity generation and the field layout that each control displayed.
+struct Controls { keys:Vec<str> = [], rows:Vec<TunerRow> = [] }
+priv fn Controls.add(mut c:Controls,key:str,f:mycelium.schema.FieldDescriptor,row:[u8],
+    syms:mycelium.schema.SymbolTable,dirty:bool,move component:Option<ComponentField>) {
+    let control = TunerRow { label:f.name.replace("_"," "),dirty,component }
+    match f.kind {
+        .Bool => { control.toggle = true; control.values[0] = row[0].to_f32() },
+        .Enum {variants,..} => {
+            for v in variants {
+                if v.discriminant == std.bytes.load_u32_le(row,0) { control.selected = control.options.len() }
+                control.options.push(v.name.clone())
+            }
+        },
+        .Vec2 | .Vec3 | .Vec4 => {
+            for j in 0..f.size/4 {
+                control.channels.push("$key.$j")
+                control.values[j] = std.f32.from_bits(std.bytes.load_u32_le(row,j*4))
+            }
+        },
+        _ => {
+            if f.tune is .Some(range) && range.max > range.min &&
+                (try mycelium.schema.encode_field_json(f.kind,row,syms)) is .Ok(v) && v.as_f64() is .Some(n) {
+                control.slider = true
+                control.values[0] = n.to_f32()
+                control.min = range.min.to_f32()
+                control.max = range.max.to_f32()
+                control.step = range.step.to_f32()
+                if !range.unit.is_empty() { control.label.push(" (${range.unit})") }
+            }
+        },
+    }
+    c.keys.push(key.clone())
+    c.rows.push(move control)
+}
+priv fn TunerDrawer.controls(drawer:TunerDrawer,w:mycelium.ecs.World,entity:Option<mycelium.schema.EntityId>) -> Controls {
+    let c = Controls {}
+    let syms = w.symbols()
+    let reg = w.tuners()
+    let ambiguous = ambiguous_keys(w)
+    for schema in descriptors(w) {
+        let .Some(live) = reg.read(schema.slug_hash) else { continue }
+        let .Some(base) = reg.baseline(schema.slug_hash) else { continue }
+        for f in schema.fields {
+            let key = "${schema.slug}.${f.name}"
+            if ambiguous.contains(key) { continue }
+            let row = live[f.offset..f.offset+f.size]
+            c.add(key,f,row,syms,!std.bytes.eq(row,base[f.offset..f.offset+f.size]),.None)
+        }
+    }
+    if entity is .Some(id) {
+        for schema in component_schemas(w) {
+            let .Some(cid) = w.resolve_id(schema.slug) else { continue }
+            let bytes = Vec.zeroed_u8(schema.size)
+            if !w.read_raw(id,cid,mut bytes) { continue }
+            for f in schema.fields {
+                if !tunable(f) { continue }
+                let key = "${schema.slug}.${f.name}"
+                if ambiguous.contains(key) { continue }
+                let binding = ComponentField { entity:id,slug:schema.slug.clone(),field:f.clone() }
+                let changed = drawer.pending.any({ edit => edit.binding.matches(binding) })
+                c.add(key,f,bytes[f.offset..f.offset+f.size],syms,changed,.Some(move binding))
+            }
+        }
+    }
+    move c
+}
+priv fn TunerDrawer.show_controls(mut drawer:TunerDrawer,move c:Controls) {
+    if drawer.requested.is_empty() {
+        drawer.fields = move c.keys
+        drawer.rows = move c.rows
+        return
+    }
+    drawer.fields.clear()
+    drawer.rows.clear()
+    for key in drawer.requested {
+        for i in 0..c.keys.len() {
+            if c.keys[i] != key { continue }
+            drawer.fields.push(key.clone())
+            drawer.rows.push(c.rows[i].clone())
+            break
+        }
+    }
+}
+pub fn TunerDrawer.present_tuners(mut drawer:TunerDrawer,w:mycelium.ecs.World,fields:[str]) fails { Error } {
+    let entity = drawer.selected
+    drawer.present_selection(w,entity,fields)?
+}
+pub fn TunerDrawer.present_selection(mut drawer:TunerDrawer,w:mycelium.ecs.World,entity:Option<mycelium.schema.EntityId>,fields:[str]) fails { Error } {
+    let c = drawer.controls(w,entity)
+    for key in fields { if !c.keys.contains(key) { fail invalid("unknown tuner $key") } }
+    drawer.selected = entity
+    drawer.requested.clear()
+    for key in fields { drawer.requested.push(key.clone()) }
+    drawer.offset = 0.0
+    drawer.show_controls(move c)
+    drawer.open = true
+}
+pub fn TunerDrawer.sync_values(mut drawer:TunerDrawer,w:mycelium.ecs.World) {
+    let c = drawer.controls(w,drawer.selected)
+    drawer.show_controls(move c)
+}
+
+fn adjusted_value(f:mycelium.schema.FieldDescriptor,row:[u8],t:f32,channel:u64) -> std.json.Value fails { Error } {
+    if f.kind is .Bool { return .Bool(t >= 0.5) }
+    if f.kind is .Enum {variants,..} && !variants.is_empty() {
+        let idx = (t*(variants.len()-1).to_f32()).round().to_u64()
+        return .Str(variants[idx].name.clone())
+    }
+    if f.kind is .Vec2 | .Vec3 | .Vec4 {
+        let n = f.size/4
+        if channel >= n { fail invalid("invalid channel") }
+        let channels = std.buf.new<std.json.Value>()
+        for j in 0..n {
+            let x = if j == channel { t } else { std.f32.from_bits(std.bytes.load_u32_le(row,4*j)) }
+            channels.push(number(x))
+        }
+        return .List(channels)
+    }
+    let .Some(range) = f.tune else { fail invalid("no slider range") }
+    let x = range.min+(range.max-range.min)*t.to_f64()
+    if range.step > 0.0 { x = range.min+((x-range.min)/range.step).round()*range.step }
+    x = std.num.clamp(x,range.min,range.max)
+    if f.kind is .F32 | .F64 { std.json.Value.from_f64(x) } else { std.json.Value.from_i64(x.round().to_i64()) }
+}
+pub fn TunerDrawer.adjust(mut drawer:TunerDrawer,mut w:mycelium.ecs.World,mode:Mode,index:u64,fraction:f32,channel:u64 = 0) fails { Error } {
+    if mode == .HistoryPreview { fail invalid("read-only preview") }
+    if index >= drawer.rows.len() || index >= drawer.fields.len() || !fraction.is_finite() { fail invalid("invalid tuner control") }
+    let t = std.num.clamp(fraction,0.0,1.0)
+    if drawer.rows[index].component is .Some(binding) {
+        let target = binding.clone()
+        drawer.adjust_component(mut w,target,t,channel)?
+        return
+    }
+    let key = drawer.fields[index]
+    let reg = w.tuners()
+    for schema in descriptors(w) {
+        for f in schema.fields {
+            if "${schema.slug}.${f.name}" != key { continue }
+            let .Some(current) = reg.read(schema.slug_hash) else { fail invalid("missing tuner") }
+            scrub(mut w,mode,key,adjusted_value(f,current[f.offset..f.offset+f.size],t,channel)?)?
+            return
+        }
+    }
+    fail invalid("unknown tuner")
+}

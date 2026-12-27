@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+priv fn write_vec(mut out:[u8],at:u64,v:math.Vec3) {
+    std.bytes.store_u32_le_slice(mut out,at,v.x.to_bits())
+    std.bytes.store_u32_le_slice(mut out,at+4,v.y.to_bits())
+    std.bytes.store_u32_le_slice(mut out,at+8,v.z.to_bits())
+}
+
+/// Camera for the development page's marker overlay. This is the submitted
+/// view, including roll and orthographic lenses. Keep integer chunks separate
+/// from local coordinates when panning many kilometres from the origin.
+pub fn Browser.camera_bytes(b:Browser,live:Option<mycelium.render.gpu.Camera3d>,size:f32,mut out:[u8]) -> i32 {
+    if !b.active || !b.ready || out.len < 80 { return -1 }
+    let c = b.visible_camera(live) ?? return -1
+    let p = c.pose
+    let q = p.local.rotation
+    let height = if c.lens.orthographic { c.lens.ortho_height } else { 2.0*std.f32.tan(c.lens.fov_y_degrees*std.f32.PI/360.0) }
+    std.bytes.store_u32_le_slice(mut out,0,p.chunk.x.to_u32())
+    std.bytes.store_u32_le_slice(mut out,4,p.chunk.y.to_u32())
+    std.bytes.store_u32_le_slice(mut out,8,p.chunk.z.to_u32())
+    std.bytes.store_u32_le_slice(mut out,12,size.to_bits())
+    write_vec(mut out,16,p.local.position)
+    write_vec(mut out,28,q.mul_vec3(math.Vec3.X))
+    write_vec(mut out,40,q.mul_vec3(math.Vec3.Y))
+    write_vec(mut out,52,q.mul_vec3(math.Vec3.NEG_Z))
+    std.bytes.store_u32_le_slice(mut out,64,height.to_bits())
+    std.bytes.store_u32_le_slice(mut out,68,c.lens.near.to_bits())
+    std.bytes.store_u32_le_slice(mut out,72,if c.lens.orthographic { 1 } else { 0 })
+    std.bytes.store_u32_le_slice(mut out,76,0)
+    0
+}
+
+fn Browser.pickable(b:Browser,s:mycelium.sim.Simulation) -> bool {
+    b.active && b.ready && b.pilot.mode != .Director && (b.preview.is_empty() || b.held) &&
+        (!b.network || s.world.role() == .Client)
+}
+
+/// Three u64 texture handles followed by width, height and padded depth row
+/// pitch in bytes. The shell keeps this frame submitted until unmapping.
+pub fn Browser.target_bytes(b:Browser,s:mycelium.sim.Simulation,live:Option<mycelium.render.gpu.Camera3d>,
+    bridge:Option<view mycelium.render.gpu.RenderBridge>,mut out:[u8]) -> i32 {
+    if out.len < 36 || !b.pickable(s) || b.visible_camera(live).is_none() { return -1 }
+    let frame = bridge ?? return -1
+    let source = frame.diagnostic_target(0,.SourceId) ?? return -1
+    let normal = frame.diagnostic_target(0,.Normal) ?? return -1
+    let depth = frame.diagnostic_target(0,.Depth) ?? return -1
+    let pitch = sgl.r3d.row_pitch(depth.size[0],depth.format) ?? return -1
+    std.bytes.store_u64_le_slice(mut out,0,source.texture)
+    std.bytes.store_u64_le_slice(mut out,8,normal.texture)
+    std.bytes.store_u64_le_slice(mut out,16,depth.texture)
+    std.bytes.store_u32_le_slice(mut out,24,depth.size[0])
+    std.bytes.store_u32_le_slice(mut out,28,depth.size[1])
+    std.bytes.store_u32_le_slice(mut out,32,pitch)
+    0
+}
+
+/// Both endpoints are (x, y, source, raw depth) from the same frame. Reuse
+/// the target buffer for three signed chunk coordinates and two f32 vectors.
+pub fn Browser.zone_bytes(mut b:Browser,s:mycelium.sim.Simulation,live:Option<mycelium.render.gpu.Camera3d>,
+    bridge:Option<view mycelium.render.gpu.RenderBridge>,a:[u32;4],z:[u32;4],cylinder:bool,mut out:[u8]) -> i32 {
+    if out.len < 36 || !b.pickable(s) { return -1 }
+    let frame = bridge ?? return -1
+    let c = b.visible_camera(live) ?? return -1
+    let size = s.world.chunk_size()
+    let start = frame.pick_sample(a[0],a[1],a[2],a[3],.None,c,size,mut b.picks) ?? return -2
+    let end = frame.pick_sample(z[0],z[1],z[2],z[3],.None,c,size,mut b.picks) ?? return -2
+    let zone = zone_between(start.world_pos,end.world_pos,size,cylinder)
+    std.bytes.store_u32_le_slice(mut out,0,zone.center_chunk.x.to_u32())
+    std.bytes.store_u32_le_slice(mut out,4,zone.center_chunk.y.to_u32())
+    std.bytes.store_u32_le_slice(mut out,8,zone.center_chunk.z.to_u32())
+    write_vec(mut out,12,zone.center_local)
+    write_vec(mut out,24,zone.half_extents)
+    0
+}

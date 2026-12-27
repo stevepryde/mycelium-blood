@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+struct ComponentField {
+    entity:mycelium.schema.EntityId, slug:str, field:mycelium.schema.FieldDescriptor,
+}
+struct ComponentEdit {
+    binding:ComponentField, before:Vec<u8>, after:Vec<u8>, value:std.json.Value,
+    source_path:str = "", source_default:Vec<u8> = [],
+}
+
+// Only the supported value controls can mutate components. In particular,
+// a numeric representation of a host handle is never a slider.
+fn tunable(f:mycelium.schema.FieldDescriptor) -> bool {
+    let .Some(r) = f.tune else { return false }
+    match f.kind {
+        .Bool | .Vec2 | .Vec3 | .Vec4 => true,
+        .Enum {variants,..} => !variants.any({ v => !v.fields.is_empty() }),
+        .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 | .F32 | .F64 =>
+            r.min.to_f32().is_finite() && r.max.to_f32().is_finite() && r.max.to_f32() > r.min.to_f32() &&
+            r.step >= 0.0 && r.step.to_f32().is_finite(),
+        _ => false,
+    }
+}
+fn component_schemas(w:mycelium.ecs.World,include_slug:str = "") -> Vec<mycelium.schema.Descriptor> {
+    let out = Vec.new<mycelium.schema.Descriptor>()
+    for d in mycelium.api.builtin_component_descriptors() {
+        if d.fields.any({ f => tunable(f) }) { out.push(d.clone()) }
+    }
+    for d in w.manifest().components {
+        if (d.slug == include_slug || d.fields.any({ f => f.tune.is_some() })) && !out.any({ old => old.slug == d.slug }) { out.push(d.clone()) }
+    }
+    move out
+}
+// Keys are shared across resource and instance controls. A component with
+// a built-in resource's key must never supply that resource's default.
+fn ambiguous_keys(w:mycelium.ecs.World) -> Vec<str> {
+    let resources = descriptors(w)
+    let result = Vec.new<str>()
+    for d in component_schemas(w) {
+        for t in resources {
+            if t.slug != d.slug { continue }
+            for f in d.fields {
+                if f.tune.is_some() && t.field(f.name).is_some() { result.push("${d.slug}.${f.name}") }
+            }
+        }
+    }
+    move result
+}
+fn ComponentField.matches(b:ComponentField,other:ComponentField) -> bool {
+    b.entity == other.entity && b.slug == other.slug && b.field.name == other.field.name &&
+        ((b.field.kind == other.field.kind && b.field.size == other.field.size) ||
+            mycelium.schema.can_widen(b.field.kind,other.field.kind))
+}
+// Keep the original instance and declaration baselines separate. The live
+// row or the new default might already contain another writer's changes.
+priv fn ComponentEdit.widen(mut e:ComponentEdit,f:mycelium.schema.FieldDescriptor) {
+    let src = e.binding.field.kind
+    let .Some(before) = mycelium.schema.widen_field(src,f.kind,e.before) else { return }
+    let .Some(after) = mycelium.schema.widen_field(src,f.kind,e.after) else { return }
+    e.source_default = mycelium.schema.widen_field(src,f.kind,e.source_default) ?? []
+    e.binding.field = f.clone()
+    e.before = move before
+    e.after = move after
+}
+fn TunerDrawer.widen_components(mut drawer:TunerDrawer,w:mycelium.ecs.World) {
+    if drawer.pending.is_empty() { return }
+    for d in w.manifest().components {
+        for e in mut drawer.pending {
+            if e.binding.slug != d.slug { continue }
+            let .Some(f) = d.field(e.binding.field.name) else { continue }
+            e.widen(f)
+        }
+    }
+}
+// A migration can move a compatible field without discarding its live edit.
+// Resolve the new offset even if the range or @tune annotation was removed.
+priv fn ComponentField.read(b:ComponentField,w:mycelium.ecs.World)
+    -> Option<(mycelium.schema.ComponentId,Vec<u8>,mycelium.schema.FieldDescriptor)> {
+    let .Some(cid) = w.resolve_id(b.slug) else { return .None }
+    for d in component_schemas(w,b.slug) {
+        if d.slug != b.slug { continue }
+        let .Some(f) = d.field(b.field.name) else { return .None }
+        if f.kind != b.field.kind || f.size != b.field.size { return .None }
+        let row = Vec.zeroed_u8(d.size)
+        if w.read_raw(b.entity,cid,mut row) { return .Some((cid,move row,f.to_owned())) }
+    }
+    .None
+}
+fn TunerDrawer.adjust_component(mut drawer:TunerDrawer,mut w:mycelium.ecs.World,b:ComponentField,t:f32,channel:u64) fails { Error } {
+    if drawer.selected != .Some(b.entity) { fail invalid("selection changed") }
+    let .Some((cid,row,f)) = b.read(w) else { fail invalid("component changed") }
+    let key = "${b.slug}.${f.name}"
+    if f != b.field || ambiguous_keys(w).contains(key) { fail invalid("component changed") }
+    let end = f.offset+f.size
+    let before = std.slice.to_vec(row[f.offset..end])
+    let input = adjusted_value(f,before,t,channel)?
+    if f.tune is .Some(r) && input.as_f64() is .Some(n) && (n < r.min || n > r.max) { fail invalid("out of range") }
+    let symbols = w.symbols()
+    if (try mycelium.schema.decode_field_json(f.kind,input,mut row[f.offset..end],mut symbols)).is_err() {
+        fail invalid("invalid component value")
+    }
+    let after = std.slice.to_vec(row[f.offset..end])
+    let value = mycelium.schema.encode_field_json(f.kind,after,symbols) ?? fail invalid("invalid component value")
+    let index = drawer.pending.len()
+    for i in 0..drawer.pending.len() {
+        if drawer.pending[i].binding.slug != b.slug || drawer.pending[i].binding.field.name != f.name { continue }
+        drawer.pending[i].widen(f)
+        let old = drawer.pending[i]
+        if old.binding.entity != b.entity { continue }
+        if !old.binding.matches(b) || !std.bytes.eq(old.after,before) { fail invalid("pending component changed, revert first") }
+        index = i
+        break
+    }
+    if std.bytes.eq(after,before) { return }
+    if !w.insert_raw(b.entity,cid,row) { fail invalid("cannot apply component value") }
+    if index == drawer.pending.len() {
+        let edit = ComponentEdit { binding:b.clone(),before,after,value }
+        for src in drawer.sources {
+            if src.key != key { continue }
+            edit.source_path = src.path.clone()
+            edit.source_default = src.component_default.clone()
+        }
+        // All pending instances share the first declaration baseline.
+        for old in drawer.pending {
+            if old.binding.slug != b.slug || old.binding.field.name != f.name { continue }
+            edit.source_path = old.source_path.clone()
+            edit.source_default = old.source_default.clone()
+            break
+        }
+        drawer.pending.push(move edit)
+    } else if std.bytes.eq(drawer.pending[index].before,after) {
+        let _ = drawer.pending.try_remove(index)
+    } else {
+        drawer.pending[index].after = move after
+        drawer.pending[index].value = move value
+    }
+}
+
+pub fn TunerDrawer.append_components(drawer:TunerDrawer,mut result:Vec<mycelium.protocol.DirtyTunerValue>) {
+    for e in drawer.pending {
+        result.push(mycelium.protocol.DirtyTunerValue { target:e.binding.slug.clone(),field:e.binding.field.name.clone(),value:e.value.clone() })
+    }
+}
+pub fn TunerDrawer.dirty_values(drawer:TunerDrawer,w:mycelium.ecs.World) -> Vec<mycelium.protocol.DirtyTunerValue> {
+    let result = dirty(w)
+    drawer.append_components(mut result)
+    move result
+}
+
+// A despawn, removed field, incompatible reload or later writer supersedes
+// the scrub. Never resurrect a component or overwrite the replacement.
+fn TunerDrawer.revert_components(mut drawer:TunerDrawer,mut w:mycelium.ecs.World) fails { Error } {
+    drawer.widen_components(w)
+    for e in drawer.pending {
+        let .Some((cid,row,f)) = e.binding.read(w) else { continue }
+        if !std.bytes.eq(row[f.offset..f.offset+f.size],e.after) { continue }
+        row.copy_from_slice(f.offset,e.before,0,f.size)
+        if !w.insert_raw(e.binding.entity,cid,row) { fail invalid("cannot revert component") }
+    }
+    drawer.pending.clear()
+}
+pub fn TunerDrawer.revert_live(mut drawer:TunerDrawer,mut w:mycelium.ecs.World,mode:Mode) fails { Error } {
+    if mode == .HistoryPreview { fail invalid("read-only preview") }
+    drawer.revert_components(mut w)?
+    let reg = w.tuners()
+    for t in descriptors(w) { if reg.is_dirty(t.slug_hash) { w.revert_tuner(t.slug_hash) } }
+}
+
+fn ComponentEdit.check_current(e:ComponentEdit,w:mycelium.ecs.World) -> mycelium.schema.FieldDescriptor fails { Error } {
+    let .Some((_,row,f)) = e.binding.read(w) else { fail invalid("component changed") }
+    if !tunable(f) { fail invalid("component changed") }
+    if !std.bytes.eq(row[f.offset..f.offset+f.size],e.after) { fail invalid("component value changed") }
+    f
+}

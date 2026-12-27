@@ -11,6 +11,7 @@ pub linear struct Session {
     priv audio: mycelium.render.AudioBridge = mycelium.render.AudioBridge.offline(),
     priv scene: mycelium.render.gpu.Presentation = mycelium.render.gpu.Presentation.new(),
     priv events: Vec<mycelium.client.Event> = [],
+    priv paused:bool = false,
     priv pads: sgl.input.Gamepads<sgl.input.BrowserGamepadBackend>,
     priv elapsed: f64 = 0.0, priv debt: f64 = 0.0, priv connected: bool = false,
 }
@@ -89,6 +90,14 @@ pub fn Session.simulation(s:Session) -> view mycelium.sim.Simulation {
     s.local
 }
 
+/// Borrow the same simulation the next frame will present. Network clients
+/// present their replica, and a GPU session owns its own live simulation.
+pub fn Session.with_simulation(mut s:Session,apply:(mut mycelium.sim.Simulation) -> i32) -> i32 {
+    if s.connected { return apply(mut s.client.sim) }
+    if !s.gpu.is_empty() { return apply(mut s.gpu[0].sim) }
+    apply(mut s.local)
+}
+
 pub fn Session.bridge(s:Session) -> Option<view mycelium.render.gpu.RenderBridge> {
     if s.gpu.is_empty() || s.gpu[0].is_loading() { return .None }
     .Some(s.gpu[0].bridge)
@@ -125,17 +134,27 @@ pub fn actor_sprite(point:(f32,f32),w:u32,h:u32) -> mycelium.render.gpu.Sprite {
     }
 }
 
+/// Per-view controls supplied by the development shell. Keep selections
+/// tied to the object resolved at readback, before the next source table.
+@derive(Copy)
+pub struct Display {
+    pub hide_hud:bool = false,
+    pub hover:Option<mycelium.render.gpu.Pick> = .None,
+}
+
 pub fn Session.render_gpu(mut s:Session,encoder:u64,target:u64,w:u32,h:u32,dt_ms:f32,elapsed:f64,
     local_actor:(mycelium.ecs.SystemView,(f32,f32) -> ()) -> (),
     run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
-    camera:Option<mycelium.render.gpu.Camera3d> = .None, scene:Option<view mycelium.render.gpu.Presentation> = .None,
-    picking:bool = false, supervised:bool = false) -> i32 needs { sgl.gpu.Driver } {
+    camera:Option<mycelium.render.gpu.Camera3d> = .None,
+    history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
+    picking:bool = false, supervised:bool = false, display:Display = Display {}) -> i32 needs { sgl.gpu.Driver } {
     if s.gpu.is_empty() || !dt_ms.is_finite() || dt_ms < 0.0 { return -1 }
     let _ = s.pads.poll()
     let pad:Option<view sgl.input.Gamepad> = if s.pads.gamepads().is_empty() { .None } else { s.pads.gamepad(s.pads.gamepads()[0].id) }
     let dt = std.num.min(dt_ms,250.0).to_f64()
-    s.gpu[0].apply_events(s.events,pad,dt/1000.0)
+    let preview = !s.connected && !s.gpu[0].is_loading() && history.is_some()
+    s.gpu[0].apply_events(s.events,pad,dt/1000.0,!preview)
     s.events.clear()
     if s.connected {
         s.advance(dt,run)
@@ -148,13 +167,14 @@ pub fn Session.render_gpu(mut s:Session,encoder:u64,target:u64,w:u32,h:u32,dt_ms
     if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
     // Network prediction owns online ticks. Presentation still needs real dt
     // for emission, particle integration, camera motion and the audio mixer.
-    if !s.connected && (try s.gpu[0].advance_frame(frame.dt_seconds,run)).is_err() { return -4 }
+    if !s.connected && !preview && (try s.gpu[0].advance_frame(frame.dt_seconds,run)).is_err() { return -4 }
     // Opening the picker pauses standalone play at the committed tick.
-    let options = mycelium.client.PresentOptions {picking,snap:picking && !s.connected,recover_visuals:supervised}
+    let options = mycelium.client.PresentOptions {picking,snap:(picking || s.paused) && !s.connected,
+        recover_visuals:supervised,hide_hud:display.hide_hud,hover:display.hover}
     let result = try s.gpu[0].present_frame([],frame,{ mut world =>
         let point = actor_position(mut world,avatar,local_actor) ?? return .None
         .Some(actor_sprite(point,w,h))
-    },generate,camera,scene,options)
+    },generate,camera,if preview { history } else { .None },options)
     if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
     if !supervised && s.gpu[0].bridge.render_status().failed_uploads != 0 {
         if result is .Ok(.Rendered) { let _ = s.gpu[0].settle_frame(false) }
@@ -176,6 +196,11 @@ pub fn Session.draw_loading(mut s:Session,encoder:u64,target:u64,w:u32,h:u32) ->
 
 pub fn Session.settle_gpu(mut s:Session,submitted:u32) -> i32 needs { sgl.gpu.Driver } {
     if !s.gpu.is_empty() && s.gpu[0].settle_frame(submitted != 0) { 0 } else { -1 }
+}
+pub fn Session.set_paused(mut s:Session,paused:bool) {
+    s.paused = paused
+    if s.gpu.is_empty() { s.audio.set_paused(paused) }
+    else { s.gpu[0].audio.set_paused(paused) }
 }
 pub fn Session.mix_audio(mut s:Session,mut samples:[f32]) {
     if s.gpu.is_empty() { s.audio.mix(mut samples) } else { s.gpu[0].mix_offline(mut samples) }

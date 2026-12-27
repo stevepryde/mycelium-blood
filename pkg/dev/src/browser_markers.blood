@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+const WEB_MARKER_STYLE: str = r#"
+<style>
+#director-marker-layer {display:none;position:absolute;overflow:hidden;pointer-events:none;z-index:1}
+#mycelium-director[data-scene] > #director-marker-layer:not([hidden]) {display:block}
+#director-bar,#director-clock {z-index:2}
+#director-marker-layer canvas {width:100%;height:100%}
+#mycelium-director #director-marker-layer button {
+  position:absolute;top:0;left:0;pointer-events:auto;max-width:min(104px,45%);
+  min-height:26px;padding:2px 8px;background:#101b28;white-space:nowrap;
+  font-size:13px;overflow:hidden;text-overflow:ellipsis;
+}
+#director-marker-layer button:is(:hover,:focus-visible) {z-index:1}
+@media (pointer:coarse) {#mycelium-director #director-marker-layer button {min-height:44px}}
+</style>
+"#
+
+const WEB_MARKER_HTML: str = r#"
+  <div id="director-marker-layer" role="group" aria-label="Saved pins" hidden>
+    <canvas id="director-outlines" aria-hidden="true"></canvas>
+  </div>
+"#
+
+// Keep the game canvas clean for captures. Only the projected pin names
+// participate in hit testing. The ordinary scene controls stay above them.
+const WEB_MARKERS: str = r#"
+  const markerLayer = el("marker-layer"), outlines = el("outlines"), markers = el("markers");
+  const markerBar = el("bar"), markerClock = el("clock");
+  const markerColors = {rule:'#79f2d6',ready:'#79f2d6',needs_input:'#ffcd9c',
+    queued:'#9dcbff',working:'#9dcbff',resolved:'#afbed0'};
+  const badges = [];
+  let markerRecords, markerScene, markerDirty = true, markerResize = true;
+  function openMarkers() {
+    showScene("markers","Markers");
+    el("back").textContent = "Done";
+  }
+  function openMarker(id) {
+    if (!scene || pending || picking()) return;
+    if (dirty()) {
+      el("hint").textContent = "Save or cancel your draft first.";
+      return;
+    }
+    const note = records.find(n => n.id === id);
+    if (!note) return;
+    back();
+    if (!scene) choose(note);
+  }
+  function syncBadges() {
+    const previous = new Map(badges.map(b => [b.key,b.button]));
+    badges.length = 0;
+    for (const note of records) {
+      for (let i = 0; i < note.pins?.length; i++) {
+        const pin = note.pins[i], key = i + ":" + note.id;
+        let button = previous.get(key);
+        if (!button) {
+          button = document.createElement("button");
+          button.type = "button";
+          button.hidden = true;
+          button.onclick = () => openMarker(note.id);
+          markerLayer.append(button);
+        }
+        previous.delete(key);
+        button.textContent = pin.name;
+        button.setAttribute("aria-label",pin.name + " · " + title(note) + " · " + note.text);
+        button.style.color = markerColors[note.kind === "instruction" ? note.status : note.kind] ?? "";
+        badges.push({key,button,pin});
+      }
+    }
+    for (const button of previous.values()) button.remove();
+  }
+  function markerControls() {
+    markerDirty = true;
+    if (records === markerRecords) return;
+    if (records.length !== markerRecords?.length || records.some((n,i) =>
+      n.id !== markerRecords[i].id || n.revision !== markerRecords[i].revision)) syncBadges();
+    markerRecords = records;
+  }
+  listen(markers,"change",markerControls);
+  listen(globalThis,"resize",() => { markerResize = true; });
+
+  // Camera values are little endian. Keep integer chunk indices exact and
+  // rebind only the view if Wasm memory grows while the Director is open.
+  const eye = new Float64Array(19);
+  let cameraPtr = 0, cameraData;
+  function markerRelease() {
+    if (cameraPtr) game.mycelium_free(cameraPtr,80);
+    cameraPtr = 0;
+    cameraData = undefined;
+  }
+  function readMarkerCamera() {
+    if (!cameraPtr) cameraPtr = game.mycelium_alloc(80) >>> 0;
+    if (!cameraPtr || game.mycelium_director_camera(cameraPtr,80) !== 0) return false;
+    if (cameraData?.buffer !== game.memory.buffer) cameraData = new DataView(game.memory.buffer,cameraPtr,80);
+    for (let i = 0; i < eye.length; i++) {
+      const value = i < 3 || i === 18 ? cameraData.getInt32(i*4,true) : cameraData.getFloat32(i*4,true);
+      if (value !== eye[i]) { eye[i] = value; markerDirty = true; }
+    }
+    return true;
+  }
+
+  // Two screen coordinates for each vertex of the two 20-sided rings.
+  const vertices = new Float64Array(80);
+  let pen, markerWidth, markerHeight, focalX, focalY;
+  function projectMarker(i,x,y,z) {
+    const depth = x*eye[13] + y*eye[14] + z*eye[15];
+    if (!(depth > eye[17])) { vertices[i] = NaN; return false; }
+    const scale = eye[18] ? 1 : 1/depth;
+    vertices[i] = markerWidth/2 + (x*eye[7] + y*eye[8] + z*eye[9])*scale*focalX;
+    vertices[i+1] = markerHeight/2 - (x*eye[10] + y*eye[11] + z*eye[12])*scale*focalY;
+    return true;
+  }
+  function markerEdge(i,j) {
+    if (!Number.isFinite(vertices[i]) || !Number.isFinite(vertices[j])) return;
+    pen.moveTo(vertices[i],vertices[i+1]);
+    pen.lineTo(vertices[j],vertices[j+1]);
+  }
+  function outlineZone(z) {
+    const chunk = z.center_chunk, local = z.center_local, h = z.half_extents;
+    if (!h) return;
+    const x = (chunk.x-eye[0])*eye[3]+local[0]-eye[4];
+    const y = (chunk.y-eye[1])*eye[3]+local[1]-eye[5];
+    const depth = (chunk.z-eye[2])*eye[3]+local[2]-eye[6];
+    const n = z.cylinder ? 20 : 4;
+    for (let i = 0; i < n; i++) {
+      const a = x + h[0]*(z.cylinder ? Math.cos(i*Math.PI/10) : i === 0 || i === 3 ? -1 : 1);
+      const b = depth + h[2]*(z.cylinder ? Math.sin(i*Math.PI/10) : i < 2 ? -1 : 1);
+      projectMarker(4*i,a,y-h[1],b);
+      projectMarker(4*i+2,a,y+h[1],b);
+    }
+    for (let i = 0; i < n; i++) {
+      const j = (i+1)%n;
+      markerEdge(4*i,4*j);
+      markerEdge(4*i+2,4*j+2);
+      if (!z.cylinder || i%5 === 0) markerEdge(4*i,4*i+2);
+    }
+  }
+  function projectPin(pin) {
+    const c = pin.chunk, p = pin.local_pos;
+    return projectMarker(0,(c.x-eye[0])*eye[3]+p[0]-eye[4],(c.y-eye[1])*eye[3]+p[1]-eye[5],
+      (c.z-eye[2])*eye[3]+p[2]-eye[6]);
+  }
+  function layoutMarkers() {
+    const box = canvas.getBoundingClientRect();
+    markerWidth = box.width;
+    markerHeight = box.height;
+    markerLayer.style.left = box.left + "px";
+    markerLayer.style.top = box.top + "px";
+    markerLayer.style.width = markerWidth + "px";
+    markerLayer.style.height = markerHeight + "px";
+    if (outlines.width !== canvas.width) outlines.width = canvas.width;
+    if (outlines.height !== canvas.height) outlines.height = canvas.height;
+    pen ??= outlines.getContext("2d");
+    pen.setTransform(canvas.width/markerWidth,0,0,canvas.height/markerHeight,0,0);
+  }
+  function drawMarkers(loading) {
+    if (!device || !panel.open || !scene || scene === "clear" || !spatial || loading || !readMarkerCamera()) {
+      if (!markerLayer.hidden) markerLayer.hidden = true;
+      return;
+    }
+    if (markerLayer.hidden || scene !== markerScene || markerResize ||
+        canvas.width !== outlines.width || canvas.height !== outlines.height) {
+      layoutMarkers();
+      markerLayer.inert = picking();
+      markerLayer.hidden = false;
+      markerScene = scene;
+      markerResize = false;
+    } else if (!markerDirty) return;
+    markerDirty = false;
+    const saved = markers.checked || scene === "markers";
+    const top = Math.max(0,markerBar.offsetTop + markerBar.offsetHeight - markerLayer.offsetTop) + 28;
+    const bottom = Math.min(markerHeight,(markerClock.hidden ? panel.clientHeight : markerClock.offsetTop) - markerLayer.offsetTop) - 28;
+    focalY = markerHeight/eye[16];
+    focalX = markerWidth*canvas.height/canvas.width/eye[16];
+    pen.clearRect(0,0,markerWidth,markerHeight);
+    pen.beginPath();
+    if (saved) for (let i = 0; i < records.length; i++) {
+      if (records[i].zone) outlineZone(records[i].zone);
+    }
+    if (zone) outlineZone(zone);
+    if (zonePreview) outlineZone(zonePreview);
+    pen.lineWidth = 1.5;
+    pen.strokeStyle = '#54eeca';
+    pen.stroke();
+    for (let i = 0; i < pins.length; i++) {
+      if (!projectPin(pins[i])) continue;
+      pen.beginPath();
+      pen.arc(vertices[0],vertices[1],8,0,2*Math.PI);
+      pen.lineWidth = 4;
+      pen.strokeStyle = '#101b28';
+      pen.stroke();
+      pen.lineWidth = 2;
+      pen.strokeStyle = '#54eeca';
+      pen.stroke();
+    }
+    for (let i = 0; i < badges.length; i++) {
+      const {button,pin} = badges[i];
+      button.hidden = !saved || !projectPin(pin) || vertices[0] < 0 || vertices[0] > markerWidth ||
+        vertices[1] < top || vertices[1] > bottom;
+      if (button.hidden) continue;
+      const left = vertices[0] + 120 > markerWidth;
+      button.style.transform = "translate(" + Math.round(vertices[0]+(left ? -10 : 10)) + "px," +
+        Math.round(vertices[1]) + "px) translate(" + (left ? "-100%" : "0") + ",-50%)";
+    }
+  }
+"#

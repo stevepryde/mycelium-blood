@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+priv fn tuner_request(mut s:mycelium.sim.Simulation,mut d:Director,mut drawer:TunerDrawer,move tool:str,move args:std.json.Value)
+    -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } {
+    let pool = ForkPool.new(1)
+    defer ForkPool.release(move pool)
+    let tools = ToolDispatcher {}
+    tools.dispatch(mut s,mut pool,mut d,mut drawer,mycelium.render.AssetSource.new(),Request {tool,args,now_seconds:0},
+        { _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_ => .Err(invalid("unexpected capture")) })
+}
+
+test "selected camera tuner edits appear in focus, reject history and revert only the edited field" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let sim = mycelium.sim.Simulation.new(123,60,.Standalone,32.0)
+        defer sim.release()
+        let d = Director {mode:.Director}
+        let drawer = TunerDrawer {}
+        let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let other = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let camera = sim.world.resolve_id("camera3d").get()?
+        let bytes = Vec.zeroed_u8(mycelium.api.Camera3d.ROW_SIZE)
+        mycelium.api.Camera3d { fov_y_degrees:52.0 }.write_bytes(mut bytes)
+        assert sim.world.insert_raw(id,camera,bytes) && sim.world.insert_raw(other,camera,bytes)
+        let request = obj([("fields",list([.Str("camera3d.fov_y_degrees")]))])
+        assert tuner_request(mut sim,mut d,mut drawer,"present_tuners",request.clone()) is .Error(_)
+        d.pins.push(mycelium.protocol.DirectorPin { entity:.Some(id.raw()),chunk:mycelium.schema.ChunkCoord.ZERO,local_pos:math.Vec3.ZERO })
+        assert tuner_request(mut sim,mut d,mut drawer,"present_tuners",move request) is .Ok(_)
+        let before = sim.world.state_digest()
+        assert (try drawer.adjust(mut sim.world,.HistoryPreview,0,1.0)).is_err()
+        assert (try drawer.present_selection(sim.world,.Some(other),["camera3d.near"])).is_err()
+        assert sim.world.state_digest() == before
+        drawer.adjust(mut sim.world,.Director,0,0.0)?
+        drawer.adjust(mut sim.world,.Director,0,1.0)?
+        drawer.sync_values(sim.world)
+        assert drawer.rows[0].dirty
+        assert sim.world.read_raw(other,camera,mut bytes) && mycelium.api.Camera3d.read_bytes(bytes).fov_y_degrees == 52.0
+        assert sim.world.read_raw(id,camera,mut bytes)
+        let changed = mycelium.api.Camera3d.read_bytes(bytes)
+        assert changed.fov_y_degrees == 120.0
+        changed.near = 0.5
+        changed.write_bytes(mut bytes)
+        assert sim.world.insert_raw(id,camera,bytes)
+        drawer.select(.Some(other))
+        let .Ok(items) = tuner_request(mut sim,mut d,mut drawer,"get_director_focus",obj([])) else { fail invalid("missing focus") }
+        let .Text(text) = items[0] else { fail invalid("expected focus text") }
+        let focus = json(text)?
+        let edits = field(focus,"dirty_tuners")
+        let pending = values(edits)?
+        assert pending.len() == 1 && string(pending[0],"target") == "camera3d" && string(pending[0],"field") == "fov_y_degrees"
+        assert field(pending[0],"value").as_f64() == .Some(120.0)
+        assert tuner_request(mut sim,mut d,mut drawer,"commit_tuners",obj([])) is .Error(_)
+        assert (try drawer.revert_live(mut sim.world,.HistoryPreview)).is_err()
+        drawer.revert_live(mut sim.world,.Director)?
+        assert sim.world.read_raw(id,camera,mut bytes)
+        let reverted = mycelium.api.Camera3d.read_bytes(bytes)
+        assert reverted.fov_y_degrees == 52.0 && reverted.near == 0.5 && drawer.dirty_values(sim.world).is_empty()
+    }
+}
+
+test "component tuner commits check generated defaults, conflicting instances and despawned selections" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = mycelium.ecs.World.new(4,60,.Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let hp = mycelium.schema.FieldDescriptor.new("hp",.U32,0)
+        hp.tune = .Some(mycelium.schema.TuneRange { min:0.0,max:100.0,step:1.0,unit:"" })
+        let d = mycelium.schema.Descriptor.new("stats",4,[hp],[100,0,0,0])
+        let prefix = "// @component\npub struct Stats {\n    // @tune(min=0,max=100)\n    pub hp: u32 = "
+        let path = tmp.join("stats.blood")?
+        std.sys.Fs.write_atomic(path,"${prefix}100u32 }")?
+        let span = mycelium.api.TunerSourceSpan { key:"stats.hp",path:"stats.blood",start:prefix.len(),end:prefix.len()+6 }
+        let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { components:[d],tuner_sources:[span] })?
+        let a = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let b = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let cid = w.resolve_id("stats").get()?
+        assert w.insert_raw(a,cid,[25,0,0,0]) && w.insert_raw(b,cid,[50,0,0,0])
+        let drawer = TunerDrawer {}
+        drawer.discover(tmp.path(),mut w)?
+        drawer.present_selection(w,.Some(a),["stats.hp"])?
+        drawer.adjust(mut w,.Director,0,0.5)?
+        drawer.present_selection(w,.Some(b),["stats.hp"])?
+        drawer.adjust(mut w,.Director,0,0.75)?
+        assert (try drawer.commit_tuners(mut w,.Director)).is_err() && drawer.dirty_values(w).len() == 2
+        drawer.adjust(mut w,.Director,0,0.5)?
+        assert drawer.dirty_values(w).len() == 1
+        drawer.commit_tuners(mut w,.Director)?
+        assert drawer.dirty_values(w).is_empty()
+        drawer.present_selection(w,.Some(a),["stats.hp"])?
+        drawer.adjust(mut w,.Director,0,0.75)?
+        drawer.present_selection(w,.Some(b),["stats.hp"])?
+        drawer.adjust(mut w,.Director,0,0.75)?
+        drawer.commit_tuners(mut w,.Director)?
+        drawer.adjust(mut w,.Director,0,0.9)?
+        std.sys.Fs.write_atomic(path,"${prefix}30u32 }")?
+        assert (try drawer.commit_tuners(mut w,.Director)).is_err() && drawer.dirty_values(w).len() == 1
+        assert w.despawn(b)
+        let replacement = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(replacement,cid,[90,0,0,0])
+        assert (try drawer.adjust(mut w,.Director,0,0.1)).is_err()
+        drawer.revert_tuners(mut w,.Director)?
+        let row = Vec.zeroed_u8(4)
+        assert w.read_raw(replacement,cid,mut row) && std.bytes.load_u32_le(row,0) == 90
+        assert drawer.dirty_values(w).is_empty()
+    }
+}
+
+test "tuner RON refresh imports world symbols and rolls back out-of-range changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = mycelium.ecs.World.new(3,60,.Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let weather = mycelium.schema.Descriptor.new("weather",4,[
+            mycelium.schema.FieldDescriptor.new("season",.SymbolId,0)],Vec.zeroed_u8(4))
+        let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { tuners:[weather] })?
+        let _ = w.intern_symbol("earlier")
+        let drawer = TunerDrawer { root:tmp.path().clone(), sources:[
+            TunerSource { key:"weather.season",path:"weather.ron" },
+            TunerSource { key:"environment3d_tuner.exposure_stops",path:"weather.ron" }] }
+        let path = tmp.join("weather.ron")?
+        std.sys.Fs.write_atomic(path,r#"(season:"winter",exposure_stops:2.0)"#)?
+        drawer.refresh(mut w,false)?
+        let reg = w.tuners()
+        let symbols = w.symbols()
+        let row = reg.read(mycelium.schema.fnv1a_64("weather")) ?? fail invalid("missing weather")
+        let id = mycelium.schema.SymbolId { value:std.bytes.load_u32_le(row,0) }
+        assert symbols.resolve_symbol(id) is .Some(name) && name == "winter"
+        scrub(mut w,.Director,"weather.season",.Str("spring"))?
+        let pending = drawer.dirty_values(w)
+        assert pending.len() == 1 && pending[0].value.as_str() == .Some("spring")
+        drawer.commit_tuners(mut w,.Director)?
+        let doc = mycelium.ron.parse(std.sys.Fs.read_text(path)?)?
+        assert doc.root.field("season") is .Some(season) && season.as_str() is .Some(name) && name == "spring"
+        let before = w.state_digest()
+        std.sys.Fs.write_atomic(path,r#"(season:"summer",exposure_stops:50.0)"#)?
+        assert (try drawer.refresh(mut w,false)).is_err() && w.state_digest() == before
+    }
+}

@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+// Scene interaction within the supervised page's devControl closure.
+const WEB_NAVIGATION: str = r#"
+  let paused = false, parked = false, previewTick;
+  const timeline = () => scene === "timeline" || scene === "replay";
+  const firstPin = () => (selected?.pins ?? pins)[0];
+  function navigationControls() {
+    el("fly").hidden = !spatial;
+    el("focus").hidden = !spatial || !firstPin();
+    el("reset").hidden = !parked || previewTick != null;
+    el("timeline").hidden = !history;
+    el("bookmarks").hidden = !history || !bookmarks.length;
+    el("bookmarks").disabled = !!pending;
+    el("pause").hidden = network || previewTick != null;
+    el("pause").textContent = paused ? "Resume game" : "Pause game";
+    el("latest").hidden = previewTick == null;
+    if (previewTick != null) el("latest").textContent = "Latest · viewing tick " + previewTick;
+    el("close").disabled = previewTick != null && dirty();
+    el("bookmark").hidden = !!selected && draft.value !== editText(selected);
+    for (const name of ["fly","focus","timeline","reset","latest","view","replay"]) el(name).disabled = !!pending;
+  }
+  listen(el("pause"),"click",() => {
+    if (!director("pause",{paused:!paused})) return;
+    paused = !paused;
+    badge(notification);
+    controls();
+  });
+  function latest() {
+    if (!director("live")) return false;
+    closeInspector();
+    if (previewTick != null) spatial = !!director("state")?.spatial;
+    parked = false;
+    previewTick = undefined;
+    playing = false;
+    return true;
+  }
+  for (const name of ["reset","latest"]) listen(el(name),"click",() => {
+    if (latest()) { controls(); publishFocus(); draft.focus(); }
+  });
+
+  // Accumulate pointer deltas in CSS pixels and sample once just before drawing.
+  const look = el("look");
+  const flightCodes = {KeyW:1,KeyS:2,KeyA:4,KeyD:8,KeyE:16,KeyQ:32};
+  let held = 0, dx = 0, dy = 0, wheel = 0, pointer, lastX, lastY;
+  function clearFlight() {
+    if (pointer != null && look.hasPointerCapture(pointer)) look.releasePointerCapture(pointer);
+    pointer = undefined;
+    held = dx = dy = wheel = 0;
+  }
+  for (const action of ["fly","focus"]) listen(el(action),"click",() => {
+    if (!director(action,action === "focus" ? {pin:firstPin()} : {})) return;
+    showScene("fly","WASD · Q/E down/up · Shift boost · Right-drag or arrows to look · Wheel speed");
+  });
+  for (const type of ["keydown","keyup"]) listen(globalThis,type,event => {
+    if (scene !== "fly") return;
+    const key = flightCodes[event.code] ?? 0;
+    if (type === "keyup") {
+      held &= ~key;
+    } else {
+      if (event.ctrlKey || event.altKey || event.metaKey) { clearFlight(); return; }
+      if (!key && !event.key.startsWith("Arrow") && event.key !== "Shift") return;
+      event.preventDefault();
+      if (key && !event.repeat) held |= key;
+      if (event.key === "ArrowLeft") dx -= 12;
+      if (event.key === "ArrowRight") dx += 12;
+      if (event.key === "ArrowUp") dy -= 12;
+      if (event.key === "ArrowDown") dy += 12;
+    }
+    held = event.shiftKey ? held | 64 : held & ~64;
+  });
+  for (const surface of [look,el("marker-layer")]) {
+    listen(surface,"contextmenu",event => { if (scene === "fly") event.preventDefault(); });
+    listen(surface,"pointerdown",event => {
+      if (scene !== "fly" || pointer != null) return;
+      if (event.button !== 2 && (surface !== look || event.pointerType === "mouse")) return;
+      pointer = event.pointerId;
+      look.setPointerCapture(pointer);
+      lastX = event.clientX;
+      lastY = event.clientY;
+    });
+    listen(surface,"wheel",event => {
+      if (scene !== "fly") return;
+      event.preventDefault();
+      wheel -= event.deltaMode === 0 ? event.deltaY/100 : Math.sign(event.deltaY);
+    });
+  }
+  listen(look,"pointermove",event => {
+    if (pointer !== event.pointerId) return;
+    dx += event.clientX-lastX;
+    dy += event.clientY-lastY;
+    lastX = event.clientX;
+    lastY = event.clientY;
+  });
+  listen(look,"lostpointercapture",event => { if (pointer === event.pointerId) pointer = undefined; });
+  listen(look,"pointercancel",clearFlight);
+  listen(globalThis,"blur",clearFlight);
+  listen(document,"visibilitychange",clearFlight);
+
+  function label(prefix) {
+    const used = new Set();
+    for (const n of [...records,{pins,zone}]) {
+      for (const anchor of [...(n.pins ?? []),n.zone,n.clip]) {
+        if (anchor) used.add(anchor.name.replace(/^@+/,""));
+      }
+    }
+    for (const item of bookmarks) used.add(item.name.replace(/^@+/,""));
+    if (clip) used.add(clip.replace(/^@+/,""));
+    let i = 1;
+    while (used.has(prefix+i)) i++;
+    return "@" + prefix + i;
+  }
+  function togglePin(pin) {
+    const index = pins.findIndex(p => pin.entity != null ? JSON.stringify(pin.entity) === JSON.stringify(p.entity) :
+      p.entity == null && JSON.stringify([p.chunk,p.local_pos]) === JSON.stringify([pin.chunk,pin.local_pos]));
+    if (index >= 0) pins.splice(index,1);
+    else pins.push({...pin,name:label("")});
+    el("pins").replaceChildren();
+    for (const item of pins) {
+      const remove = text("button","Remove " + item.name);
+      remove.onclick = () => { togglePin(item); publishFocus(); draft.focus(); whenSaved(); };
+      el("pins").append(remove);
+    }
+    controls();
+  }
+  function showScene(mode,hint) {
+    scene = mode;
+    tunerControls();
+    panel.toggleAttribute("data-scene",true);
+    el("scene").hidden = false;
+    el("hint").textContent = hint;
+    target.hidden = !picking();
+    shape.hidden = mode !== "zone";
+    look.hidden = mode !== "fly";
+    el("clock").hidden = !timeline();
+    el("back").textContent = picking() ? "Cancel" : mode === "fly" ? "Done" : timeline() ? "Latest" : "Return live";
+    if (picking()) {
+      aim(0.5,0.5);
+      target.focus();
+    } else if (timeline()) scrub.focus();
+    else el("back").focus();
+  }
+  function resetNavigation() {
+    clearFlight();
+    queuedSeek = clipStart = undefined;
+    playing = false;
+    cancelPicker();
+    scene = undefined;
+    panel.toggleAttribute("data-scene",false);
+    panel.toggleAttribute("data-clear",false);
+    el("scene").hidden = true;
+  }
+  function back() {
+    if (scene === "fly") {
+      clearFlight();
+      if (!director("park")) { el("hint").textContent = error.textContent; return; }
+      parked = true;
+    } else if (!picking() && scene !== "markers" && scene !== "clear" && !latest()) { el("hint").textContent = error.textContent; return; }
+    const focus = scene === "markers" ? el("show-markers") : scene === "clear" ? el("hide") : picking() || !selected ? draft : el(scene);
+    resetNavigation();
+    controls();
+    focus.focus();
+    publishFocus();
+    whenSaved();
+  }
+  listen(el("back"),"click",back);
+  listen(panel,"cancel",event => {
+    if (scene) { event.preventDefault(); back(); }
+    else if (el("close").disabled) {
+      event.preventDefault();
+      error.textContent = "Save or cancel this draft, or return to Latest.";
+    }
+  });
+  const first = el("start"), last = el("end");
+  function setClip({oldest,tick,tick_hz},start,end) {
+    first.value = start;
+    last.value = end;
+    first.min = oldest; first.max = tick-1;
+    last.min = oldest+1; last.max = tick;
+    el("available").textContent = "Ticks " + oldest + "–" + tick + " · " + tick_hz + " Hz";
+  }
+  listen(el("clip"),"click",() => {
+    if (!clip) {
+      const state = director("state");
+      if (!state) return;
+      const {oldest,tick,tick_hz} = state;
+      if (oldest >= tick) { error.textContent = "Play a little longer to record a clip."; return; }
+      setClip(state,Math.max(oldest,tick-5*tick_hz),tick);
+    }
+    clip = clip ? false : label("clip_");
+    controls();
+    publishFocus();
+    if (clip) first.focus();
+    whenSaved();
+  });
+  function pendingClip(state) {
+    if (!clip || !state.history) return;
+    const start_tick = first.valueAsNumber, end_tick = last.valueAsNumber;
+    if (Number.isSafeInteger(start_tick) && Number.isSafeInteger(end_tick) &&
+        start_tick >= state.oldest && start_tick < end_tick && end_tick <= state.tick)
+      return {name:clip,start_tick,end_tick};
+  }
+  for (const input of [first,last]) listen(input,"change",publishFocus);
+  function capture() {
+    const state = director("state");
+    if (!state) return;
+    const {tick} = state;
+    const note = {tick:state.preview_tick ?? tick,pins};
+    if (state.spatial) Object.assign(note,pose(state));
+    if (zone) {
+      if (!resizeZone(true)) return;
+      note.zone = zone;
+    }
+    if (clip) {
+      if (!first.reportValidity() || !last.reportValidity()) return;
+      note.clip = pendingClip(state);
+      if (!note.clip) {
+        error.textContent = "Choose a nonempty clip within ticks " + state.oldest + "–" + tick + ".";
+        first.focus();
+        return;
+      }
+    }
+    return note;
+  }
+  function pose({camera_chunk,camera_local,camera_forward,fov_y_degrees}) {
+    return {camera_chunk,camera_local,camera_forward,fov_y_degrees};
+  }
+  const hasView = note => note.camera_forward?.some(Boolean) || note.pins?.length;
+  for (const action of ["view","replay"]) listen(el(action),"click",() => {
+    const {id,clip} = selected;
+    const local = localClips.get(id);
+    if (action === "replay" && (!local || local.start_tick !== clip.start_tick || local.end_tick !== clip.end_tick)) {
+      error.textContent = "This clip belongs to another recording.";
+      return;
+    }
+    if (spatial && hasView(selected)) {
+      const note = {id,...pose(selected)};
+      if (!note.camera_forward?.some(Boolean)) note.pins = selected.pins.slice(0,1);
+      if (!director("view",{note})) return;
+    }
+    error.textContent = "";
+    if (action === "view") showScene(action,"Saved view");
+    else if (!openTimeline(clip)) latest();
+  });
+
+  // Timeline commands reconstruct a read-only world. Playback itself advances
+  // inside Wasm; only the numeric playhead crosses the boundary while running.
+  const scrub = el("scrub"), play = el("play"), rate = el("rate"), tickLabel = el("tick"), attach = el("out");
+  const speed = () => Number(rate.value) || 1;
+  let recording, begin, end, playing = false, queuedSeek, clipStart, rangeLabel;
+  function markTimeline() {
+    const marks = el("marks");
+    marks.replaceChildren();
+    const span = Math.max(1,end-begin);
+    function mark(kind,from,to,label) {
+      if (from == null || from > end || to < begin) return;
+      const node = document.createElement("span");
+      node.className = kind;
+      node.title = label;
+      const left = Math.max(begin,from);
+      node.style.left = 100 * (left-begin)/span + "%";
+      if (to > from) node.style.width = 100 * (Math.min(end,to)-left)/span + "%";
+      marks.append(node);
+    }
+    // A held action can emit every tick. Paint contiguous ticks as one
+    // interval so a full minute of events does not need thousands of nodes.
+    const ticks = recording.events;
+    for (let i=0; i<ticks.length; i++) {
+      const first = ticks[i];
+      while (i+1 < ticks.length && ticks[i+1] === ticks[i]+1) i++;
+      mark("event",first,ticks[i],first === ticks[i] ? "Event · " + first : "Events · " + first + "–" + ticks[i]);
+    }
+    for (const c of bookmarks) mark("clip",c.start_tick,c.end_tick,c.name);
+    for (const {tick,text,clip} of records) {
+      mark("note",tick,tick,text);
+      if (clip) mark("clip",clip.start_tick,clip.end_tick,clip.name);
+    }
+  }
+  function showTick(value) {
+    previewTick = value;
+    scrub.valueAsNumber = value;
+    tickLabel.textContent = value;
+    el("save-clip").disabled = attach.disabled = clipStart == null || value === clipStart;
+  }
+  function setPlaying(active) {
+    playing = active;
+    play.textContent = active ? "Pause" : "Play";
+  }
+  function seek(value,paused = true) {
+    queuedSeek = undefined;
+    const start_tick = Math.max(begin,Math.min(end,value));
+    if (!director("replay",{start_tick,end_tick:end,paused,rate:speed()})) {
+      if (timeline()) {
+        el("hint").textContent = error.textContent;
+        scrub.value = previewTick;
+      }
+      return false;
+    }
+    el("hint").textContent = rangeLabel;
+    showTick(start_tick);
+    setPlaying(!paused && start_tick < end);
+    return true;
+  }
+  function openTimeline(clip) {
+    recording = director("state",{events:true});
+    if (!recording) return false;
+    begin = clip?.start_tick ?? recording.oldest;
+    end = clip?.end_tick ?? recording.tick;
+    if (begin >= end) { error.textContent = "Play a little longer to record history."; return false; }
+    rangeLabel = (clip ? "Replay · " : "Timeline · ") + begin + "–" + end;
+    scrub.min = begin;
+    scrub.max = end;
+    if (!seek(clip ? begin : recording.preview_tick ?? end,!clip)) return false;
+    closeInspector();
+    markTimeline();
+    el("in").textContent = "Clip start";
+    showScene(clip ? "replay" : "timeline",rangeLabel);
+    return true;
+  }
+  function playback(paused) {
+    if (queuedSeek != null && !seek(queuedSeek)) return false;
+    if (!paused && previewTick === end) return seek(begin,false);
+    if (!director("playback",{paused,rate:speed()})) {
+      el("hint").textContent = error.textContent;
+      return false;
+    }
+    setPlaying(!paused);
+    return true;
+  }
+  listen(el("timeline"),"click",() => openTimeline());
+  listen(scrub,"input",() => { queuedSeek = scrub.valueAsNumber; });
+  listen(play,"click",() => playback(playing));
+  listen(rate,"change",() => playback(!playing));
+  for (const [name,direction] of [["prev",-1],["next",1]]) {
+    listen(el(name),"click",() => seek((queuedSeek ?? previewTick)+direction));
+    listen(el(name+"-second"),"click",() => seek((queuedSeek ?? previewTick)+direction*recording.tick_hz));
+  }
+  listen(el("scene"),"keydown",event => {
+    if (!timeline() || event.target === rate || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.code === "Space" && event.target === scrub) {
+      event.preventDefault();
+      if (!event.repeat) playback(playing);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      if (event.target === scrub && !event.shiftKey) return;
+      event.preventDefault();
+      const step = event.shiftKey ? recording.tick_hz : 1;
+      seek((queuedSeek ?? previewTick)+(event.key === "ArrowLeft" ? -step : step));
+    }
+  });
+  listen(el("in"),"click",() => {
+    if (!playback(true)) return;
+    clipStart = previewTick;
+    el("in").textContent = "Clip start · " + clipStart;
+    el("save-clip").disabled = attach.disabled = true;
+    scrub.focus();
+  });
+  listen(el("save-clip"),"click",() => {
+    if (!playback(true) || clipStart == null || clipStart === previewTick) return;
+    const start_tick = Math.min(clipStart,previewTick), end_tick = Math.max(clipStart,previewTick);
+    let bookmark = bookmarks.find(c => c.start_tick === start_tick && c.end_tick === end_tick);
+    if (!bookmark) {
+      bookmark = {name:label("clip_"),start_tick,end_tick};
+      bookmarks.push(bookmark);
+      const option = text("option",bookmark.name + " · " + start_tick + "–" + end_tick);
+      option.value = bookmark.name;
+      el("bookmarks").append(option);
+    }
+    clipStart = undefined;
+    el("in").textContent = "Clip start";
+    showTick(previewTick);
+    markTimeline();
+    el("hint").textContent = "Saved " + bookmark.name + " for this session";
+    publishFocus();
+    scrub.focus();
+  });
+  listen(el("bookmarks"),"change",event => {
+    const item = bookmarks.find(c => c.name === event.target.value);
+    event.target.value = "";
+    if (item) openTimeline(item);
+  });
+  function annotate(includeClip) {
+    if (!playback(true)) return;
+    if (includeClip && (clipStart == null || previewTick === clipStart)) return;
+    const state = director("state");
+    if (!state) { el("hint").textContent = error.textContent; return; }
+    spatial = !!state.spatial;
+    if (selected) choose(undefined);
+    if (includeClip) {
+      setClip(recording,Math.min(clipStart,previewTick),Math.max(clipStart,previewTick));
+      if (!clip) clip = label("clip_");
+    }
+    resetNavigation();
+    controls();
+    publishFocus();
+    draft.focus();
+  }
+  listen(attach,"click",() => annotate(true));
+  listen(el("annotate"),"click",() => annotate(false));
+  function beforeFrame() {
+    if (scene === "fly") {
+      if (game.mycelium_director_motion(held,dx,dy,wheel) !== 0) {
+        clearFlight();
+        el("hint").textContent = "Camera unavailable.";
+      }
+      dx = dy = wheel = 0;
+    } else if (queuedSeek != null) seek(queuedSeek);
+  }
+  function afterFrame(loading) {
+    const unavailable = loading || game.mycelium_is_loading() !== 0;
+    // A panel can open before pipeline preparation or the network welcome.
+    // Poll only the fixed-width camera output until a view becomes available.
+    if (panel.open && (unavailable !== blocked || (!unavailable && !spatial && device && readMarkerCamera()))) {
+      blocked = unavailable;
+      const state = director("state");
+      spatial = !!state?.spatial;
+      history = !!state?.history;
+      controls();
+      if (selected) conversation();
+      publishFocus();
+    }
+    drawMarkers(unavailable);
+    if (picking() && !unavailable) pollPicker();
+    if (!playing) return;
+    const tick = game.mycelium_preview_tick();
+    if (tick === -1) {
+      error.textContent = "Replay stopped. History unavailable.";
+      back();
+      return;
+    }
+    if ((tick >>> 0) !== previewTick) showTick(tick >>> 0);
+    if (previewTick >= end) setPlaying(false);
+  }
+"#

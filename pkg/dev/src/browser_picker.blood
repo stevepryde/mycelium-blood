@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+// Pointer, keyboard and WebGPU sampling within devControl.
+const WEB_PICKER: str = r#"
+  const target = el("target"), shape = el("shape"), canvas = document.querySelector("canvas");
+  let u, v, press, zonePreview, staging, reading = false, selection = 0;
+  let hoverDirty = false, nextHover = 0, requested;
+
+  function previewZone(value) {
+    if (!value && !zonePreview) return;
+    zonePreview = value;
+    markerDirty = true;
+  }
+  function cancelPicker() {
+    selection++;
+    if (press && target.hasPointerCapture(press.id)) target.releasePointerCapture(press.id);
+    press = requested = undefined;
+    hoverDirty = false;
+    previewZone(undefined);
+    if (picking()) game.mycelium_director_hover(0);
+  }
+  function releasePicker() {
+    cancelPicker();
+    staging?.destroy();
+    depthPlane?.destroy();
+    if (pickPtr) game.mycelium_free(pickPtr,pickBytes);
+    pickPtr = 0;
+    pickData = undefined;
+  }
+  function resizeZone(report) {
+    const fields = zone.cylinder ? ["radius","height"] : ["width","depth","height"];
+    for (const name of fields) {
+      const field = el(name);
+      if (!(report ? field.reportValidity() : field.validity.valid)) return false;
+    }
+    const x = zone.cylinder ? el("radius").valueAsNumber : el("width").valueAsNumber/2;
+    zone.half_extents = [x,el("height").valueAsNumber/2,zone.cylinder ? x : el("depth").valueAsNumber/2];
+    markerDirty = true;
+    return true;
+  }
+  listen(el("area"),"input",() => { if (zone) resizeZone(false); });
+  listen(el("area"),"change",() => { if (zone && resizeZone(false)) publishFocus(); });
+  function attachZone(value) {
+    const [x,y,z] = value.half_extents;
+    const next = structuredClone(value);
+    next.name = label("zone_");
+    zone = next;
+    el("width").value = 2*x;
+    el("depth").value = 2*z;
+    el("radius").value = x;
+    el("height").value = 2*y;
+  }
+
+  // Keep cursor and drag coordinates relative to the visible canvas, even
+  // when the renderer samples a different resolution from its CSS bounds.
+  function aim(col,row,box = canvas.getBoundingClientRect()) {
+    u = (Math.max(0,Math.min(canvas.width-1,Math.floor(col*canvas.width)))+.5)/canvas.width;
+    v = (Math.max(0,Math.min(canvas.height-1,Math.floor(row*canvas.height)))+.5)/canvas.height;
+    target.style.setProperty("--x",box.left+u*box.width+"px");
+    target.style.setProperty("--y",box.top+v*box.height+"px");
+    hoverDirty = true;
+  }
+  function point(event) {
+    const box = canvas.getBoundingClientRect();
+    const x = (event.clientX-box.left)/box.width, y = (event.clientY-box.top)/box.height;
+    if (!(x >= 0 && x < 1 && y >= 0 && y < 1)) return false;
+    aim(x,y,box);
+    if (press && Math.hypot(event.clientX-press.x,event.clientY-press.y) > 3) press.moved = true;
+    return true;
+  }
+  for (const mode of ["pin","zone"]) listen(el(mode),"click",() => {
+    if (mode === "zone" && zone) { zone = undefined; controls(); publishFocus(); whenSaved(); return; }
+    showScene(mode,mode === "pin" ? "Click to pin · Shift-click to toggle · Arrows and Enter" :
+      "Click centre or drag between surfaces · Arrows and Enter");
+  });
+  listen(shape,"change",() => target.focus());
+  listen(target,"keydown",event => {
+    if (press || requested) return;
+    const direction = {ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
+    if (!direction) return;
+    event.preventDefault();
+    const step = event.shiftKey ? 1 : Math.ceil(canvas.width/100);
+    aim(u+direction[0]*step/canvas.width,v+direction[1]*step/canvas.height);
+  });
+  listen(target,"pointerdown",event => {
+    if (!picking() || requested || press || event.button !== 0 || !event.isPrimary || !point(event)) return;
+    press = {id:event.pointerId,x:event.clientX,y:event.clientY,u,v,moved:false};
+    target.setPointerCapture(press.id);
+  });
+  listen(target,"pointermove",event => {
+    if (!picking() || requested || !event.isPrimary || (press && event.pointerId !== press.id)) return;
+    if (!point(event)) cancelPicker();
+  });
+  listen(target,"pointerup",event => {
+    if (press?.id !== event.pointerId) return;
+    if (!point(event) || (scene === "pin" && press.moved)) { cancelPicker(); return; }
+    const start = press.moved ? press : undefined;
+    press = undefined;
+    commitPick(start,event.shiftKey);
+  });
+  // Native button activation handles Enter, Space and assistive technology.
+  // Physical pointer gestures commit only on a matching, uncancelled release.
+  listen(target,"click",event => {
+    if (picking() && !press && !requested && !event.detail && !event.pointerType) commitPick(undefined,event.shiftKey);
+  });
+  for (const type of ["pointercancel","lostpointercapture"]) listen(target,type,event => {
+    if (press?.id === event.pointerId) cancelPicker();
+  });
+  listen(target,"pointerleave",() => { if (!press && !requested) cancelPicker(); });
+  listen(globalThis,"blur",cancelPicker);
+  listen(document,"visibilitychange",cancelPicker);
+  listen(globalThis,"resize",() => {
+    if (picking()) { cancelPicker(); aim(u,v); }
+  });
+
+  // One frame lease and one staging buffer. A release takes precedence over
+  // an in-flight hover, but must wait until its mapping has been released.
+  function commitPick(start,shift) {
+    selection++;
+    hoverDirty = false;
+    requested = {start,shift};
+    if (!reading) sampleScene(requested);
+  }
+  function pollPicker() {
+    if (!hoverDirty || reading || performance.now() < nextHover) return;
+    nextHover = performance.now()+1000/15;
+    hoverDirty = false;
+    sampleScene();
+  }
+  // Targets and zone geometry occupy the same nine words at different
+  // times. Never keep a view across a Wasm call that may grow memory.
+  const pickBytes = 36, submission = [null];
+  const bounds = {center_chunk:{x:0,y:0,z:0},center_local:[0,0,0],half_extents:[0,0,0],cylinder:false};
+  let pickPtr = 0, pickData, depthPlane;
+  function pickView() {
+    if (pickData?.buffer !== game.memory.buffer) pickData = new DataView(game.memory.buffer,pickPtr,pickBytes);
+    return pickData;
+  }
+  function readZone(cylinder) {
+    const data = pickView(), chunk = bounds.center_chunk;
+    chunk.x = data.getInt32(0,true);
+    chunk.y = data.getInt32(4,true);
+    chunk.z = data.getInt32(8,true);
+    for (let i=0; i<3; i++) {
+      bounds.center_local[i] = data.getFloat32(12+4*i,true);
+      bounds.half_extents[i] = data.getFloat32(24+4*i,true);
+    }
+    bounds.cylinder = cylinder;
+    return bounds;
+  }
+  function missedPick(commit,message) {
+    previewZone(undefined);
+    game.mycelium_director_hover(0);
+    if (commit) el("hint").textContent = message;
+  }
+  async function sampleScene(commit) {
+    const ticket = selection;
+    const start = commit ? commit.start : scene === "zone" && press?.moved ? press : undefined;
+    const cylinder = shape.value === "cylinder";
+    reading = true;
+    try {
+      if (!pickPtr) pickPtr = game.mycelium_alloc(pickBytes) >>> 0;
+      if (!pickPtr || game.mycelium_director_targets(pickPtr,pickBytes) !== 0)
+        return missedPick(commit,"Waiting for the next 3D frame");
+      const t = pickView();
+      const width = t.getUint32(24,true), height = t.getUint32(28,true), pitch = t.getUint32(32,true);
+      const x = Math.floor(u*width), y = Math.floor(v*height);
+      const ax = start ? Math.floor(start.u*width) : x, ay = start ? Math.floor(start.v*height) : y;
+      const surface = !!(commit || start);
+      // WebGPU copies depth textures as a whole. Keep that plane on the
+      // GPU and map only the two source/normal slots and two depth words.
+      const size = surface ? 24 : 8;
+      staging ??= device.createBuffer({size:24,usage:GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+      if (surface && (!depthPlane || depthPlane.size < pitch*height)) {
+        depthPlane?.destroy();
+        depthPlane = device.createBuffer({size:pitch*height,usage:GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC});
+      }
+      const encoder = device.createCommandEncoder();
+      const enc = gpu.hold(encoder), buffer = gpu.hold(staging);
+      try {
+        const copy = gpu.env.sgl_copy_texture_to_buffer;
+        const source = t.getBigUint64(0,true);
+        copy(enc,source,0,0,x,y,1,1,buffer,0n,256,1);
+        if (surface) {
+          if (start) copy(enc,source,0,0,ax,ay,1,1,buffer,8n,256,1);
+          else if (scene === "pin") copy(enc,t.getBigUint64(8,true),0,0,x,y,1,1,buffer,8n,256,1);
+          const plane = gpu.hold(depthPlane);
+          try {
+            copy(enc,t.getBigUint64(16,true),0,0,0,0,width,height,plane,0n,pitch,height);
+          } finally { gpu.release(plane); }
+          encoder.copyBufferToBuffer(depthPlane,y*pitch+4*x,staging,16,4);
+          if (start) encoder.copyBufferToBuffer(depthPlane,ay*pitch+4*ax,staging,20,4);
+        }
+        submission[0] = encoder.finish();
+        device.queue.submit(submission);
+      } finally {
+        submission[0] = null;
+        gpu.release(buffer);
+        gpu.release(enc);
+      }
+      await staging.mapAsync(GPUMapMode.READ,0,size);
+      try {
+        if (ticket !== selection || !panel.open || hoverDirty) return;
+        // unmap detaches this particular range.
+        const data = new DataView(staging.getMappedRange(0,size));
+        const object = data.getUint32(0,true);
+        game.mycelium_director_hover(object);
+        if (!surface) return;
+        const depth = data.getUint32(16,true);
+        if (scene === "zone") {
+          const result = game.mycelium_director_zone(ax,ay,start ? data.getUint32(8,true) : object,
+            start ? data.getUint32(20,true) : depth,x,y,object,depth,+cylinder,pickPtr,pickBytes);
+          if (result !== 0) return missedPick(commit,result === -2 ? "No surface at this point" : "Waiting for the next 3D frame");
+          const value = readZone(cylinder);
+          if (!commit) { previewZone(value); return; }
+          attachZone(value);
+        } else {
+          const result = director("pick",{x,y,object,depth,normal:data.getUint32(8,true)});
+          if (!result) return missedPick(commit,error.textContent);
+          togglePin(result.pin);
+        }
+        error.textContent = "";
+        if (scene === "pin" && commit.shift) {
+          el("back").textContent = "Done";
+          publishFocus();
+        } else back();
+      } finally { staging.unmap(); }
+    } catch (err) {
+      if (ticket === selection) missedPick(commit,err.message);
+    } finally {
+      reading = false;
+      if (requested === commit) requested = undefined;
+      if (requested) sampleScene(requested);
+    }
+  }
+"#

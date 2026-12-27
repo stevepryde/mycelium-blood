@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+priv fn local_avatar(w:mycelium.ecs.World) -> Option<mycelium.schema.EntityId> {
+    let wt = w.resolve_id("world_transform3d") ?? return .None
+    let mover = w.resolve_id("mover3d") ?? return .None
+    let camera = w.resolve_id("camera3d") ?? return .None
+    let symbols = w.symbols()
+    let best:Option<mycelium.schema.EntityId> = .None
+    let rank = 0u64
+    let priority = std.i32.MIN
+    let pose = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    let m = Vec.zeroed_u8(mycelium.api.Mover3d.ROW_SIZE)
+    let c = Vec.zeroed_u8(mycelium.api.Camera3d.ROW_SIZE)
+    for id in w.entities() {
+        if !w.read_raw(id,wt,mut pose) { continue }
+        let score = 0u64
+        let order = std.i32.MIN
+        if w.read_raw(id,mover,mut m) {
+            score = 2
+            if w.header(id) is .Some(h) && symbols.resolve_symbol(h.name) is .Some(name) &&
+                std.text.ascii_lower_str(name.to_owned()).contains("player") { score = 3 }
+        }
+        if w.read_raw(id,camera,mut c) {
+            let cam = mycelium.api.Camera3d.read_bytes(c)
+            if score > 0 { score = if cam.active { 5 } else { 4 } }
+            else if cam.active { score = 1 }
+            order = cam.priority
+        }
+        if score > rank || (score == rank && score > 0 && order > priority) {
+            rank = score
+            priority = order
+            best = .Some(id)
+        }
+    }
+    best
+}
+
+/// Both development clients move the same actor, discard old support
+/// and velocity, and checkpoint the edit before another tick is admitted.
+pub fn teleport_local(mut s:mycelium.sim.Simulation,pos:mycelium.api.WorldPos3d,normal:math.Vec3) fails { Error } {
+    if s.world.role() != .Standalone { fail invalid("Teleport needs a standalone world") }
+    let id = local_avatar(s.world) ?? fail invalid("No local player or active camera")
+    let dest = pos.add_offset(normal.normalize_or_zero().scale(0.1),s.world.chunk_size())
+    teleport(mut s.world,.Director,id,dest)?
+    let row = Vec.zeroed_u8(mycelium.api.Mover3d.ROW_SIZE)
+    if s.world.resolve_id("mover3d") is .Some(cid) && s.world.read_raw(id,cid,mut row) {
+        let mover = mycelium.api.Mover3d.read_bytes(row)
+        mover.velocity = math.Vec3.ZERO
+        mover.write_bytes(mut row)
+        if !s.world.insert_raw(id,cid,row) { fail invalid("Could not stop the player") }
+    }
+    s.prewarm(0,0,0)
+    s.checkpoint()
+}

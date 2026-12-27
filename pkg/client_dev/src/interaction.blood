@@ -7,64 +7,18 @@ fn DevSession.publish_focus(mut s:DevSession) {
     else { s.director.bind_anchors(s.session.sim) }
     let inner = if s.preview is .Some(p) { s.director.focus_state(p.world(),tick) }
         else { s.director.focus_state(s.session.sim.world,tick) }
+    if s.preview.is_none() { s.drawer.append_components(mut inner.dirty_tuners) }
     s.outgoing.push(.DirectorFocus { inner })
     s.focus_clips = s.director.clips.len()
     s.focus_dirty = false
     s.camera_changed = false
 }
-priv fn local_avatar(w:mycelium.ecs.World) -> Option<mycelium.schema.EntityId> {
-    let wt = w.resolve_id("world_transform3d") ?? return .None
-    let mover = w.resolve_id("mover3d") ?? return .None
-    let camera = w.resolve_id("camera3d") ?? return .None
-    let symbols = w.symbols()
-    let best:Option<mycelium.schema.EntityId> = .None
-    let rank = 0u64
-    let priority = std.i32.MIN
-    let pose = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
-    let m = Vec.zeroed_u8(mycelium.api.Mover3d.ROW_SIZE)
-    let c = Vec.zeroed_u8(mycelium.api.Camera3d.ROW_SIZE)
-    for id in w.entities() {
-        if !w.read_raw(id,wt,mut pose) { continue }
-        let score = 0u64
-        let order = std.i32.MIN
-        if w.read_raw(id,mover,mut m) {
-            score = 2
-            if w.header(id) is .Some(h) && symbols.resolve_symbol(h.name) is .Some(name) &&
-                std.text.ascii_lower_str(name.to_owned()).contains("player") { score = 3 }
-        }
-        if w.read_raw(id,camera,mut c) {
-            let cam = mycelium.api.Camera3d.read_bytes(c)
-            if score > 0 { score = if cam.active { 5 } else { 4 } }
-            else if cam.active { score = 1 }
-            order = cam.priority
-        }
-        if score > rank || (score == rank && score > 0 && order > priority) {
-            rank = score
-            priority = order
-            best = .Some(id)
-        }
-    }
-    best
-}
 fn DevSession.teleport_selected(mut s:DevSession) fails { mycelium.director.Error } {
-    if s.director.mode != .Director || s.session.sim.world.role() != .Standalone {
-        fail error("Teleport is only available in the live standalone world")
-    }
+    if s.director.mode != .Director { fail error("Teleport is only available in the live standalone world") }
     let .Some((pos,normal)) = s.director.target() else { fail error("Select a surface first") }
-    let id = local_avatar(s.session.sim.world) ?? fail error("No local player or active camera")
-    let dest = pos.add_offset(normal.normalize_or_zero().scale(0.1),s.session.sim.world.chunk_size())
-    mycelium.director.teleport(mut s.session.sim.world,s.director.mode,id,dest)?
-    let row = Vec.zeroed_u8(mycelium.api.Mover3d.ROW_SIZE)
-    if s.session.sim.world.resolve_id("mover3d") is .Some(cid) && s.session.sim.world.read_raw(id,cid,mut row) {
-        let mover = mycelium.api.Mover3d.read_bytes(row)
-        mover.velocity = math.Vec3.ZERO
-        mover.write_bytes(mut row)
-        if !s.session.sim.world.insert_raw(id,cid,row) { fail error("Could not stop the player") }
-    }
+    mycelium.director.teleport_local(mut s.session.sim,pos,normal)?
     s.director.editor.close()
     s.director.clear_selection()
-    s.session.sim.prewarm(0,0,0)
-    s.session.sim.checkpoint()
     s.focus_dirty = true
 }
 pub fn DevSession.text(mut s:DevSession,text:str) {
@@ -246,17 +200,19 @@ fn DevSession.perform(mut s:DevSession,action:mycelium.director.Action,run:(u64,
             if s.director.editor.panel != .Compose { s.director.clear_selection(); s.focus_dirty = true }
         },
         .Tune => {
-            if s.director.mode == .HistoryPreview { return }
+            if s.director.mode == .HistoryPreview || s.session.sim.world.role() != .Standalone { return }
             if s.director.mode == .Playing { s.toggle() }
             s.director.hidden = false
             s.director.editor.menu = .Closed
             if s.drawer.open { s.drawer.open = false }
             else {
                 if s.drawer.root != s.tools.root { s.drawer.discover(s.tools.root,mut s.session.sim.world)? }
-                s.drawer.present_tuners(s.session.sim.world,[])?
+                s.director.bind_anchors(s.session.sim)
+                s.drawer.present_selection(s.session.sim.world,s.director.selected_entity(),[])?
             }
         },
         .Adjust {..} | .Commit | .Revert => {
+            if s.director.mode != .Director || s.session.sim.world.role() != .Standalone { return }
             match action {
                 .Adjust {index,fraction,channel} => s.drawer.adjust(mut s.session.sim.world,s.director.mode,index,fraction,channel)?,
                 .Commit => s.drawer.commit_tuners(mut s.session.sim.world,s.director.mode)?,

@@ -5,7 +5,7 @@ fn web_shell(name:str,development:bool) -> str {
     let shell = "namespace $name\n$WEB"
     if development { shell.push(WEB_PREVIEW) }
     shell.push(WEB_RENDER)
-    if development { shell.push(",owner.director.camera,preview,owner.director.active,true") }
+    if development { shell.push(",owner.director.camera,preview,owner.director.active,true,owner.overlay)\n        owner.director.rendered(outcome") }
     shell.push(WEB_END)
     if !development { shell.push(WEB_OWNER) }
     move shell
@@ -22,7 +22,9 @@ fn Owner.frame_time(mut _o:Owner,dt:f32) -> f32 { dt }
 fn Owner.actor(mut o:Owner) -> Option<(f32,f32)> { live_actor(mut o.game) }
 "#
 
-const WEB_PREVIEW:str = r#"if !owner.director.preview.is_empty() {
+const WEB_PREVIEW:str = r#"seconds = owner.live_seconds
+        if !owner.game.is_loading() && !owner.director.preview.is_empty() {
+            if !owner.director.stream_preview({ i,ctx,_,mut out => game_logic.generate_chunk(i,ctx,mut out); true }) { return -4 }
             let scene = owner.director.scene
             seconds = scene.tick.to_f64()/owner.game.simulation().world.tick_hz().to_f64()
             if !scene.has_camera && scene.actors.is_empty() && scene.sprites.is_empty() && scene.texts.is_empty() &&
@@ -31,26 +33,39 @@ const WEB_PREVIEW:str = r#"if !owner.director.preview.is_empty() {
             }
         }
         let preview = owner.director.presentation()
-        "#
+        let outcome = "#
 
 const WEB_DIRECTOR:str = r#"namespace client_web_dev
 
 linear struct Owner {
     game:mycelium.web.Session,
-    director:mycelium.director.Browser = mycelium.director.Browser.new(),
+    director:mycelium.director.Browser,
+    tools:mycelium.director.BrowserTools = mycelium.director.BrowserTools {},
+    overlay:mycelium.web.Display = mycelium.web.Display {},
+    live_seconds:f64 = 0.0,
 }
 fn Owner.new(move game:mycelium.web.Session) -> Owner {
+    game.local.world.enable_trace()
     mycelium.director.record_history(mut game.local)
-    Owner {game}
+    let director = mycelium.director.Browser.new(game.local.world.tick_hz())
+    Owner {game,director}
 }
 fn Owner.release(move o:Owner) needs { sgl.gpu.Driver,sgl.audio.Driver } {
-    let Owner {game,director} = move o
+    let Owner {game,director,..} = move o
     director.release()
     game.release()
 }
 fn Owner.frame_time(mut o:Owner,dt:f32) -> f32 {
     o.director.advance(o.game.simulation(),dt,{ i,f,ids,mut v,mut q => game_logic.run_system(i,f,ids,mut v,mut q) })
-    if o.director.paused() { 0.0 } else { dt }
+    let paused = o.director.paused()
+    o.game.set_paused(paused)
+    o.overlay.hide_hud = o.director.active && !o.tools.game_hud
+    if !o.director.active { o.overlay.hover = .None }
+    if paused { return 0.0 }
+    if !o.game.is_loading() && dt.is_finite() && dt > 0.0 {
+        o.live_seconds += std.num.min(dt,250.0).to_f64()/1000.0
+    }
+    dt
 }
 fn Owner.actor(mut o:Owner) -> Option<(f32,f32)> {
     if o.director.preview.is_empty() { return live_actor(mut o.game) }
@@ -60,7 +75,10 @@ fn Owner.actor(mut o:Owner) -> Option<(f32,f32)> {
 @export("mycelium_scene_changed")
 pub fn scene_changed() -> i32 needs { State } {
     with_owner({ mut o =>
-        if o.director.scene_changed(o.game.visual_failure(),o.game.render_status(),o.game.asset_source()) { 1 } else { 0 }
+        let failure = if !o.game.is_loading() && o.director.presentation() is .Some((_,p)) {
+            p.visual_failure()
+        } else { o.game.visual_failure() }
+        if o.director.scene_changed(failure,o.game.render_status(),o.game.asset_source()) { 1 } else { 0 }
     })
 }
 
@@ -70,5 +88,61 @@ pub fn director(input:[u8],mut out:[u8]) -> i32 needs { State } {
         o.director.request(o.game.simulation(),o.game.asset_source(),o.game.camera(),o.game.bridge(),o.game.is_loading(),input,mut out,
             { i,f,ids,mut v,mut q => game_logic.run_system(i,f,ids,mut v,mut q) })
     })
+}
+
+@export("mycelium_director_motion")
+pub fn director_motion(keys:u32,dx:f32,dy:f32,wheel:f32) -> i32 needs { State } {
+    with_owner({ mut o => o.director.motion(keys,dx,dy,wheel) })
+}
+
+fn dispatch_tools(mut game:mycelium.web.Session,mut drawer:mycelium.director.BrowserTools,
+    director:mycelium.director.Browser,input:[u8],mut out:[u8]) -> i32 {
+    let loading = game.is_loading()
+    game.with_simulation({ mut s => drawer.request(mut s,director,loading,input,mut out) })
+}
+
+@export("mycelium_director_tools")
+pub fn tools(input:[u8],mut out:[u8]) -> i32 needs { State } {
+    with_owner({ mut o => dispatch_tools(mut o.game,mut o.tools,o.director,input,mut out) })
+}
+
+@export("mycelium_director_camera")
+pub fn camera(mut out:[u8]) -> i32 needs { State } {
+    with_owner({ mut o =>
+        if o.game.is_loading() { return -1 }
+        o.director.camera_bytes(o.game.camera(),o.game.simulation().world.chunk_size(),mut out)
+    })
+}
+
+@export("mycelium_director_targets")
+pub fn director_targets(mut out:[u8]) -> i32 needs { State } {
+    with_owner({ mut o =>
+        o.director.target_bytes(o.game.simulation(),o.game.camera(),o.game.bridge(),mut out)
+    })
+}
+
+@export("mycelium_director_zone")
+pub fn director_zone(ax:u32,ay:u32,source_a:u32,depth_a:u32,x:u32,y:u32,source:u32,depth:u32,cylinder:u32,
+    mut out:[u8]) -> i32 needs { State } {
+    with_owner({ mut o =>
+        o.director.zone_bytes(o.game.simulation(),o.game.camera(),o.game.bridge(),
+            [ax,ay,source_a,depth_a],[x,y,source,depth],cylinder != 0,mut out)
+    })
+}
+
+@export("mycelium_director_hover")
+pub fn hover(object:u32) -> i32 needs { State } {
+    with_owner({ mut o =>
+        o.overlay.hover = .None
+        if o.director.active && object != 0 && o.game.bridge() is .Some(bridge) {
+            o.overlay.hover = bridge.pick(object)
+        }
+        if o.overlay.hover.is_some() { 1 } else { 0 }
+    })
+}
+
+@export("mycelium_preview_tick")
+pub fn preview_tick() -> i32 needs { State } {
+    with_owner({ mut o => o.director.preview_tick() })
 }
 "#
