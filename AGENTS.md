@@ -1,6 +1,6 @@
 # Agent Instructions — Mycelium Engine for Blood
 
-Mycelium Engine for Blood is an AI-first game engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood) on top of [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents are the sole authors and maintainers of both this engine and the games built on it; the human owner steers visually and spatially from inside the running game (`D-1`, `D-11`, `D-12`).
+Mycelium Engine for Blood is an AI-first game engine written in [Blood `0.0.25`](https://github.com/anomalyco/blood) on top of [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents are the sole authors and maintainers of both this engine and the games built on it; the human owner steers visually and spatially from inside the running game (`D-1`, `D-11`, `D-12`).
 
 Never assume a person writes Blood/RON/WGSL by hand or performs authoring steps in a traditional GUI editor. Every build, hot-reload, spatial inspection, visual/audio capture, automated QA audit, simulation fork, playtest, and release export must be deterministic and drivable programmatically by agents.
 
@@ -32,7 +32,7 @@ Never assume a person writes Blood/RON/WGSL by hand or performs authoring steps 
 
 ## Verification Commands
 
-Run from the repository root (`workspace.blood` pins Blood `0.0.22`):
+Run from the repository root (`workspace.blood` pins Blood `0.0.25`):
 
 ```sh
 blood check                                     # Type-check & ownership verify workspace
@@ -41,12 +41,12 @@ blood test                                      # Run all unit/integration tests
 blood test <package-name>                       # Run one package's tests (e.g. mycelium.ron)
 BLOOD_NO_VERDICT_CACHE=1 blood test <pkg>       # Bypass test verdict cache when debugging
 blood map 'mycelium.*' --sig                    # Inspect exact signatures across packages
-blood guide list                                # Blood 0.0.22 language/std/ffi/traps reference
+blood guide list                                # Blood 0.0.25 language/std/ffi/traps reference
 ```
 
 ## Workflow & Engineering Discipline
 
 - **Spec before code:** If an implementation reveals a better boundary or contradicts a spec, amend the owning `specs/*.md` and record/supersede the decision in [specs/decisions.md](specs/decisions.md) in the same change. Leave no compatibility shims or dead paths behind (`ARCH-12`).
 - **Cohesion:** Keep `.blood` modules focused on a single responsibility (split files before ~600 LoC where distinct concerns emerge).
-- **Blood `0.0.22` rules:** Prefer `blood guide` / `blood map` over guessing stdlib or `sgl.*` signatures. Avoid hidden clones (`v.get_view(i)` / `v[i]` over `v.get(i)`), use `std.SecureMap` for untrusted keys, and test zero-allocation hot paths with `@budget(max_heap_allocs: 0)` / `std.perf.heap_allocs()`.
+- **Blood `0.0.25` rules:** Prefer `blood guide` / `blood map` over guessing stdlib or `sgl.*` signatures. Avoid hidden clones (`v.get_view(i)` / `v[i]` over `v.get(i)`), use `std.SecureMap` for untrusted keys, and test zero-allocation hot paths with `@budget(max_heap_allocs: 0)` / `std.perf.heap_allocs()`.
 - **Determinism & allocation guards:** Accompany ECS, physics, worldgen, and netcode features with canonical `BLAKE3` `state_digest()` (`sgl.core.StateHasher`) tests and zero-steady-state-allocation tests.

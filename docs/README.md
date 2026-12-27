@@ -12,7 +12,7 @@ Use the engine checkout matching the game. Paths below are relative to the **gam
 
 ## Bootstrap
 
-From the engine root with Blood 0.0.22, build a CLI you can invoke from a game. `blood run` also works for one-off commands in the engine checkout.
+From the engine root with Blood 0.0.25, build a CLI you can invoke from a game. `blood run` also works for one-off commands in the engine checkout.
 
 ```sh
 blood run myce.main -- help
