@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace mycelium.sim
+namespace mycelium.net
 
 struct Prediction {
     input: PlayerInputFrame = PlayerInputFrame {}, digest: Option<sgl.core.Digest> = .None,
 }
 pub linear struct NetClient {
-    pub sim: Simulation, pub disconnected: bool = false, pub welcome: Option<ServerWelcome> = .None,
+    pub sim: mycelium.sim.Simulation, pub disconnected: bool = false, pub welcome: Option<ServerWelcome> = .None,
     pub rejected: Option<RejectReason> = .None, pub local_tick: u64 = 0, pub replayed: u64 = 0,
     pub correction: sgl.core.Correction<math.Vec3> = sgl.core.Correction.new(std.time.nanos(100000000)),
     priv announced: Option<(u64,[u8;32])> = .None, priv retry_at_ms: Option<u64> = .None, priv last_now_ms: u64 = 0,
@@ -15,17 +15,17 @@ pub linear struct NetClient {
     priv confirmed: u64 = 0, priv intents: Vec<mycelium.schema.Descriptor> = [],
 }
 pub fn NetClient.new(seed: u64, hz: u32, size: f32, hello: ClientHello) -> NetClient {
-    let c = NetClient { sim: Simulation.new(seed,hz,.Client,size), hello: hello.clone() }
+    let c = NetClient { sim: mycelium.sim.Simulation.new(seed,hz,.Client,size), hello: hello.clone() }
     for _ in 0..128 { c.history.push(Prediction {}) }
     move c
 }
 pub fn NetClient.release(move c: NetClient) {
     let NetClient { sim, .. } = move c
-    Simulation.release(move sim)
+    mycelium.sim.Simulation.release(move sim)
 }
 pub fn NetClient.send_intent<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now: u64,
     hash: u64, row: [u8]) fails { sgl.net.SendError } {
-    if c.welcome.is_none() || c.hello.replication_schema_digest != c.sim.schema_digest { fail .Disconnected }
+    if c.welcome.is_none() || c.hello.replication_schema_digest != c.sim.replication_schema_digest() { fail .Disconnected }
     for d in c.intents {
         if d.slug_hash != hash { continue }
         if (try mycelium.schema.validate_finite_bytes(d,row)).is_err() { fail .PayloadTooLarge }
@@ -54,7 +54,7 @@ fn NetClient.refresh(mut c: NetClient) {
     for p in mut c.history { p.digest = .None; p.input.tick = 0 }
 }
 pub fn NetClient.set_logic_generation(mut c: NetClient, gen: u64, digest: [u8;32]) {
-    let schema = if digest == [0;32] { c.sim.schema_digest } else { digest }
+    let schema = if digest == [0;32] { c.sim.replication_schema_digest() } else { digest }
     if c.hello.logic_generation == gen && c.hello.replication_schema_digest == schema { return }
     // Client-first reload waits for the existing session's reliable notice.
     // Server-first reload waits for the loader to install that exact pair.
@@ -63,7 +63,7 @@ pub fn NetClient.set_logic_generation(mut c: NetClient, gen: u64, digest: [u8;32
     c.retry_at_ms = .None
     c.hello.logic_generation = gen
     c.hello.replication_schema_digest = schema
-    c.send_hello = !joined && schema == c.sim.schema_digest
+    c.send_hello = !joined && schema == c.sim.replication_schema_digest()
     if c.announced is .Some(target) {
         c.send_hello = c.send_hello && target.0 == gen && target.1 == schema
     }
@@ -109,12 +109,10 @@ fn NetClient.predict(mut c: NetClient, tick: u64, replay: bool,
     let w = c.welcome ?? return
     let i = c.avatar_index() ?? return
     c.history[tick%128].input.apply(mut c.sim.world,w.player_id)
-    c.sim.scratch.predicted_avatar = .Some(c.replicas.items[i].local)
     c.sim.world.configure(w.chunk_size,replay)
     c.sim.world.reset_prediction_tick(tick-1)
-    c.sim.step_tick(run)
+    c.sim.step_predicted(c.replicas.items[i].local,run)
     c.sim.world.configure(w.chunk_size,false)
-    c.sim.scratch.predicted_avatar = .None
     for j in 0..c.replicas.items.len() {
         if i != j { c.replicas.items[j].restore(mut c.sim.world) }
     }
@@ -162,7 +160,7 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
         c.welcome = .None
         let schema = hash_at(b,9)
         c.announced = .Some((gen,schema))
-        c.send_hello = gen == c.hello.logic_generation && schema == c.sim.schema_digest && schema == c.hello.replication_schema_digest
+        c.send_hello = gen == c.hello.logic_generation && schema == c.sim.replication_schema_digest() && schema == c.hello.replication_schema_digest
         return .None
     }
     if c.welcome.is_none() {
@@ -177,12 +175,12 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
                 c.rejected = .Some(reason)
             }
         } else if tag == WELCOME {
-            let w = ServerWelcome.decode(b,c.sim.schema_digest) ?? return .None
-            if w.logic_generation != c.hello.logic_generation || c.sim.schema_digest != c.hello.replication_schema_digest { return .None }
+            let w = ServerWelcome.decode(b,c.sim.replication_schema_digest()) ?? return .None
+            if w.logic_generation != c.hello.logic_generation || c.sim.replication_schema_digest() != c.hello.replication_schema_digest { return .None }
             if w.tick_hz != c.sim.world.tick_hz() || w.chunk_size != c.sim.world.chunk_size() ||
                 w.server_tick > std.u64.MAX-1024 { c.rejected = .Some(.InvalidHandshake); return .None }
             if c.announced is .Some(target) {
-                if target.0 != w.logic_generation || target.1 != c.sim.schema_digest { return .None }
+                if target.0 != w.logic_generation || target.1 != c.sim.replication_schema_digest() { return .None }
             }
             c.announced = .None
             c.retry_at_ms = .None
@@ -195,7 +193,7 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
         return .None
     }
     let w = c.welcome ?? return .None
-    if c.hello.replication_schema_digest != c.sim.schema_digest { return .None }
+    if c.hello.replication_schema_digest != c.sim.replication_schema_digest() { return .None }
     if b.len() < 25 || std.bytes.load_u64_le(b,17) != w.logic_generation { return .None }
     let tick = std.bytes.load_u64_le(b,1)
     if tick == 0 || tick > std.u64.MAX-1024 { return .None }
@@ -266,13 +264,13 @@ pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient,
         c.retry_at_ms = .None
         c.send_hello = true
     }
-    if c.send_hello && c.hello.replication_schema_digest == [0;32] { c.hello.replication_schema_digest = c.sim.schema_digest }
+    if c.send_hello && c.hello.replication_schema_digest == [0;32] { c.hello.replication_schema_digest = c.sim.replication_schema_digest() }
     if c.send_hello && c.hello.encode(mut c.packet) {
         let sent = try io.send(sgl.net.RELIABLE_ORDERED,c.packet,now_ms)
         if sent.is_ok() { c.send_hello = false }
         if sent is .Err(.Disconnected) { c.disconnected = true }
     }
-    if c.welcome.is_some() && c.hello.replication_schema_digest == c.sim.schema_digest {
+    if c.welcome.is_some() && c.hello.replication_schema_digest == c.sim.replication_schema_digest() {
         c.prepare_input(input)
         let sent = try io.send(fast_lane(),c.packet,now_ms)
         if sent is .Err(.Disconnected) { c.disconnected = true; c.welcome = .None }

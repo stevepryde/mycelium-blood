@@ -49,7 +49,7 @@ Build the workspace in four ordered phases so each phase yields a verified, test
 - **Exit Gate:** Human pins a floating prop `@1` and paints `@zone_1` in Director Mode; an agent reads `get_director_focus`, inspects via `AgentView` without moving the human's camera, fixes the region/generator, passes `audit_region` with zero lints, runs a bot across the edited area, and records a verified MP4 + audio telemetry clip.
 
 ### Phase 4 — Predicted Chunk-AOI Multiplayer & Production Export Pipeline
-- **Packages:** Netcode modules in `mycelium.sim` / `mycelium.engine`, full `myce export` targets in `mycelium.dev` and `myce`.
+- **Packages:** Netcode modules in `mycelium.net` / `mycelium.engine`, full `myce export` targets in `mycelium.dev` and `myce`.
 - **Deliverables:**
   - `standalone`, `server`, and `client` runtime roles; `sgl.core` `Predictor` local movement replay + `SnapshotBuffer` remote interpolation; chunk-AOI interest management and quantized delta baselines over `sgl.net` UDP + WebSocket (`NET-1`..`NET-10`).
   - Complete `myce export native | macos-app | web | server` packaging `game.bundle` and combined `THIRD_PARTY_NOTICES.txt` (`PROJ-6`..`PROJ-8`).

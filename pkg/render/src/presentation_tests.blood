@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+@budget(max_heap_allocs: 0)
+fn prepare_edit(mut b:RenderBridge,f:Presentation,a:mycelium.render.AssetSource)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    b.prepare(f,a,[],test_frame(),[])?
+}
+
+test "preparing per-instance shader edits retains the instance, model and shader without allocation" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = populated(mut b)?
+        let shader = mycelium.schema.AssetId {value:2}
+        let id = f.actors[0].id
+        f.actors[0].mesh.shader = shader
+        a.put(shader,std.slice.to_vec<u8>(SURFACE))
+        validated(SURFACE)
+        b.prepare(f,a,[],test_frame(),[])?
+        let .Some(instance) = b.instance(id) else { assert false; return }
+        let model = b.scene.instance(instance)?.model
+        for i in 0..8 {
+            f.actors[0].mesh.shader_data.x = i.to_f32()
+            b.render_frame(f,a,[],test_frame(),[])?
+            assert b.finish_frame()
+        }
+        parse_failure()
+        for i in 1..21 {
+            let x = i.to_f32()
+            f.actors[0].mesh.shader_data = math.Vec4.new(x,-1.0,0.25,3.0)
+            let heap = std.perf.heap_allocs()
+            let gpu = sgl.gpu_mock.Record.resources()
+            prepare_edit(mut b,f,a)?
+            assert b.status.instance_edits == 1 && b.status.failed_uploads == 0
+            assert b.instance(id) == .Some(instance) && b.scene.instance(instance)?.model == model
+            assert b.scene.instance(instance)?.placement.shader_data == [x,-1.0,0.25,3.0]
+            assert std.perf.heap_allocs() == heap
+            b.render_prepared(f,test_frame())?
+            assert b.finish_frame() && sgl.gpu_mock.Record.resources() == gpu
+        }
+        let key = f.actors[0].mesh.asset
+        b.unregister_mesh(key)?
+        assert b.instance(id).is_none() && b.source(instance).is_none()
+        b.register_mesh(key,triangle(1))?
+    }
+}
+
+test "ECS HDR parameters animate in place and disable retires the effect" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let shader = mycelium.schema.AssetId {value:7}
+        let wg = "struct EffectParams { gain:vec4f } fn hdr_effect(color:vec3f,ctx:EffectContext,p:EffectParams)->vec3f {return color+p.gain.rgb;}"
+        a.put(shader,std.slice.to_vec<u8>(wg))
+        validated(wg)
+        let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let row = Vec.zeroed_u8(mycelium.api.HdrEffect3d.ROW_SIZE)
+        let e = mycelium.api.HdrEffect3d {shader,enabled:true}
+        e.write_bytes(mut row)
+        insert(mut sim.world,id,"hdr_effect3d",row)
+        f.extract(mut sim,false)
+        b.prepare(f,a,[],test_frame(),[])?
+        let .Some(first) = b.views[0].input.hdr_effect else { assert false; return }
+        let handle = first.effect
+        parse_failure()
+        e.params = math.Vec4.new(1.0,-1.0,0.5,2.0)
+        e.write_bytes(mut row)
+        insert(mut sim.world,id,"hdr_effect3d",row)
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        f.extract(mut sim,false)
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.failed_uploads == 0 && std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        let .Some(current) = b.views[0].input.hdr_effect else { assert false; return }
+        assert current.effect == handle
+        assert current.parameters.view_of() == [0u8,0,128,63,0,0,128,191,0,0,0,63,0,0,0,64]
+        e.enabled = false
+        f.hdr_effect = .Some(e)
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.views[0].input.hdr_effect.is_none() && (try b.scene.hdr_effect_parameters_layout(handle)).is_err()
+        validated(wg)
+        f.extract(mut sim,false)
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.views[0].input.hdr_effect.is_some()
+        f.hdr_effect = .None
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.views[0].input.hdr_effect.is_none()
+    }
+}
+
+// A minimal TrueType face with one inked glyph and a blank space.
+fn label_face() -> Vec<u8> {
+    let b = Vec.zeroed_u8(124)
+    b.put_u32_be(0,65536)
+    b.put_u16_be(4,7)
+    let tags = ["head","maxp","hhea","hmtx","loca","glyf","cmap"]
+    let sizes = [54u32,6,36,8,6,22,40]
+    for i in 0..tags.len() {
+        let p = 12+i*16
+        let at = b.len()
+        for k in 0..4 { b[p+k] = tags[i].byte(k) }
+        b.put_u32_be(p+8,at.to_u32())
+        b.put_u32_be(p+12,sizes[i])
+        b.resize_u8(at+sizes[i].to_u64(),0)
+        match tags[i] {
+            "head" => b.put_u16_be(at+18,16),
+            "maxp" => b.put_u16_be(at+4,2),
+            "hhea" => { b.put_u16_be(at+4,12); b.put_u16_be(at+6,65532); b.put_u16_be(at+34,2) },
+            "hmtx" => { b.put_u16_be(at,6); b.put_u16_be(at+4,10) },
+            "loca" => b.put_u16_be(at+4,11),
+            "glyf" => {
+                let glyph = [1u16,0,0,7,10,3,0,0x3133,0x3523,0x070a,0x0700]
+                for j in 0..glyph.len() { b.put_u16_be(at+2*j,glyph[j]) }
+            },
+            "cmap" => {
+                let words = [1u32,0x3000a,12,0xc0000,28,0,1,65,65,1]
+                for j in 0..words.len() { b.put_u32_be(at+4*j,words[j]) }
+            },
+            _ => (),
+        }
+    }
+    b
+}
+
+test "warmed text and sprites load the 3D target without clearing, reuploading glyphs or allocating" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let frame = test_frame()
+        let font = mycelium.schema.AssetId {value:9}
+        a.put(font,label_face())
+        let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let text = sim.world.intern_symbol("AAA AAA\nA")
+        let label = Vec.zeroed_u8(mycelium.api.Text2d.ROW_SIZE)
+        mycelium.api.Text2d {text,align:1,font_size:16.0}.write_bytes(mut label)
+        insert(mut sim.world,id,"text2d",label)
+        let pose = Vec.zeroed_u8(mycelium.api.Transform2d.ROW_SIZE)
+        mycelium.api.Transform2d {position:math.Vec2.new(32.0,4.0)}.write_bytes(mut pose)
+        insert(mut sim.world,id,"transform2d",pose)
+        let sprite = Vec.zeroed_u8(mycelium.api.Sprite2d.ROW_SIZE)
+        mycelium.api.Sprite2d {screen_space:true}.write_bytes(mut sprite)
+        insert(mut sim.world,id,"sprite2d",sprite)
+        f.extract(mut sim,false)
+        b.prepare(f,a,[],frame,[])?
+        assert b.canvas.draws.screen.len() == 1 && b.status.failed_uploads == 0
+        b.set_default_font(font)
+        b.budget.max_upload_bytes_per_frame = 1
+        b.prepare(f,a,[],frame,[])?
+        assert b.status.pending == 1 && b.canvas.draws.screen.len() == 1
+        let start = 0u32
+        for _ in 0..8 {
+            start = sgl.gpu_mock.Record.passes()
+            b.render_frame(f,a,[],frame,[])?
+            assert b.finish_frame()
+        }
+        assert b.canvas.draws.screen.len() >= 8
+        let pass = sgl.gpu_mock.Pass {}
+        let last = sgl.gpu_mock.Record.passes()-1
+        sgl.gpu_mock.Record.pass(last,mut pass)
+        assert pass.view_id == frame.target.view_id && pass.load == 1 && pass.draws > 0
+        let prior = false
+        for i in start..last {
+            sgl.gpu_mock.Record.pass(i,mut pass)
+            if pass.view_id == frame.target.view_id && pass.draws > 0 { prior = true }
+        }
+        assert prior
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        for _ in 0..20 {
+            f.extract(mut sim,false)
+            let uploads = sgl.gpu_mock.Record.uploads()
+            b.prepare(f,a,[],frame,[])?
+            assert sgl.gpu_mock.Record.uploads() == uploads
+            b.render_prepared(f,frame)?
+            assert b.finish_frame()
+        }
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+    }
+}
+
+test "font hot reload reuses atlas handles, transparent text skips outlines, and deferred pages keep uploaded labels" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let frame = test_frame()
+        let font_a = mycelium.schema.AssetId {value:21}
+        let font_b = mycelium.schema.AssetId {value:22}
+        a.put(font_a,label_face())
+        a.put(font_b,label_face())
+        let id_a = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let text_a = sim.world.intern_symbol("A")
+        let row = Vec.zeroed_u8(mycelium.api.Text2d.ROW_SIZE)
+        let pose = Vec.zeroed_u8(mycelium.api.Transform2d.ROW_SIZE)
+        mycelium.api.Transform2d {position:math.Vec2.new(8.0,8.0)}.write_bytes(mut pose)
+        mycelium.api.Text2d {font:font_a,text:text_a,font_size:16.0}.write_bytes(mut row)
+        insert(mut sim.world,id_a,"text2d",row)
+        insert(mut sim.world,id_a,"transform2d",pose)
+        // Transparent label should produce zero outline or fill quads.
+        let id_clear = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.api.Text2d {font:font_a,text:text_a,font_size:16.0,color:math.Vec4.new(1.0,1.0,1.0,0.0)}.write_bytes(mut row)
+        insert(mut sim.world,id_clear,"text2d",row)
+        insert(mut sim.world,id_clear,"transform2d",pose)
+        f.extract(mut sim,false)
+        b.prepare(f,a,[],frame,[])?
+        let base_draws = b.canvas.draws.screen.len()
+        let base_assets = b.canvas.assets.len()
+        assert base_draws > 0 && base_assets == 1
+        // Hot-reload font_a and verify existing glyph atlas handle is reused (zero new assets).
+        a.put(font_a,label_face())
+        b.prepare(f,a,[],frame,[])?
+        assert b.canvas.assets.len() == base_assets && b.canvas.draws.screen.len() == base_draws
+        // Add a second font under a tiny budget so font_b's glyph page is deferred while font_a stays drawn.
+        let id_b = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.api.Text2d {font:font_b,text:text_a,font_size:16.0}.write_bytes(mut row)
+        insert(mut sim.world,id_b,"text2d",row)
+        insert(mut sim.world,id_b,"transform2d",pose)
+        f.extract(mut sim,false)
+        b.budget.max_upload_bytes_per_frame = 2048
+        b.prepare(f,a,[],frame,[])?
+        assert b.status.pending > 0 && b.canvas.draws.screen.len() == base_draws
+    }
+}
+
+test "reset_history snaps retained entities on scene transitions without interpolating old poses" {
+    let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+    defer sim.release()
+    let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let pose = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+    mycelium.api.Mesh3d {asset:mycelium.schema.AssetId {value:1}}.write_bytes(mut mesh)
+    let p0 = mycelium.api.WorldTransform3d {}
+    p0.local.position = math.Vec3.new(0.0,0.0,0.0)
+    p0.write_bytes(mut pose)
+    insert(mut sim.world,id,"world_transform3d",pose)
+    insert(mut sim.world,id,"mesh3d",mesh)
+    let f = Presentation.new()
+    f.extract(mut sim,false)
+    // Simulate a level transition moving the retained entity and advancing one tick, then resetting history.
+    sim.world.step_with({ _,_,_,_,_ => })
+    let p1 = mycelium.api.WorldTransform3d {}
+    p1.local.position = math.Vec3.new(12.0,0.0,0.0)
+    p1.write_bytes(mut pose)
+    insert(mut sim.world,id,"world_transform3d",pose)
+    f.reset_history()
+    sim.hierarchy.update(mut sim.world,32.0)
+    f.read_world(mut sim.world,sim.hierarchy,0.25)
+    assert f.actors.len() == 1 && f.actors[0].pose.local.position.x == 12.0
+}
+
+test "static Mesh3d.shader_data changes render with zero steady-state heap allocations" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let key = mycelium.schema.AssetId {value:31}
+        b.register_mesh(key,triangle(0))?
+        let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+        let pose = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+        let t = mycelium.api.WorldTransform3d {}
+        t.local.position.z = -4.0
+        t.write_bytes(mut pose)
+        insert(mut sim.world,id,"world_transform3d",pose)
+        let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+        mycelium.api.Mesh3d {asset:key,shader_data:math.Vec4.new(1.0,0.0,0.0,0.0)}.write_bytes(mut mesh)
+        insert(mut sim.world,id,"mesh3d",mesh)
+        let f = Presentation.new()
+        let frame = test_frame()
+        for step in 0..4 {
+            mycelium.api.Mesh3d {asset:key,shader_data:math.Vec4.new(step.to_f32(),0.5,0.25,-1.0)}.write_bytes(mut mesh)
+            insert(mut sim.world,id,"mesh3d",mesh)
+            f.extract(mut sim,false)
+            b.render_frame(f,a,[],frame,[])?
+            assert b.finish_frame()
+        }
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        mycelium.api.Mesh3d {asset:key,shader_data:math.Vec4.new(9.0,0.25,0.75,-1.0)}.write_bytes(mut mesh)
+        insert(mut sim.world,id,"mesh3d",mesh)
+        f.extract(mut sim,false)
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame()
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+    }
+}
+
+test "anisotropic Text2d scales width independently of height and oversized font hot reload reuses dedicated pages" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let frame = test_frame()
+        let font_id = mycelium.schema.AssetId {value:33}
+        a.put(font_id,label_face())
+        let text_a = sim.world.intern_symbol("A")
+        let row = Vec.zeroed_u8(mycelium.api.Text2d.ROW_SIZE)
+        let pose = Vec.zeroed_u8(mycelium.api.Transform2d.ROW_SIZE)
+        mycelium.api.Text2d {font:font_id,text:text_a,font_size:16.0}.write_bytes(mut row)
+
+        let id_unit = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.api.Transform2d {position:math.Vec2.new(10.0,10.0),scale:math.Vec2.new(1.0,1.0),z_order:2.5}.write_bytes(mut pose)
+        insert(mut sim.world,id_unit,"text2d",row)
+        insert(mut sim.world,id_unit,"transform2d",pose)
+
+        let id_narrow = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.api.Transform2d {position:math.Vec2.new(10.0,40.0),scale:math.Vec2.new(0.5,1.0),z_order:3.5}.write_bytes(mut pose)
+        insert(mut sim.world,id_narrow,"text2d",row)
+        insert(mut sim.world,id_narrow,"transform2d",pose)
+
+        let id_wide = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.api.Transform2d {position:math.Vec2.new(10.0,70.0),scale:math.Vec2.new(2.0,1.0),z_order:4.5}.write_bytes(mut pose)
+        insert(mut sim.world,id_wide,"text2d",row)
+        insert(mut sim.world,id_wide,"transform2d",pose)
+
+        let id_zero = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.api.Transform2d {position:math.Vec2.new(10.0,90.0),scale:math.Vec2.new(0.0,1.0),z_order:5.5}.write_bytes(mut pose)
+        insert(mut sim.world,id_zero,"text2d",row)
+        insert(mut sim.world,id_zero,"transform2d",pose)
+
+        f.extract(mut sim,false)
+        b.prepare(f,a,[],frame,[])?
+        assert b.canvas.draws.screen.len() == 3
+        let q0 = b.canvas.draws.screen[0]
+        let q1 = b.canvas.draws.screen[1]
+        let q2 = b.canvas.draws.screen[2]
+        assert q0.z == 2.5 && q1.z == 3.5 && q2.z == 4.5
+        // Narrow (0.5, 1.0) halves width while preserving height; wide (2.0, 1.0) doubles width while preserving height.
+        assert q1.scale.x == q0.scale.x * 0.5 && q1.scale.y == q0.scale.y
+        assert q2.scale.x == q0.scale.x * 2.0 && q2.scale.y == q0.scale.y
+        assert q1.src == q0.src && q2.src == q0.src
+
+        // Dedicated oversized glyph page (> 512px) must reuse its atlas page across repeated font hot reloads.
+        let id_big = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.api.Transform2d {position:math.Vec2.new(0.0,0.0),scale:math.Vec2.new(1.0,1.0)}.write_bytes(mut pose)
+        mycelium.api.Text2d {font:font_id,text:text_a,font_size:1100.0}.write_bytes(mut row)
+        insert(mut sim.world,id_big,"text2d",row)
+        insert(mut sim.world,id_big,"transform2d",pose)
+        b.budget.max_upload_bytes_per_frame = 33554432
+        f.extract(mut sim,false)
+        b.prepare(f,a,[],frame,[])?
+        let assets_after_big = b.canvas.assets.len()
+        assert assets_after_big == 2
+        a.put(font_id,label_face())
+        b.prepare(f,a,[],frame,[])?
+        assert b.canvas.assets.len() == assets_after_big
+        a.put(font_id,label_face())
+        b.prepare(f,a,[],frame,[])?
+        assert b.canvas.assets.len() == assets_after_big
+    }
+}

@@ -1,5 +1,11 @@
 # Gameplay in Blood 0.0.22
 
+## Simulation tests and host integration
+
+In a local engine snapshot, add `test_deps: [Dep { name: "mycelium.sim" }]` with `test_caps: []` to run `mycelium.sim.Simulation` from gameplay tests. Keep `mycelium.net` and `sgl.net` in host packages. The client and server types are `mycelium.net.NetClient` and `mycelium.net.NetServer`.
+
+A custom client can call `Session.apply_events`, then `advance_frame`, synchronize scene assets and chunks from the resulting world, and call `present_frame`. Settle only a rendered frame. Use this sequence in place of `encode_frame` when a level or epoch can change during a tick.
+
 ## Add a system, probe and terrain stage
 
 Append this block to the generated `pkg/game_logic/src/game.blood`, inside its existing `namespace game_logic`. Keep the starter functions, including `move_player` and `visit_actors` used by the shells. The system creates one charge reserve on tick 1. Run `reserve_exists` on a fresh standalone seed to check the spawn after the phase barrier.
@@ -183,14 +189,14 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `NavAgent3d` | `nav_agent3d` | Set `goal_chunk`, `goal_local`, `has_goal`, `max_speed` and `arrival_radius`. Inspect `reached_goal` and `path_blocked`. |
 | `NavLink3d` | `nav_link3d` | `start_chunk` / `start_local` to `end_chunk` / `end_local`, `bidirectional` and `cost_multiplier`. |
 | `Camera3d` | `camera3d` | Pose plus `active`, `priority`, `fov_y_degrees`, `near`, `far` or `orthographic` and `ortho_height`. Mark discontinuities with `camera_cut`. |
-| `Mesh3d` | `mesh3d` | `asset` and `shader` are `AssetId` values. `primitive_kind` is a u32 defaulting to 0. The [renderer](../pkg/render/src/instances.blood) selects registered or loaded geometry by `asset` and has no numeric primitive dispatch. |
+| `Mesh3d` | `mesh3d` | `asset` and `shader` are `AssetId` values. Update `shader_data` (Vec4) for per-instance shader values. `primitive_kind` is a u32 defaulting to 0. The [renderer](../pkg/render/src/instances.blood) selects registered or loaded geometry by `asset` and has no numeric primitive dispatch. |
 | `DirectionalLight3d` | `directional_light3d` | Orient via pose. Set `color`, `illuminance`, `shadow_distance` and `shadow_cascades`. |
 | `PointSpotLight3d` | `light3d` | `shape` 0 point, 1 spot, 2 rectangle. Use `intensity`, `range`, `inner_angle_deg` / `outer_angle_deg` or `rect_size`. |
-| `HdrEffect3d` | `hdr_effect3d` | `shader`, `params` and `enabled`. |
+| `HdrEffect3d` | `hdr_effect3d` | One visible effect. Set `shader` and `enabled`. The first 16 parameter bytes receive `params` (Vec4). |
 | `AudioEmitter3d` | `audio_emitter3d` | Persistent `clip` asset with `volume`, `range`, `looping` and `playing`. |
 | `GameplayPause` | `gameplay_pause` | `active` flag. |
 | `Sprite2d` | `sprite2d` | `texture` asset, `size`, `color` and `screen_space` (default false). |
-| `Text2d` | `text2d` | `font` asset, interned `text` (`SymbolId`), `font_size` and `screen_space` (default true). |
+| `Text2d` | `text2d` | Pair with `Transform2d`. Set a TrueType `font`, interned `text`, `font_size`, `color` and `align` (0 left, 1 center, 2 right). Text wraps at the viewport edge and honors newlines. `screen_space` defaults to true. A missing font ID uses `RenderBridge.set_default_font` when configured. |
 | `Environment3d` | `environment3d` | Environment override. Global tuner uses `environment3d_tuner`. |
 | `GraphicsSettings3d` | `graphics_settings3d` | Graphics override. Global tuner uses `graphics_settings3d_tuner`. |
 

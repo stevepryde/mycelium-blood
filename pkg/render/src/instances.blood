@@ -77,10 +77,7 @@ fn Objects.collect(mut o:Objects,mut s:sgl.r3d.Scene,actors:[Actor]) needs { sgl
     while i > 0 {
         i -= 1
         if !o.models[i].used {
-            retire(mut s,o.models[i].ids)?
-            for texture in o.models[i].textures { s.remove_texture(texture)? }
-            if o.models[i].program is .Some(shader) { s.remove_shader(shader)? }
-            if (try o.models.swap_remove(i)) is .Err(_) { fail .InvalidFrame }
+            o.retire_model(mut s,i)?
         }
     }
 }
@@ -93,6 +90,7 @@ fn placement(a:Actor, size:f32) -> sgl.r3d.WorldPlacement {
         emissive:rgb(mesh.emissive),emits_into_gi:mesh.emits_into_gi}
     sgl.r3d.WorldPlacement {pose:math.Mat4.from_scale_rotation_translation(t.scale,t.rotation,p),
         world:world_position(a.pose,size),
+        shader_data:[mesh.shader_data.x,mesh.shader_data.y,mesh.shader_data.z,mesh.shader_data.w],
         visible:mesh.visible && !mesh.shadow_only,capture_visible:mesh.visible,
         casts_shadows:mesh.casts_shadow,material_override:.Some(material)}
 }
@@ -271,4 +269,38 @@ pub fn RenderBridge.deform(mut b:RenderBridge,id:mycelium.schema.EntityId,joints
 /// Register the authored maximum displacement before admitting a shader variant.
 pub fn RenderBridge.displacement_bound(mut b:RenderBridge,shader:mycelium.schema.AssetId,metres:f32) {
     b.objects.displacement.insert(shader,metres)
+}
+
+
+fn Objects.retire_model(mut o:Objects,mut s:sgl.r3d.Scene,i:u64) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    retire(mut s,o.models[i].ids)?
+    for texture in o.models[i].textures { s.remove_texture(texture)? }
+    if o.models[i].program is .Some(shader) { s.remove_shader(shader)? }
+    if (try o.models.swap_remove(i)) is .Err(_) { fail .InvalidFrame }
+}
+
+pub fn RenderBridge.remove_displacement_bound(mut b:RenderBridge,shader:mycelium.schema.AssetId) {
+    let _ = b.objects.displacement.remove(shader)
+}
+
+/// Retire a procedural mesh and all its variants before reusing the key.
+pub fn RenderBridge.unregister_mesh(mut b:RenderBridge,key:mycelium.schema.AssetId)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    if !b.objects.models.any({ m => m.key == key && m.registered.is_some() }) { return }
+    for i in 0..b.objects.slots.len() {
+        if b.objects.slots[i] is .Some(obj) && obj.actor.mesh.asset == key {
+            let instance = obj.instance
+            let row = obj.row
+            b.scene.remove_instance(instance)?
+            b.sources.rows[row] = .None
+            let _ = b.objects.reverse.remove(instance)
+            b.objects.slots[i] = .None
+        }
+    }
+    let i = b.objects.models.len()
+    while i > 0 {
+        i -= 1
+        if b.objects.models[i].key == key { b.objects.retire_model(mut b.scene,i)? }
+    }
 }

@@ -45,7 +45,11 @@ pub fn Session.release(move s: Session) needs { sgl.gpu.Driver, sgl.audio.Driver
     mycelium.sim.Simulation.release(move sim)
 }
 
-pub fn Session.request_scene_load(mut s: Session) { s.loading_gate = true; s.request_timing = true }
+pub fn Session.request_scene_load(mut s: Session) {
+    s.loading_gate = true
+    s.request_timing = true
+    s.presentation.reset_history()
+}
 pub fn Session.is_loading(s: Session) -> bool { s.loading_gate }
 
 /// A false result leaves the event with the shell (e.g. an activation click).
@@ -63,6 +67,10 @@ pub fn Session.handle_event(mut s: Session, event: Event) -> bool {
         .MouseButton { button, down, x, y } => {
             s.pointer.cursor_position = math.Vec2.new(x, y)
             let .Some(token) = mouse_token(button) else { return false }
+            if down && button == 0 && !s.input.locked && s.focused && !s.paused && !s.headless {
+                s.input.capture(true)
+                return true
+            }
             return s.input.button(.MouseButton { token }, down)
         }
         .Scroll { .. } => return false
@@ -115,9 +123,14 @@ fn gameplay_paused(mut world: mycelium.ecs.World) -> bool {
     paused
 }
 
-fn Session.advance(mut s: Session, dt: f64,
+/// After apply_events, advance once. Synchronize scene assets and chunks
+/// against the resulting world before calling present_frame.
+pub fn Session.advance_frame(mut s: Session, dt_seconds: f64,
     step_fn: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId],
         mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) fails { Error } {
+    if s.pending_frame { fail .InvalidState }
+    if s.closed { return }
+    let dt = safe_dt(dt_seconds)
     if !s.loading_gate {
         // Scale nominal ticks to SGL's rounded nanosecond period. Carry the
         // rounding error so two half frames consume exactly one whole tick.
@@ -165,12 +178,18 @@ pub fn Session.encode_after_input(mut s: Session, chunks: [mycelium.api.ChunkVis
     step_fn: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId],
         mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
+    s.advance_frame(frame.dt_seconds,step_fn)?
+    s.present_frame(chunks,frame,fallback)?
+}
+
+pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
+    fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>) -> FrameOutcome
+    needs { sgl.gpu.Driver } fails { Error } {
     if s.pending_frame { fail .InvalidState }
-    let dt = safe_dt(frame.dt_seconds)
     if s.closed { return .Closed }
-    s.advance(dt, step_fn)?
+    let dt = safe_dt(frame.dt_seconds)
     s.presentation.extract(mut s.sim, s.paused || s.loading_gate)
-    if !s.presentation.has_camera && s.presentation.actors.is_empty() && s.presentation.sprites.is_empty()
+    if !s.presentation.has_camera && s.presentation.actors.is_empty() && s.presentation.sprites.is_empty() && s.presentation.texts.is_empty()
         && fallback(mut s.sim.world) is .Some(sprite) {
         s.presentation.sprites.push(sprite)
     }

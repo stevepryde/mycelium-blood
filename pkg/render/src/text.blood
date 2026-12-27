@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+struct FontEntry { revision:u64, renderer:sgl.r2d.TextRenderer, used:bool = false }
+
+pub fn RenderBridge.set_default_font(mut b:RenderBridge,key:mycelium.schema.AssetId) { b.canvas.default_font = key }
+
+fn Canvas.font(mut c:Canvas,key:mycelium.schema.AssetId,explicit:bool,assets:mycelium.render.AssetSource,
+    budget:UploadBudget,mut status:RenderStatus) -> Option<u64> {
+    if key.is_none() { return .None }
+    let revision = assets.revision(key)
+    if c.fonts.get_view(key) is .Some(entry) && entry.revision == revision { return c.fonts.index_of_opt(key) }
+    let .Some(bytes) = assets.resolve_bytes(key) else {
+        if explicit { status.failed_uploads += 1 }
+        return .None
+    }
+    if !budget.admits(status.upload_bytes,bytes.len()) { status.pending += 1; return .None }
+    if c.fonts.index_of_opt(key) is .Some(index) {
+        let ok = true
+        c.fonts.with_value_mut(index,{ mut entry =>
+            if (try entry.renderer.replace_font(bytes)).is_err() { ok = false; return }
+            entry.revision = revision
+        })
+        if !ok { status.failed_uploads += 1; return .None }
+        status.upload_bytes += bytes.len()
+        return .Some(index)
+    }
+    let .Ok(renderer) = try sgl.r2d.TextRenderer.new(bytes) else { status.failed_uploads += 1; return .None }
+    status.upload_bytes += bytes.len()
+    c.fonts.insert(key,FontEntry {revision,renderer:move renderer})
+    c.fonts.index_of_opt(key)
+}
+
+fn Canvas.draw_text(mut c:Canvas,mut r:sgl.r2d.Renderer,assets:mycelium.render.AssetSource,f:Presentation,
+    camera:sgl.r2d.Camera,width:f32,budget:UploadBudget,mut status:RenderStatus) needs { sgl.gpu.Driver } {
+    for row_i in 0..f.texts.len() {
+        let row = f.texts[row_i]
+        let explicit = !row.style.font.is_none()
+        let key = if explicit { row.style.font } else { c.default_font }
+        let .Some(i) = c.font(key,explicit,assets,budget,mut status) else { continue }
+        let .Some(value) = std.text.get_view(f.text_buffer,row.start,row.end) else { continue }
+        c.fonts.with_value_mut(i,{ mut font =>
+            font.used = true
+            layout_text(mut font.renderer,row,row_i.to_f32(),value,camera,width)
+        })
+    }
+    let sprites = c.draws.screen.len()
+    finish_fonts(mut c.fonts,mut c.assets,mut c.draws,mut c.dirty)
+    apply_text_scale(mut c.draws.screen,sprites,f.texts,camera)
+    // end_frame clears SGL's dirty bits. Retain deferred pages until the
+    // upload succeeds and filter only quads referencing incomplete pages.
+    let i = c.dirty.len()
+    while i > 0 {
+        i -= 1
+        let h = c.dirty[i]
+        let .Some(tex) = c.assets.get(h) else { continue }
+        let cost = tex.rgba.len()
+        if !budget.admits(status.upload_bytes,cost) { status.pending += 1; continue }
+        if (try r.upload_texture(h,tex)).is_err() { status.failed_uploads += 1; continue }
+        status.upload_bytes += cost
+        if (try c.dirty.swap_remove(i)).is_err() { status.failed_uploads += 1 }
+    }
+    if !c.dirty.is_empty() {
+        let write = sprites
+        for read in sprites..c.draws.screen.len() {
+            let blocked = c.dirty.contains(c.draws.screen[read].texture)
+            if !blocked {
+                if write != read { c.draws.screen[write] = c.draws.screen[read] }
+                write += 1
+            }
+        }
+        c.draws.screen.truncate(write)
+    }
+}
+
+fn apply_text_scale(mut screen:Vec<sgl.r2d.SpriteInstance>,start:u64,texts:[Text],cam:sgl.r2d.Camera) {
+    for k in start..screen.len() {
+        let idx = screen[k].z.to_u64()
+        if idx >= texts.len() { continue }
+        let row = texts[idx]
+        screen[k].z = row.pose.z_order
+        let sx = row.pose.scale.x.abs()
+        let sy = row.pose.scale.y.abs()
+        let ratio = if sy > 0.0 { sx / sy } else { 1.0 }
+        if (ratio - 1.0).abs() <= 1.0e-6 { continue }
+        let pos = row.pose.position
+        let angle = row.pose.rotation
+        if !row.style.screen_space {
+            pos = cam.world_to_screen(pos)
+            angle -= cam.rotation
+        }
+        let delta = screen[k].pos.sub(pos)
+        if angle == 0.0 {
+            screen[k].pos = math.Vec2.new(pos.x + delta.x * ratio, screen[k].pos.y)
+        } else {
+            let (s, c_ang) = std.f32.sin_cos(angle)
+            let lx = delta.x * c_ang + delta.y * s
+            let ly = -delta.x * s + delta.y * c_ang
+            let slx = lx * ratio
+            screen[k].pos = math.Vec2.new(pos.x + slx * c_ang - ly * s, pos.y + slx * s + ly * c_ang)
+        }
+        screen[k].scale.x *= ratio
+    }
+}
+
+fn layout_text(mut r:sgl.r2d.TextRenderer,row:Text,tag:f32,value:str,cam:sgl.r2d.Camera,width:f32) {
+    let col = rgba(row.style.color)
+    if col[3] <= 0.0 || !col[3].is_finite() { return }
+    let sx = row.pose.scale.x.abs()
+    let sy = row.pose.scale.y.abs()
+    if sx <= 0.0 || sy <= 0.0 || !sx.is_finite() || !sy.is_finite() { return }
+    let ratio = sx / sy
+    let pos = row.pose.position
+    let angle = row.pose.rotation
+    let px = row.style.font_size * sy
+    if !row.style.screen_space {
+        pos = cam.world_to_screen(pos)
+        angle -= cam.rotation
+        px *= cam.zoom
+    }
+    if px <= 0.0 || !px.is_finite() { return }
+    let style = sgl.r2d.TextStyle.new(px,col)
+    style.outline = .Some(sgl.r2d.Outline { width: 1.0, color: [0.0,0.0,0.0,col[3]] })
+    let align = match row.style.align { 1 => 0.5f32, 2 => 1.0f32, _ => 0.0f32 }
+    let available = match row.style.align {
+        1 => 2.0*std.num.min(pos.x,width-pos.x), 2 => pos.x, _ => width-pos.x,
+    }
+    let limit = if available > 0.0 { available } else { width }
+    let y = pos.y
+    let start = 0u64
+    while start < value.len() {
+        let end = start
+        let next = start
+        while next < value.len() && value.byte(next) != 10 {
+            let word = next
+            while next < value.len() && value.byte(next) != 32 && value.byte(next) != 10 { next += 1 }
+            let .Some(candidate) = std.text.get_view(value,start,next) else { return }
+            if end > start && r.measure(candidate,px).x * ratio > limit { next = word; break }
+            end = next
+            if next < value.len() && value.byte(next) == 32 { next += 1 }
+        }
+        let .Some(line) = std.text.get_view(value,start,end) else { return }
+        let x = pos.x-align*r.measure(line,px).x
+        r.draw_rotated(line,math.Vec2.new(x,y),pos,angle,style,tag,.Screen)
+        y += r.line_height(px)
+        start = next
+        if start < value.len() && value.byte(start) == 10 { start += 1 }
+    }
+}
+
+fn finish_fonts(mut fonts:Map<mycelium.schema.AssetId,FontEntry>,mut assets:sgl.r2d.Assets<sgl.r2d.Texture>,
+    mut draws:sgl.r2d.DrawList,mut dirty:Vec<sgl.r2d.Handle<sgl.r2d.Texture>>) {
+    for i in 0..fonts.len() {
+        fonts.with_value_mut(i,{ mut font =>
+            if font.used {
+                font.used = false
+                for page in font.renderer.end_frame(mut assets,mut draws) {
+                    if !dirty.contains(page) { dirty.push(page) }
+                }
+            }
+        })
+    }
+}

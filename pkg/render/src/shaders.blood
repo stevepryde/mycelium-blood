@@ -16,11 +16,45 @@ pub fn RenderBridge.load_sky(mut b:RenderBridge,assets:mycelium.render.AssetSour
 }
 pub fn RenderBridge.load_effect(mut b:RenderBridge,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     if b.recording { fail .InvalidFrame }
+    let revision = assets.revision(key)
+    if b.effect_key == key && b.effect_revision == revision && b.views[0].input.hdr_effect.is_some() {
+        b.scene_effect = false
+        return
+    }
     let id = b.scene.add_hdr_effect(wgsl(assets,key)?,[])?
     errdefer { let _ = try b.scene.remove_hdr_effect(id) }
     let layout = b.scene.hdr_effect_parameters_layout(id)?
     if b.views[0].input.hdr_effect is .Some(old) { b.scene.remove_hdr_effect(old.effect)? }
+    b.effect_key = key
+    b.effect_revision = revision
+    b.scene_effect = false
     b.views[0].input.hdr_effect = .Some(sgl.r3d.HdrEffect {effect:id,parameters:Vec.zeroed_u8(layout.size.to_u64())})
+}
+// Manual effects survive absent ECS rows until a scene takes ownership.
+fn RenderBridge.sync_effect(mut b:RenderBridge,assets:mycelium.render.AssetSource,effect:Option<mycelium.api.HdrEffect3d>)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if effect is .Some(e) && e.enabled && !e.shader.is_none() {
+        if (try b.load_effect(assets,e.shader)) is .Err(error) {
+            b.objects.diagnostics.push(ShaderDiagnostic {asset:e.shader,error:move error})
+            b.status.failed_uploads += 1
+            return
+        }
+        b.scene_effect = true
+        if b.views[0].input.hdr_effect.take() is .Some(current) {
+            if current.parameters.len() >= 16 {
+                let values = rgba(e.params)
+                for i in 0..4 {
+                    let v = if values[i].is_finite() { values[i] } else { 0.0f32 }
+                    current.parameters.put_u32_le(i*4,v.to_bits())
+                }
+            }
+            b.views[0].input.hdr_effect = .Some(move current)
+        }
+    } else if b.scene_effect || effect.is_some() {
+        if b.views[0].input.hdr_effect is .Some(old) { b.scene.remove_hdr_effect(old.effect)? }
+        b.views[0].input.hdr_effect = .None
+        b.scene_effect = false
+    }
 }
 pub fn RenderBridge.load_emission(mut b:RenderBridge,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId,size:[u32;2]) -> sgl.r3d.RayEmissionId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     if b.recording { fail .InvalidFrame }
