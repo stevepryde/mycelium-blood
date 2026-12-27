@@ -55,29 +55,41 @@ fn license_id(value: str) -> Option<str> {
     }
 }
 
-fn package_license(root: str, name: str, url: str, dep: mycelium.ron.Node) -> str needs { std.sys.Fs } fails { Error } {
+// Blood 0.0.25 owns a shared cache outside the checkout. Use the same
+// environment as the build, including any BLOOD_PKG_CACHE override.
+fn installed_package(root: str, name: str, dep: mycelium.ron.Node, env: Option<Vec<str>>)
+    -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let info = json(release_command(root,env,["pkg","info",name.clone(),"--json","--frozen"])?)?
+    let dir = string(info,"cache_path")
+    if dir.is_empty() || member_kind(dir)? != .Some(.Dir) { fail problem("missing installed package $name") }
+    let hash = record_string(dep,"hash")
+    if hash.is_empty() || string(field(info,"source"),"hash") != hash { fail problem("changed package.lock entry for $name") }
+    dir
+}
+
+fn package_license(root: str, name: str, url: str, dep: mycelium.ron.Node, env: Option<Vec<str>>)
+    -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
     if license_id(record_string(dep,"license")) is .Some(id) { return id }
     match url {
         "https://github.com/stevepryde/sgl-blood.git" | "https://github.com/stevepryde/mycelium-blood.git" => return "MIT OR Apache-2.0",
         "https://github.com/anomalyco/blood.git" => return "MIT",
         _ => (),
     }
-    let hash = record_string(dep,"hash")
+    installed_license(installed_package(root,name,dep,env)?,name)?
+}
+
+fn installed_license(dir: str, name: str) -> str needs { std.sys.Fs } fails { Error } {
     let unknown = problem("unresolved license for locked package $name")
-    if hash.len() != 71 || !hash.starts_with("blake3:") || !std.enc.is_lower_hex(hash[7..].clone()) { fail unknown }
-    let dir = ".blood/pkgs/${hash[7..]}"
-    if safe_kind(root,dir)? != .Some(.Dir) { fail unknown }
-    let path = "$dir/package.blood"
-    if safe_kind(root,path)? == .Some(.File) {
-        let package = read_manifest("$root/$path")?
+    if safe_kind(dir,"package.blood")? == .Some(.File) {
+        let package = read_manifest("$dir/package.blood")?
         if dependency_name(package)? != name { fail unknown }
         if license_id(record_string(package,"license")) is .Some(id) { return id }
     }
-    let files = try { std.sys.Fs.list("$root/$dir")? } catch { e => fail io(e) }
+    let files = try { std.sys.Fs.list(dir)? } catch { e => fail io(e) }
     let found = std.BTreeSet.new<str>()
     for file in files {
         if file.kind != .File || !file.name.starts_with("LICENSE") { continue }
-        let text = read_text("$root/$dir/${file.name}")?
+        let text = read_text("$dir/${file.name}")?
         for line in text.lines() {
             if line.starts_with("SPDX-License-Identifier:") && license_id(line[24..].clone()) is .Some(id) { let _ = found.insert(id) }
         }
@@ -90,7 +102,8 @@ fn package_license(root: str, name: str, url: str, dep: mycelium.ron.Node) -> st
     found.pop_first() ?? fail unknown
 }
 
-fn third_party_notices(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>) -> str needs { std.sys.Fs } fails { Error } {
+fn third_party_notices(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, env: Option<Vec<str>>)
+    -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let out = "Mycelium Engine for Blood (MIT OR Apache-2.0)\nhttps://github.com/stevepryde/mycelium-blood\n\n"
     out.push(ENGINE_LICENSE)
     out.push("\nSGL for Blood (MIT OR Apache-2.0)\nhttps://github.com/stevepryde/sgl-blood\n\n")
@@ -103,7 +116,7 @@ fn third_party_notices(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>) -
         let version = record_string(dep,"version")
         let commit = record_string(dep,"commit")
         if url.is_empty() || version.is_empty() || commit.is_empty() { fail problem("incomplete package.lock record for $name") }
-        let license = package_license(root,name,url,dep)?
+        let license = package_license(root,name,url,dep,env)?
         out.push("$name $version $commit $url ($license)\n")
     }
     out.push(asset_credits(root)?)

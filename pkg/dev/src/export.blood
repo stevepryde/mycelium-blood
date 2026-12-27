@@ -109,7 +109,17 @@ fn build_release(root: str, env: Option<Vec<str>>, binary: str, target: ExportTa
         require_browser_abi(std.sys.Fs.read(binary)?)?
     } else {
         let entry = if target == .Server { "server.main" } else { "client.main" }
-        let _ = release_command(root,env,["build",entry,"--release","--opt","3","--lto","thin","-o",binary.clone()])?
+        // Blood 0.0.25 requires a clang* driver name for LTO, even when
+        // a wrapper such as sgl-cc delegates compilation to Clang.
+        let lto = "thin"
+        if env is .Some(vars) {
+            for item in vars {
+                if item.starts_with("BLOOD_CC=") && !(std.path.file_name_in(std.path.host_flavor(),item[9..]) ?? "").starts_with("clang") {
+                    lto = "off"
+                }
+            }
+        }
+        let _ = release_command(root,env,["build",entry,"--release","--opt","3","--lto",lto,"-o",binary.clone()])?
         let fd = std.sys.Fs.open(binary,.Read)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.set_file_mode(fd,0o755)?
@@ -125,10 +135,15 @@ fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>) -> Exp
         let .Some(environment) = env else { fail problem("Set BLOOD_CC or SGL_BLOOD_DIR for native GPU builds") }
         require_native_compiler(environment)?
     }
-    let notices = third_party_notices(root,locked)?
+    // The validator may locate its checkout via sgl-cc. Only native
+    // clients need that compiler for linking.
+    let compiler: Option<Vec<str>> = if (target == .Server || target == .Web) && env is .Some(vars) {
+        .Some(vars.filter({ item => !item.starts_with("BLOOD_CC=") }))
+    } else { env.clone() }
+    let notices = third_party_notices(root,locked,compiler)?
     if target == .Web { notices.push(VALIDATOR_NOTICES) }
     let _ = safe_kind(root,"export/.releases")?
-    let archive = content.pack(root,env)?
+    let archive = content.pack(root,compiler)?
     let slug = game_slug(content.title)
     let app = "${app_name(content.title)}.app/Contents"
     let resources = if target == .MacosApp { "$app/Resources/" } else { "" }
@@ -158,7 +173,7 @@ fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>) -> Exp
         std.sys.Fs.write_atomic("$stage/$app/Info.plist",plist(content.title,slug,icon))?
         files.push("$app/Info.plist")
     }
-    build_release(root,env,"$stage/$binary",target)?
+    build_release(root,compiler,"$stage/$binary",target)?
     std.sys.Fs.write_atomic("$stage/$bundle",archive)?
     std.sys.Fs.write_atomic("$stage/$credits",notices)?
     if target == .Web {
@@ -166,7 +181,7 @@ fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>) -> Exp
         stage_validator(root,stage,locked,environment)?
         std.sys.Fs.write_atomic("$stage/index.html",web_page(content.title))?
         std.sys.Fs.write_atomic("$stage/_headers",HEADERS)?
-        std.sys.Fs.write_atomic("$stage/mycelium-web.mjs",web_module(root,locked,binary)?)?
+        std.sys.Fs.write_atomic("$stage/mycelium-web.mjs",web_module(root,locked,binary,compiler)?)?
         for file in ["index.html","_headers","mycelium-web.mjs","sgl_wgsl.wasm"] { files.push(file.clone()) }
     }
     if target == .MacosApp && std.os.target() == .MacOs {
@@ -186,7 +201,7 @@ fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>) -> Exp
 }
 
 pub fn export_project(project_root: str, target: ExportTarget, env: Option<Vec<str>> = .None) -> ExportReport needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
-    export_with_env(project_root,target,if env.is_some() { env.clone() } else { .Some(compiler_env(project_root)?) })?
+    export_with_env(project_root,target,if env.is_some() { env.clone() } else { .Some(compiler_env(project_root,target != .Server)?) })?
 }
 
 fn export_with_env(project_root:str,target:ExportTarget,env:Option<Vec<str>>) -> ExportReport needs { std.sys.Fs,std.sys.Process } fails { Error } {
