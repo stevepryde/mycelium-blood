@@ -13,12 +13,58 @@ fn leb(bytes: [u8], mut at: u64) -> u64 fails { Error } {
     }
     fail problem("invalid Wasm LEB128")
 }
+fn wasm_string(section:[u8],mut pos:u64) -> str fails { Error } {
+    let len = leb(section,mut pos)?
+    if len > section.len-pos { fail problem("invalid Wasm string") }
+    pos += len
+    std.bytes.to_str(section[pos-len..pos]) ?? fail problem("invalid Wasm UTF-8")
+}
+
+// Functions exported by the locked sgl.gpu web adapter plus the shell imports.
+fn browser_import(name:str) -> bool {
+    match name {
+        "sgl_limit" | "sgl_buffer" | "sgl_write" | "sgl_rows" => true,
+        "sgl_texture" | "sgl_texture_ex" | "sgl_view" | "sgl_view_mip" => true,
+        "sgl_sampler" | "sgl_write_texture" | "sgl_sampler_filter" | "sgl_shader" => true,
+        "sgl_layout" | "sgl_layout_ex" | "sgl_group" | "sgl_pipeline" => true,
+        "sgl_pipeline_ex" | "sgl_begin_mrt" | "sgl_set_viewport" | "sgl_set_scissor" => true,
+        "sgl_draw_vertices" | "sgl_begin" | "sgl_set_pipeline" | "sgl_set_group" => true,
+        "sgl_set_group_dynamic" | "sgl_vertex" | "sgl_index" | "sgl_draw" => true,
+        "sgl_draw_indexed" | "sgl_end" | "sgl_compute_pipeline" | "sgl_begin_compute" => true,
+        "sgl_set_compute_pipeline" | "sgl_set_compute_group" | "sgl_set_compute_group_dynamic" | "sgl_dispatch" => true,
+        "sgl_dispatch_indirect" | "sgl_end_compute" | "sgl_copy_texture" | "sgl_clear_buffer" => true,
+        "sgl_texture_3d" | "sgl_view_ex" | "sgl_sampler_ex" | "sgl_sampler_material" => true,
+        "sgl_write_texture_3d" | "sgl_write_offset" | "sgl_copy_buffer" | "sgl_copy_texture_to_buffer" => true,
+        "sgl_draw_indexed_indirect" | "sgl_draw_indirect" | "sgl_index_ex" | "sgl_vertex_ex" => true,
+        "sgl_set_stencil_ref" | "sgl_set_blend_constant" | "sgl_group_ex" | "sgl_compute_pipeline_ex" => true,
+        "sgl_pipeline_3d" | "sgl_begin_render_3d" | "sgl_r3d_validate" | "sgl_layout_ray_maps" => true,
+        "sgl_group_ray_maps" | "sgl_blas_create" | "sgl_blas_prepare_compact" | "sgl_blas_compact_status" => true,
+        "sgl_blas_compact" | "sgl_tlas_create" | "sgl_build_accel" | "sgl_multi_draw_indexed_indirect" => true,
+        "sgl_multi_draw_indirect" | "sgl_metalfx_create" | "sgl_metalfx_encode" | "sgl_release" => true,
+        "sgl_retain" | "sgl_retain_view" | "sgl_validate" | "sinf" => true,
+        "cosf" => true,
+        _ => false,
+    }
+}
+
 fn require_browser_abi(bytes: [u8]) fails { Error } {
+    require_wasm_abi(bytes,["mycelium_alloc","mycelium_free","mycelium_init","mycelium_input","mycelium_step",
+        "mycelium_render_frame","mycelium_net_recv","mycelium_net_poll","mycelium_shutdown","mycelium_connect",
+        "mycelium_init_gpu","mycelium_render_gpu","mycelium_settle_gpu","mycelium_validate_wgsl",
+        "mycelium_gamepad","mycelium_focus","mycelium_pointer","mycelium_resize","mycelium_mix_audio"],true)?
+}
+
+fn require_validator_abi(bytes:[u8]) fails { Error } {
+    require_wasm_abi(bytes,["shader_alloc","shader_free","sgl_validate","sgl_r3d_validate","sgl_wgsl_diagnose"],false)?
+}
+
+fn require_wasm_abi(bytes:[u8],functions:[str],browser:bool) fails { Error } {
     let bad = problem("invalid WebAssembly module")
     if bytes.len < 8 || !std.bytes.eq(bytes[..4],"\0asm") || std.bytes.load_u32_le(bytes,4) != 1 { fail bad }
     let required = std.BTreeSet.new<str>()
-    for name in ["mycelium_alloc","mycelium_free","mycelium_init","mycelium_input","mycelium_step",
-        "mycelium_render_frame","mycelium_net_recv","mycelium_net_poll"] { let _ = required.insert(name.clone()) }
+    for name in functions { let _ = required.insert(name.clone()) }
+    let memory = false
+    let exported = false
     let at = 8u64
     while at < bytes.len {
         let id = bytes[at]
@@ -27,20 +73,26 @@ fn require_browser_abi(bytes: [u8]) fails { Error } {
         if size > bytes.len-at { fail bad }
         let section = bytes[at..at+size]
         at += size
-        if id != 7 { continue }
+        if id != 2 && id != 5 && id != 7 { continue }
         let pos = 0u64
         let count = leb(section,mut pos)?
+        if id == 5 { memory = count > 0; continue }
         for _ in 0..count {
-            let len = leb(section,mut pos)?
-            if len >= section.len-pos { fail bad }
-            let name = std.bytes.to_str(section[pos..pos+len]) ?? fail bad
-            pos += len
-            if section[pos] == 0 { let _ = required.remove(name) }
+            let module = if id == 2 { wasm_string(section,mut pos)? } else { "" }
+            let name = wasm_string(section,mut pos)?
+            if pos == section.len { fail bad }
+            let kind = section[pos]
             pos += 1
-            let _ = leb(section,mut pos)?
+            let index = leb(section,mut pos)?
+            if id == 2 {
+                if !browser || module != "env" || kind != 0 || !browser_import(name) {
+                    fail problem("unsupported browser import $module.$name")
+                }
+            } else if kind == 0 { let _ = required.remove(name) }
+            else if name == "memory" && kind == 2 && index == 0 { exported = true }
         }
         if pos != section.len { fail bad }
-        break
     }
+    if !memory || !exported { fail problem("missing Wasm memory export") }
     if required.pop_first() is .Some(missing) { fail problem("missing Wasm function export $missing") }
 }

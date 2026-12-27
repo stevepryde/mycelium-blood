@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+// The Naga validator lives outside the Blood package tree. Fetch its sources
+// from the same local Git object as the locked GPU driver, leaving SGL untouched.
+fn validator_command(dir:str,program:str,move args:Vec<str>) needs { std.sys.Process } fails { Error,std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = dir.clone()
+    cmd.args = move args
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail problem("SGL WGSL validator ($program): ${result.stderr}") }
+}
+
+fn stage_validator(root:str,stage:str,locked:std.BTreeMap<str,mycelium.ron.Node>,env:[str])
+    needs { std.sys.Fs,std.sys.Process } fails { Error,std.sys.IoError } {
+    let gpu = locked.get_view("sgl.gpu") ?? fail problem("missing sgl.gpu in package.lock")
+    let rev = record_string(gpu,"commit")
+    if rev.len() != 40 || !std.enc.is_lower_hex(rev) { fail problem("invalid sgl.gpu revision") }
+    let sgl = for entry in env {
+        if entry.starts_with("SGL_BLOOD_DIR=") { break entry[14..].clone() }
+        if entry.starts_with("BLOOD_CC=") && entry.ends_with("/scripts/sgl-cc") { break entry[9..entry.len()-15].clone() }
+    } else { fail problem("Set SGL_BLOOD_DIR to an SGL checkout for the web shader validator") }
+    let cache = ".mycelium/wgsl-$rev"
+    let dir = "$root/$cache"
+    let release = "target/wasm32-unknown-unknown/release"
+    let artifact = "$release/sgl_wgsl.wasm"
+    let wasm = "$cache/$artifact"
+    if safe_kind(root,"$cache/build.lock")? is .Some(kind) && kind != .File { fail problem("invalid validator build lock") }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.with_lock("$dir/build.lock",.Exclusive) {
+        let cached = safe_kind(root,wasm)?
+        let digest = "$cache/sgl_wgsl.blake3"
+        let stamped = safe_kind(root,digest)?
+        if cached.is_some() {
+            let bytes = asset_bytes(root,wasm)?
+            require_validator_abi(bytes)?
+            if stamped.is_some() && !std.bytes.eq(asset_bytes(root,digest)?,asset_hash(bytes)) {
+                fail problem("corrupt cached WGSL validator")
+            }
+            std.sys.Fs.write_atomic("$stage/sgl_wgsl.wasm",bytes)?
+        } else {
+            // Never unpack or run Cargo in an existing cache tree.
+            let (pid,nonce) = std.sys.Fs.temp_seed(dir)
+            let build = "$dir/build-$pid-$nonce"
+            std.sys.Fs.create_dir(build)?
+            defer { let _ = try remove_output(build) }
+            validator_command(build,"git",["-C",sgl.clone(),"archive","--output=$build/source.tar","$rev:tools/wgsl"])?
+            validator_command(build,"tar",["-xf","source.tar"])?
+            validator_command(build,"cargo",["build","--locked","--release","--target","wasm32-unknown-unknown","--target-dir","target"])?
+            let bytes = asset_bytes(build,artifact)?
+            require_validator_abi(bytes)?
+            std.sys.Fs.make_dir_all("$dir/$release")?
+            std.sys.Fs.write_atomic("$root/$digest",asset_hash(bytes))?
+            std.sys.Fs.write_atomic("$root/$wasm",bytes)?
+            std.sys.Fs.write_atomic("$stage/sgl_wgsl.wasm",bytes)?
+        }
+    }?
+}

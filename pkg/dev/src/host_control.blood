@@ -15,9 +15,29 @@ pub fn Host.sync_before_tool(h: Host) -> BuildStatus needs { std.sys.Fs, std.sys
         let _ = guard
         let result = h.compiler.sync_changes_detailed()?
         let status = h.compiler.build_status()
+        let ready = std.BTreeSet.new<str>()
+        if result.code == .Built || !result.content.paths.is_empty() {
+            let roles = h.state.with { mut s =>
+                let roles = std.BTreeSet.new<str>()
+                for p in s.processes {
+                    if p.browser && !p.external && p.info.state == "running" { let _ = roles.insert(p.info.role.clone()) }
+                }
+                roles
+            }
+            while roles.pop_first() is .Some(role) {
+                match try h.build_web(role) {
+                    .Ok(_) => { let _ = ready.insert(role.clone()) },
+                    .Err(e) => h.fault(role,e.message),
+                }
+            }
+        }
         h.state.with { mut s =>
             for p in mut s.processes {
                 if !p.info.connected || p.info.state != "running" { continue }
+                if p.browser && !p.external {
+                    if ready.contains(p.info.role) { p.queue.push(.Restart) }
+                    continue
+                }
                 if !result.content.paths.is_empty() {
                     if p.browser { p.queue.push(.Content(result.content.files.clone())) }
                     else { p.queue.push(.FilesChanged(result.content.paths.clone())) }
@@ -59,7 +79,7 @@ fn Host.attach(h: Host, hello: mycelium.protocol.Hello, browser: bool, proof: st
                 fail problem("expected role $role")
             }
             let files = Vec.new<mycelium.protocol.ContentFile>()
-            if browser {
+            if browser && p.external {
                 let fresh = snapshot(h.root)?
                 files = payloads(h.root, fresh.content.keys_cloned(), fresh)?
             }
@@ -69,7 +89,7 @@ fn Host.attach(h: Host, hello: mycelium.protocol.Hello, browser: bool, proof: st
             s.processes[i].started_at = now_ms()
             s.processes[i].last_pong = s.sequence
             s.processes[i].queue.push(.Welcome)
-            if browser { s.processes[i].queue.push(.Content(move files)) }
+            if browser && s.processes[i].external { s.processes[i].queue.push(.Content(move files)) }
             s.processes[i].send_build(status)
             (id.clone(), s.processes[i].epoch)
         }

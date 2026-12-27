@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.web
+
+pub linear struct Session {
+    pub local: mycelium.sim.Simulation, pub client: mycelium.sim.NetClient,
+    pub input: mycelium.sim.PlayerInputFrame = mycelium.sim.PlayerInputFrame {},
+    priv io: sgl.net.BrowserWebSocketClient<Bridge>,
+    priv config: mycelium.client.Config, priv assets: mycelium.render.AssetSource,
+    priv gpu: Vec<mycelium.client.Session> = [],
+    priv controls: mycelium.render.InputBridge,
+    priv audio: mycelium.render.AudioBridge = mycelium.render.AudioBridge.offline(),
+    priv scene: mycelium.render.gpu.Presentation = mycelium.render.gpu.Presentation.new(),
+    priv events: Vec<mycelium.client.Event> = [],
+    priv pads: sgl.input.Gamepads<sgl.input.BrowserGamepadBackend>,
+    priv elapsed: f64 = 0.0, priv debt: f64 = 0.0, priv connected: bool = false,
+}
+
+pub fn Session.new(bundle:[u8],seed:u64,hz:u32,size:f32,input:mycelium.schema.InputConfig,
+    actions:std.BTreeMap<str,Vec<str>>) -> Option<Session> {
+    let assets = mycelium.render.AssetSource.new()
+    let _ = mycelium.client.mount_bundle_bytes(mut assets,bundle) ?? return .None
+    let controls = mycelium.render.InputBridge.new(input,actions) ?? return .None
+    let socket = sgl.net.BrowserWebSocketConfig { url:"", identity:sgl.net.WebSocketIdentity {
+        magic:[77,89,67], subprotocol:"mycelium.v2" } }
+    let io = sgl.net.BrowserWebSocketClient.connect(Bridge {},socket) ?? return .None
+    let client = mycelium.sim.NetClient.new(seed,hz,size,mycelium.sim.ClientHello {})
+    let local = mycelium.sim.Simulation.new(seed,hz,.Standalone,size)
+    let config = mycelium.client.Config {seed,tick_hz:hz,chunk_size:size,actions:actions.clone(),input,player_id:1,headless:true}
+    .Some(Session { local,client,io,assets,config,controls,pads:sgl.input.Gamepads.with_backend(sgl.input.BrowserGamepadBackend.new()) })
+}
+
+pub fn Session.release(move s:Session) needs { sgl.gpu.Driver,sgl.audio.Driver } {
+    let Session { local,client,io,gpu,pads,.. } = move s
+    for session in move gpu { session.release() }
+    local.release()
+    client.release()
+    io.release()
+    pads.release()
+}
+
+pub fn Session.init_gpu(mut s:Session,device:u64,queue:u64,w:u32,h:u32,format:u32) -> i32 needs { sgl.gpu.Driver } {
+    if !s.gpu.is_empty() || device == 0 || queue == 0 { return -1 }
+    s.config.size = [w,h]
+    s.config.format = match format {
+        1 => .Rgba8Unorm, 2 => .Rgba8UnormSrgb, 3 => .Bgra8Unorm, 4 => .Bgra8UnormSrgb, _ => return -1,
+    }
+    let session = mycelium.client.Session.new(sgl.r3d.UploadContext {device,queue},s.config) ?? return -2
+    std.mem.swap(mut session.sim,mut s.local)
+    std.mem.swap(mut session.assets,mut s.assets)
+    s.gpu.push(move session)
+    0
+}
+
+pub fn Session.tick(s:Session) -> u32 {
+    if s.client.welcome.is_some() { return s.client.local_tick.to_u32() }
+    if !s.gpu.is_empty() { return s.gpu[0].sim.world.tick().to_u32() }
+    s.local.world.tick().to_u32()
+}
+
+fn network_input(controls:mycelium.render.InputBridge) -> mycelium.sim.PlayerInputFrame {
+    let input = mycelium.sim.PlayerInputFrame {aim:controls.aim}
+    for a in controls.actions() {
+        if input.count == 8 { break }
+        if !a.held && !a.pressed && a.value == 0.0 { continue }
+        input.actions[input.count] = mycelium.ecs.Action {hash:a.hash,held:a.held || a.pressed,value:a.value}
+        input.count += 1
+    }
+    input
+}
+
+pub fn Session.failed(s:Session) -> bool { s.client.rejected.is_some() || s.client.disconnected }
+
+// Read the same predicted row in both presenters. Keep the marker out of
+// replication and the authoritative ECS so it cannot affect reconciliation.
+pub fn actor_position(mut world:mycelium.ecs.World,avatar:Option<mycelium.schema.EntityId>,
+    local_actor:(mycelium.ecs.SystemView,(f32,f32) -> ()) -> ()) -> Option<(f32,f32)> {
+    if avatar is .Some(id) {
+        let cid = world.resolve_id("world_transform3d") ?? return .None
+        let row = [0u8;52]
+        if !world.read_raw(id,cid,mut row) { return .None }
+        let t = mycelium.api.WorldTransform3d.read_bytes(row)
+        return .Some((t.local.position.x,t.local.position.y))
+    }
+    let pos:Option<(f32,f32)> = .None
+    world.visit({ mut v,_ => local_actor(v,{ x,y => pos = .Some((x,y)) }) })
+    pos
+}
+
+pub fn Session.render_gpu(mut s:Session,encoder:u64,target:u64,w:u32,h:u32,dt_ms:f32,elapsed:f64,
+    local_actor:(mycelium.ecs.SystemView,(f32,f32) -> ()) -> (),
+    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> i32 needs { sgl.gpu.Driver } {
+    if s.gpu.is_empty() || !dt_ms.is_finite() || dt_ms < 0.0 { return -1 }
+    let _ = s.pads.poll()
+    let pad:Option<view sgl.input.Gamepad> = if s.pads.gamepads().is_empty() { .None } else { s.pads.gamepad(s.pads.gamepads()[0].id) }
+    let dt = std.num.min(dt_ms,250.0).to_f64()
+    s.gpu[0].apply_events(s.events,pad,dt/1000.0)
+    s.events.clear()
+    if s.connected {
+        s.input = network_input(s.gpu[0].input)
+        let before = s.client.local_tick
+        s.advance(dt,run)
+        if s.client.local_tick != before { s.gpu[0].input.consume_tick() }
+        if s.failed() { return -2 }
+    }
+    let online = s.client.welcome.is_some()
+    let frame = mycelium.client.Frame {encoder,elapsed_seconds:elapsed,dt_seconds:if online { 0.0 } else { dt/1000.0 },
+        target:sgl.r3d.ViewTarget {view_id:target,size:[w,h],format:s.config.format}}
+    let avatar = s.client.avatar()
+    if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
+    let result = try s.gpu[0].encode_after_input([],frame,{ mut world =>
+        let point = actor_position(mut world,avatar,local_actor) ?? return .None
+        let position = math.Vec2.new(w.to_f32()*(0.5+point.0*0.04),h.to_f32()*(0.5+point.1*0.07))
+        .Some(mycelium.render.gpu.Sprite {
+            pose:mycelium.api.Transform2d {position},
+            sprite:mycelium.api.Sprite2d {screen_space:true,color:math.Vec4.new(0.25,0.85,0.73,1.0)}
+        })
+    },run)
+    if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
+    if s.gpu[0].bridge.render_status().failed_uploads != 0 { return -3 }
+    match result {
+        .Ok(.Rendered) => 0, .Ok(.LoadingGate) => 1, .Ok(.SkippedOccluded) => 2, _ => -4,
+    }
+}
+
+pub fn Session.settle_gpu(mut s:Session,submitted:u32) -> i32 needs { sgl.gpu.Driver } {
+    if !s.gpu.is_empty() && s.gpu[0].settle_frame(submitted != 0) { 0 } else { -1 }
+}
+pub fn Session.mix_audio(mut s:Session,out:std.ffi.MutPtr<f32>,frames:u32) -> i32 needs { std.Unsafe } {
+    if out.is_null() { return -1 }
+    let samples = [0.0f32;1024]
+    let offset = 0u64
+    let count = frames.to_u64()*2
+    while offset < count {
+        let n = std.num.min(samples.len(),count-offset)
+        if s.gpu.is_empty() { s.audio.mix(mut samples[..n]) } else { s.gpu[0].mix_offline(mut samples[..n]) }
+        for i in 0..n { out.write_at(offset+i,samples[i]) }
+        offset += n
+    }
+    0
+}
+
+// The public ABI takes a whole shader, with no appended game style.
+pub fn validate_wgsl(bytes:[u8]) -> u32 needs { sgl.gpu.Driver } {
+    sgl.gpu.Driver.validate(bytes,bytes.len.to_u32())
+}

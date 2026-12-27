@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+// Drive the actual Wasm and browser module. The live leg below also proves
+// that the emitted hello, welcome and input packets work with the server.
+const WEB_TEST: str = r#"
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { createServer } from "node:net";
+const WebSocketImpl = WebSocket;
+let throwPass = false;
+let schedule, presented, deviceUsed, canvas2dUsed = 0, bad = false;
+globalThis.fetch = async url => {
+  const bytes = await readFile(url);
+  if (bad && url.pathname.endsWith("game.bundle")) bytes[bytes.length - 1] ^= 1;
+  return new Response(bytes);
+};
+const handlers = new Map();
+globalThis.addEventListener = (event, cb) => handlers.set(event, cb);
+globalThis.requestAnimationFrame = cb => { schedule = cb; return 1; };
+globalThis.cancelAnimationFrame = () => { schedule = undefined; };
+globalThis.GPUTextureUsage = { COPY_DST: 2, RENDER_ATTACHMENT: 16 };
+const stats = { quads:0, passes:0, draws:0, submits:0, encoders:0 };
+class GPUTexture {
+  constructor(desc) { Object.assign(this,desc); }
+  createView(desc) { return {texture:this,desc}; }
+}
+class GPUBuffer { constructor(desc) { Object.assign(this,desc); } }
+class GPURenderPipeline {
+  constructor(desc) { assert.ok(desc.vertex.module.code); Object.assign(this,desc); }
+}
+class GPURenderPassEncoder {
+  constructor(encoder) { this.encoder = encoder; }
+  setPipeline(pipeline) { assert.ok(pipeline); this.pipeline = pipeline; }
+  setBindGroup(slot,group) { assert.ok(group); }
+  setVertexBuffer(slot,buffer) { assert.ok(buffer instanceof GPUBuffer); }
+  setIndexBuffer(buffer) { assert.ok(buffer instanceof GPUBuffer); }
+  setScissorRect() {} setViewport() {} setStencilReference() {} setBlendConstant() {}
+  draw(count) {
+    assert.ok(this.pipeline instanceof GPURenderPipeline && count > 0);
+    if (count === 6) this.encoder.quads++;
+    this.encoder.draws++;
+  }
+  drawIndexed(count) { this.draw(count); }
+  drawIndirect() {} drawIndexedIndirect() {}
+  dispatchWorkgroups() {} dispatchWorkgroupsIndirect() {}
+  end() { assert.equal(this.encoder.pass,this); this.encoder.pass = null; }
+}
+class GPUCommandEncoder {
+  draws = 0; quads = 0;
+  constructor() { stats.encoders++; }
+  beginRenderPass(desc) {
+    if (throwPass) throw Error("injected render failure");
+    assert.ok(!this.pass && (desc.colorAttachments.length || desc.depthStencilAttachment));
+    stats.passes++;
+    return this.pass = new GPURenderPassEncoder(this);
+  }
+  beginComputePass() { assert.ok(!this.pass); return this.pass = new GPURenderPassEncoder(this); }
+  clearBuffer() {} copyTextureToTexture() {} copyBufferToBuffer() {} copyTextureToBuffer() {}
+  finish() { assert.ok(!this.pass && !this.finished); this.finished = true; return this; }
+}
+class GPUQueue {
+  writeBuffer(b,offset,bytes,start,len) { assert.ok(offset + len <= b.size); }
+  writeTexture(dst) { assert.ok(dst.texture instanceof GPUTexture); }
+  submit([commands]) {
+    assert.ok(commands.finished && !commands.submitted);
+    commands.submitted = true;
+    stats.submits++;
+    stats.draws += commands.draws;
+    stats.quads += commands.quads;
+  }
+}
+class GPUDevice {
+  lost = new Promise(resolve => { this.lose = resolve; });
+  addEventListener = addEventListener;
+  queue = new GPUQueue();
+  limits = {maxTextureDimension2D:8192,maxTextureDimension3D:2048,maxTextureArrayLayers:256,
+    maxBufferSize:268435456,maxStorageBufferBindingSize:134217728,maxStorageTexturesPerShaderStage:4,
+    maxSampledTexturesPerShaderStage:16,maxBindGroups:4,maxComputeWorkgroupsPerDimension:65535,
+    maxColorAttachmentBytesPerSample:32};
+  features = new Set();
+  createCommandEncoder() { return new GPUCommandEncoder(); }
+  createShaderModule(d) { assert.ok(d.code); return d; }
+  createTexture(d) { return new GPUTexture(d); }
+  createBuffer(d) { return new GPUBuffer(d); }
+  createRenderPipeline(d) { return new GPURenderPipeline(d); }
+  createComputePipeline(d) { return d; }
+  createBindGroup(d) { return d; }
+  createBindGroupLayout(d) { return d; }
+  createPipelineLayout(d) { return d; }
+  createSampler(d) { return d; }
+  destroy() { this.destroyed = true; }
+}
+const gpu = { getPreferredCanvasFormat:() => "bgra8unorm",
+  requestAdapter: async () => ({ requestDevice: async () => new GPUDevice() }) };
+const texture = new GPUTexture();
+Object.defineProperty(globalThis, "navigator", { value: { gpu } });
+const canvas = { width:320, height:180, addEventListener, getContext(kind) {
+  if (kind === "webgpu") return { configure({ device }) { deviceUsed = device; }, getCurrentTexture: () => texture };
+  assert.equal(kind, "2d");
+  return { createImageData: (w,h) => ({ width:w,height:h,data:new Uint8ClampedArray(w*h*4) }),
+    putImageData: image => { canvas2dUsed++; presented = image.data.slice(); } };
+} };
+globalThis.document = { body: {}, addEventListener, querySelector: () => canvas };
+// Observe actual handles crossing the Wasm import boundary. At shutdown
+// SGL must be able to lend all of those slots again, including host loans.
+const instantiate = WebAssembly.instantiate;
+let highest;
+WebAssembly.instantiate = async (bytes, imports) => {
+  if (!imports) return instantiate(bytes);
+  highest = 0;
+  for (const [key,fn] of Object.entries(imports.env)) {
+    if (key === "sgl_limit") continue;
+    imports.env[key] = (...args) => {
+      const result = fn(...args);
+      if (typeof result === "bigint") highest = Math.max(highest, Number(result));
+      if (key.startsWith("sgl_begin")) highest = Math.max(highest, Number(args[0]));
+      return result;
+    };
+  }
+  return instantiate(bytes,imports);
+};
+function checkStop(session) {
+  session.stop();
+  assert.equal(schedule,undefined);
+  assert.ok(deviceUsed.destroyed && highest > 4);
+  const loans = new Set();
+  for (let i=0;i<highest;i++) loans.add(session.gpu.hold({}));
+  assert.equal(loans.size,highest);
+  for (let i=1;i<=highest;i++) assert.ok(loans.has(BigInt(i)),"leaked GPU handle "+i);
+  for (const id of loans) session.gpu.release(id);
+}
+let generation = 0;
+async function boot(connect = "") {
+  globalThis.location = new URL("https://example.org/?connect=" + encodeURIComponent(connect) + "&name=Jo%20%26%20Sam");
+  return (await import("./mycelium-web.mjs?" + ++generation)).ready;
+}
+function draw(time) {
+  presented = null;
+  schedule(time);
+  assert.ok(schedule,document.body.textContent);
+  if (deviceUsed) return;
+  assert.ok(presented, document.body.textContent);
+  assert.equal(presented.length, canvas.width*canvas.height*4);
+}
+bad = true;
+await assert.rejects(boot(), /Invalid game.bundle/);
+bad = false;
+document.body.textContent = "";
+const opened = [];
+globalThis.WebSocket = class {
+  static OPEN = 1;
+  readyState = 1;
+  constructor(url, protocol) { opened.push(this); this.url = url; this.protocol = protocol; }
+  send(data) { this.sent = data.slice(); }
+  close() { this.closed = true; }
+};
+const gpuModes = [
+  gpu,
+  { requestAdapter: async () => ({ requestDevice: async () => { throw new Error("denied"); } }) },
+];
+let modeIndex = 0;
+for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["ws://host:9010/game", "ws://host:9010/game"]]) {
+  deviceUsed = null;
+  const prev2d = canvas2dUsed;
+  navigator.gpu = gpuModes[modeIndex];
+  const game = await boot(connect);
+  const ws = opened.at(-1);
+  assert.equal(ws.url, expected);
+  ws.onopen();
+  draw(0);
+  const empty = presented;
+  draw(20);
+  assert.equal(game.instance.exports.mycelium_step(0), 1);
+  if (!modeIndex++) {
+    assert.ok(deviceUsed instanceof GPUDevice);
+    assert.equal(canvas2dUsed,prev2d);
+    assert.equal(stats.encoders,2);
+    assert.equal(stats.submits,1);
+    handlers.get("keydown")({code:"KeyD",preventDefault(){}});
+    canvas.clientWidth=400; canvas.clientHeight=200;
+    navigator.getGamepads = () => [{index:0,id:"Test",mapping:"standard",connected:true,buttons:[],axes:[1,0,0,0]}];
+    draw(40);
+    assert.equal(canvas.width,400);
+    assert.equal(stats.submits,2);
+    assert.ok(stats.draws > stats.quads && stats.quads > 0 && stats.passes > 0);
+
+    handlers.get("blur")();
+    navigator.getGamepads = () => [];
+    canvas.clientWidth=320; canvas.clientHeight=180;
+    draw(60);
+    assert.equal(stats.submits,3);
+    const api = game.instance.exports;
+    const ptr = api.mycelium_alloc(4096);
+    const validate = text => {
+      const src = new TextEncoder().encode(text);
+      new Uint8Array(api.memory.buffer,ptr,src.length).set(src);
+      return api.mycelium_validate_wgsl(ptr,src.length);
+    };
+    assert.equal(validate("@compute @workgroup_size(1) fn main() { return; }"),0);
+    assert.notEqual(validate("fn divide() -> i32 { return 1 / 0; }"),0);
+    const tex = "@group(0) @binding(0) var t: texture_2d<f32>; fn load() -> vec4f { return ";
+    assert.equal(validate(tex+"textureLoad(t,vec2i(0),0); }"),0);
+    assert.notEqual(validate(tex+"textureLoad(t,vec2f(0),0); }"),0);
+    assert.equal(api.mycelium_validate_wgsl(api.memory.buffer.byteLength-1,2),1);
+    assert.notEqual(validate("fn bad() { break; }"),0);
+    const env = game.gpu.env;
+    const style = source => {
+      const data = new TextEncoder().encode(source);
+      new Uint8Array(api.memory.buffer,ptr,data.length).set(data);
+      return data.length;
+    };
+    const len = style("fn good() -> f32 { return 1.; }");
+    assert.equal(env.sgl_validate(ptr,len,0),0);
+    assert.equal(env.sgl_validate(ptr,len,len+1),1);
+    assert.equal(env.sgl_validate(ptr,len,-1),1);
+    assert.equal(env.sgl_validate(ptr,style("fn broken( {"),0),1);
+    assert.equal(env.sgl_validate(ptr,style("fn repeat() { loop { break; } }"),0),2);
+    const prefix = "struct MaterialVertex { position:vec3f } struct MaterialSurface { clearcoat:f32 } " +
+      "struct VertexContext { previous:bool } struct SurfaceContext { sun_dir:vec3f }\n";
+    function material(source) {
+      let next = ptr;
+      function part(text) {
+        const data = new TextEncoder().encode(text), start = next;
+        new Uint8Array(api.memory.buffer,next,data.length).set(data);
+        next += data.length;
+        return [start,data.length];
+      }
+      const n = env.sgl_r3d_validate(0,0,...part(prefix),...part(source),
+        ...part(prefix+"// SGL game module here\nfn renderer_only() {}"),next,0,ptr+2048,2048);
+      assert.ok(n > 0 && n <= 2048,"missing validator result");
+      return new DataView(api.memory.buffer).getUint32(ptr+2048,true);
+    }
+    assert.equal(material("struct ShaderParams { value:f32 }\n" +
+      "fn material_vertex(v:MaterialVertex,c:VertexContext,p:ShaderParams)->MaterialVertex{return v;}\n" +
+      "fn material_surface(s:MaterialSurface,c:SurfaceContext,p:ShaderParams)->MaterialSurface{return s;}"),0);
+    assert.notEqual(material("fn broken( {"),0);
+    assert.equal(api.mycelium_mix_audio(ptr,512),0);
+    api.mycelium_free(ptr,4096);
+    checkStop(game);
+    continue;
+  }
+  assert.notDeepEqual(presented, empty);
+  assert.ok(new TextDecoder().decode(ws.sent).includes("Jo & Sam"));
+  const actor = () => new Uint32Array(presented.buffer).indexOf(0xffffffff);
+  const start = actor();
+  assert.ok(start > 0);
+  handlers.get("keydown")({code:"KeyD",preventDefault(){}});
+  draw(100);
+  assert.ok(actor() > start && actor() < start + 32);
+  let capture;
+  canvas.setPointerCapture = id => { capture = id; };
+  canvas.hasPointerCapture = id => capture === id;
+  canvas.releasePointerCapture = () => { capture = undefined; };
+  handlers.get("pointerdown")({button:0,pointerId:1});
+  assert.equal(capture,1);
+  document.hidden = true;
+  handlers.get("visibilitychange")();
+  assert.equal(capture,undefined);
+  document.hidden = false;
+  handlers.get("visibilitychange")();
+  const moved = actor();
+  draw(130);
+  assert.equal(actor(), moved);
+  handlers.get("pointermove")({movementX:60,movementY:0});
+  draw(150);
+  assert.ok(actor() > moved);
+  assert.equal(deviceUsed,null);
+  assert.ok(canvas2dUsed > prev2d);
+  globalThis.devicePixelRatio = 2;
+  const pad = {index:0,id:"Pad",mapping:"standard",connected:true,buttons:[],axes:[0,0,0,0]};
+  navigator.getGamepads = () => [pad];
+  let audioBlocks = 0;
+  globalThis.AudioContext = class {
+    state = "running"; currentTime = 0;
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    createBuffer(channels,n) { return { getChannelData:() => new Float32Array(n) }; }
+    createBufferSource() { return { connect(){}, start(){ audioBlocks++; } }; }
+  };
+  handlers.get("keydown")({code:"KeyV",preventDefault(){}});
+  draw(230);
+  assert.equal(canvas.width,640);
+  assert.equal(canvas.height,360);
+  pad.axes[0] = 1;
+  draw(310);
+  assert.ok(actor()%640 > 2*(moved%320)+5,"gamepad did not move avatar");
+  assert.ok(audioBlocks > 0);
+  navigator.getGamepads = () => [];
+  globalThis.devicePixelRatio = 1;
+  delete globalThis.AudioContext;
+  ws.onmessage({data:Uint8Array.from([77,89,67,2,4,0,0,0,0,0,0,0,0,0,0,0,0,2,3,5]).buffer});
+  schedule(340);
+  assert.equal(schedule,undefined);
+  assert.ok(ws.closed);
+  assert.match(document.body.textContent,/rejected/);
+  document.body.textContent = "";
+}
+const lost = new GPUDevice();
+lost.lose({message:"lost during startup"});
+navigator.gpu = { ...gpu, requestAdapter: async () => ({ requestDevice: async () => lost }) };
+const beforeLoss = opened.length;
+const terminated = await boot("host:9000");
+assert.match(document.body.textContent,/lost during startup/);
+assert.equal(schedule,undefined);
+assert.equal(opened.length,beforeLoss);
+checkStop(terminated);
+document.body.textContent = "";
+const pending = new GPUDevice();
+navigator.gpu = { ...gpu, requestAdapter: async () => ({ requestDevice: async () => {
+  handlers.get("pagehide")();
+  return pending;
+} }) };
+(await boot("host:9000")).stop();
+assert.ok(pending.destroyed);
+assert.equal(schedule,undefined);
+assert.equal(opened.length,beforeLoss);
+navigator.gpu = gpu;
+for (const fault of ["lost","uncapturederror","pass"]) {
+  const game = await boot();
+  draw(0); draw(20);
+  const {encoders,submits} = stats;
+  canvas.clientWidth = 0;
+  schedule(40);
+  canvas.clientWidth = 320;
+  canvas.getBoundingClientRect = () => ({width:320,height:0});
+  schedule(60);
+  delete canvas.getBoundingClientRect;
+  assert.equal(stats.encoders,encoders);
+  assert.equal(stats.submits,submits);
+  const stale = schedule;
+  if (fault === "lost") {
+    deviceUsed.lose({message:"gone"});
+    await Promise.resolve();
+  } else if (fault === "uncapturederror") {
+    handlers.get(fault)({error:Error("invalid command")});
+  } else {
+    throwPass = true;
+    schedule(80);
+    throwPass = false;
+  }
+  assert.equal(schedule,undefined);
+  stale(100);
+  assert.equal(stats.submits,submits);
+  assert.match(document.body.textContent,/gone|invalid command|injected render failure/);
+  checkStop(game);
+  game.instance.exports.mycelium_shutdown();
+  document.body.textContent = "";
+}
+// A thrown GPU import interrupts the Wasm session lease. Recover with a
+// fresh instance and a fresh canvas even after WebGPU acquired the first.
+navigator.gpu = {...gpu,requestAdapter:async () => ({ requestDevice:async () => {
+  const failed = new GPUDevice();
+  failed.createBuffer = () => { throw Error("GPU allocation denied"); };
+  return failed;
+}})};
+let replacement;
+canvas.cloneNode = () => ({...canvas});
+canvas.replaceWith = next => { replacement = next; };
+const recovered = await boot();
+assert.ok(replacement && deviceUsed.destroyed);
+deviceUsed = null;
+draw(0);
+draw(20);
+assert.equal(recovered.instance.exports.mycelium_step(0),1);
+recovered.stop();
+navigator.gpu = undefined;
+const server = spawn(process.argv[1], ["--port","0","--max-ticks","1200"]);
+const exit = once(server,"exit");
+try {
+  const [line] = await once(server.stdout,"data");
+  const port = Number(/port=(\d+)/.exec(line)[1]);
+  assert.ok(port > 0);
+  let withhold = false;
+  const sent = [], received = [], delayed = [];
+  globalThis.WebSocket = class extends WebSocketImpl {
+    constructor(url, protocol) {
+      super(url, { protocols:[protocol], headers:{Origin:"http://localhost"} });
+      this.addEventListener("message", event => received.push(event.data));
+    }
+    send(bytes) {
+      if (withhold) { const copy = bytes.slice(); delayed.push(() => super.send(copy)); return; }
+      sent.push(bytes.slice()); super.send(bytes);
+    }
+  };
+  for (const mode of gpuModes) {
+    sent.length = received.length = 0;
+    navigator.gpu = mode;
+    deviceUsed = null;
+    const before = stats.submits;
+    const session = await boot("ws://127.0.0.1:" + port);
+    let i = 0;
+    for (; i < 150 && sent.length < 3; i++) {
+      await delay(15);
+      draw(i*17);
+    }
+    // Only a decoded welcome enables the continuous input stream.
+    assert.ok(received.length > 0 && sent.length >= 3,document.body.textContent);
+    withhold = true;
+    handlers.get("keydown")({code:"KeyD",preventDefault(){}});
+    const api = session.instance.exports, size = 320*180*4;
+    const ptr = api.mycelium_alloc(size);
+    // Inspect the predicted avatar through the software ABI in both modes.
+    const beforeQuads = stats.quads;
+    let moved = false;
+    for (let j=0; j<5 && !moved; j++) {
+      await delay(16);
+      draw(i++*17);
+      assert.equal(api.mycelium_render_frame(ptr,320,180),0);
+      moved = new Uint32Array(api.memory.buffer,ptr,size/4).indexOf(0xffffffff) > 90*320+160;
+    }
+    api.mycelium_free(ptr,size);
+    assert.ok(moved && delayed.length > 0,"prediction stalled without outbound packets");
+    withhold = false;
+    for (const send of delayed.splice(0)) send();
+    handlers.get("keyup")({code:"KeyD",preventDefault(){}});
+    for (let j=0;j<12;j++) { await delay(17); draw(i++*17); }
+    if (mode === gpu) {
+      assert.ok(stats.submits > before && stats.quads > beforeQuads);
+      checkStop(session);
+    } else {
+      assert.ok(presented);
+      session.stop();
+    }
+  }
+  // The client world starts empty. Only a server welcome followed by
+  // replication supplies a player entity and advances prediction.
+  const dev = spawn(process.argv[3]+"/dev-client", ["--connect","127.0.0.1:"+port,
+    "--name","Ada","--headless","--ticks","10"],{cwd:process.argv[3],timeout:12000});
+  let report = "", errors = "";
+  dev.stdout.on("data", data => report += data);
+  dev.stderr.on("data", data => errors += data);
+  assert.equal((await once(dev,"exit"))[0],0,errors);
+  assert.match(report,/role=client tick=[1-9]\d* entities=[1-9]\d*/);
+  const native = spawn(process.argv[2], ["--connect","127.0.0.1:"+port,"--ticks","300"],{timeout:12000});
+  let stderr = "", stdout = "";
+  native.stderr.on("data", b => stderr += b);
+  native.stdout.on("data", b => {
+    stdout += b;
+    if (/tick=\d+ /.test(stdout)) server.kill("SIGTERM");
+  });
+  const [code] = await once(native,"exit");
+  assert.match(stdout,/tick=\d+ /);
+  assert.equal(code,1);
+  assert.match(stderr,/disconnect/i);
+} finally {
+  server.kill("SIGTERM");
+  assert.deepEqual(await exit, [0,null]);
+}
+const silent = createServer(socket => socket.resume());
+silent.listen(0,"127.0.0.1");
+await once(silent,"listening");
+try {
+  const client = spawn(process.argv[2], ["--connect","127.0.0.1:"+silent.address().port,"--ticks","1"],{timeout:8000});
+  let error = "";
+  client.stderr.on("data", b => error += b);
+  assert.equal((await once(client,"exit"))[0],1);
+  assert.match(error,/handshake timeout/i);
+} finally { silent.close(); }
+"#

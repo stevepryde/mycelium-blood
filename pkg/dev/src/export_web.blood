@@ -26,13 +26,20 @@ fn web_adapter(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, name: str
     read_text("$root/$path")?
 }
 
-fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str) -> str needs { std.sys.Fs } fails { Error } {
+fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str, role:str = "") -> str needs { std.sys.Fs } fails { Error } {
     let out = web_adapter(root,locked,"sgl.net")?
-    if locked.contains("sgl.gpu") {
+    for adapter in ["sgl.gpu","sgl.input"] {
         out.push("\n")
-        out.push(web_adapter(root,locked,"sgl.gpu")?)
+        out.push(web_adapter(root,locked,adapter)?)
     }
     out.push("\nconst wasmURL = ${std.json.encode(wasm)};\n")
+    if !role.is_empty() {
+        let hello = mycelium.protocol.Hello {role:role.clone(),title:"Browser"}
+        let message = mycelium.protocol.GameMessage.BrowserHello {hello,proof:""}
+        let json = message.to_json() ?? fail problem("browser hello")
+        out.push("\nconst greeting = $json;\n")
+        out.push(WEB_CONTROL)
+    }
     out.push(WEB_START)
     out
 }
@@ -44,128 +51,400 @@ async function download(path) {
   return response.arrayBuffer();
 }
 
-async function presenter(canvas) {
-  const { width, height } = canvas;
-  try {
-    const adapter = await navigator.gpu?.requestAdapter();
-    const device = await adapter?.requestDevice();
-    if (device) {
-      const context = canvas.getContext("webgpu");
-      if (context) {
-        context.configure({ device, format: "rgba8unorm",
-          usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
-        return bytes => device.queue.writeTexture({ texture: context.getCurrentTexture() },
-          bytes, { bytesPerRow: width * 4 }, [width, height]);
-      }
-    }
-  } catch (_) {}
-  const context = canvas.getContext("2d");
-  const frame = context.createImageData(width, height);
-  return bytes => { frame.data.set(bytes); context.putImageData(frame, 0, 0); };
-}
-
 async function start() {
   const args = new URLSearchParams(location.search);
   const connect = args.get("connect");
   const name = args.get("name") ?? "";
-  const canvas = document.querySelector("canvas");
-  const [wasm, bundle] = await Promise.all([download(wasmURL), download("game.bundle")]);
-  let instance;
-  const gpu = typeof webGPU === "function" ? webGPU(() => instance.exports.memory) : null;
-  ({ instance } = await WebAssembly.instantiate(wasm, { env: gpu?.env ?? {} }));
-  const game = instance.exports;
-  game.__wasm_call_ctors?.();
+  let canvas = document.querySelector("canvas");
+  let wasm, bundle, validator;
+  let bridgeError;
+  let instance, gpu, game;
   function allocate(size) {
     const ptr = game.mycelium_alloc(size) >>> 0;
     if (!ptr) throw new Error("Cannot allocate game memory");
     return ptr;
   }
   const bytes = (ptr, len) => new Uint8Array(game.memory.buffer, ptr, len);
-  if (!bundle.byteLength) throw new Error("Empty game.bundle");
-  const ptr = allocate(bundle.byteLength);
-  try {
-    bytes(ptr, bundle.byteLength).set(new Uint8Array(bundle));
-    const error = game.mycelium_init(ptr, bundle.byteLength);
-    if (error) throw new Error("Invalid game.bundle (" + error + ")");
-  } finally {
-    game.mycelium_free(ptr, bundle.byteLength);
+  async function mount() {
+    gpu = webGPU(() => instance.exports.memory,validator);
+    bridgeError = undefined;
+    gpu.env.sinf = Math.sin;
+    gpu.env.cosf = Math.cos;
+    gpu.env.sgl_validate = (ptr,len,start) => {
+      ptr >>>= 0;
+      len >>>= 0;
+      if ((start >>> 0) > len || len > 0x7fffffff || ptr + len > game.memory.buffer.byteLength) return 1;
+      const dst = validator.shader_alloc(len) >>> 0;
+      try {
+        new Uint8Array(validator.memory.buffer,dst,len).set(bytes(ptr,len));
+        return validator.sgl_validate(dst,len,start);
+      } finally { validator.shader_free(dst,len); }
+    };
+    // Never unwind a host exception through a borrowed Blood owner. Return a
+    // null handle on failure, let Blood finish/discard, then report the error.
+    // Wrap imports only, leaving calls internal to the SGL adapter untouched.
+    const env = {...gpu.env};
+    for (const [key,fn] of Object.entries(env)) {
+      if (!key.startsWith("sgl_") || key.includes("validate")) continue;
+      env[key] = (...args) => {
+        try { return fn(...args); }
+        catch (error) {
+          bridgeError ??= error;
+          if ((key === "sgl_end" || key === "sgl_end_compute") && args[0]) gpu.release(args[0]);
+          return key === "sgl_metalfx_encode" || key === "sgl_blas_compact_status" ? 0 : 0n;
+        }
+      };
+    }
+    ({ instance } = await WebAssembly.instantiate(wasm, { env }));
+    if (events.signal.aborted) return;
+    game = instance.exports;
+    game.__wasm_call_ctors?.();
+    if (!bundle.byteLength) throw new Error("Empty game.bundle");
+    const ptr = allocate(bundle.byteLength);
+    try {
+      bytes(ptr, bundle.byteLength).set(new Uint8Array(bundle));
+      const error = game.mycelium_init(ptr, bundle.byteLength);
+      if (error) throw new Error("Invalid game.bundle (" + error + ")");
+    } finally {
+      game.mycelium_free(ptr, bundle.byteLength);
+    }
   }
-  const present = await presenter(canvas);
-  const { width, height } = canvas;
-  const size = width * height * 4;
-  const frame = allocate(size);
   const socket = createBrowserSocket();
   const capacity = 16406;
-  const packet = connect ? allocate(capacity) : 0;
-  let online = false;
-  if (connect) {
-    const scheme = location.protocol === "https:" ? "wss://" : "ws://";
-    const url = new URL(/^wss?:\/\//i.test(connect) ? connect : scheme + connect);
-    if (url.pathname === "/") url.pathname = "/game/ws";
-    if (!socket.open(url.href, "mycelium.v2")) throw new Error("Invalid WebSocket address");
-  }
-  const keys = { KeyW:87, KeyA:65, KeyS:83, KeyD:68, KeyE:69, Space:32,
-    ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40 };
-  const held = new Set();
+  let packet, online = false;
   const events = new AbortController();
-  function edge(code, down) {
-    if (!code || held.has(code) === down) return;
-    if (down) held.add(code); else held.delete(code);
-    game.mycelium_input(code, Number(down), 0, 0);
-  }
   const listen = (target, type, handler) => target.addEventListener(type, handler, { signal: events.signal });
-  for (const type of ["keydown", "keyup"]) listen(globalThis, type, event => {
-    const code = keys[event.code];
-    if (code) { event.preventDefault(); edge(code, type === "keydown"); }
-  });
-  listen(globalThis, "blur", () => { for (const code of held) edge(code, false); });
-  listen(canvas, "pointermove", e => game.mycelium_input(0, 0, e.movementX, e.movementY));
-  listen(canvas, "pointerdown", e => edge(e.button === 2 ? 2 : 1, true));
-  listen(globalThis, "pointerup", e => edge(e.button === 2 ? 2 : 1, false));
-  let last, request;
+  let device, context, deviceId, queueId, format, frame, size, image, control, request, last;
+  let audio, pcm, nextAudio = 0, gamepads;
+  const frames = 2048;
+  function releaseDevice() {
+    if (queueId) gpu.release(queueId);
+    if (deviceId) gpu.release(deviceId);
+    queueId = deviceId = undefined;
+    context?.unconfigure?.();
+    device?.destroy?.();
+    device = undefined;
+  }
   function stop() {
     if (events.signal.aborted) return;
     events.abort();
     cancelAnimationFrame(request);
+    control?.close();
     socket.close();
+    gamepads?.release();
+    audio?.close().catch(() => {});
+    if (pcm) game.mycelium_free(pcm, frames * 8);
     if (packet) game.mycelium_free(packet, capacity);
-    game.mycelium_free(frame, size);
-    game.mycelium_shutdown?.();
+    if (frame) game.mycelium_free(frame, size);
+    try { game?.mycelium_shutdown(); } finally { releaseDevice(); }
   }
-  listen(globalThis, "pagehide", stop);
-  function draw(now) {
+  function fail(error) {
+    if (events.signal.aborted) return;
+    stop();
+    document.body.textContent = error.message;
+  }
+  function configure() {
+    context.configure({ device, format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST });
+  }
+  let suspended = false;
+  function resize() {
+    const box = canvas.getBoundingClientRect?.();
+    const ratio = globalThis.devicePixelRatio || 1;
+    const width = Math.min(8192,Math.round((canvas.clientWidth ?? box?.width ?? canvas.width/ratio)*ratio));
+    const height = Math.min(8192,Math.round((canvas.clientHeight ?? box?.height ?? canvas.height/ratio)*ratio));
+    if (!width || !height || !canvas.width || !canvas.height || box?.width === 0 || box?.height === 0 || document.hidden) {
+      if (!suspended) {
+        suspended = true;
+        releaseInputs();
+        game.mycelium_resize(0,0);
+      }
+      return false;
+    }
+    const changed = width !== canvas.width || height !== canvas.height;
+    if (changed) {
+      canvas.width = width;
+      canvas.height = height;
+      if (deviceId) configure();
+    }
+    if (changed || suspended) game.mycelium_resize(width,height);
+    if (suspended) {
+      suspended = false;
+      focus();
+    }
+    if (!device && (!image || image.width !== width || image.height !== height)) {
+      if (frame) game.mycelium_free(frame,size);
+      frame = 0;
+      size = width * height * 4;
+      frame = allocate(size);
+      image = context.createImageData(width,height);
+    }
+    return true;
+  }
+  async function chooseRenderer() {
     try {
+      const adapter = await navigator.gpu?.requestAdapter();
+      if (events.signal.aborted) return;
+      device = await adapter?.requestDevice();
+      if (events.signal.aborted) { releaseDevice(); return; }
+      if (device) {
+        format = navigator.gpu.getPreferredCanvasFormat();
+        context = canvas.getContext("webgpu");
+        if (!context) throw Error("WebGPU context unavailable");
+        const active = device;
+        device.lost?.then(info => {
+          if (device === active) fail(Error("WebGPU device lost: " + info.message));
+        });
+        if (device.addEventListener) listen(device,"uncapturederror",event => {
+          if (device === active) fail(Error("WebGPU: " + event.error.message));
+        });
+        configure();
+        deviceId = gpu.hold(device);
+        queueId = gpu.hold(device.queue);
+        const id = formats.indexOf(format);
+        const error = game.mycelium_init_gpu(deviceId,queueId,canvas.width || 1,canvas.height || 1,id);
+        if (bridgeError) throw bridgeError;
+        if (error !== 0)
+          throw Error("WebGPU session initialization failed");
+        return;
+      }
+    } catch (error) {
+      if (events.signal.aborted) return;
+      console.warn("Using Canvas 2D", error);
+      game.mycelium_shutdown();
+      game = undefined;
+      releaseDevice();
+      await mount();
+      if (events.signal.aborted) return;
+      // Canvas contexts cannot change type once acquired.
+      if (context) {
+        const replacement = canvas.cloneNode(false);
+        canvas.replaceWith(replacement);
+        canvas = replacement;
+      }
+    }
+    context = canvas.getContext("2d");
+  }
+  function render(dt,now) {
+    gamepads.poll();
+    if (!device) {
+      if (game.mycelium_step(dt) === -1) throw Error("Game connection rejected or disconnected");
+      if (game.mycelium_render_frame(frame,canvas.width,canvas.height)) throw Error("Cannot render game");
+      image.data.set(bytes(frame,size));
+      context.putImageData(image,0,0);
+      return;
+    }
+    const encoder = device.createCommandEncoder();
+    const view = context.getCurrentTexture().createView();
+    const encId = gpu.hold(encoder), viewId = gpu.hold(view);
+    let outcome;
+    try {
+      outcome = game.mycelium_render_gpu(encId,viewId,canvas.width,canvas.height,dt,now/1000);
+    } finally {
+      gpu.release(viewId);
+      gpu.release(encId);
+    }
+    if (bridgeError) {
+      if (outcome === 0) game.mycelium_settle_gpu(0);
+      throw bridgeError;
+    }
+    if (outcome === -2) throw Error("Game connection rejected or disconnected");
+    if (outcome === 1 || outcome === 2) return;
+    if (outcome !== 0) throw Error("WebGPU frame failed (" + outcome + ")");
+    let submitted = 0;
+    try {
+      device.queue.submit([encoder.finish()]);
+      submitted = 1;
+    } finally {
+      if (game.mycelium_settle_gpu(submitted)) throw Error("Cannot settle WebGPU frame");
+    }
+  }
+  function wakeAudio() {
+    if (!globalThis.AudioContext || audio?.state === "running") return;
+    try {
+      if (!audio) {
+        audio = new AudioContext({sampleRate:48000});
+        pcm = allocate(frames * 8);
+      }
+      audio.resume().catch(() => {});
+    } catch (_) { /* Playback is optional. */ }
+  }
+  function pumpAudio() {
+    if (!pcm || audio.state !== "running") return;
+    nextAudio = Math.max(nextAudio,audio.currentTime);
+    while (nextAudio < audio.currentTime + .08) {
+      if (game.mycelium_mix_audio(pcm,frames)) return;
+      const block = audio.createBuffer(2,frames,48000);
+      const stereo = new Float32Array(game.memory.buffer,pcm,frames*2);
+      for (let c=0;c<2;c++) {
+        const channel = block.getChannelData(c);
+        for (let i=0;i<frames;i++) channel[i] = stereo[2*i+c];
+      }
+      const source = audio.createBufferSource();
+      source.buffer = block;
+      source.connect(audio.destination);
+      source.start(nextAudio);
+      nextAudio += frames / 48000;
+    }
+  }
+  const session = () => ({ instance, socket, name, stop, gpu });
+  try {
+    listen(globalThis,"pagehide",stop);
+    [wasm, bundle, validator] = await Promise.all([
+      download(wasmURL), download("game.bundle"),
+      download("sgl_wgsl.wasm").then(bytes => WebAssembly.instantiate(bytes)).then(module => module.instance.exports)
+    ]);
+    if (events.signal.aborted) return session();
+    await mount();
+    if (!events.signal.aborted) await chooseRenderer();
+    // An already lost device can stop the session before this continuation.
+    if (events.signal.aborted) return session();
+    if (connect) {
+      packet = allocate(capacity);
+      const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+      const url = new URL(/^wss?:\/\//i.test(connect) ? connect : scheme + connect);
+      if (url.pathname === "/") url.pathname = "/game/ws";
+      if (!socket.open(url.href, "mycelium.v2")) throw new Error("Invalid WebSocket address");
+      if (events.signal.aborted) { socket.close(); return session(); }
+    }
+    gamepads = createBrowserGamepads({
+      sample(index, name, buttons, axes) {
+        let mask = 0;
+        for (let i=0;i<buttons.length;i++) mask |= buttons[i] << i;
+        game.mycelium_gamepad(index,mask,...axes);
+      },
+      disconnect(index) { game.mycelium_gamepad(index,-1,0,0,0,0,0,0); }
+    });
+    if (!events.signal.aborted && typeof devControl === "function") control = devControl(args,game,stop);
+    if (events.signal.aborted) {
+      control?.close();
+      return session();
+    }
+  } catch (error) { stop(); throw error; }
+  // Physical key codes accepted by mycelium.client.macos_key_token.
+  const keys = {
+    KeyA:0, KeyS:1, KeyD:2, KeyF:3, KeyH:4, KeyG:5, KeyZ:6,
+    KeyX:7, KeyC:8, KeyV:9, KeyB:11, KeyQ:12, KeyW:13, KeyE:14,
+    KeyR:15, KeyY:16, KeyT:17, Digit1:18, Digit2:19, Digit3:20, Digit4:21,
+    Digit6:22, Digit5:23, Equal:24, Digit9:25, Digit7:26, Minus:27, Digit8:28,
+    Digit0:29, BracketRight:30, KeyO:31, KeyU:32, BracketLeft:33, KeyI:34, KeyP:35,
+    KeyL:37, KeyJ:38, Quote:39, KeyK:40, Semicolon:41, Backslash:42, Comma:43,
+    Slash:44, KeyN:45, KeyM:46, Period:47, Tab:48, Space:49, Backquote:50,
+    Backspace:51, Escape:53, MetaRight:54, MetaLeft:55, ShiftLeft:56, AltLeft:58, ControlLeft:59,
+    ShiftRight:60, AltRight:61, ControlRight:62, F5:96, F6:97, F7:98, F3:99,
+    F8:100, F9:101, F11:103, F10:109, F12:111, Home:115, PageUp:116,
+    Delete:117, F4:118, End:119, F2:120, PageDown:121, F1:122, ArrowLeft:123,
+    ArrowRight:124, ArrowDown:125, ArrowUp:126, NumpadEnter:76, Enter:36,
+  };
+  const held = new Set();
+  function edge(code, down, x=0, y=0) {
+    if (!code || held.has(code) === down) return;
+    if (down) held.add(code); else held.delete(code);
+    game.mycelium_input(code, Number(down), device ? x : 0, device ? y : 0);
+  }
+  for (const type of ["keydown","keyup"]) listen(globalThis,type,event => {
+    if (type === "keydown" && (event.repeat || document.hidden || suspended)) return;
+    if (type === "keydown") wakeAudio();
+    const code = 256 + keys[event.code];
+    if (code) { event.preventDefault(); edge(code,type === "keydown"); }
+  });
+  let focused = true, dragPointer;
+  function focus() {
+    const hidden = !!document.hidden || suspended;
+    game.mycelium_focus(+(focused && !hidden),+hidden,+(!hidden && (dragPointer !== undefined || document.pointerLockElement === canvas)));
+  }
+  function releaseInputs() {
+    for (const code of held) edge(code,false);
+    if (dragPointer !== undefined && canvas.hasPointerCapture?.(dragPointer)) canvas.releasePointerCapture(dragPointer);
+    dragPointer = undefined;
+    focus();
+  }
+  listen(globalThis,"blur",() => { focused = false; releaseInputs(); });
+  listen(globalThis,"focus",() => { focused = true; focus(); });
+  listen(document,"visibilitychange",() => document.hidden ? releaseInputs() : focus());
+  listen(document,"pointerlockchange",focus);
+  const px = e => (e.offsetX || 0) * canvas.width / (canvas.clientWidth || canvas.width);
+  const py = e => (e.offsetY || 0) * canvas.height / (canvas.clientHeight || canvas.height);
+  listen(canvas,"pointermove",e => game.mycelium_pointer(px(e),py(e),e.movementX,e.movementY));
+  const buttons = [1,3,2,4,5];
+  listen(canvas,"pointerdown",e => {
+    if (document.hidden || suspended) return;
+    wakeAudio();
+    canvas.setPointerCapture?.(e.pointerId);
+    dragPointer = e.pointerId;
+    focus();
+    edge(buttons[e.button],true,px(e),py(e));
+  });
+  function releasePointer(e) {
+    edge(buttons[e.button],false,px(e),py(e));
+    if (!e.buttons) dragPointer = undefined;
+    focus();
+  }
+  listen(globalThis,"pointerup",releasePointer);
+  listen(canvas,"pointercancel",releasePointer);
+  listen(canvas,"wheel",e => game.mycelium_input(6,0,e.deltaX,e.deltaY));
+  focus();
+  function draw(now) {
+    if (events.signal.aborted) return;
+    try {
+      if (!resize()) {
+        last = undefined;
+        request = requestAnimationFrame(draw);
+        return;
+      }
       if (connect) for (const event of socket.poll_events()) {
         if (event.kind === "Open") {
           const player = new TextEncoder().encode(name);
           if (player.length > 64) throw new Error("Player name exceeds 64 bytes");
           bytes(packet, player.length).set(player);
-          if (game.mycelium_connect?.(packet, player.length)) throw new Error("Cannot join game");
+          if (game.mycelium_connect(packet, player.length)) throw new Error("Cannot join game");
           online = true;
         } else if (event.kind === "Binary") {
           bytes(packet, event.bytes.length).set(event.bytes);
           if (game.mycelium_net_recv(packet, event.bytes.length)) throw new Error("Invalid game packet");
         } else throw new Error("WebSocket " + event.kind);
       }
-      game.mycelium_step(last === undefined ? 0 : now - last);
+      render(last === undefined ? 0 : now-last,now);
       last = now;
+      pumpAudio();
       while (online && socket.buffered_amount() < 1048576) {
         const length = game.mycelium_net_poll(packet, capacity);
         if (length === 0) break;
         if (length < 0 || !socket.send_binary(bytes(packet, length))) throw new Error("Cannot send game packet");
       }
-      if (game.mycelium_render_frame(frame, width, height)) throw new Error("Cannot render game");
-      present(bytes(frame, size));
       request = requestAnimationFrame(draw);
     } catch (error) {
-      stop();
-      document.body.textContent = error.message;
+      fail(error);
     }
   }
-  request = requestAnimationFrame(draw);
-  return { instance, socket, name, stop };
+  if (!events.signal.aborted) request = requestAnimationFrame(draw);
+  return session();
 }
 
 export const ready = start();
 ready.catch(error => { document.body.textContent = error.message; });
+"#
+
+const WEB_CONTROL:str = r#"
+function devControl(args,game,stop) {
+  const url = args.get("control"), id = args.get("process");
+  const proof = new URLSearchParams(location.hash.slice(1)).get("proof");
+  if (!url || !id || !proof) return;
+  const ws = new WebSocket(url);
+  ws.onopen = () => {
+    greeting.hello.process_id = id;
+    greeting.proof = proof;
+    ws.send(JSON.stringify(greeting));
+  };
+  ws.onmessage = event => {
+    const message = JSON.parse(event.data);
+    switch (message.type) {
+      case "heartbeat_ping":
+        ws.send(JSON.stringify({type:"heartbeat_pong", seq:message.seq, tick:game.mycelium_step(0) >>> 0}));
+        break;
+      case "shutdown": case "refused": stop(); break;
+      case "restart": case "files_changed": case "swap_logic": stop(); location.reload(); break;
+    }
+  };
+  return ws;
+}
 "#

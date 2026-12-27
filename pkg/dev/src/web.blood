@@ -28,7 +28,18 @@ fn Host.web_file(h: Host, fd: std.os.Fd, path: str) needs { std.sys.Net, std.sys
         reply(fd, "404 Not Found", "")?
         return
     }
-    let file = "${h.root}/.mycelium/web/$role"
+    let dir = "${h.root}/.mycelium/web"
+    let file = "$dir/$role"
+    // Only follow the single atomic publication link. Recheck every component
+    // of its relative destination below, including the .releases directory.
+    if (try safe_kind(h.root,".mycelium/web")).is_err() { reply(fd,"404 Not Found","")?; return }
+    if (try std.sys.Fs.read_link(file)) is .Ok(dest) {
+        if !dest.starts_with(".releases/$role-") || dest[10..].contains("/") {
+            reply(fd,"404 Not Found","")?
+            return
+        }
+        file = "$dir/$dest"
+    }
     let index = path == "/" || path == "/$role/"
     let tx = std.bytes.Bytes.new()
     for i in start..parts.len() {
@@ -43,7 +54,10 @@ fn Host.web_file(h: Host, fd: std.os.Fd, path: str) needs { std.sys.Net, std.sys
         if (try std.sys.Fs.lstat(current)) is .Ok(meta) {
             if current == file && meta.kind == .File {
                 let bytes = std.sys.Fs.read(file)?
-                http.write_bytes_response(mut tx, 200, media_type(file), bytes, [], true)
+                tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: ${media_type(file)}\r\nContent-Length: ${bytes.len()}\r\n")
+                tx.push_str("Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n")
+                tx.push_str("Cache-Control: no-store\r\nConnection: close\r\n\r\n")
+                tx.push_bytes(bytes)
                 send_bytes(fd, tx)?
                 return
             }

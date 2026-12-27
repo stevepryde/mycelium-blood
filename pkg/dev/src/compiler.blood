@@ -240,3 +240,34 @@ pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys
 pub fn Compiler.sync_changes(c: Compiler) -> CodeSyncResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     c.sync_changes_detailed()?.code
 }
+
+// The same archive and import boundary apply to preview and release. Publish
+// only complete generations so a compiler error leaves the prior game usable.
+fn Host.build_web(h:Host,role:str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    let root = h.root
+    check_id(role)?
+    let locked = locked_packages(root)?
+    release_graph(root,.Web,locked)?
+    let content = release_content(root,false)?
+    let env = h.environment.filter({ entry => !entry.starts_with("BLOOD_RT_GUARD=") && !entry.starts_with("BLOOD_CC=") })
+    let archive = content.pack(root,.Some(env.clone()))?
+    let dir = "$root/.mycelium/web"
+    let _ = safe_kind(root,".mycelium/web/.releases")?
+    let (pid,nonce) = std.sys.Fs.temp_seed(dir)
+    let version = "$role-$pid-$nonce"
+    let stage = "$dir/.releases/$version"
+    let wasm = "${game_slug(content.title)}.wasm"
+    try {
+        std.sys.Fs.make_dir_all("$dir/.releases")?
+        std.sys.Fs.create_dir(stage)?
+        errdefer { let _ = try remove_output(stage) }
+        let _ = release_command(root,.Some(env),["build","client_web","--dev","--target","wasm32-unknown-unknown",
+            "--emit","cdylib","-o","$stage/$wasm"])?
+        require_browser_abi(std.sys.Fs.read("$stage/$wasm")?)?
+        stage_validator(root,stage,locked,h.environment)?
+        std.sys.Fs.write_atomic("$stage/game.bundle",archive)?
+        std.sys.Fs.write_atomic("$stage/index.html",web_page(content.title))?
+        std.sys.Fs.write_atomic("$stage/mycelium-web.mjs",web_module(root,locked,wasm,role)?)?
+        publish(dir,role,version)?
+    } catch { std.sys.IoError {kind,path} => fail problem("$path: $kind"), _ => ? }
+}

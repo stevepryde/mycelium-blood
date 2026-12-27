@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.web
+
+struct Bridge { events: Vec<sgl.net.BrowserEvent> = [], frames: Vec<Vec<u8>> = [], queued: u64 = 0 }
+impl sgl.net.BrowserSocket for Bridge {
+    fn open(mut b: Bridge, _url: str, _protocol: str) -> bool { true }
+    fn buffered_amount(b: Bridge) -> u64 { b.queued }
+    fn send_binary(mut b: Bridge, data: [u8]) -> bool {
+        b.frames.push(std.slice.to_vec(data))
+        b.queued += data.len
+        true
+    }
+    fn poll_events(mut b: Bridge) -> Vec<sgl.net.BrowserEvent> { std.mem.replace(mut b.events,[]) }
+    fn close(mut b: Bridge) { b.events.clear() }
+}
+
+pub fn Session.connect(mut s:Session,name:[u8],game:mycelium.api.ModuleManifest) -> i32 {
+    let player = if name.is_empty() { "Player" } else { std.bytes.to_str(name) ?? return -1 }
+    if player.len() > 64 { return -1 }
+    let hello = mycelium.sim.ClientHello {player_name:player.clone()}
+    let c = mycelium.sim.NetClient.new(s.client.sim.seed,s.client.sim.world.tick_hz(),s.client.sim.world.chunk_size(),hello)
+    if (try c.sim.apply_module_manifest(game)).is_err() { c.release(); return -1 }
+    mycelium.sim.NetClient.release(std.mem.replace(mut s.client,move c))
+    s.io.socket.events.push(.Open("mycelium.v2"))
+    s.connected = true
+    0
+}
+
+pub fn Session.receive(mut s:Session,data:[u8]) -> i32 {
+    if !s.connected || s.io.socket.events.len() >= 4096 { return -1 }
+    s.io.socket.events.push(.Binary(std.slice.to_vec(data)))
+    0
+}
+
+pub fn Session.poll(mut s:Session,mut out:[u8]) -> i32 {
+    let b = s.io.socket
+    if b.frames.is_empty() { return 0 }
+    if b.frames[0].len() > out.len { return -1 }
+    let frame = s.io.socket.frames.try_remove(0) ?? return -1
+    s.io.socket.queued -= frame.len()
+    let _ = std.slice.copy_bytes(mut out,frame)
+    frame.len().to_i32()
+}
+
+pub fn Session.input(mut s:Session,code:u32,down:u32,dx:f32,dy:f32) -> i32 {
+    if !s.gpu.is_empty() { return s.gpu_input(code,down,dx,dy) }
+    if code == 6 { return 0 }
+    if code == 0 {
+        s.controls.aim.yaw = mycelium.api.PlayerAim.canonical_yaw(s.controls.aim.yaw + dx*0.005)
+        s.controls.aim.pitch = mycelium.api.PlayerAim.clamp_pitch(s.controls.aim.pitch + dy*0.005)
+    } else if code <= 5 {
+        let token:mycelium.schema.MouseButtonToken = match code { 1 => .Left, 2 => .Right, 3 => .Middle, 4 => .Back, _ => .Forward }
+        let _ = s.controls.button(.MouseButton {token},down != 0)
+    } else if code >= 256 && mycelium.client.macos_key_token(code-256) is .Some(token) {
+        let _ = s.controls.button(.Key(token),down != 0)
+    }
+    0
+}
+
+pub fn Session.advance(mut s:Session,dt:f64,
+    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
+    if s.gpu.is_empty() {
+        let _ = s.pads.poll()
+        let pad:Option<view sgl.input.Gamepad> = if s.pads.gamepads().is_empty() { .None } else { s.pads.gamepad(s.pads.gamepads()[0].id) }
+        s.controls.gamepad(pad,dt.to_f32()/1000.0)
+        s.controls.apply(mut s.local.world,1)
+        s.input = network_input(s.controls)
+    }
+    s.elapsed += dt
+    s.debt += dt * s.client.sim.world.tick_hz().to_f64()
+    let steps = std.num.min(8u64,(s.debt/1000.0).to_u64())
+    s.debt -= (s.debt/1000.0).to_u64().to_f64()*1000.0
+    for _ in 0..steps {
+        if s.connected {
+            s.client.poll_and_step(mut s.io,s.elapsed.to_u64(),s.input,run)
+            if s.failed() { return }
+        }
+        if s.gpu.is_empty() && s.client.welcome.is_none() {
+            s.local.step_tick(run)
+        }
+    }
+    if s.gpu.is_empty() {
+        if steps > 0 { s.controls.consume_tick(); s.controls.begin_frame() }
+        if s.client.welcome.is_some() { s.scene.extract(mut s.client.sim,false) }
+        else { s.scene.extract(mut s.local,false) }
+        let listener = mycelium.render.Listener3d {pose:s.scene.primary.pose}
+        s.audio.sync(s.assets,listener,s.scene.size,s.scene.emitters,s.scene.sounds,dt.to_f32()/1000.0)
+    }
+}
