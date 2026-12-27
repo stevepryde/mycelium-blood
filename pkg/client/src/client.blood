@@ -113,7 +113,8 @@ pub fn Session.apply_events(mut s: Session, events: [Event],
         if s.closed { return }
     }
     s.input.gamepad(pad, dt)
-    s.input.apply(mut s.sim.world, s.player_id)
+    // Network prediction binds the server-assigned player when it ticks.
+    if s.sim.world.role() != .Client { s.input.apply(mut s.sim.world, s.player_id) }
     s.pointer.viewport_size = math.Vec2.new(s.size[0].to_f32(), s.size[1].to_f32())
     s.pointer.frame_time_ms = dt * 1000.0
     s.sim.world.set_presentation_input(s.pointer)
@@ -190,17 +191,18 @@ pub fn Session.encode_frame(mut s: Session, events: [Event],
     needs { sgl.gpu.Driver } fails { Error } {
     if s.pending_frame { fail .InvalidState }
     s.apply_events(events, pad, frame.dt_seconds)
-    s.encode_after_input(chunks,frame,{ _ => .None },step_fn)?
+    s.encode_after_input(chunks,frame,{ _ => .None },step_fn,{ _,_,_,_ => false })?
 }
 
 /// Network hosts consume input before prediction, then encode the resulting world.
 pub fn Session.encode_after_input(mut s: Session, chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
     fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>,
     step_fn: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId],
-        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> FrameOutcome
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
     s.advance_frame(frame.dt_seconds,step_fn)?
-    s.present_frame(chunks,frame,fallback)?
+    s.present_frame(chunks,frame,fallback,generate)?
 }
 
 /// Called exactly once per live extraction, including interactive Director
@@ -214,8 +216,16 @@ pub fn Session.sync_audio(mut s:Session,dt:f64) -> mycelium.render.AudioPreloads
     admission
 }
 
+@derive(Copy)
+pub struct PresentOptions {
+    pub snap:bool = false, pub picking:bool = false, pub recover_visuals:bool = false,
+}
+
 pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
-    fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>) -> FrameOutcome
+    fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    camera:Option<mycelium.render.gpu.Camera3d> = .None, scene:Option<view mycelium.render.gpu.Presentation> = .None,
+    options:PresentOptions = PresentOptions {}) -> FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
     if s.pending_frame { fail .InvalidState }
     if s.closed { return .Closed }
@@ -227,19 +237,30 @@ pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMe
         s.loading_hud = .Game
         return .LoadingGate
     }
-    s.presentation.extract(mut s.sim, s.paused || s.loading_gate, .Clock, s.loading_gate)
+    s.presentation.extract(mut s.sim, s.paused || s.loading_gate || options.snap, .Clock, s.loading_gate)
+    // Loading belongs to the live scene. The tick that requests it may
+    // already have a Director view or history presentation queued.
+    let live_load = s.loading_gate
+    // Stream from the camera produced by this tick, including the first setup
+    // tick. A caller supplying its own meshes owns that stream instead.
+    let origin = if !live_load && camera is .Some(c) { c.pose.chunk }
+        else if !live_load && scene is .Some(f) { f.primary.pose.chunk } else { s.presentation.primary.pose.chunk }
+    if chunks.is_empty() && !s.sim.stream_visuals(origin,generate,mycelium.sim.VISUAL_JOBS_PER_FRAME)
+        && (!options.recover_visuals || s.sim.visual_failure().is_none()) { fail .InvalidState }
     if (!s.loading_gate || s.loading_hud == .Progress) && !s.presentation.has_camera &&
         s.presentation.actors.is_empty() && s.presentation.sprites.is_empty() && s.presentation.texts.is_empty()
         && fallback(mut s.sim.world) is .Some(sprite) {
         s.presentation.sprites.push(sprite)
     }
     let audio = s.sync_audio(dt)
-    let f = s.presentation
+    let visible = if chunks.is_empty() { s.sim.visual_meshes.view_of() } else { chunks }
+    let f: view mycelium.render.gpu.Presentation = if !live_load && scene is .Some(preview) { preview } else { s.presentation }
 
     if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
     let render = mycelium.render.gpu.Frame {
         encoder: frame.encoder, target: frame.target, loading_gate: s.loading_gate, audio,
-        camera2d: frame.camera2d, frame_time_ms: dt.to_f32() * 1000.0,
+        pending_chunks:if chunks.is_empty() { s.sim.visual_pending() } else { 0 },
+        director:if live_load { .None } else { camera.clone() }, picking:options.picking && !live_load, camera2d: frame.camera2d, frame_time_ms: dt.to_f32() * 1000.0,
         elapsed_seconds: if frame.elapsed_seconds.to_f32().is_finite() && frame.elapsed_seconds >= 0.0 {
             frame.elapsed_seconds
         } else { 0.0 },
@@ -247,14 +268,14 @@ pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMe
     if s.loading_gate {
         // The shell supplies a throwaway encoder for loading and never submits it.
         // On .LoadingGate it presents the loading HUD in a separate pass.
-        try { s.bridge.prepare(f, s.assets, chunks, render, [])? } catch { e => fail .Scene(e) }
+        try { s.bridge.prepare(f, s.assets, visible, render, [])? } catch { e => fail .Scene(e) }
         let status = s.bridge.render_status()
         s.peak_pending = std.num.max(s.peak_pending,status.pending)
         s.loading_gate = status.pending != 0 || status.failed_uploads != 0
         return .LoadingGate
     }
     if s.occluded { return .SkippedOccluded }
-    try { s.bridge.render_frame(f, s.assets, chunks, render, [])? } catch { e => fail .Scene(e) }
+    try { s.bridge.render_frame(f, s.assets, visible, render, [])? } catch { e => fail .Scene(e) }
     s.pending_frame = true
     .Rendered
 }

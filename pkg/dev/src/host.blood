@@ -39,6 +39,8 @@ struct Process {
     browser: bool,
     proof: str = "",
     issued: bool = false,
+    web_release: Option<str> = .None,
+    pending_files: std.BTreeSet<str> = std.BTreeSet.new<str>(),
     thread: str = "",
     agent: mycelium.protocol.AgentStatus = mycelium.protocol.AgentStatus {},
     undo: Option<Undo> = .None,
@@ -64,6 +66,7 @@ fn Process.log(mut p: Process, level: mycelium.protocol.LogLevel, message: str) 
 
 fn Process.disconnect(mut p: Process) {
     p.info.connected = false
+    p.web_release = .None
     p.epoch += 1
     p.last_ping = 0
     p.last_pong = 0
@@ -75,6 +78,7 @@ fn Process.disconnect(mut p: Process) {
 }
 
 struct State {
+    published: PublishedBuild = PublishedBuild {},
     processes: Vec<Process> = [],
     deliveries: Vec<Delivery> = [],
     probes: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
@@ -140,11 +144,12 @@ pub fn Host.new(root: str, config: mycelium.protocol.EngineConfig, control_url: 
     }
     if resolve_sgl_cc(dir)? is .Some(cc) { env.push("BLOOD_CC=$cc") }
     let compiler = Compiler.new(dir, package)?
+    let published = compiler.build_status().publication()
     Host {
         root: dir, environment: env, checkpoint: std.sys.Env.var("MYCELIUM_RECOVER_CHECKPOINT"), config: config.clone(), compiler,
         t3_cli: t3_path(), launch_thread: std.sys.Env.var("T3CODE_THREAD_ID"),
         control_url: control_url.clone(), web_origin: web_origin.clone(),
-        state: std.sync.Mutex.new(State { watchdog_ms: timeout }),
+        state: std.sync.Mutex.new(State { watchdog_ms: timeout, published }),
         children: std.sync.Mutex.new(Vec.new<Child>()),
         launch_lock: std.sync.Mutex.new(false), lifecycle: std.sync.Mutex.new(false), sync_lock: std.sync.Mutex.new(false),
         stopping: std.sync.Atomic.new(false),
@@ -292,7 +297,13 @@ fn Host.build_and_launch(h: Host, id: str, role: str, headless:bool, thread: str
         if info.id == id && info.state == "running" { fail problem("process already running") }
     }
     if cfg.browser {
-        h.sync_lock.with { mut guard => let _ = guard; h.build_web(role)? }
+        // Register the first process before the watcher can consume another
+        // edit and decide which running browser roles need a rebuild.
+        return h.sync_lock.with { mut guard =>
+            let _ = guard
+            h.build_web(role)?
+            h.lifecycle.with { mut launch => let _ = launch; h.launch(id, role, .Build, headless, thread)? }
+        }
     } else {
         let dir = "${h.root}/.mycelium/cache/bin"
         try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io(e) }

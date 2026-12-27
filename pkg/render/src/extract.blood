@@ -35,6 +35,8 @@ pub struct Presentation {
     pub paused:bool = false, pub motions:Vec<Motion> = [], pub clip_names:str = "",
     pub sockets:Vec<Socket> = [],
     pub history_preview:bool = false,
+    pub remote_roots:Map<mycelium.schema.EntityId,mycelium.api.WorldTransform3d> = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>(),
+    priv remote_path:Vec<mycelium.schema.EntityId> = [],
     pub remote_bones:Map<mycelium.schema.EntityId,mycelium.api.BonePose3d> = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>(),
     pub water:Option<Placed<mycelium.api.WaterField3d>> = .None,
     pub obstacles:Vec<Placed<mycelium.api.WaterObstacle3d>> = [],
@@ -69,6 +71,9 @@ fn world_pose(h: mycelium.world.HierarchyTransformCache, id:mycelium.schema.Enti
 }
 fn Presentation.pose(mut f:Presentation, h:mycelium.world.HierarchyTransformCache, id:mycelium.schema.EntityId,
     flags:mycelium.schema.EntityFlags, alpha:f32, cut:bool) -> mycelium.api.WorldTransform3d {
+    // Network roots already include prediction correction or remote delay,
+    // and sub-tick interpolation. Apply them once to the entire hierarchy.
+    if !cut && h.sampled_pose(id,f.remote_roots,mut f.remote_path) is .Some(p) { return p }
     let value = world_pose(h,id)
     if flags.value & mycelium.schema.EntityFlags.STATIC.value != 0 { return value }
     let i = slot(id)
@@ -208,7 +213,10 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
                     let id = ids[i]
                     let flags = flags_of(v,id)
                     let value = mycelium.api.DirectionalLight3d.read_bytes(rows[i*n..(i+1)*n])
-                    if value.visible && visible(flags) { f.sun = .Some(Sun { rotation:world_pose(hierarchy,id).local.rotation, light:value }) }
+                    if value.visible && visible(flags) {
+                        let pose = hierarchy.sampled_pose(id,f.remote_roots,mut f.remote_path) ?? world_pose(hierarchy,id)
+                        f.sun = .Some(Sun { rotation:pose.local.rotation, light:value })
+                    }
                 }
             })
         }
@@ -220,7 +228,10 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
                     let flags = flags_of(v,id)
                     let value = mycelium.api.AudioEmitter3d.read_bytes(rows[i*n..(i+1)*n])
                     if (flags.value & mycelium.schema.EntityFlags.ENABLED.value) != 0 {
-                        f.emitters.push(mycelium.render.Emitter {id,position:hierarchy.world_pos(id) ?? mycelium.api.WorldPos3d {},sound:value})
+                        let sampled = hierarchy.sampled_pose(id,f.remote_roots,mut f.remote_path)
+                        let position = if sampled is .Some(p) { mycelium.api.WorldPos3d {chunk:p.chunk,local:p.local.position} }
+                            else { hierarchy.world_pos(id) ?? mycelium.api.WorldPos3d {} }
+                        f.emitters.push(mycelium.render.Emitter {id,position,sound:value})
                     }
                 }
             })
@@ -288,7 +299,9 @@ fn Presentation.setting<T:std.Copy>(mut f:Presentation,v:mycelium.ecs.SystemView
 /// Called when the host replaces the network world with a new session.
 pub fn Presentation.reset_network(mut f: Presentation) {
     f.network_sound_cursor = 0
+    f.remote_roots.clear()
     f.remote_bones.clear()
+    f.reset_history()
 }
 pub fn Presentation.reset_history(mut f: Presentation) {
     for h in mut f.history { h.entity = mycelium.schema.PodEntityId.NONE }

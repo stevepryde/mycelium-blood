@@ -34,7 +34,7 @@ pub fn with_server(o:Launch,settings:mycelium.client.Config,drive:(mut Network) 
             connection
         }
         let outcome = if move (try handoff.recv()) is .Ok(socket) {
-            let peer = Network {socket:move socket,started:std.sys.Clock.now(),
+            let peer = Network {socket:move socket,started:std.sys.Clock.now()/1000000,
                 client:mycelium.net.NetClient.new(settings.seed,settings.tick_hz,settings.chunk_size,mycelium.net.ClientHello {player_name:o.name.clone()})}
             defer peer.release()
             drive(mut peer)
@@ -49,25 +49,33 @@ pub fn with_server(o:Launch,settings:mycelium.client.Config,drive:(mut Network) 
 // Keep the predicted world in the session between polls so presentation,
 // Director and the loader all see the latest replicated state.
 pub fn Network.poll(mut peer:Network,mut s:mycelium.client.Session,
-    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generation:Option<u64> = .None)
     -> bool needs { std.sys.Clock } fails { std.sys.IoError } {
     let input = mycelium.net.PlayerInputFrame {aim:s.input.aim}
     input.count = s.input.tick_actions(mut input.actions)
     let before = peer.client.local_tick
     let joined = peer.client.welcome.is_some()
     std.mem.swap(mut peer.client.sim,mut s.sim)
-    peer.client.poll_and_step(mut peer.socket,std.sys.Clock.now()/1000000,input,run)
+    let now = std.sys.Clock.now()/1000000
+    if generation is .Some(gen) { peer.client.sync_dev_logic(gen) }
+    peer.client.poll_and_step(mut peer.socket,now,input,run)
     if joined != peer.client.welcome.is_some() { s.audio.stop_oneshots() }
-    peer.client.sample_remote_bones(0.0,mut s.presentation.remote_bones)
+    peer.client.sample_remote_poses(0.0,mut s.presentation.remote_roots,mut s.presentation.remote_bones)
     std.mem.swap(mut peer.client.sim,mut s.sim)
     if peer.client.local_tick != before {
         s.input.consume_tick()
         if s.sim.world.scene_load_requested() { s.request_scene_load(true) }
     }
-    if peer.client.rejected.is_some() { fail std.sys.io(.Invalid,"server rejected connection") }
     if peer.client.disconnected { fail std.sys.io(.Invalid,"server disconnected") }
-    if peer.client.welcome.is_none() && std.sys.Clock.now()-peer.started >= 5000000000 {
-        fail std.sys.io(.Invalid,"server handshake timeout")
+    if peer.client.rejected is .Some(reason) {
+        let retry = reason is .DevGenerationSkew {expected,got} && std.num.max(expected,got)-std.num.min(expected,got) == 1
+        if generation.is_none() || !retry { fail std.sys.io(.Invalid,"server rejected connection") }
+    }
+    if peer.client.welcome.is_none() {
+        // A reload can happen minutes into play. Give the new hello its own window.
+        if joined { peer.started = now }
+        if now-peer.started >= 5000 { fail std.sys.io(.Invalid,"server handshake timeout") }
     }
     peer.client.local_tick != before
 }

@@ -28,7 +28,11 @@ blood lint
 blood test
 ```
 
-See [`specs/README.md`](specs/README.md) for the complete specification index and 4-phase implementation roadmap.
+For a playable first project, follow the [game setup guide](docs/README.md#bootstrap) and use `myce new ../courtyard --showcase --engine "$PWD"` from the engine root. Press **Tab** in a development build to inspect the world and send an [anchored instruction](docs/mcp-and-director.md) to a connected agent.
+
+The [gameplay API](docs/gameplay-api.md) covers components, scene loading and probes. The [content guide](docs/world-and-content.md) covers material kits, media import and export. For an older game, follow the [upgrade steps](docs/README.md#updating-an-existing-game) before loading new hot modules.
+
+See the [specification index](specs/README.md) for the architecture and implementation roadmap.
 
 ---
 

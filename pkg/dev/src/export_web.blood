@@ -32,7 +32,7 @@ fn web_adapter(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, name: str
     read_text("$dir/web.mjs")?
 }
 
-fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str, env: Option<Vec<str>>, role:str = "")
+fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str, env: Option<Vec<str>>, role:str = "", version:str = "")
     -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let out = web_adapter(root,locked,"sgl.net",env)?
     for adapter in ["sgl.gpu","sgl.input"] {
@@ -41,7 +41,7 @@ fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str,
     }
     out.push("\nconst wasmURL = ${std.json.encode(wasm)};\n")
     if !role.is_empty() {
-        let hello = mycelium.protocol.Hello {role:role.clone(),title:"Browser"}
+        let hello = mycelium.protocol.Hello {role:role.clone(),title:"Browser",web_release:version.clone()}
         let message = mycelium.protocol.GameMessage.BrowserHello {hello,proof:""}
         let json = message.to_json() ?? fail problem("browser hello")
         out.push("\nconst greeting = $json;\n")
@@ -235,7 +235,6 @@ async function start(openControls) {
   }
   function render(dt,now) {
     if (!control?.active) gamepads.poll();
-    else if (!connect) dt = 0;
     if (!device) {
       if (game.mycelium_step(dt) === -1) throw Error("Game connection rejected or disconnected");
       if (game.mycelium_render_frame(frame,canvas.width,canvas.height)) throw Error("Cannot render game");
@@ -346,7 +345,7 @@ async function start(openControls) {
       },
       disconnect(index) { game.mycelium_gamepad(index,-1,0,0,0,0,0,0); }
     });
-    if (!events.signal.aborted) control = openControls?.(game,stop,listen,releaseInputs);
+    if (!events.signal.aborted) control = openControls?.(game,stop,listen,releaseInputs,gpu,device,!!connect);
     if (events.signal.aborted) {
       control?.close();
       return session();
@@ -420,6 +419,12 @@ async function start(openControls) {
   focus();
   function draw(now) {
     if (events.signal.aborted) return;
+    // Keep the submitted frame, source slots and world together until the
+    // clicked sample is mapped. The next draw still accounts for this time.
+    if (control?.reading) {
+      request = requestAnimationFrame(draw);
+      return;
+    }
     try {
       if (!resize()) {
         last = undefined;
@@ -438,7 +443,15 @@ async function start(openControls) {
           if (game.mycelium_net_recv(packet, event.bytes.length)) throw new Error("Invalid game packet");
         } else throw new Error("WebSocket " + event.kind);
       }
+      // Even a zero-duration standalone frame runs the initial setup tick.
+      // Preserve button edges for the network player until the socket opens.
+      if (connect && !online) {
+        last = undefined;
+        request = requestAnimationFrame(draw);
+        return;
+      }
       const compilation = render(last === undefined ? 0 : now-last,now);
+      if (device) control?.reportScene();
       // Standalone excludes compilation time. Online prediction and polling keep ticking.
       last = compilation && !online ? undefined : now;
       pumpAudio();

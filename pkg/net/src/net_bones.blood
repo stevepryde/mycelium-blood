@@ -1,17 +1,27 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.net
 
-const BONE_DELAY_TICKS: u64 = 2
+const DISPLAY_DELAY_TICKS: u64 = 2
 
-// Allocate history only on a rig's first override. A removed component or
-// recycled AOI slot invalidates its samples but retains the backing store.
-fn Replica.record_bones(mut e: Replica, tick: u64, row: [u8]) {
-    if row.is_empty() && e.bones.is_none() { return }
-    let samples = e.bones.take() ?? sgl.core.SnapshotBuffer.new<mycelium.api.BonePose3d>(12,
-        sgl.core.Playback { delay_ticks: BONE_DELAY_TICKS, max_extrapolation_ticks: 0 })
-    if row.is_empty() { samples.clear() }
-    else { let _ = samples.insert_recent(tick,mycelium.api.BonePose3d.read_bytes(row)) }
-    e.bones = .Some(move samples)
+// Display histories contain only received samples. An unrelated datagram
+// may have skipped this actor because another update used the byte budget.
+fn record_sample<T:std.Copy + std.Storable>(mut history: Option<sgl.core.SnapshotBuffer<T>>, tick: u64, move value: Option<T>) {
+    if value.is_none() && history.is_none() { return }
+    let samples = history.take() ?? sgl.core.SnapshotBuffer.new<T>(12,
+        sgl.core.Playback { delay_ticks: DISPLAY_DELAY_TICKS, max_extrapolation_ticks: 0 })
+    if move value is .Some(p) { let _ = samples.insert_recent(tick,move p) }
+    else { samples.clear() }
+    history = .Some(move samples)
+}
+
+fn blend_root(a: mycelium.api.WorldTransform3d, b: mycelium.api.WorldTransform3d, t: f32, size: f32)
+    -> mycelium.api.WorldTransform3d {
+    let start = mycelium.api.WorldPos3d { chunk:a.chunk, local:a.local.position }
+    let end = mycelium.api.WorldPos3d { chunk:b.chunk, local:b.local.position }
+    let p = start.add_offset(start.delta_to(end,size).scale(t),size)
+    mycelium.api.WorldTransform3d { chunk:p.chunk, local:mycelium.api.Transform3d {
+        position:p.local, rotation:a.local.rotation.normalize_or_identity().slerp(b.local.rotation.normalize_or_identity(),t),
+        scale:a.local.scale.lerp(b.local.scale,t) } }
 }
 
 fn blend_bones(a: mycelium.api.BonePose3d, b: mycelium.api.BonePose3d, t: f32) -> mycelium.api.BonePose3d {
@@ -25,19 +35,95 @@ fn blend_bones(a: mycelium.api.BonePose3d, b: mycelium.api.BonePose3d, t: f32) -
     pose
 }
 
-/// Fill the presenter's local-ID overrides without writing interpolated
-/// values into replicated rows, prediction state or the simulation digest.
-pub fn NetClient.sample_remote_bones(c: NetClient, alpha: f32,
-    mut out: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
-    out.clear()
+fn NetClient.reset_avatar_display(mut c: NetClient) {
+    c.previous_avatar = .None
+    c.correction = sgl.core.Correction.new(c.correction.fade())
+}
+
+// Resolve cuts before a different tick can clear the lens or reparent it.
+// Keep the camera's cut tick so late siblings can resolve the revised rig.
+fn NetClient.apply_cuts(mut c: NetClient, next_tick: u64 = 0) {
+    let cut = c.replicas.pending_cut_tick
+    if cut == next_tick { return }
+    // A newer reliable baseline can precede a delayed sibling in this poll.
+    // Resolve that baseline before starting another batch for the cut tick.
+    let resume = next_tick != 0 && next_tick <= c.replicas.latest_cut_tick
+    if cut == 0 && !resume { return }
+    c.replicas.pending_cut_tick = if resume { next_tick } else { 0 }
+    let before = c.avatar_pose()
+    c.replicas.rebind(mut c.sim.world)
+    c.sim.hierarchy.update(mut c.sim.world,c.sim.physics.chunk_size)
+    if cut == 0 { return }
+    let avatar = c.avatar_index()
+    // A removed transform drops out of the parent chain. Compare the cached
+    // and recomposed endpoints before prediction, preserving later corrections.
+    if avatar is .Some(i) && c.replicas.items[i].root_cut_tick == cut && before != c.avatar_pose() {
+        c.previous_avatar = .None
+    }
+    let own = false
+    for camera in 0..c.replicas.items.len() {
+        if c.replicas.items[camera].cut_tick != cut { continue }
+        let i = camera
+        while avatar != .Some(i) && c.sim.hierarchy.pose_parent(c.replicas.items[i].local).is_some() {
+            let parent = c.replicas.items[i].parent ?? break
+            i = c.replicas.indices.lookup(parent) ?? break
+        }
+        // A late pivot can select a different root. Once a root has
+        // snapped, preserve its later samples and corrections.
+        if c.replicas.items[i].root_cut_tick >= cut { continue }
+        c.replicas.items[i].root_cut_tick = cut
+        if avatar == .Some(i) { own = true; continue }
+        let root = c.replicas.items[i].transform(c.replicas.pose) ?? continue
+        // In a later poll a split root update can replace this same-tick
+        // hold. Never backdate a newer reliable baseline to the cut.
+        let tick = std.num.max(cut,c.replicas.items[i].received)
+        c.replicas.items[i].snapshots.clear()
+        let _ = c.replicas.items[i].snapshots.insert_recent(tick,mycelium.api.WorldPos3d { chunk:root.chunk,local:root.local.position })
+        if c.replicas.items[i].roots is .Some(history) && !history.is_empty() {
+            record_sample(mut c.replicas.items[i].roots,tick,.None)
+            record_sample(mut c.replicas.items[i].roots,tick,.Some(root))
+        }
+    }
+    if own { c.reset_avatar_display() }
+}
+
+fn NetClient.avatar_pose(c: NetClient) -> Option<mycelium.api.WorldTransform3d> {
+    let pose = c.sim.hierarchy.pose(c.avatar()?)?
+    let p = pose.position.add_offset(c.correction.offset(),c.sim.world.chunk_size())
+    .Some(mycelium.api.WorldTransform3d { chunk:p.chunk, local:mycelium.api.Transform3d {
+        position:p.local,rotation:pose.rotation,scale:pose.scale } })
+}
+
+/// Sample remote snapshots and the corrected predicted avatar separately.
+/// Neither display pose enters the ECS, prediction history or simulation digest.
+pub fn NetClient.sample_remote_poses(c: NetClient, alpha: f32,
+    mut roots: Map<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>,
+    mut bones: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
+    roots.clear()
+    bones.clear()
     if c.welcome.is_none() { return }
+    let size = c.sim.world.chunk_size()
+    if c.avatar() is .Some(id) && c.avatar_pose() is .Some(current) {
+        // Interpolate the two corrected tick endpoints once, without the
+        // remote playback delay. Prediction may replay many ticks in a poll.
+        let previous = c.previous_avatar ?? current
+        roots.insert(id,if previous == current || alpha >= 1.0 { current } else { blend_root(previous,current,alpha,size) })
+    }
     let tick = c.replicas.display_tick
     let fraction = if tick > c.replicas.newest_tick { 0.0f32 } else { alpha }
     for e in c.replicas.items {
+        if e.roots is .Some(roots_history) && c.sim.hierarchy.pose_parent(e.local).is_none() {
+            let value = roots_history.sample_with(tick,fraction,{ a,b,t => blend_root(a,b,t,size) },{ p,_ => p })
+            if value is .Some(sample) {
+                match sample {
+                    .Early(p) | .Interpolated(p) | .Extrapolated(p) | .Held(p) => roots.insert(e.local,p),
+                }
+            }
+        }
         let .Some(history) = e.bones else { continue }
         let value = history.sample_with(tick,fraction,blend_bones,{ pose,_ => pose }) ?? continue
         match value {
-            .Early(p) | .Interpolated(p) | .Extrapolated(p) | .Held(p) => out.insert(e.local,p),
+            .Early(p) | .Interpolated(p) | .Extrapolated(p) | .Held(p) => bones.insert(e.local,p),
         }
     }
 }

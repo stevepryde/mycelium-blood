@@ -62,10 +62,17 @@ myce help
 | `world.annotations.json` | Shared Director notes, rules and instructions. |
 | `pkg/game_logic/package.blood`, `pkg/game_logic/src/game.blood` | Game dependencies and authored Blood. Local snapshots also include engine runtime packages under `pkg/`. |
 | `pkg/game_logic/src/generated_manifest.blood`, `pkg/game_logic_hot/` | Generated registrations, codecs and hot adapter. |
-| `shells/client/`, `shells/client_dev/`, `shells/client_web/` | Release native, development native and browser clients. |
+| `shells/client/`, `shells/client_dev/` | Native release and development clients. |
+| `shells/client_web/`, `shells/client_web_dev/` | Browser release and development clients. Only development links the Director. |
 | `shells/server/`, `shells/dev/` | Multiplayer server and project-pinned dev host. |
 | `world/prefabs/sample.prefab.ron`, `world/regions/start.region.ron`, `world/tuning/` | Entity templates, stamps and tuner overrides. |
 | `assets/`, `shaders/`, `tapes/` | Source media, WGSL and regression recordings. |
+
+## Updating an existing game
+
+This engine uses Blood 0.0.25, logic ABI 4 and gameplay protocol 4. Rebuild clients, server and hot modules together. To update an older scaffold, create a fresh sibling project with the same template and dependency mode. Use its workspace entries, matching engine and SGL revisions, shell packages and hot adapter as the reference. Keep game-specific callbacks and content. For a local snapshot, refresh the engine packages too.
+
+Run `myce gen` and `myce check` in the game root. `myce gen` refreshes registration and the hot adapter. `myce init` refreshes editor and agent integrations. Neither command replaces custom shells.
 
 ## Local multiplayer
 

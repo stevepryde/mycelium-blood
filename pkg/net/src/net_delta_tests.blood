@@ -153,7 +153,7 @@ test "a fresh hello discards waiting splits and restores the configured packet b
     let _ = heard(c.sim.world,0,[])
 }
 
-test "remote bone playback holds its last weight when delayed snapshots resume" {
+test "remote root and bone playback hold when delayed snapshots resume" {
     let (client,server) = sgl.net.memory_duplex()
     defer client.release()
     defer server.release()
@@ -162,25 +162,42 @@ test "remote bone playback holds its last weight when delayed snapshots resume" 
     defer s.release()
     defer c.release()
     let actor = place(mut s.sim.world,math.Vec3.ZERO)
+    let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
     let display = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
     c.poll_and_step(mut client,0,PlayerInputFrame {},{ _,_,_,_,_ => })
     let last = 0.0f32
     for t in 1..18u64 {
         if t != 13 && t != 14 {
-            put_rig(mut s.sim.world,actor,(s.sim.world.tick()+1).to_f32()/16.0)
+            let x = (s.sim.world.tick()+1).to_f32()
+            set_pose(mut s.sim.world,actor,mycelium.api.WorldTransform3d { local:mycelium.api.Transform3d.from_xyz(x,0.0,0.0) })
+            put_rig(mut s.sim.world,actor,x/16.0)
             s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
         }
         c.poll_and_step(mut client,t,PlayerInputFrame {},{ _,_,_,_,_ => })
         let id = c.local_entity(actor).get()?
         for alpha in [0.0f32,0.5] {
-            c.sample_remote_bones(alpha,mut display)
+            c.sample_remote_poses(alpha,mut roots,mut display)
             let weight = display.lookup(id).get()?.weight
             assert weight >= last
+            assert roots.lookup(id).get()?.local.position.x == weight*16.0
             if t == 12 { assert weight == (10.0+alpha)/16.0 }
             if t == 14 || t == 15 { assert weight == 12.0/16.0 }
             if t == 17 { assert weight == (13.0+alpha)/16.0 }
             last = weight
         }
+    }
+    // A cut jumps immediately and must not rewind to a pre-cut sample
+    // when the camera flag drops one tick later.
+    let local = c.local_entity(actor).get()?
+    let row = [0u8;28]
+    for t in 18..20u64 {
+        mycelium.api.Camera3d {camera_cut:t == 18}.write_bytes(mut row)
+        store(mut s.sim.world,actor,"camera3d",row)
+        set_pose(mut s.sim.world,actor,mycelium.api.WorldTransform3d { local:mycelium.api.Transform3d.from_xyz(2.0,0.0,0.0) })
+        s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+        c.poll_and_step(mut client,t,PlayerInputFrame {},{ _,_,_,_,_ => })
+        c.sample_remote_poses(0.5,mut roots,mut display)
+        assert roots.lookup(local).get()?.local.position.x == 2.0
     }
 }
 

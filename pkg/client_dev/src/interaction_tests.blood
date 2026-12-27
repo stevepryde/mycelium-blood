@@ -11,13 +11,24 @@ test "Tab releases gameplay in both simulation roles" {
             sgl.gpu_mock.Record.reset(67108864)
             let s = session(role)?
             defer DevSession.release(move s)
-            assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
-            cycle(mut s,[press(.KeyW)])?
+            let network = role == .Client
+            assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => },network)? == .LoadingGate
+            assert s.step_frame([press(.KeyW)],.None,[],frame(),{ _,_,_,_,_ => },network)? == .Rendered && s.settle_frame(true)
             let hash = mycelium.schema.fnv1a_64("move_forward")
-            assert s.session.sim.world.input().action(0,hash).held
-            cycle(mut s,[press(.Tab)])?
-            let released = s.session.sim.world.input().action(0,hash)
-            assert !released.held && released.value == 0.0
+            let actions = [mycelium.ecs.Action {hash:0,held:false,value:0.0}]
+            if network {
+                assert s.session.input.tick_actions(mut actions) == 1
+                assert actions[0].hash == hash && actions[0].held && actions[0].value == 1.0
+                s.session.sim.world.visit({ v,_ => assert v.players().is_empty() })
+            } else { assert s.session.sim.world.input().action(0,hash).held }
+            assert s.step_frame([press(.Tab)],.None,[],frame(),{ _,_,_,_,_ => },network)? == .Rendered && s.settle_frame(true)
+            if network {
+                assert s.session.input.tick_actions(mut actions) == 0
+                s.session.sim.world.visit({ v,_ => assert v.players().is_empty() })
+            } else {
+                let released = s.session.sim.world.input().action(0,hash)
+                assert !released.held && released.value == 0.0
+            }
         }
     }
 }
@@ -26,17 +37,24 @@ test "MCP reports the failed transaction before the next successful frame" {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         sgl.gpu_mock.Record.reset(67108864)
-        let s = session(.Standalone)?
+        let s = session(.Standalone,true)?
         defer DevSession.release(move s)
+        // Warm the empty scene so the first call into damage belongs to step_sim.
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate && !s.session.is_loading()
         host_message(mut s,.SwapLogic { generation:1,dylib_path:mycelium.loader.fixture(tmp,"SYSTEM_TRAP")? })
         let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
         let .Some(cid) = s.session.sim.world.resolve_id("health") else { assert false; return }
         assert s.session.sim.world.insert_raw(id,cid,[44u8,0,0,0])
-        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        let before = s.session.sim.world.state_digest()
         s.outgoing.clear()
         host_message(mut s,.Request { id:4,tool:"step_sim",args:std.json.Value.parse("{}")? })
-        assert s.outgoing[0] is .SystemPanicked { system_slug:"damage",rolled_back:true,.. }
-        assert s.tick() == 0 && s.outgoing[1] is .Response { id:4,.. }
+        assert s.outgoing[0] is .SystemPanicked { tick:0,system_slug:"damage",rolled_back:true,.. }
+        assert s.tick() == 0 && s.session.sim.world.state_digest() == before && !s.session.sim.world.scene_load_requested()
+        let .Response { id:4,outcome:.Ok(items) } = s.outgoing[1] else { assert false; return }
+        let .Text(text) = items[0] else { assert false; return }
+        let report = std.json.Value.parse(text)?
+        assert report.get_view("faulted") is .Some(.Bool(true))
+        assert report.get_view("ticks_run") is .Some(ticks) && ticks.as_u64() == .Some(0)
         cycle(mut s,[])?
         assert s.tick() == 1 && s.outgoing.len() == 2
     }
@@ -99,7 +117,7 @@ test "timeline, real picks, focus, composer, tuning and teleport use client even
         cycle(mut s,[click(true,90.0),click(false,90.0),.Text {codepoint:104},.Text {codepoint:105}])?
         assert s.director.editor.typing() && s.director.editor.draft == "hi"
         assert s.outgoing[0] is .DirectorFocus { inner } && inner.pins[0].entity == .Some(id.raw())
-        let saved = s.step_with_capture([press(.ControlLeft),press(.KeyS),up(.ControlLeft)],.None,[],frame(),{ _,_,_,_,_ => },false,
+        let saved = s.step_with_capture([press(.ControlLeft),press(.KeyS),up(.ControlLeft)],.None,[],frame(),{ _,_,_,_,_ => },false,{ _,_,_,_ => false },
             { _,r,_,_ =>
                 if r.width != r.height { return .Err(error("View unavailable")) }
                 .Ok(mycelium.director.Readback {rgba:Vec.filled(r.width.to_u64()*r.height.to_u64()*4,255u8)})
@@ -457,7 +475,7 @@ test "Director reopens an archived camera, before image and clip without steppin
         assert s.director.editor.typing()
         s.director.camera.pose.local.position = math.Vec3.new(5.0,6.0,10.0)
         s.text("Review these ticks")
-        let result = s.step_with_capture([press(.ControlLeft),press(.KeyS),up(.ControlLeft)],.None,[],frame(),{ _,_,_,_,_ => },false,
+        let result = s.step_with_capture([press(.ControlLeft),press(.KeyS),up(.ControlLeft)],.None,[],frame(),{ _,_,_,_,_ => },false,{ _,_,_,_ => false },
             { shot,r,_,_ =>
                 if shot.sim.world.state_digest() != expected { return .Err(error("Captured live world")) }
                 .Ok(mycelium.director.Readback {rgba:Vec.filled(r.width.to_u64()*r.height.to_u64()*4,255u8)})

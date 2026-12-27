@@ -10,13 +10,51 @@ fn install(mut s: mycelium.sim.Simulation, m: mycelium.api.ModuleManifest) -> [u
     assert (try s.apply_module_manifest(m)).is_ok()
     s.replication_schema_digest()
 }
+test "network generation probe joins exported and already reloaded servers" {
+    for gen in [2u64,0] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: gen != 0, logic_generation: gen })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer NetServer.release(move s)
+        defer NetClient.release(move c)
+        for t in 0..8 {
+            c.sync_dev_logic(2)
+            memory_tick(mut s,mut c,mut server,mut client,t)
+            // The host checks for terminal rejection after every poll.
+            assert c.rejected.is_none()
+        }
+        assert c.welcome is .Some(w) && w.logic_generation == gen && c.avatar().is_some() && s.players() == 1
+    }
+}
+test "network generation probe retries only adjacent installed builds" {
+    for installed in [1u64,3,4] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true, logic_generation: 2 })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer NetServer.release(move s)
+        defer NetClient.release(move c)
+        c.sync_dev_logic(installed)
+        for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t*16) }
+        assert c.rejected == .Some(.DevGenerationSkew { expected: 2, got: installed }) && s.players() == 0
+        if installed == 1 { c.sync_dev_logic(2) }
+        else { s.set_logic_generation(installed,s.sim.replication_schema_digest()) }
+        for t in 5..30 { memory_tick(mut s,mut c,mut server,mut client,t*16) }
+        if installed == 4 { assert c.welcome.is_none() && s.players() == 0 }
+        else { assert c.welcome.is_some() && c.avatar().is_some() && s.players() == 1 }
+    }
+}
 test "network client and server first reload suspend gameplay on replicated additions and removals" {
     for client_first in [true,false] {
         let (client,server) = sgl.net.memory_duplex()
         defer client.release()
         defer server.release()
         let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true })
-        let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: true })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        c.sync_dev_logic(0)
         defer NetServer.release(move s)
         defer NetClient.release(move c)
         for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
@@ -26,8 +64,8 @@ test "network client and server first reload suspend gameplay on replicated addi
             let m = manifests[gen-1]
             let now = gen*20
             if client_first {
-                let digest = install(mut c.sim,m)
-                c.set_logic_generation(gen,digest)
+                let _ = install(mut c.sim,m)
+                c.sync_dev_logic(gen)
             } else {
                 let digest = install(mut s.sim,m)
                 s.set_logic_generation(gen,digest)
@@ -36,17 +74,19 @@ test "network client and server first reload suspend gameplay on replicated addi
             let tick = c.sim.world.tick()
             for t in now..now+4 { memory_tick(mut s,mut c,mut server,mut client,t) }
             assert c.welcome.is_none() && c.sim.world.tick() == tick
+            c.sim.world.visit({ v,_ => assert v.players().is_empty() && v.player_avatar(1).is_none() })
             if client_first {
                 let digest = install(mut s.sim,m)
                 s.set_logic_generation(gen,digest)
             } else {
-                let digest = install(mut c.sim,m)
-                c.set_logic_generation(gen,digest)
+                let _ = install(mut c.sim,m)
+                c.sync_dev_logic(gen)
             }
             if gen == 1 { store(mut s.sim.world,avatar,"rank",[77,0,0,0]) }
             for t in now+4..now+13 { memory_tick(mut s,mut c,mut server,mut client,t) }
             assert c.welcome is .Some(w) && w.logic_generation == gen && w.avatar_entity == .Some(avatar)
             let .Some(local) = c.avatar() else { assert false; return }
+            c.sim.world.visit({ v,_ => assert v.player_avatar(1) == .Some(local) })
             if gen == 1 {
                 let row = [0u8;4]
                 assert c.sim.world.resolve_id("rank") is .Some(cid) && c.sim.world.read_raw(local,cid,mut row) && row[0] == 77

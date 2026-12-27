@@ -11,13 +11,14 @@ impl ExperimentHost for BlockingHost {
             let _ = host.resume.recv_timeout(5000000000)
         }
     }
+    fn generate(host:BlockingHost,i:u64,ctx:mycelium.api.ChunkGenCtx,mut out:mycelium.api.ChunkGenOutput) {}
     fn probe(host:BlockingHost,mut sim:mycelium.sim.Simulation,i:u64,tick:u64) -> Option<mycelium.api.ProbeOutcome> {
         .Some(mycelium.api.ProbeOutcome { passed:sim.seed != 4,ticks_run:tick })
     }
 }
 fn host_message(mut s:DevSession,m:mycelium.protocol.HostMessage)
     needs { std.sys.Fs,std.sys.Clock,std.sys.Process,sgl.gpu.Driver,mycelium.loader.Native } {
-    s.handle_host(m,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
+    s.handle_host(m,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })
 }
 test "Director delivery errors clear on a matching retry without masking compiler diagnostics" {
     provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
@@ -46,7 +47,7 @@ test "Director delivery discards unsent focus changes when the control socket is
         s.toggle()
         cycle(mut s,[])?
         assert s.outgoing.any({ m => m is .DirectorFocus { .. } })
-        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })?
+        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })?
         assert s.outgoing.is_empty()
     }
 }
@@ -130,5 +131,182 @@ test "fork probe leaves rendering and heartbeat delivery active until worker com
         let report = std.json.Value.parse(text)?
         assert report.get_view("seed") is .Some(seed) && seed.as_u64() == .Some(11)
         assert report.get_view("passed") is .Some(.Bool(true))
+    }
+}
+
+// Stand in for a GPU that has evicted source slot one and drawn one
+// procedural triangle in slot two. Exercise the worker's real layer codec.
+priv fn serve_views(jobs:std.sync.Channel<Experiment>,started:std.sync.Channel<u64>,resume:std.sync.Channel<u64>)
+    needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
+    serve_experiments(jobs,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,ctx,_,mut out =>
+        if ctx.chunk.x == 30 {
+            let _ = started.try_send(std.perf.thread_id())
+            let _ = resume.recv_timeout(5000000000)
+        }
+        let mesh = mycelium.api.ChunkVisualMesh {
+            positions:[math.Vec3.new(1.0,1.0,2.0),math.Vec3.new(5.0,1.0,2.0),math.Vec3.new(3.0,5.0,2.0)],indices:[0,1,2]}
+        out.meshes.push(mycelium.api.ProcMeshData {tag:"rock",mesh})
+        true
+    },{ shot,r,_,_ =>
+        let .Some(scene) = shot.scene else { return .Err(error("no scene")) }
+        assert scene.history_preview && shot.sim.visual_meshes.len() == 1
+        let mesh = shot.sim.visual_meshes[0]
+        let n = r.width.to_u64()*r.height.to_u64()
+        let p = mycelium.render.gpu.Pick {entity:.None,lineage:mesh.lineage}
+        let frame = mycelium.director.Readback {origin:mesh.chunk,rgba:Vec.filled(4*n,shot.sim.seed.to_u8()),
+            ids:Vec.filled(n,2u32),depth:Vec.filled(n,3.0f32),normals:Vec.filled(n*3,0.0f32),sources:[.None,.Some(p)]}
+        frame.normals[3*(32*r.width.to_u64()+32)+1] = 1.0
+        let wire = Vec.new<u8>()
+        if (try encode_still(mut wire,frame,[r.width,r.height])).is_err() { return .Err(error("capture encoding failed")) }
+        .Ok(decode_still(wire,r) ?? return .Err(error("capture decoding failed")))
+    })
+}
+test "worker stills keep heartbeats active and preserve fork and live pixel provenance across out-of-order completion" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.session.sim.configure_visuals(0,0)
+        let _ = s.session.sim.apply_module_manifest(mycelium.api.ModuleManifest {
+            procgen_stages:[mycelium.api.ProcGenDescriptor {slug:"quarry"}] })?
+        let started = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move started)
+        let resume = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move resume)
+        let slow = s.open_workers()
+        defer drain(move slow)
+        scope {
+            let task = fork { serve_views(slow,started,resume) }
+            defer { slow.close(); resume.close(); std.tasks.Task.join_ok(move task) }
+            host_message(mut s,.Request {id:1,tool:"observe_view",args:std.json.Value.parse(
+                r#"{"width":64,"height":64,"eye_chunk":[30,0,0],"eye_local":[3,3,5]}"#)?})
+            let .Ok(worker) = started.recv_timeout(3000000000) else { assert false; return }
+            assert worker != std.perf.thread_id()
+            host_message(mut s,.HeartbeatPing(55))
+            assert s.outgoing.len() == 1 && s.outgoing[0] is .HeartbeatPong {seq:55,..}
+            host_message(mut s,.Request {id:2,tool:"fork_world",args:std.json.Value.parse(r#"{"from":"fresh_seed:91"}"#)?})
+            let fast = s.open_workers()
+            defer drain(move fast)
+            host_message(mut s,.Request {id:3,tool:"observe_view",args:std.json.Value.parse(
+                r#"{"width":64,"height":64,"eye_chunk":[-7,0,0],"eye_local":[3,3,5]}"#)?})
+            host_message(mut s,.Request {id:4,tool:"observe_view",args:std.json.Value.parse(
+                r#"{"target":"fork-1","width":64,"height":64,"eye_chunk":[19,0,0],"eye_local":[3,3,5]}"#)?})
+            fast.close()
+            serve_views(fast,started,resume)
+            s.collect_workers()
+            assert s.outgoing[2] is .Response {id:3,outcome:.Ok(_)} && s.outgoing[3] is .Response {id:4,outcome:.Ok(_)}
+        }
+        s.collect_workers()
+        assert s.outgoing[4] is .Response {id:1,outcome:.Ok(_)}
+        assert s.session.sim.visual_meshes.is_empty()
+        for target in ["live","fork-1"] {
+            let .Some(last) = s.observation(target) else { assert false; return }
+            let hit = last.frame.pick(last.request,32,32,s.session.sim.world.chunk_size()).get()?
+            assert hit.normal == math.Vec3.Y && hit.world_pos.chunk.x == (if target == "live" { -7 } else { 19 })
+            assert last.frame.rgba[0] == (if target == "live" { 7 } else { 91 })
+            s.outgoing.clear()
+            host_message(mut s,.Request {id:5,tool:"pick_pixel",args:std.json.Value.parse("{\"target\":\"$target\",\"x\":32,\"y\":32}")?})
+            let .Response {id:5,outcome:.Ok(items)} = s.outgoing[0] else { assert false; return }
+            let .Text(text) = items[0] else { assert false; return }
+            let info = std.json.Value.parse(text)?.get("lineage_info")?
+            let origin = mycelium.protocol.LineageInfo.from_json(info.encode())?
+            assert origin is .ProcGen {stage_slug,chunk,rule_tag,..} && stage_slug == "quarry" &&
+                rule_tag == "rock" && chunk == hit.world_pos.chunk
+        }
+        let more = s.open_workers()
+        defer drain(move more)
+        s.outgoing.clear()
+        host_message(mut s,.Request {id:6,tool:"observe_view",args:std.json.Value.parse(
+            r#"{"target":"fork-1","preset":"before_after","width":64,"height":64}"#)?})
+        host_message(mut s,.Request {id:7,tool:"pick_pixel",args:std.json.Value.parse(r#"{"width":96,"x":32,"y":32}"#)?})
+        assert s.outgoing.is_empty()
+        more.close()
+        serve_views(more,started,resume)
+        s.collect_workers()
+        assert s.outgoing[0] is .Response {id:6,outcome:.Ok(_)} && s.outgoing[1] is .Response {id:7,outcome:.Ok(_)}
+    }
+}
+
+// Drawing the first frame suspends the encoder. A held action consumes RNG,
+// making missing or shifted inputs observable in the replay's world digest.
+priv fn dash_system(i:u64,f:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],
+    mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+    if v.action_held(0,mycelium.schema.fnv1a_64("dash")) { let _ = v.random_u64() }
+}
+priv fn serve_sequence(jobs:std.sync.Channel<Experiment>,started:std.sync.Channel<u64>,resume:std.sync.Channel<u64>)
+    needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
+    serve_experiments(jobs,dash_system,{ _,_,_ => .None },{ _,_,_,_ => false },{ frame,_,_,mut pixels =>
+        if frame.index == 0 {
+            let _ = started.try_send(std.perf.thread_id())
+            let _ = resume.recv_timeout(5000000000)
+        }
+        std.slice.fill(mut pixels,frame.sim.world.tick().to_u8())
+        .Ok(mycelium.director.Readback {rgba:[]})
+    })
+}
+test "live sequence clips replay committed inputs off thread while the host keeps ticking" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        s.tools.process_id = "player-1"
+        let _ = s.session.sim.apply_module_manifest(mycelium.api.ModuleManifest {
+            systems:[mycelium.api.SystemDescriptor {slug:"dash"}] })?
+        assert s.step_frame([],.None,[],frame(),dash_system)? == .LoadingGate
+        cycle(mut s,[])?
+        let jobs = s.open_workers()
+        defer drain(move jobs)
+        let started = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move started)
+        let resume = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move resume)
+        let digest = ""
+        scope {
+            let task = fork { serve_sequence(jobs,started,resume) }
+            defer { resume.close(); jobs.close(); std.tasks.Task.join_ok(move task) }
+            let args = std.json.Value.parse(r#"{"target":"player-1","capture_clip":true,"steps":[{"step":"hold_action","action":"dash","ticks":2},{"step":"wait_ticks"},{"step":"assert","predicate":{"kind":"entity_count","component":"world_transform3d","op":"gt","value":0}},{"step":"wait_ticks","ticks":20}]}"#)?
+            s.handle_host(.Request {id:12,tool:"run_sequence",args},dash_system,{ _,_,_ => .None },{ _,_,_,_ => false },
+                { _,_,_,_ => .Err(error("host capture")) })
+            assert s.tick() == 4 && s.outgoing.is_empty()
+            digest = s.session.sim.world.state_digest().to_hex()
+            let .Ok(worker) = started.recv_timeout(3000000000) else { assert false; return }
+            assert worker != std.perf.thread_id()
+            cycle(mut s,[])?
+            host_message(mut s,.HeartbeatPing(44))
+            s.collect_workers()
+            assert s.outgoing.len() == 1 && s.outgoing[0] is .HeartbeatPong {seq:44,tick:5}
+        }
+        s.collect_workers()
+        assert s.tick() == 5 && s.outgoing.len() == 2
+        let .Response {id:12,outcome:.Ok(items)} = s.outgoing[1] else { assert false; return }
+        let .Text(text) = items[0] else { assert false; return }
+        let report = std.json.Value.parse(text)?
+        assert report.get("passed")? == .Bool(false) && report.get("message")? == .Str("assertion failed")
+        assert report.get("final_tick")?.as_u64() == .Some(4) && report.get("digest")? == .Str(digest.clone())
+        let clip = report.get("clip")?
+        let digests = clip.get("tick_digests")?
+        assert digests.len() == 3 && digests.at(2)? == .Str(digest)
+        assert clip.get("frames")?.as_u64() == .Some(2)
+        assert std.sys.Fs.exists(clip.get("mp4_path")?.as_str() ?? "")? && std.sys.Fs.exists(clip.get("filmstrip_path")?.as_str() ?? "")?
+    }
+}
+test "live sequence clips refuse a closed queue before mutation and cancel zero tick captures" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let jobs = s.open_workers()
+        defer drain(move jobs)
+        host_message(mut s,.Request {id:1,tool:"run_sequence",args:std.json.Value.parse(r#"{"capture_clip":true,"steps":[]}"#)?})
+        assert s.outgoing[0] is .Response {id:1,outcome:.Ok(_)}
+        jobs.close()
+        host_message(mut s,.Request {id:2,tool:"run_sequence",args:std.json.Value.parse(r#"{"capture_clip":true,"steps":[{"step":"wait_ticks","ticks":3}]}"#)?})
+        assert s.tick() == 0 && s.outgoing[1] is .Response {id:2,outcome:.Error(_)}
+        serve_experiments(jobs,dash_system,{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("unexpected capture")) })
+        s.collect_workers()
+        assert s.outgoing.len() == 2
     }
 }

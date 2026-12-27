@@ -74,7 +74,7 @@ test "capture FFmpeg multiplexes a 60 Hz sound bug and cleans up temporary files
         let config = ClipConfig {width:64,height:32,fps:30,tick_hz:60,total_ticks:24,output_mp4:path.clone(),
             filmstrip_png:.Some(sheet.clone()),max_filmstrip_frames:8}
         let calls = 0u64
-        let report = capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ frame,s,mut pixels =>
+        let report = capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_,_ => false },{ frame,s,mut pixels =>
             assert s.sim.world.tick() == frame*2+1
             calls += 1
             for v in mut pixels { v = (frame+10).to_u8() }
@@ -107,7 +107,7 @@ test "capture FFmpeg multiplexes a 60 Hz sound bug and cleans up temporary files
         config.output_mp4 = tmp.join("bad.mp4")?
         config.ffmpeg_program = tmp.join("missing-ffmpeg")?
         config.total_ticks = 2
-        let bad = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+        let bad = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_,_ => false },{ _,_,_ => .None })
         assert bad is .Err(.Video(.EncoderNotFound(_)))
         assert std.sys.Fs.list(tmp.path())?.len() == 2
         config.include_audio = false
@@ -115,7 +115,7 @@ test "capture FFmpeg multiplexes a 60 Hz sound bug and cleans up temporary files
         config.ffmpeg_program = "ffmpeg"
         config.output_mp4 = tmp.join("silent.mp4")?
         config.fps = 90
-        let silent = capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })?
+        let silent = capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_,_ => false },{ _,_,_ => .None })?
         assert silent.frames == 3 && std.sys.Fs.read(config.output_mp4)?.len() > 100
         assert std.sys.Fs.list(tmp.path())?.len() == 3
     }
@@ -133,7 +133,7 @@ test "capture rejects aliases before stepping or creating the output directory" 
         let config = ClipConfig {width:64,height:32,fps:60,tick_hz:60,total_ticks:1,output_mp4:"$dir/alias.mp4"}
         for name in ["./alias.mp4","nested/../alias.mp4"] {
             config.filmstrip_png = .Some("$dir/$name")
-            let result = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+            let result = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_,_ => false },{ _,_,_ => .None })
             assert result is .Err(.InvalidConfig)
             assert sim.world.tick() == 0 && std.sys.Fs.list(tmp.path())?.is_empty()
         }
@@ -142,13 +142,13 @@ test "capture rejects aliases before stepping or creating the output directory" 
         let link = tmp.join("redirect")?
         std.sys.Fs.symlink(child,link)?
         config.filmstrip_png = .Some("$link/../missing/../alias.mp4")
-        let linked = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+        let linked = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_,_ => false },{ _,_,_ => .None })
         assert linked is .Err(.InvalidConfig) && sim.world.tick() == 0 && std.sys.Fs.list(dir)?.len() == 1
         let other = tmp.join("other.png")?
         std.sys.Fs.write(config.output_mp4,[7u8])?
         std.sys.Fs.link_os(std.path.OsPath.from_str(config.output_mp4),std.path.OsPath.from_str(other))?
         config.filmstrip_png = .Some(other.clone())
-        let hard = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+        let hard = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_,_ => false },{ _,_,_ => .None })
         assert hard is .Err(.InvalidConfig) && sim.world.tick() == 0
         assert std.sys.Fs.read(other)? == [7u8]
     }
@@ -163,12 +163,12 @@ test "capture failed tenth render preserves a playable MP4 and removes every tem
         defer mycelium.sim.Simulation.release(move sim)
         let audio = AudioBridge.offline()
         let config = ClipConfig {width:64,height:32,fps:60,tick_hz:60,total_ticks:12,output_mp4:tmp.join("original.mp4")?,include_audio:false}
-        let _ = capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })?
+        let _ = capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_,_ => false },{ _,_,_ => .None })?
         let original = std.sys.Fs.read(config.output_mp4)?
         assert std.text.from_utf8_slice(original[4..8])? == "ftyp"
         for include in [false,true] {
             config.include_audio = include
-            let result = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ frame,_,mut rgba =>
+            let result = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_,_ => false },{ frame,_,mut rgba =>
                 if frame == 9 { fail CaptureError.InvalidFrame }
                 for pixel in mut rgba { pixel = 127 }
                 .None
@@ -179,7 +179,7 @@ test "capture failed tenth render preserves a playable MP4 and removes every tem
         config.include_audio = false
         config.filmstrip_png = .Some(tmp.join("bad.png")?)
         config.filmstrip_cols = std.u32.MAX
-        let failed = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_ => .None })
+        let failed = try capture_clip(mut sim,mut audio,AssetSource.new(),config,repeat_sound,{ _,_,_,_ => false },{ _,_,_ => .None })
         assert failed is .Err(.Image(.InvalidDimensions))
         assert std.sys.Fs.read(config.output_mp4)? == original && std.sys.Fs.list(tmp.path())?.len() == 1
     }
@@ -204,7 +204,7 @@ test "capture warmed simulation, digest, sound bounce, filmstrip and streaming a
             let volume = if f.tick == 60 { 0.25f32 } else { 0.5f32 }
             mycelium.api.PlaySoundEvent {clip:mycelium.schema.AssetId {value:9},volume}.write_bytes(mut bytes)
             q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
-        },{ frame,_,mut rgba =>
+        },{ _,_,_,_ => false },{ frame,_,mut rgba =>
             // Equal frame and tick rates. Consecutive callbacks bracket the entire hot loop.
             if frame == mycelium.ecs.SOUND_EVENT_RING_CAP { baseline = std.perf.heap_allocs() }
             if frame > mycelium.ecs.SOUND_EVENT_RING_CAP { assert std.perf.heap_allocs()-baseline == 0 }
@@ -240,7 +240,7 @@ test "a one-second capture preserves audible sound emitted on the final tick" {
                 mycelium.api.PlaySoundEvent {clip:mycelium.schema.AssetId {value:42},volume:1.0}.write_bytes(mut bytes)
                 q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
             }
-        },{ _,_,_ => .None })?
+        },{ _,_,_,_ => false },{ _,_,_ => .None })?
         assert report.audio.peak_dbfs > -6.0 && report.audio.voice_events.len() == 1 && report.audio.voice_events[0].tick == 60
         let pcm_path = tmp.join("decoded.s16")?
         let decode = std.sys.command("ffmpeg")

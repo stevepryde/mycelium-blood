@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+fn web_shell(name:str,development:bool) -> str {
+    let shell = "namespace $name\n$WEB"
+    if development { shell.push(WEB_PREVIEW) }
+    shell.push(WEB_RENDER)
+    if development { shell.push(",owner.director.camera,preview,owner.director.active,true") }
+    shell.push(WEB_END)
+    if !development { shell.push(WEB_OWNER) }
+    move shell
+}
+
+const WEB_OWNER:str = r#"
+linear struct Owner { game:mycelium.web.Session }
+fn Owner.new(move game:mycelium.web.Session) -> Owner { Owner {game} }
+fn Owner.release(move o:Owner) needs { sgl.gpu.Driver,sgl.audio.Driver } {
+    let Owner {game} = move o
+    game.release()
+}
+fn Owner.frame_time(mut _o:Owner,dt:f32) -> f32 { dt }
+fn Owner.actor(mut o:Owner) -> Option<(f32,f32)> { live_actor(mut o.game) }
+"#
+
+const WEB_PREVIEW:str = r#"if !owner.director.preview.is_empty() {
+            let scene = owner.director.scene
+            seconds = scene.tick.to_f64()/owner.game.simulation().world.tick_hz().to_f64()
+            if !scene.has_camera && scene.actors.is_empty() && scene.sprites.is_empty() && scene.texts.is_empty() &&
+                owner.actor() is .Some(point) {
+                owner.director.scene.sprites.push(mycelium.web.actor_sprite(point,w,h))
+            }
+        }
+        let preview = owner.director.presentation()
+        "#
+
+const WEB_DIRECTOR:str = r#"namespace client_web_dev
+
+linear struct Owner {
+    game:mycelium.web.Session,
+    director:mycelium.director.Browser = mycelium.director.Browser.new(),
+}
+fn Owner.new(move game:mycelium.web.Session) -> Owner {
+    mycelium.director.record_history(mut game.local)
+    Owner {game}
+}
+fn Owner.release(move o:Owner) needs { sgl.gpu.Driver,sgl.audio.Driver } {
+    let Owner {game,director} = move o
+    director.release()
+    game.release()
+}
+fn Owner.frame_time(mut o:Owner,dt:f32) -> f32 {
+    o.director.advance(o.game.simulation(),dt,{ i,f,ids,mut v,mut q => game_logic.run_system(i,f,ids,mut v,mut q) })
+    if o.director.paused() { 0.0 } else { dt }
+}
+fn Owner.actor(mut o:Owner) -> Option<(f32,f32)> {
+    if o.director.preview.is_empty() { return live_actor(mut o.game) }
+    mycelium.web.actor_position(mut o.director.preview[0].snapshot.world,.None,{ v,visit => game_logic.visit_actors(v,visit) })
+}
+
+@export("mycelium_scene_changed")
+pub fn scene_changed() -> i32 needs { State } {
+    with_owner({ mut o =>
+        if o.director.scene_changed(o.game.visual_failure(),o.game.render_status(),o.game.asset_source()) { 1 } else { 0 }
+    })
+}
+
+@export("mycelium_director")
+pub fn director(input:[u8],mut out:[u8]) -> i32 needs { State } {
+    with_owner({ mut o =>
+        o.director.request(o.game.simulation(),o.game.asset_source(),o.game.camera(),o.game.bridge(),o.game.is_loading(),input,mut out,
+            { i,f,ids,mut v,mut q => game_logic.run_system(i,f,ids,mut v,mut q) })
+    })
+}
+"#

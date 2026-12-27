@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.web
+
+test "supervised WebGPU preserves the loading HUD for bad terrain and failed preloads while release stops" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        let bundle = mycelium.schema.pack_bundle([])?
+        for terrain in [true,false] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let .Some(s) = move Session.new(bundle,1,60,32.0,mycelium.schema.InputConfig {},mycelium.schema.default_action_bindings()) else { assert false; return }
+            defer s.release()
+            let clip = mycelium.schema.AssetId.from_path("missing.wav")
+            if terrain {
+                let _ = s.local.apply_module_manifest(mycelium.api.ModuleManifest {
+                    procgen_stages:[mycelium.api.ProcGenDescriptor {slug:"hills"}] })?
+                s.local.configure_visuals(0,0)
+            } else {
+                let row = Vec.zeroed_u8(mycelium.api.PreloadAsset3d.ROW_SIZE)
+                mycelium.api.PreloadAsset3d.audio(clip).write_bytes(mut row)
+                let id = s.local.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+                assert s.local.world.resolve_id("preload_asset3d") is .Some(preload) && s.local.world.insert_raw(id,preload,row)
+            }
+            assert s.init_gpu(1,2,64,64,3) == 0
+            // A saved Director camera and clean replay must never replace the
+            // live load set, even if they arrive in the middle of preparation.
+            let replay = mycelium.render.gpu.Presentation.new()
+            replay.primary.pose.chunk.x = 10
+            for i in 0..3 {
+                let supervised = i < 2
+                let code = s.render_gpu(1,51,64,64,50.0,0.05,{ _,_ => },{ _,_,_,_,_ => },{ _,ctx,_,mut out =>
+                    if ctx.chunk.x != 0 { return true }
+                    out.height_grid_resolution = 7
+                    out.height_samples = Vec.filled<mycelium.api.TerrainSample>(64,mycelium.api.TerrainSample {height:0.0,material_id:0})
+                    true
+                },if i == 1 { .Some(replay.primary.clone()) } else { .None },
+                    if i == 1 { .Some(replay) } else { .None },i == 1,supervised)
+                if supervised {
+                    assert code == 1 && s.is_loading() && s.draw_loading(2,51,64,64) == 0
+                    if terrain { assert s.visual_failure() == .Some(mycelium.schema.ChunkCoord.ZERO) }
+                    else { assert s.render_status() is .Some(status) && status.failed_kind == .Audio && status.failed_asset == clip }
+                } else if terrain { assert code == -4 } else { assert code == -3 }
+            }
+        }
+    }
+}

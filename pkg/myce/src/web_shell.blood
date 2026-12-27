@@ -23,7 +23,7 @@ void mycelium_drop(uint32_t p, uint32_t n) { blood_free((void *)p,n); }
 #endif
 "#
 
-const WEB: str = r#"namespace client_web
+const WEB: str = r#"
 
 extern service State {
     fn handle() -> u64 = "mycelium_handle"
@@ -45,7 +45,7 @@ pub fn free(ptr: u32, len: u32) {
 pub fn shutdown() {
     provide { State,sgl.gpu.Driver,sgl.audio.Driver } {
         let old = State.swap(0)
-        if old != 0 { mycelium.web.Session.release(std.hot.box_into_inner<mycelium.web.Session>(old)) }
+        if old != 0 { Owner.release(std.hot.box_into_inner<Owner>(old)) }
     }
 }
 
@@ -54,21 +54,26 @@ pub fn init(bundle: [u8]) -> i32 needs { State,sgl.gpu.Driver,sgl.audio.Driver }
     let reader = mycelium.schema.BundleReader.from_bytes(bundle) ?? return 1
     let cfg = config(reader) ?? return 2
     let session = mycelium.web.Session.new(bundle,cfg.world_seed,cfg.tick_hz,cfg.chunk_size.to_f32(),cfg.input,cfg.actions) ?? return 3
+    session.local.configure_visuals(cfg.sim_radius.to_u32(),cfg.render_radius.to_u32())
     if !mount(mut session.local,reader) { session.release(); return 4 }
-    match move std.hot.try_box_new(move session) {
+    match move std.hot.try_box_new(Owner.new(move session)) {
         .Err(s) => { s.release(); return 5 },
         .Ok(id) => {
             let old = State.swap(id)
-            if old != 0 { mycelium.web.Session.release(std.hot.box_into_inner<mycelium.web.Session>(old)) }
+            if old != 0 { Owner.release(std.hot.box_into_inner<Owner>(old)) }
             0
         },
     }
 }
 
-fn update(f: (mut mycelium.web.Session) -> i32) -> i32 needs { State } {
+fn with_owner(f: (mut Owner) -> i32) -> i32 needs { State } {
     let id = State.handle()
     if id == 0 { return -1 }
-    std.hot.with_box_mut<mycelium.web.Session,i32>(id,f)
+    std.hot.with_box_mut<Owner,i32>(id,f)
+}
+
+fn update(f: (mut mycelium.web.Session) -> i32) -> i32 needs { State } {
+    with_owner({ mut owner => f(mut owner.game) })
 }
 
 @export("mycelium_connect")
@@ -93,25 +98,16 @@ pub fn input(code: u32, down: u32, dx: f32, dy: f32) -> i32 needs { State } {
     update({ mut s => s.input(code,down,dx,dy) })
 }
 
-fn run_game(avatar:Option<mycelium.schema.EntityId>,welcome:Option<mycelium.net.ServerWelcome>,
-    i:u64,f:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
-    game_logic.run_system(i,f,ids,mut v,mut q)
-    if i == 0 && f.role == .Client && avatar is .Some(id) && welcome is .Some(w) {
-        game_logic.move_player(w.player_id,id,f,v,mut q)
-    }
-}
-
 @export("mycelium_step")
 pub fn step(dt_ms: f32) -> u32 needs { State } {
     if !dt_ms.is_finite() || dt_ms < 0.0 { return 0 }
     let tick = 0u32
-    let _ = update({ mut s =>
-        let avatar = s.client.avatar()
-        let welcome = s.client.welcome
-        if dt_ms > 0.0 { s.advance(std.num.min(dt_ms,250.0).to_f64(),{ i,f,ids,mut v,mut q =>
-            run_game(avatar,welcome,i,f,ids,mut v,mut q)
+    let _ = with_owner({ mut owner =>
+        let dt = if dt_ms > 0.0 { owner.frame_time(dt_ms) } else { 0.0 }
+        if dt > 0.0 { owner.game.advance(std.num.min(dt,250.0).to_f64(),{ i,f,ids,mut v,mut q =>
+            game_logic.run_system(i,f,ids,mut v,mut q)
         }) }
-        tick = if s.failed() { std.u32.MAX } else { s.tick() }
+        tick = if owner.game.failed() { std.u32.MAX } else { owner.game.tick() }
         0
     })
     tick
@@ -129,16 +125,11 @@ pub fn render(out: std.ffi.MutPtr<u32>, width: u32, height: u32) -> i32 {
     let aim = mycelium.api.PlayerAim {}
     let pulse = 0u32
     provide { State } {
-        if update({ mut s =>
-            let avatar = s.client.avatar()
-            let point = if s.client.welcome.is_some() {
-                mycelium.web.actor_position(mut s.client.sim.world,avatar,{ v,visit => game_logic.visit_actors(v,visit) })
-            } else {
-                mycelium.web.actor_position(mut s.local.world,.None,{ v,visit => game_logic.visit_actors(v,visit) })
-            }
+        if with_owner({ mut owner =>
+            let point = owner.actor()
             if point is .Some(pos) { x = pos.0; y = pos.1; visible = true }
-            pulse = s.tick()%32
-            aim = s.input.aim
+            pulse = owner.game.tick()%32
+            aim = owner.game.input.aim
             0
         }) != 0 { return -1 }
     }
@@ -168,12 +159,25 @@ pub fn init_gpu(device:u64,queue:u64,w:u32,h:u32,format:u32) -> i32 needs { Stat
 
 @export("mycelium_render_gpu")
 pub fn render_gpu(encoder:u64,target:u64,w:u32,h:u32,dt:f32,elapsed:f64) -> i32 needs { State,sgl.gpu.Driver } {
-    update({ mut s =>
-        let avatar = s.client.avatar()
-        let welcome = s.client.welcome
-        s.render_gpu(encoder,target,w,h,dt,elapsed,{ v,visit => game_logic.visit_actors(v,visit) },{ i,f,ids,mut v,mut q =>
-            run_game(avatar,welcome,i,f,ids,mut v,mut q)
-        }) })
+    with_owner({ mut owner =>
+        let delta = owner.frame_time(dt)
+        let seconds = elapsed
+        "#
+
+const WEB_RENDER:str = r#"owner.game.render_gpu(encoder,target,w,h,delta,seconds,{ v,visit => game_logic.visit_actors(v,visit) },{ i,f,ids,mut v,mut q =>
+            game_logic.run_system(i,f,ids,mut v,mut q)
+        },{ i,ctx,_,mut out => game_logic.generate_chunk(i,ctx,mut out); true }"#
+
+const WEB_END:str = r#") })
+}
+
+fn live_actor(mut s:mycelium.web.Session) -> Option<(f32,f32)> {
+    if s.client.welcome.is_some() {
+        let avatar = s.avatar_pose()
+        mycelium.web.actor_position(mut s.client.sim.world,avatar,{ v,visit => game_logic.visit_actors(v,visit) })
+    } else {
+        mycelium.web.actor_position(mut s.local.world,.None,{ v,visit => game_logic.visit_actors(v,visit) })
+    }
 }
 
 @export("mycelium_is_loading")

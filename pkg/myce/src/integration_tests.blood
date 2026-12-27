@@ -89,10 +89,14 @@ test "the first hot tick creates a healthy actor and survives a missing generati
         assert actors == 1
         assert rt.world.state_digest().to_hex() == "414a1ef874b336bb1f897e7b40399ceb25cef32e68ad0293488fdb98f34ca660"
         let _ = loader.swap_and_migrate(mut rt.world,3,CHUNK_LIBRARY)?
-        let payload = loader.generate_chunk(0,19,mycelium.schema.ChunkCoord.new(-5,0,0),64.0)?
-        assert std.bytes.load_u32_le(payload,0) == 8 && std.bytes.load_u64_le(payload,4) == 64
-        assert std.f32.from_bits(std.bytes.load_u32_le(payload,12)) == -5.0
-        assert std.bytes.load_u16_le(payload,16) == 19
+        let coord = mycelium.schema.ChunkCoord.new(-5,0,0)
+        for stage_seed in [7u64,(1u64 << 63) | 7] {
+            let payload = loader.generate_chunk(0,19,coord,64.0,stage_seed)?
+            assert std.bytes.load_u32_le(payload,0) == 8 && std.bytes.load_u64_le(payload,4) == 64
+            assert std.f32.from_bits(std.bytes.load_u32_le(payload,12)) == -5.0
+            assert std.bytes.load_u16_le(payload,16) == 19
+            assert std.bytes.load_u32_le(payload,18) == game_logic.first_height(stage_seed).to_bits()
+        }
     }
 }
 "#
@@ -133,12 +137,26 @@ pub fn bonus_actor<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
     })
 }
 
+pub fn first_height(stage_seed:u64) -> f32 {
+    let rng = sgl.core.Rng.from_seed(stage_seed)
+    rng.f32()
+}
+
 // @procgen(priority = -1)
 pub fn hills(ctx:mycelium.api.ChunkGenCtx,mut out:mycelium.api.ChunkGenOutput) {
     out.height_grid_resolution = 8
-    for _ in 0..64 {
-        out.height_samples.push(mycelium.api.TerrainSample { height:ctx.chunk.x.to_f32(),material_id:ctx.world_seed.to_u16() })
+    let rng = ctx.rng
+    for i in 0..64 {
+        let height = if i == 0 { ctx.chunk.x.to_f32() } else { rng.f32() }
+        out.height_samples.push(mycelium.api.TerrainSample { height,material_id:ctx.world_seed.to_u16() })
     }
+    if ctx.chunk != mycelium.schema.ChunkCoord.new(20,0,0) { return }
+    let mesh = mycelium.api.ChunkVisualMesh {
+        material_key:mycelium.schema.AssetId.from_path("assets/survey.mat.ron"), double_sided:true,
+        positions:[math.Vec3.new(2.0,2.0,2.0),math.Vec3.new(6.0,2.0,2.0),math.Vec3.new(4.0,6.0,2.0)],
+        normals:Vec.filled<math.Vec3>(3,math.Vec3.Z),uvs:[math.Vec2.ZERO,math.Vec2.X,math.Vec2.Y],indices:[0,1,2],
+    }
+    out.meshes.push(mycelium.api.ProcMeshData {tag:"survey",mesh:move mesh})
 }
 
 // @probe(description = "Read the new component through the hot module")
@@ -153,6 +171,7 @@ pub fn confirm_bonus<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
 }
 "#
     let updated = "${read(game)?}$extra"
+    std.sys.Fs.write_atomic("$root/assets/survey.mat.ron",SURVEY_GREEN)?
     std.sys.Fs.write_atomic(game,updated)?
     let schemas = call_tool(addr, "describe_schemas", empty)?
     assert schemas.encode().contains("extra_actor") && schemas.encode().contains("bonus")
@@ -164,6 +183,7 @@ pub fn confirm_bonus<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
     let _ = call_tool(addr,"commit_tuners",empty)?
     let committed = read(game)?
     assert committed == updated.replace("amount:u32 = 41","amount:u32 = 55")
+    verify_procedural_edit(root,addr,game,committed)?
     let _ = call_tool(addr,"describe_schemas",empty)?
     // A manual project owns its bridge. Exercise native link and ABI failures
     // without the generator repairing the intentionally broken adapter.
@@ -450,18 +470,24 @@ const wasm = await (await get("live.wasm")).arrayBuffer();
 assert.ok(WebAssembly.validate(wasm));
 const bundle = Buffer.from(await (await get("game.bundle")).arrayBuffer());
 assert.equal(bundle.toString("ascii",0,8),"MYCEBNDL");
-let reloads = 0, frame;
+let reloads = 0, frame, actor, copied;
+Object.defineProperty(navigator,"clipboard",{value:{writeText:async text => { copied = text; }}});
 globalThis.location = page;
 location.reload = () => reloads++;
 globalThis.addEventListener = () => {};
 globalThis.requestAnimationFrame = cb => { frame = cb; };
 globalThis.cancelAnimationFrame = () => {};
 const canvas = {width:64,height:36,addEventListener,getContext:() => ({
-  createImageData: (w,h) => ({data:new Uint8Array(w*h*4)}), putImageData() {}
+  createImageData: (w,h) => ({data:new Uint8Array(w*h*4)}),
+  putImageData(image) { actor = new Uint32Array(image.data.buffer).indexOf(0xffffffff); }
 })};
 class Element extends EventTarget {
-  value = ""; open = false; dataset = {};
-  toggleAttribute() {} replaceChildren() {} append() {} focus() {}
+  value = ""; open = false; dataset = {}; children = [];
+  get valueAsNumber() { return Number(this.value); }
+  reportValidity() { return true; }
+  toggleAttribute() {} setAttribute() {} focus() {}
+  replaceChildren() { this.children = []; }
+  append(...nodes) { this.children.push(...nodes); }
   showModal() { this.open = true; }
   close() { this.open = false; }
 }
@@ -497,12 +523,44 @@ try {
   }
   assert.equal(status.connected,true);
   assert.ok(status.last_tick > 0);
-  element("director-launch").dispatchEvent(new Event("click"));
+  const click = id => element("director-"+id).dispatchEvent(new Event("click"));
+  const api = session.instance.exports;
+  const first = actor, start = api.mycelium_step(0);
+  api.mycelium_input(258,1,0,0); // D
+  frame(140);
+  const middle = actor, end = api.mycelium_step(0);
+  frame(240);
+  api.mycelium_input(258,0,0,0);
+  const current = actor;
+  assert.ok(first > 0 && first < middle && middle < current);
+  click("launch");
   if (!status.director_bound) assert.equal(element("director-agent").textContent,"Agent offline");
   const unsupported = await tool("describe_schemas",{process:status.id},AbortSignal.timeout(5000));
   assert.equal(unsupported.isError,true);
   assert.match(unsupported.structuredContent.error,/not implemented/);
   const draft = element("director-draft");
+  draft.value = "Check the rightward movement";
+  draft.dispatchEvent(new Event("input"));
+  click("clip");
+  element("director-start").value = start;
+  element("director-end").value = end;
+  click("note");
+  for (let i=0;i<100 && draft.value;i++) await delay(50);
+  const saved = JSON.parse(await readFile("world.annotations.json","utf8")).find(n => n.text === "Check the rightward movement");
+  assert.equal(saved.tick,api.mycelium_step(0));
+  const entry = element("director-inbox").children.find(row => row.children[0].dataset.note === saved.id);
+  entry.children[0].onclick();
+  click("copy");
+  assert.equal(copied,saved.text+"\n\nMycelium annotation "+saved.id+" (tick "+saved.tick+")");
+  click("replay");
+  frame(250);
+  assert.equal(actor,first);
+  frame(380);
+  assert.equal(actor,middle);
+  click("back");
+  frame(400);
+  assert.equal(actor,current);
+  click("cancel");
   draft.value = "Keep this browser note";
   draft.dispatchEvent(new Event("input"));
   await writeFile("world/tuning/browser.ron","(health:27)");

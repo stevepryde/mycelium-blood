@@ -31,7 +31,7 @@ fn game_send(fd: std.os.Fd, msg: mycelium.protocol.GameMessage) needs { std.sys.
     try { send_bytes(fd, frame)? } catch { e => fail io(e) }
 }
 
-fn game_read(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> mycelium.protocol.HostMessage needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn game_read(fd: std.os.Fd, mut rx: std.bytes.Bytes, include_ping: bool = false) -> mycelium.protocol.HostMessage needs { std.sys.Net, std.sys.Clock } fails { Error } {
     let start = now_ms()
     while now_ms() - start < 4000 {
         match http.ws_decode_frame(rx, 1048576) {
@@ -39,7 +39,7 @@ fn game_read(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> mycelium.protocol.HostMe
                 rx.consume(consumed)
                 let text = std.text.from_utf8(frame.payload) ?? fail problem("bad frame")
                 let msg = try { mycelium.protocol.HostMessage.from_json(text)? } catch { e => fail problem(e.message) }
-                if msg is .HeartbeatPing(seq) { game_send(fd, .HeartbeatPong { seq, tick: 33 })? }
+                if !include_ping && msg is .HeartbeatPing(seq) { game_send(fd, .HeartbeatPong { seq, tick: 33 })? }
                 else { return msg }
             },
             .Incomplete => {
@@ -53,6 +53,57 @@ fn game_read(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> mycelium.protocol.HostMe
 
 fn game_hello() -> mycelium.protocol.Hello {
     mycelium.protocol.Hello { role: "standalone", process_id: .Some("demo"), title: "test" }
+}
+
+test "Welcome and heartbeat reach a game before a pending build is published" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        fixture(root, "12")?
+        let server = start_host(root, mycelium.protocol.EngineConfig { mcp_port: 0, watchdog_ms: 5000 })?
+        defer RunningHost.close(move server)?
+        let _ = server.host.register_external_process("demo", "standalone")?
+        let _ = server.host.register_external_process("cold", "standalone")?
+        scope {
+            // Drive publication explicitly, without a watcher racing the socket.
+            let task = fork { server.accept_loop(server.control, true) }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            std.sys.Fs.make_dir_all("$root/world")?
+            std.sys.Fs.write_atomic("$root/world/sample.ron", "(x:1)")?
+            let rx = std.bytes.Bytes.new()
+            server.host.sync_lock.with { mut guard =>
+                let _ = guard
+                // The compiler has a new generation, but the host hasn't committed it yet.
+                let result = server.host.compiler.sync_changes_detailed()?
+                let fd = connect_game(server.session.control_addr, "", .Hello(game_hello()))?
+                defer std.sys.Net.close_quiet(move fd)
+                assert game_read(fd, mut rx)? is .Welcome
+                server.host.watchdog_step(true)
+                assert game_read(fd, mut rx, true)? is .HeartbeatPing(_)
+                let first = server.host.publish_changes(result)
+                assert game_read(fd, mut rx)? is .FilesChanged(paths) && paths.contains("world/sample.ron")
+                assert game_read(fd, mut rx)? is .SwapLogic { generation, dylib_path } &&
+                    generation == first.generation && first.last_dylib_path == .Some(dylib_path.clone())
+                server.host.watchdog_step(true)
+                assert game_read(fd, mut rx, true)? is .HeartbeatPing(_)
+                // A second game already read its assets, but is still opening
+                // its window and GPU while more than one change is published.
+                std.sys.Fs.write_atomic("$root/world/second.ron", "(y:2)")?
+                let _ = server.host.publish_changes(server.host.compiler.sync_changes_detailed()?)
+                let late = game_hello()
+                late.process_id = .Some("cold")
+                let cold = connect_game(server.session.control_addr, "", .Hello(late))?
+                defer std.sys.Net.close_quiet(move cold)
+                let late_rx = std.bytes.Bytes.new()
+                assert game_read(cold, mut late_rx)? is .Welcome
+                assert game_read(cold, mut late_rx)? is .FilesChanged(content) &&
+                    content.contains("world/sample.ron") && content.contains("world/second.ron")
+                assert game_read(cold, mut late_rx)? is .SwapLogic { generation, .. } && generation == first.generation
+            }
+        }
+    }
 }
 
 test "WebSocket rejects foreign origins and incompatible games, forwards after edits and survives build failure" {
@@ -149,6 +200,70 @@ test "silent game restarts once and cooldown suppresses a second failure" {
     }
 }
 
+
+test "supervised browser reloads once when its page predates the published role" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let server = start_host(t.path(), mycelium.protocol.EngineConfig { mcp_port: 0 })?
+        defer RunningHost.close(move server)?
+        let dir = "${t.path()}/.mycelium/web"
+        fixture(t.path(),"unknown_variable")?
+        let _ = server.host.sync_before_tool()?
+        for version in ["web-old","web-new","web-last"] {
+            std.sys.Fs.make_dir_all("$dir/.releases/$version")?
+        }
+        publish(dir,"web","web-old")?
+        let page = server.host.launch("one","web",.Build)?
+        let other = server.host.launch("two","web",.Build)?
+        let proof = server.host.issue_browser_proof("web",page.url ?? "") ?? fail problem("missing proof")
+        let second = server.host.issue_browser_proof("web",other.url ?? "") ?? fail problem("missing proof")
+        let old = mycelium.protocol.Hello {role:"web",process_id:.Some("one"),title:"Browser",web_release:"web-old"}
+        let fresh = mycelium.protocol.Hello {role:"web",process_id:.Some("two"),title:"Browser",web_release:"web-new"}
+        let addr = server.session.control_addr
+        let origin = server.host.web_origin
+        scope {
+            let task = fork { server.accept_loop(server.control,true) }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            server.host.sync_lock.with { mut guard =>
+                let _ = guard
+                let a = connect_game(addr,origin,.BrowserHello {hello:old.clone(),proof:proof.clone()})?
+                defer std.sys.Net.close_quiet(move a)
+                let rx = std.bytes.Bytes.new()
+                assert game_read(a,mut rx)? is .Welcome
+                assert game_read(a,mut rx)? is .BuildDiagnostics(errors) && errors > 0
+                fixture(t.path(),"42")?
+                let repaired = server.host.compiler.sync_changes_detailed()?
+                let _ = server.host.queue_build(server.host.compiler.build_status(), repaired)
+                // Another page loads the new release before the host queues notices.
+                publish(dir,"web","web-new")?
+                let b = connect_game(addr,origin,.BrowserHello {hello:fresh,proof:second})?
+                defer std.sys.Net.close_quiet(move b)
+                let other_rx = std.bytes.Bytes.new()
+                assert game_read(b,mut other_rx)? is .Welcome
+                server.host.web_published("web","web-new")
+                server.host.watchdog_step(true)
+                assert game_read(a,mut rx,true)? is .Restart
+                assert game_read(a,mut rx,true)? is .HeartbeatPing(_)
+                assert game_read(b,mut other_rx,true)? is .HeartbeatPing(_)
+                // Reconnect with an old draft after publication, then defer the
+                // resulting reload across another update on this connection.
+                let c = connect_game(addr,origin,.BrowserHello {hello:old,proof})?
+                defer std.sys.Net.close_quiet(move c)
+                let retry = std.bytes.Bytes.new()
+                assert game_read(c,mut retry)? is .Welcome
+                assert game_read(c,mut retry)? is .Restart
+                publish(dir,"web","web-last")?
+                server.host.web_published("web","web-last")
+                server.host.watchdog_step(true)
+                assert game_read(c,mut retry,true)? is .HeartbeatPing(_)
+                assert game_read(b,mut other_rx,true)? is .Restart
+                assert game_read(b,mut other_rx,true)? is .HeartbeatPing(_)
+            }
+        }
+    }
+}
 
 test "browser proof gates annotation edits and the watcher delivers asset bytes without a tool call" {
     provide { std.sys.Host, std.tasks.PoolTasks } {

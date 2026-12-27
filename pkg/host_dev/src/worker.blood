@@ -8,6 +8,9 @@ impl<G:Game> mycelium.client_dev.ExperimentHost for Workers<G> {
         mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
         Game.system(host.game,i,f,ids,mut v,mut q)
     }
+    fn generate(host:Workers<G>,i:u64,ctx:mycelium.api.ChunkGenCtx,mut out:mycelium.api.ChunkGenOutput) {
+        Game.generate(host.game,i,ctx,mut out)
+    }
     fn probe(host:Workers<G>,mut sim:mycelium.sim.Simulation,i:u64,tick:u64) -> Option<mycelium.api.ProbeOutcome> {
         Game.probe(host.game,mut sim,i,tick)
     }
@@ -22,28 +25,32 @@ fn readback(move p:mycelium.host.Pixels) -> mycelium.director.Readback {
 fn capture(mut renderer:mycelium.host.Capture,assets:mycelium.render.AssetSource,frame:mycelium.render.CaptureFrame,
     r:mycelium.director.ViewRequest,mut pixels:[u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>
     needs { sgl.gpu.Driver,sgl.host.Native } {
-    let copy = frame.sim.fork()
-    defer copy.release()
-    let scene = mycelium.render.gpu.Presentation.new()
-    scene.extract(mut copy,true)
-    if !r.include_hud { scene.sprites.clear(); scene.texts.clear() }
-    if (try renderer.submit(scene,assets,r.camera,[r.width,r.height],false,0.0,
-        copy.world.tick().to_f64()/copy.world.tick_hz().to_f64())) is .Err(e) { return .Err(failure(e.path)) }
-    match try renderer.collect(r.camera,mut pixels) {
-        .Ok(.Some(p)) => .Ok(readback(move p)),
-        .Ok(.None) => .Err(failure("incomplete readback")),
-        .Err(e) => .Err(failure(e.path)),
+    let .Some(scene) = frame.scene else { return .Err(failure("missing capture scene")) }
+    // A live sequence supplies the encoder's destination slice. Stills
+    // collect their own RGBA and diagnostic channels in the returned frame.
+    let clip = !pixels.is_empty()
+    let elapsed = if clip { frame.elapsed_seconds } else { frame.sim.world.tick().to_f64()/frame.sim.world.tick_hz().to_f64() }
+    if (try renderer.submit_chunks(scene,assets,frame.sim.visual_meshes,r.camera,[r.width,r.height],clip,
+        if clip { frame.frame_time_ms } else { 0.0 },elapsed,frame.reset)) is .Err(e) { return .Err(failure(e.path)) }
+    loop {
+        match try renderer.collect(r.camera,mut pixels) {
+            .Ok(.Some(p)) => return .Ok(readback(move p)),
+            .Ok(.None) => continue,
+            .Err(e) => return .Err(failure(e.path)),
+        }
     }
 }
 
-fn render_clip(mut c:mycelium.host.Capture,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
-    decoded:mycelium.client_dev.DecodedFrame,mut rgba:[u8]) -> mycelium.render.GpuTelemetry
+fn render_capture(mut c:mycelium.host.Capture,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
+    chunks:[mycelium.api.ChunkVisualMesh],decoded:mycelium.client_dev.DecodedFrame,mut reply:Vec<u8>) -> mycelium.render.GpuTelemetry
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
-    if decoded.reset { c.reset() }
-    c.submit(scene,assets,scene.primary,decoded.size,true,decoded.frame_time_ms,decoded.elapsed_seconds)?
+    c.submit_chunks(scene,assets,chunks,scene.primary,decoded.size,!decoded.still,decoded.frame_time_ms,decoded.elapsed_seconds,decoded.reset)?
+    if !decoded.still { reply.resize_u8(decoded.size[0].to_u64()*decoded.size[1].to_u64()*4,0) }
     loop {
-        if c.collect(scene.primary,mut rgba)? is .Some(p) {
-            return p.telemetry ?? fail std.sys.io(.Invalid,"capture telemetry")
+        if c.collect(scene.primary,mut reply)? is .Some(p) {
+            let telemetry = p.telemetry ?? fail std.sys.io(.Invalid,"capture telemetry")
+            if decoded.still { mycelium.client_dev.encode_still(mut reply,readback(move p),decoded.size)? }
+            return telemetry
         }
     }
 }
@@ -53,23 +60,25 @@ fn clip_worker() needs { std.sys.Stdio,sgl.host.Native,sgl.gpu.Driver } fails { 
     defer c.release()
     let scene = mycelium.render.gpu.Presentation.new()
     let assets = mycelium.render.AssetSource.new()
+    let chunks = Vec.new<mycelium.api.ChunkVisualMesh>()
     let input = std.bytes.Bytes.new()
-    let header = Vec.zeroed_u8(48)
-    let rgba = Vec.new<u8>()
+    let header = Vec.zeroed_u8(mycelium.client_dev.CAPTURE_HEADER_BYTES)
+    let reply = Vec.new<u8>()
     loop {
         input.clear()
         while input.len() < 8 {
             if std.sys.Stdio.read_in_max(mut input,8-input.len())? == 0 { return }
         }
         let length = std.bytes.load_u64_le(input,0)
+        if length > mycelium.client_dev.MAX_CLIP_PACKET_BYTES { fail std.sys.io(.Invalid,"clip frame too large") }
         input.clear()
         while input.len() < length {
             if std.sys.Stdio.read_in_max(mut input,length-input.len())? == 0 { return }
         }
-        let decoded = mycelium.client_dev.decode_frame(input,mut scene,mut assets) ?? fail std.sys.io(.Invalid,"clip data")
-        if decoded.size[0] > 16384 || decoded.size[1] > 16384 { fail std.sys.io(.Invalid,"clip dimensions") }
-        rgba.resize_u8(decoded.size[0].to_u64()*decoded.size[1].to_u64()*4,0)
-        match try render_clip(mut c,scene,assets,decoded,mut rgba) {
+        let decoded = mycelium.client_dev.decode_frame(input,mut scene,mut assets,mut chunks) ?? fail std.sys.io(.Invalid,"clip data")
+        let limit = if decoded.still { 2048u32 } else { 16384u32 }
+        if decoded.size[0] > limit || decoded.size[1] > limit { fail std.sys.io(.Invalid,"capture dimensions") }
+        match try render_capture(mut c,scene,assets,chunks,decoded,mut reply) {
             .Err(e) => {
                 header.put_u32_le(0,e.path.len().to_u32())
                 std.sys.Stdio.write_out(header)?
@@ -83,8 +92,9 @@ fn clip_worker() needs { std.sys.Stdio,sgl.host.Native,sgl.gpu.Driver } fails { 
                 header.put_u64_le(24,g.instances)
                 header.put_u64_le(32,g.chunks)
                 header.put_u64_le(40,(g.gpu_ms ?? -1.0).to_bits())
+                header.put_u64_le(48,reply.len())
                 std.sys.Stdio.write_out(header)?
-                std.sys.Stdio.write_out(rgba)?
+                std.sys.Stdio.write_out(reply)?
             },
         }
     }

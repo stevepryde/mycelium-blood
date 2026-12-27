@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.net
 
-pub const NET_PROTOCOL_VERSION: u32 = 3
+pub const NET_PROTOCOL_VERSION: u32 = 4
 pub const MAX_UNRELIABLE_DATAGRAM: u64 = 1168
 // One ACK mask byte covers every packet of the tick. DELTA byte 25
 // contains the packet index above the unchanged-avatar confirmation bit.
@@ -20,6 +20,28 @@ const INPUT: u8 = 9
 const DELTA: u8 = 10
 const ACK: u8 = 11
 const SOUNDS: u8 = 12
+
+// A 64 KiB message holds fewer than 2^15 six-byte row headers. The
+// spare count bit keeps root updates at their original twelve bytes.
+const HAS_PARENT: u16 = 0x8000
+@derive(Copy)
+struct EntityRecord {
+    id: mycelium.schema.EntityId, flags: mycelium.schema.EntityFlags,
+    parent: Option<mycelium.schema.EntityId>, count: u64,
+}
+fn read_entity(mut r: std.bytes.Reader) -> Option<EntityRecord> {
+    let id = mycelium.schema.EntityId.from_raw(r.u64_le()?)?
+    let flags = mycelium.schema.EntityFlags { value: r.u16_le()? }
+    if id.is_local() || flags.contains(mycelium.schema.EntityFlags.LOCAL_ONLY) { return .None }
+    let count = r.u16_le()?
+    let parent: Option<mycelium.schema.EntityId> = .None
+    if count & HAS_PARENT != 0 {
+        let p = mycelium.schema.EntityId.from_raw(r.u64_le()?)?
+        if p.is_local() || p == id { return .None }
+        parent = .Some(p)
+    }
+    .Some(EntityRecord { id,flags,parent,count:(count & 0x7fff).to_u64() })
+}
 
 fn fast_lane() -> sgl.net.Delivery {
     let .Some(lane) = sgl.net.Lane.new(1) else { return .LatestState }
@@ -115,9 +137,8 @@ pub struct PlayerInputFrame {
     pub actions: [mycelium.ecs.Action;8] = [mycelium.ecs.Action { hash: 0, held: false, value: 0.0 };8],
     pub count: u64 = 0,
 }
-fn PlayerInputFrame.apply(f: PlayerInputFrame, mut w: mycelium.ecs.World, player: u32) {
-    w.set_aim(player,f.aim)
-    w.replace_actions(player,f.actions[..f.count])
+fn PlayerInputFrame.apply(f: PlayerInputFrame, mut w: mycelium.ecs.World, player: u32, avatar: mycelium.schema.EntityId) {
+    w.set_network_input(player,avatar,f.aim,f.actions[..f.count])
 }
 fn PlayerInputFrame.canonical(mut f: PlayerInputFrame) -> bool {
     if f.count > 8 || !f.aim.yaw.is_finite() || !f.aim.pitch.is_finite() ||

@@ -1,11 +1,44 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.dev
 
-fn Process.send_build(mut p: Process, status: BuildStatus) {
+struct PublishedBuild {
+    generation: u64 = 0,
+    last_dylib_path: Option<str> = .None,
+    errors: Option<u64> = .None,
+}
+
+fn BuildStatus.publication(status: BuildStatus) -> PublishedBuild {
+    PublishedBuild {
+        generation: status.generation,
+        last_dylib_path: status.last_dylib_path.clone(),
+        errors: if status.last_build_ok { .None } else { .Some(status.diagnostics.len()) },
+    }
+}
+
+fn Process.send_build(mut p: Process, status: PublishedBuild) {
     if !p.browser && status.last_dylib_path is .Some(path) {
         p.queue.push(.SwapLogic { generation: status.generation, dylib_path: path.clone() })
     }
-    if !status.last_build_ok { p.queue.push(.BuildDiagnostics(status.diagnostics.len())) }
+    if status.errors is .Some(count) { p.queue.push(.BuildDiagnostics(count)) }
+}
+
+fn Process.check_release(mut p: Process, target: str) {
+    if p.web_release is .Some(version) && target != ".releases/$version" {
+        p.queue.push(.Restart)
+        // A draft may defer reload across further publications. One request
+        // loads the latest files, and each reconnect reports its own version.
+        p.web_release = .None
+    }
+}
+
+// Each role goes live independently. Attach can already see the new link
+// while publish() is retiring the old directory outside the process lock.
+fn Host.web_published(h: Host, role: str, version: str) {
+    h.state.with { mut s =>
+        for p in mut s.processes {
+            if p.info.role == role && p.info.state == "running" { p.check_release(".releases/$version") }
+        }
+    }
 }
 
 pub fn Host.sync_before_tool(h: Host) -> BuildStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
@@ -13,48 +46,69 @@ pub fn Host.sync_before_tool(h: Host) -> BuildStatus needs { std.sys.Fs, std.sys
     // observe new stamps before the corresponding control messages are queued.
     h.sync_lock.with { mut guard =>
         let _ = guard
-        let result = h.compiler.sync_changes_detailed()?
-        let status = h.compiler.build_status()
-        let ready = std.BTreeSet.new<str>()
-        let failed = std.BTreeSet.new<str>()
-        if result.code == .Built || !result.content.paths.is_empty() {
-            let roles = h.state.with { mut s =>
-                let roles = std.BTreeSet.new<str>()
-                for p in s.processes {
-                    if p.browser && !p.external && p.info.state == "running" { let _ = roles.insert(p.info.role.clone()) }
+        h.publish_changes(h.compiler.sync_changes_detailed()?)
+    }
+}
+
+// Publish the native build and its diagnostics before any web release goes
+// live. A fresh page can connect as soon as its link changes, even while the
+// next role compiles. Never hold the process lock during those builds.
+fn Host.queue_build(h: Host, status: BuildStatus, result: SyncResult) -> std.BTreeSet<str> {
+    let rebuild_web = result.code == .Built || !result.content.paths.is_empty()
+    h.state.with { mut s =>
+        let roles = std.BTreeSet.new<str>()
+        s.published = status.publication()
+        for p in mut s.processes {
+            if p.info.state != "running" { continue }
+            if p.browser && !p.external {
+                if rebuild_web { let _ = roles.insert(p.info.role.clone()) }
+                else if p.info.connected && result.code == .Failed {
+                    p.queue.push(.BuildDiagnostics(std.num.max(1u64, status.diagnostics.len())))
                 }
-                roles
+                continue
             }
-            while roles.pop_first() is .Some(role) {
-                match try h.build_web(role) {
-                    .Ok(_) => { let _ = ready.insert(role.clone()) },
-                    .Err(e) => { let _ = failed.insert(role.clone()); h.fault(role,e.message) },
+            if !p.info.connected {
+                // A native launch reads content before opening the GPU and
+                // connecting. Keep edits until it can reload the latest bytes.
+                if !p.browser {
+                    for path in result.content.paths { let _ = p.pending_files.insert(path.clone()) }
                 }
+                continue
+            }
+            if !result.content.paths.is_empty() {
+                if p.browser { p.queue.push(.Content(result.content.files.clone())) }
+                else { p.queue.push(.FilesChanged(result.content.paths.clone())) }
+            }
+            if result.code == .Built {
+                if p.browser { p.queue.push(.Restart) } else { p.send_build(s.published) }
+            } else if result.code == .Failed {
+                p.queue.push(.BuildDiagnostics(status.diagnostics.len()))
             }
         }
-        h.state.with { mut s =>
-            for p in mut s.processes {
-                if !p.info.connected || p.info.state != "running" { continue }
-                if p.browser && !p.external {
-                    if ready.contains(p.info.role) { p.queue.push(.Restart) }
-                    else if failed.contains(p.info.role) || result.code == .Failed {
+        roles
+    }
+}
+
+// Caller holds sync_lock through the outbox update and all web rebuilds.
+fn Host.publish_changes(h: Host, result: SyncResult) -> BuildStatus needs { std.sys.Fs, std.sys.Process } {
+    let status = h.compiler.build_status()
+    // A child may already be reading assets between spawn and registration.
+    let roles = if result.content.paths.is_empty() { h.queue_build(status, result) } else {
+        h.lifecycle.with { mut guard => let _ = guard; h.queue_build(status, result) }
+    }
+    while roles.pop_first() is .Some(role) {
+        if (try h.build_web(role)) is .Err(e) {
+            h.fault(role,e.message)
+            h.state.with { mut s =>
+                for p in mut s.processes {
+                    if p.browser && !p.external && p.info.role == role && p.info.connected && p.info.state == "running" {
                         p.queue.push(.BuildDiagnostics(std.num.max(1u64, status.diagnostics.len())))
                     }
-                    continue
-                }
-                if !result.content.paths.is_empty() {
-                    if p.browser { p.queue.push(.Content(result.content.files.clone())) }
-                    else { p.queue.push(.FilesChanged(result.content.paths.clone())) }
-                }
-                if result.code == .Built {
-                    if p.browser { p.queue.push(.Restart) } else { p.send_build(status) }
-                } else if result.code == .Failed {
-                    p.queue.push(.BuildDiagnostics(status.diagnostics.len()))
                 }
             }
         }
-        status
     }
+    status
 }
 
 pub fn Host.sync_from_watcher(h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -64,44 +118,71 @@ pub fn Host.sync_from_watcher(h: Host) needs { std.sys.Fs, std.sys.Process, std.
 fn Host.attach(h: Host, hello: mycelium.protocol.Hello, browser: bool, proof: str) -> (str, u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     if hello.incompatibility() is .Some(reason) { fail problem(reason) }
     let .Some(id) = hello.process_id else { fail problem("missing process id") }
+    if id.is_empty() { fail problem("missing process id") }
+    // A child may connect between spawn_io and registration of its pid.
+    let session: Option<(str, u64)> = h.lifecycle.with { mut guard =>
+        let _ = guard
+        if browser && (h.state.with { mut s => s.processes[s.index(id)?].external }) { return .None }
+        .Some(h.accept_game(id, hello, browser, proof)?)
+    }
+    if session is .Some(pair) { return pair }
+    // External previews snapshot files on attach. Wait for any pending content
+    // publication outside lifecycle, then recheck the launch and proof.
     h.sync_lock.with { mut guard =>
         let _ = guard
-        let status = h.compiler.build_status()
-        h.state.with { mut s =>
-            if id.is_empty() { fail problem("missing process id") }
-            let i = s.index(id)?
-            let p = s.processes[i]
-            if p.info.state != "running" || p.browser != browser {
-                fail problem("invalid launch credentials")
-            }
-            if !p.external && p.info.pid.is_some() && hello.pid != p.info.pid {
-                fail problem("child PID mismatch")
-            }
-            if p.proof != proof || (browser && !p.issued) { fail problem("invalid launch credentials") }
-            let role = p.info.role
-            let client = !browser && (role == "standalone" || role == "client")
-            if role != hello.role && !(client && (hello.role == "standalone" || hello.role == "client")) {
-                fail problem("expected role $role")
-            }
-            let files = Vec.new<mycelium.protocol.ContentFile>()
-            if browser && p.external {
-                let fresh = snapshot(h.root)?
-                files = payloads(h.root, fresh.content.keys_cloned(), fresh)?
-            }
-            s.processes[i].disconnect()
-            s.processes[i].info.connected = true
-            if s.processes[i].external { s.processes[i].info.pid = hello.pid }
-            s.processes[i].started_at = now_ms()
-            s.processes[i].last_pong = s.sequence
-            s.processes[i].queue.push(.Welcome)
-            if browser && s.processes[i].external { s.processes[i].queue.push(.Content(move files)) }
-            s.processes[i].send_build(status)
-            let thread = s.processes[i].thread.clone()
-            if !thread.is_empty() && s.deliveries.any({ job => job.thread == thread && job.active }) {
-                s.report(thread, .Busy, .None)
-            }
-            (id.clone(), s.processes[i].epoch)
+        h.lifecycle.with { mut launch =>
+            let _ = launch
+            h.accept_game(id, hello, browser, proof)?
         }
+    }
+}
+
+fn Host.accept_game(h: Host, id: str, hello: mycelium.protocol.Hello, browser: bool, proof: str) -> (str, u64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    h.state.with { mut s =>
+        let i = s.index(id)?
+        let p = s.processes[i]
+        if p.info.state != "running" || p.browser != browser {
+            fail problem("invalid launch credentials")
+        }
+        if !p.external && p.info.pid.is_some() && hello.pid != p.info.pid {
+            fail problem("child PID mismatch")
+        }
+        if p.proof != proof || (browser && !p.issued) { fail problem("invalid launch credentials") }
+        let role = p.info.role
+        let client = !browser && (role == "standalone" || role == "client")
+        if role != hello.role && !(client && (hello.role == "standalone" || hello.role == "client")) {
+            fail problem("expected role $role")
+        }
+        let files = Vec.new<mycelium.protocol.ContentFile>()
+        let target = ""
+        if browser && p.external {
+            let fresh = snapshot(h.root)?
+            files = payloads(h.root, fresh.content.keys_cloned(), fresh)?
+        } else if browser {
+            target = try { std.sys.Fs.read_link("${h.root}/.mycelium/web/$role")? } catch { e => fail io(e) }
+        }
+        s.processes[i].disconnect()
+        s.processes[i].info.connected = true
+        if s.processes[i].external { s.processes[i].info.pid = hello.pid }
+        s.processes[i].started_at = now_ms()
+        s.processes[i].last_pong = s.sequence
+        s.processes[i].queue.push(.Welcome)
+        if browser && s.processes[i].external { s.processes[i].queue.push(.Content(move files)) }
+        if !s.processes[i].pending_files.is_empty() {
+            let paths = Vec.new<str>()
+            while s.processes[i].pending_files.pop_first() is .Some(path) { paths.push(move path) }
+            s.processes[i].queue.push(.FilesChanged(move paths))
+        }
+        s.processes[i].send_build(s.published)
+        if browser && !s.processes[i].external {
+            s.processes[i].web_release = .Some(hello.web_release.clone())
+            s.processes[i].check_release(target)
+        }
+        let thread = s.processes[i].thread.clone()
+        if !thread.is_empty() && s.deliveries.any({ job => job.thread == thread && job.active }) {
+            s.report(thread, .Busy, .None)
+        }
+        (id.clone(), s.processes[i].epoch)
     }
 }
 

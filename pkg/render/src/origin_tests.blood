@@ -36,3 +36,38 @@ test "distant origin shifts retire lights and water until their bounds fit again
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }
+
+test "remote root drives hierarchy descendants without double interpolation or changing the simulation" {
+    let sim = mycelium.sim.Simulation.new(1,60,.Client,32.0)
+    defer sim.release()
+    let f = Presentation {}
+    let root = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let child = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert sim.world.set_parent(child,.Some(root))
+    let row = [0u8;52]
+    mycelium.api.WorldTransform3d {}.write_bytes(mut row)
+    insert(mut sim.world,root,"world_transform3d",row)
+    let offset = [0u8;40]
+    mycelium.api.Transform3d.from_xyz(1.0,0.0,0.0).write_bytes(mut offset)
+    insert(mut sim.world,child,"transform3d",offset)
+    let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+    mycelium.api.Mesh3d {}.write_bytes(mut mesh)
+    insert(mut sim.world,child,"mesh3d",mesh)
+    let before = sim.world.state_digest()
+    f.extract(mut sim,false)
+    assert f.actors[0].pose.local.position.x == 1.0
+    let sample = mycelium.api.WorldTransform3d {chunk:mycelium.schema.ChunkCoord.new(9000000,0,0),
+        local:mycelium.api.Transform3d {position:math.Vec3.X,rotation:math.Quat.from_xyzw(0.0,0.0,1.0,0.0),
+            scale:math.Vec3.new(2.0,1.0,1.0)}}
+    f.remote_roots.insert(root,sample)
+    f.extract(mut sim,false)
+    let heap = std.perf.heap_allocs()
+    f.extract(mut sim,false)
+    assert std.perf.heap_allocs() == heap
+    let displayed = f.actors[0].pose
+    assert displayed.chunk.x == 8999999 && displayed.local.position.x == 31.0
+    assert sim.hierarchy.world_pos(child).get()?.local.x == 1.0 && sim.world.state_digest() == before
+    f.reset_network()
+    f.extract(mut sim,false)
+    assert f.actors[0].pose.local.position.x == 1.0
+}

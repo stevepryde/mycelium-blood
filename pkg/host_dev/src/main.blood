@@ -4,6 +4,7 @@ namespace mycelium.host_dev
 pub trait Game {
     fn system(game:Self,i:u64,f:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],
         mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer)
+    fn generate(game:Self,i:u64,ctx:mycelium.api.ChunkGenCtx,mut out:mycelium.api.ChunkGenOutput)
     fn probe(game:Self,mut sim:mycelium.sim.Simulation,i:u64,tick:u64) -> Option<mycelium.api.ProbeOutcome>
 }
 
@@ -40,16 +41,17 @@ fn hover(mut s:mycelium.client_dev.DevSession,n:mycelium.host.NativeGpu,mut stag
 
 fn poll_network<G:Game>(mut peer:mycelium.host.Network,mut session:mycelium.client.Session,mut loader:mycelium.loader.LogicLoader,game:G)
     -> bool needs { std.sys.Clock,mycelium.loader.Native } fails { std.sys.IoError } {
+    let generation = loader.generation()
     peer.poll(mut session,{ i,f,ids,mut v,mut q =>
         if loader.is_loaded() {
             if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
         } else { Game.system(game,i,f,ids,mut v,mut q) }
-    })?
+    },.Some(generation))?
 }
 
 // The development renderer targets the Director's RGBA texture, even
 // when the window's presentation surface is BGRA.
-fn display(mut gpu:mycelium.host.NativeGpu,move frame:mycelium.host.ActiveFrame,
+priv fn display(mut gpu:mycelium.host.NativeGpu,move frame:mycelium.host.ActiveFrame,
     mut session:mycelium.client.Session,mut hud:mycelium.director.gpu.DirectorHud,rendered:bool,loading:bool)
     -> bool needs { sgl.host.Native,sgl.gpu.Driver } {
     gpu.end(move frame,mut session,rendered,loading,{ mut game,encoder,target =>
@@ -80,12 +82,12 @@ fn drive<G:Game>(mut dev:mycelium.client_dev.DevSession,mut n:mycelium.host.Nati
         prime_clipboard(mut dev,n.events)
         let result = try dev.step_with_capture(n.events,n.pad(),[],active.frame,{ i,f,ids,mut v,mut q =>
             Game.system(game,i,f,ids,mut v,mut q)
-        },network,{ frame,r,assets,mut pixels => capture(mut still,assets,frame,r,mut pixels) })
+        },network,{ i,ctx,_,mut out => Game.generate(game,i,ctx,mut out); true },
+            { frame,r,assets,mut pixels => capture(mut still,assets,frame,r,mut pixels) })
         if dev.shutdown || dev.director.mode != .Playing || dev.director.locked { dev.session.input.capture(false) }
         let submitted = display(mut n,move active,mut dev.session,mut dev.hud,result is .Ok(.Rendered),result is .Ok(.LoadingGate))
         if result is .Ok(.LoadingGate) && !submitted { fail std.sys.io(.Invalid,"loading display") }
         if result is .Err(e) { fail std.sys.io(.Invalid,e.message) }
-        if result is .Ok(.Closed) { break }
         if result is .Ok(.Rendered) {
             if !dev.settle_frame(submitted) || !submitted { fail std.sys.io(.Invalid,"GPU submission") }
             if !o.headless { hover(mut dev,n,mut staging)? }
@@ -94,14 +96,19 @@ fn drive<G:Game>(mut dev:mycelium.client_dev.DevSession,mut n:mycelium.host.Nati
         dev.session.pump_audio(dt)
         // The supervisor supplies the replacement bytes. Keep servicing
         // FilesChanged while a bad asset holds the scene gate closed.
-        let failed = result is .Ok(.LoadingGate) && dev.session.bridge.render_status().failed_uploads > 0
+        let generator_failed = dev.session.sim.visual_failure().is_some()
+        let failed = result is .Ok(.LoadingGate) && (dev.session.bridge.render_status().failed_uploads > 0 || generator_failed)
         if result is .Ok(.LoadingGate) {
-            n.loading_progress(if failed { 0 } else { dev.session.bridge.render_status().pending })?
+            n.loading_progress(if failed || dev.session.sim.visual_pending() > 0 { 0 } else { dev.session.bridge.render_status().pending })?
         }
         dev.pump({ i,f,ids,mut v,mut q => Game.system(game,i,f,ids,mut v,mut q) },
             { mut sim,i,tick => Game.probe(game,mut sim,i,tick) },
+            { i,ctx,_,mut out => Game.generate(game,i,ctx,mut out); true },
             { frame,r,assets,mut pixels => capture(mut still,assets,frame,r,mut pixels) })?
-        if failed && !dev.shutdown && (dev.control.is_none() || o.ticks.is_some()) { fail std.sys.io(.Invalid,"GPU asset upload failed") }
+        if result is .Ok(.Closed) { break }
+        if (failed || generator_failed) && !dev.shutdown && (dev.control.is_none() || o.ticks.is_some()) {
+            fail std.sys.io(.Invalid,if generator_failed { "procedural chunk generation failed" } else { "GPU asset upload failed" })
+        }
         if advanced || (!network && dev.session.sim.world.tick() != before) { steps += 1 }
         if o.ticks == .Some(steps) && (network || !dev.session.is_loading()) {
             let world = dev.session.sim.world
@@ -133,9 +140,8 @@ fn start<G:Game + std.Shareable + std.Copy>(manifest:mycelium.api.ModuleManifest
     let role:mycelium.api.SimRole = if o.connect.is_empty() { .Standalone } else { .Client }
     let s = mycelium.client_dev.DevSession.new(n.context,project.config,role) ?? fail std.sys.io(.Invalid,"dev session")
     defer s.release()
-    if role == .Client {
-        let _ = s.session.sim.apply_module_manifest(module) ?? fail std.sys.io(.Invalid,"network manifest")
-    } else if !mycelium.host.mount(mut s.session.sim,project.world,module) { fail std.sys.io(.Invalid,"project world") }
+    s.session.sim.configure_visuals(project.sim_radius,project.render_radius)
+    if !mycelium.host.mount(mut s.session.sim,project.world,module,role == .Standalone) { fail std.sys.io(.Invalid,"project world") }
     s.session.assets = move project.assets
     s.drawer.discover(".",mut s.session.sim.world) ?? fail std.sys.io(.Invalid,"world/tuning")
     mycelium.director.record_history(mut s.session.sim)

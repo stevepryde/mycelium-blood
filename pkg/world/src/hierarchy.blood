@@ -210,3 +210,38 @@ pub fn HierarchyTransformCache.update(mut c: HierarchyTransformCache, mut w: myc
     refresh_bank(mut c.local, mut c.dirty_roots, mut c.stack, w, chunk_size, c.size != chunk_size)
     c.size = chunk_size
 }
+
+/// Parent contributing to this pose, if any. A local row under a valid
+/// parent takes precedence over an absolute row on the same entity.
+pub fn HierarchyTransformCache.pose_parent(c: HierarchyTransformCache, id: mycelium.schema.EntityId)
+    -> Option<mycelium.schema.EntityId> {
+    let bank: [PoseSlot] = if id.is_local() { c.local } else { c.authority }
+    let i = id.table_slot().to_u64()
+    if i >= bank.len() || bank[i].id.get() != .Some(id) || bank[i].local.is_none() { return .None }
+    let parent = bank[i].parent.get()?
+    if bank_pose(bank,parent).is_none() { return .None }
+    .Some(parent)
+}
+
+/// Recompose a visual descendant from the nearest display root. A predicted
+/// avatar can start its own display hierarchy under a remote parent.
+pub fn HierarchyTransformCache.sampled_pose(c: HierarchyTransformCache, id: mycelium.schema.EntityId,
+    roots: Map<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>, mut path: Vec<mycelium.schema.EntityId>)
+    -> Option<mycelium.api.WorldTransform3d> {
+    if roots.is_empty() || id.is_local() || bank_pose(c.authority,id).is_none() { return .None }
+    path.clear()
+    let root = id
+    let t = loop {
+        if roots.lookup(root) is .Some(sample) { break sample }
+        let parent = c.pose_parent(root) ?? return .None
+        path.push(root)
+        root = parent
+    }
+    if path.is_empty() { return .Some(t) }
+    let pose = compose(PoseSlot {world:.Some(t)},.None,c.size,root.generation())
+    while path.try_pop() is .Some(child) {
+        pose = compose(c.authority[child.table_slot().to_u64()],.Some(pose),c.size,child.generation())
+    }
+    .Some(mycelium.api.WorldTransform3d {chunk:pose.chunk,local:mycelium.api.Transform3d {
+        position:pose.position.local,rotation:pose.rotation,scale:pose.scale }})
+}

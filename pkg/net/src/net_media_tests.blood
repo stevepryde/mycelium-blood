@@ -183,7 +183,8 @@ test "one reliable slot makes progress on both continuous sound and oversized po
 }
 
 fn media_tick(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServerIo, mut client: sgl.net.MemoryClientIo,
-    a: mycelium.schema.EntityId, b: mycelium.schema.EntityId, tick: u64, mut display: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
+    a: mycelium.schema.EntityId, b: mycelium.schema.EntityId, tick: u64,
+    mut roots: Map<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>, mut display: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
     s.poll_source(0,mut server,tick)
     let avatar = s.avatar(1) ?? return
     let weight = tick.to_f32()/512.0
@@ -200,13 +201,14 @@ fn media_tick(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServ
         play(mut q,cue(5000))
         if frame.is_prediction_step { play(mut q,mycelium.api.PlaySoundEvent { clip: mycelium.schema.AssetId { value: 5001 } }) }
     })
-    c.sample_remote_bones(0.5,mut display)
+    c.sample_remote_poses(0.5,mut roots,mut display)
 }
 
 @budget(max_heap_allocs: 0)
 fn warmed_media(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServerIo, mut client: sgl.net.MemoryClientIo,
-    a: mycelium.schema.EntityId, b: mycelium.schema.EntityId, mut display: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
-    for t in 273..321u64 { media_tick(mut s,mut c,mut server,mut client,a,b,t,mut display) }
+    a: mycelium.schema.EntityId, b: mycelium.schema.EntityId,
+    mut roots: Map<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>, mut display: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
+    for t in 273..321u64 { media_tick(mut s,mut c,mut server,mut client,a,b,t,mut roots,mut display) }
 }
 
 test "mixed reliable rigs cues and budgeted deltas converge across replay without warmed allocations" {
@@ -222,12 +224,13 @@ test "mixed reliable rigs cues and budgeted deltas converge across replay withou
     let _ = install(mut c.sim,game)
     let a = place(mut s.sim.world,math.Vec3.ZERO)
     let b = place(mut s.sim.world,math.Vec3.X)
+    let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
     let display = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
     c.poll_and_step(mut client,0,PlayerInputFrame {},{ _,_,_,_,_ => })
-    for t in 1..273u64 { media_tick(mut s,mut c,mut server,mut client,a,b,t,mut display) }
+    for t in 1..273u64 { media_tick(mut s,mut c,mut server,mut client,a,b,t,mut roots,mut display) }
     let cursor = c.sim.world.visit_sounds_since(0,{ _ => })
     let before = std.perf.heap_allocs()
-    warmed_media(mut s,mut c,mut server,mut client,a,b,mut display)
+    warmed_media(mut s,mut c,mut server,mut client,a,b,mut roots,mut display)
     assert std.perf.heap_allocs() == before
     let expected = 273u64
     let _ = c.sim.world.visit_sounds_since(cursor,{ sound =>
@@ -241,6 +244,8 @@ test "mixed reliable rigs cues and budgeted deltas converge across replay withou
     assert display.lookup(local_a).get()?.weight == 318.5/512.0
     assert display.lookup(local_b).get()?.weight == 1.0-318.5/512.0
     assert !display.contains(own)
+    assert pose_of(c.sim.world,own).local.position.x == 0.0
+    assert roots.lookup(own).get()?.local.position.x > 0.0
     assert rig(c.sim.world,own).get()?.weight == 320.0/512.0
     for t in 321..325 { memory_tick(mut s,mut c,mut server,mut client,t) }
     assert rig(c.sim.world,local_a) == rig(s.sim.world,a)
@@ -249,7 +254,7 @@ test "mixed reliable rigs cues and budgeted deltas converge across replay withou
     let bone = s.sim.world.resolve_id("bone_pose3d").get()?
     for id in [avatar,a,b] { assert s.sim.world.remove(id,bone) }
     for t in 325..329 { memory_tick(mut s,mut c,mut server,mut client,t) }
-    c.sample_remote_bones(0.0,mut display)
+    c.sample_remote_poses(0.0,mut roots,mut display)
     for id in [own,local_a,local_b] {
         assert !display.contains(id) && rig(c.sim.world,id).is_none()
     }
@@ -258,19 +263,19 @@ test "mixed reliable rigs cues and budgeted deltas converge across replay withou
     for t in 329..333 { memory_tick(mut s,mut c,mut server,mut client,t) }
     set_pose(mut s.sim.world,a,mycelium.api.WorldTransform3d { chunk: mycelium.schema.ChunkCoord.new(9,0,0) })
     for t in 333..335 { memory_tick(mut s,mut c,mut server,mut client,t) }
-    c.sample_remote_bones(0.0,mut display)
-    assert c.local_entity(a).is_none() && !display.contains(local_a)
+    c.sample_remote_poses(0.0,mut roots,mut display)
+    assert c.local_entity(a).is_none() && !display.contains(local_a) && !roots.contains(local_a)
     put_rig(mut s.sim.world,a,0.875)
     set_pose(mut s.sim.world,a,mycelium.api.WorldTransform3d {})
     for t in 335..337 { memory_tick(mut s,mut c,mut server,mut client,t) }
-    c.sample_remote_bones(0.0,mut display)
+    c.sample_remote_poses(0.0,mut roots,mut display)
     let resumed = c.local_entity(a).get()?
     assert resumed != local_a && display.lookup(resumed).get()?.weight == 0.875
     // With no fast datagrams the final reliable update must still become visible.
     s.config.aoi.max_unreliable_bytes = 0
     put_rig(mut s.sim.world,a,0.125)
     for t in 337..341 { memory_tick(mut s,mut c,mut server,mut client,t) }
-    c.sample_remote_bones(0.0,mut display)
+    c.sample_remote_poses(0.0,mut roots,mut display)
     assert display.lookup(resumed).get()?.weight == 0.125
 }
 

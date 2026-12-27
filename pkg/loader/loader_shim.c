@@ -25,7 +25,7 @@ typedef struct {
     Status (*bind_ids)(void *, HostCall, uint16_t *, U);
     Status (*run_system)(U, const SystemFrame *, const uint16_t *, U, void *, HostCall);
     Status (*step_probe)(U, U, const SystemFrame *, const uint16_t *, U, void *, HostCall);
-    Status (*generate_chunk)(U, U, int32_t, int32_t, int32_t, float, uint8_t *, U, U *);
+    Status (*generate_chunk)(U, U, int32_t, int32_t, int32_t, float, U, uint8_t *, U, U *);
     U (*code)(void);
     const char *(*message)(void);
 } Module;
@@ -37,7 +37,7 @@ enum { MAX_HOST_IO_BYTES = 64 * 1024 * 1024 };
 static Result host(void *ctx, Call c, const uint8_t *in, uint8_t *out) {
     Bridge *b = ctx;
     uintptr_t i = (uintptr_t)in, o = (uintptr_t)out;
-    if (!b || c.op > 30 || (!in && c.len) || (!out && c.cap) ||
+    if (!b || c.op > 31 || (!in && c.len) || (!out && c.cap) ||
         c.len > MAX_HOST_IO_BYTES || c.cap > MAX_HOST_IO_BYTES ||
         c.len > UINTPTR_MAX - i || c.cap > UINTPTR_MAX - o ||
         (c.len && c.cap && i < o + c.cap && o < i + c.len))
@@ -81,7 +81,7 @@ Status mycelium_loader_entry(Module *m, Table *out) {
     if (!table || (uintptr_t)table % _Alignof(Table)) return 1;
     memset(out, 0, sizeof *out);
     memcpy(out, table, offsetof(Table, counts));
-    if (out->magic == 0x4d5943454c4f4749ULL && out->version == 3 && !out->reserved)
+    if (out->magic == 0x4d5943454c4f4749ULL && out->version == 4 && !out->reserved)
         memcpy(out->counts, table->counts, sizeof out->counts);
     return 0;
 }
@@ -94,6 +94,7 @@ Status mycelium_loader_dispatch(Module *m, uint32_t kind, U index, U step, const
     if (kind == 1) return checked(m, m->run_system(index, frame, ids, count, &b, host));
     return checked(m, m->step_probe(index, step, frame, ids, count, &b, host));
 }
-Status mycelium_loader_generate(Module *m, U index, U seed, int32_t x, int32_t y, int32_t z, float size, uint8_t *out, size_t cap, U *len) {
-    return checked(m, m->generate_chunk(index, seed, x, y, z, size, out, cap, len));
+Status mycelium_loader_generate(Module *m, U index, U seed, int32_t x, int32_t y, int32_t z, float size,
+                               U stage_seed, uint8_t *out, size_t cap, U *len) {
+    return checked(m, m->generate_chunk(index, seed, x, y, z, size, stage_seed, out, cap, len));
 }

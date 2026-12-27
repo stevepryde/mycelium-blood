@@ -3,29 +3,84 @@ namespace mycelium.client_dev
 
 // Private pipe between two instances of this binary. Only the visual rows
 // cross the pipe. Simulation, history and audio stay on the experiment lane.
+pub const MAX_CLIP_PACKET_BYTES:u64 = 1073741824
+@derive(Copy,Eq)
+struct ChunkGeneration { chunk:mycelium.schema.ChunkCoord, generation:u64, part_index:u64 }
 struct Packet {
     bytes:Vec<u8> = [],
     sent:Map<mycelium.schema.AssetId,u64> = Map.new<mycelium.schema.AssetId,u64>(),
     materials:mycelium.render.gpu.MaterialDependencies = mycelium.render.gpu.MaterialDependencies.new(),
+    revision:Option<u64> = .None,
+    meshes:Vec<Option<ChunkGeneration>> = [],
 }
-fn Packet.asset(mut p:Packet,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId) {
+fn Packet.asset(mut p:Packet,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId) fails { std.sys.IoError } {
     if key.is_none() { return }
     let id = a.source_key(key)
     let revision = a.revision(id)
     if p.sent.lookup(id) == .Some(revision) { return }
     let .Some(data) = a.resolve_bytes(id) else { return }
+    let path = a.asset_path(id) ?? ""
+    if p.bytes.len()+24+path.len()+data.len() > MAX_CLIP_PACKET_BYTES { fail std.sys.io(.Invalid,"clip assets too large") }
     p.sent.insert(id,revision)
     p.bytes.push_u64_le(id.value)
     p.bytes.push_u64_le(data.len()+1)
-    let path = a.asset_path(id) ?? ""
     p.bytes.push_u64_le(path.len())
     p.bytes.push_bytes(path)
     p.bytes.push_bytes(data)
 }
-fn Packet.material(mut p:Packet,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId) {
+fn Packet.material(mut p:Packet,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId) fails { std.sys.IoError } {
     if key.is_none() { return }
-    p.asset(a,key)
-    for map in p.materials.maps(a,key) { p.asset(a,map) }
+    p.asset(a,key)?
+    for map in p.materials.maps(a,key) { p.asset(a,map)? }
+}
+
+// A generation is immutable. Match its meshes in order, as multiple parts
+// can have the same lineage and kit. An index consumes the old part once.
+fn Packet.geometry(mut p:Packet,chunks:[mycelium.api.ChunkVisualMesh],revision:u64) fails { std.sys.IoError } {
+    if p.revision == .Some(revision) { p.bytes.push_u64_le(std.u64.MAX); return }
+    p.bytes.push_u64_le(chunks.len())
+    let next = Vec.new<Option<ChunkGeneration>>()
+    for m in chunks {
+        let key = ChunkGeneration {chunk:m.chunk,generation:m.generation,part_index:m.part_index}
+        next.push(.Some(key))
+        let previous = for i in 0..p.meshes.len() {
+            if p.meshes[i] == .Some(key) { break i }
+        } else { p.meshes.len() }
+        if previous < p.meshes.len() {
+            p.meshes[previous] = .None
+            p.bytes.push_u64_le(0)
+            p.bytes.push_u64_le(previous)
+            // A new persistent origin can reassign a resident's lineage.
+            p.bytes.push_u32_le(m.lineage.value)
+        } else {
+            if p.bytes.len()+m.estimated_byte_size() > MAX_CLIP_PACKET_BYTES { fail std.sys.io(.Invalid,"clip geometry too large") }
+            let data = m.encode()
+            if p.bytes.len()+8+data.len() > MAX_CLIP_PACKET_BYTES { fail std.sys.io(.Invalid,"clip geometry too large") }
+            p.bytes.push_u64_le(data.len())
+            p.bytes.push_bytes(data)
+        }
+    }
+    p.meshes = move next
+    p.revision = .Some(revision)
+}
+
+fn read_geometry(mut b:std.bytes.Reader,mut chunks:Vec<mycelium.api.ChunkVisualMesh>) -> Option<()> {
+    let count = b.u64_le()?
+    if count == std.u64.MAX { return .Some(()) }
+    let next = Vec.new<mycelium.api.ChunkVisualMesh>()
+    for _ in 0..count {
+        let n = b.u64_le()?
+        if n == 0 {
+            let i = b.u64_le()?
+            if i >= chunks.len() || chunks[i].positions.is_empty() { return .None }
+            chunks[i].lineage.value = b.u32_le()?
+            next.push(std.mem.replace(mut chunks[i],mycelium.api.ChunkVisualMesh {}))
+        } else {
+            next.push(mycelium.api.ChunkVisualMesh.decode(b.take(n)?)?)
+        }
+    }
+    chunks = move next
+    .Some(())
 }
 fn write_placed<T:std.Copy>(mut bytes:Vec<u8>,item:mycelium.render.gpu.Placed<T>,write:(T,mut [u8]) -> ()) {
     bytes.push_u64_le(item.id.raw())
@@ -41,10 +96,17 @@ fn read_placed<T:std.Copy>(mut b:std.bytes.Reader,read:[u8] -> T) -> Option<myce
     .Some(mycelium.render.gpu.Placed {id,pose,value:read(b.take(std.mem.size_of<T>())?)})
 }
 @derive(Copy, Eq)
-pub struct DecodedFrame { pub size:[u32;2], pub frame_time_ms:f32 = 16.666666, pub elapsed_seconds:f64 = 0.0, pub reset:bool = false }
+pub struct DecodedFrame { pub size:[u32;2], pub still:bool, pub frame_time_ms:f32 = 16.666666, pub elapsed_seconds:f64 = 0.0, pub reset:bool = false }
 
 fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.director.ViewRequest,a:mycelium.render.AssetSource,
-    frame_time_ms:f32 = 16.666666,reset:bool = false,elapsed_seconds:f64 = 0.0) {
+    frame_time_ms:f32 = 16.666666,reset:bool = false,elapsed_seconds:f64 = 0.0,
+    chunks:[mycelium.api.ChunkVisualMesh] = [],revision:u64 = 0,still:bool = false) fails { std.sys.IoError } {
+    if reset {
+        p.sent.clear()
+        p.materials = mycelium.render.gpu.MaterialDependencies.new()
+        p.revision = .None
+        p.meshes.clear()
+    }
     p.bytes.clear()
     p.bytes.push_u64_le(0)
     p.bytes.push_u32_le(r.width)
@@ -52,6 +114,8 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
     p.bytes.push_u32_le(frame_time_ms.to_bits())
     p.bytes.push_u64_le(elapsed_seconds.to_bits())
     p.bytes.push(if reset { 1 } else { 0 })
+    p.bytes.push(if still { 1 } else { 0 })
+    p.bytes.push(if f.history_preview { 1 } else { 0 })
     // A deleted file can stop appearing in discovery or fall through to an
     // alias. Remove its physical ID even when the request now resolves elsewhere.
     let remaining = p.sent.len()
@@ -63,38 +127,40 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
         p.bytes.push_u64_le(id.value)
         p.bytes.push_u64_le(0)
     }
+    for mesh in chunks { p.material(a,mesh.material_key)? }
     for row in f.preloads {
         match mycelium.api.PreloadAssetKind3d.from_u32(row.kind) {
             .Audio => {}
-            .Material => p.material(a,row.asset)
-            .Model => { p.asset(a,row.asset); p.asset(a,row.shader) }
-            _ => p.asset(a,row.asset)
+            .Material => p.material(a,row.asset)?
+            .Model => { p.asset(a,row.asset)?; p.asset(a,row.shader)? }
+            _ => p.asset(a,row.asset)?
         }
     }
-    for actor in f.actors { p.asset(a,actor.mesh.asset); p.asset(a,actor.mesh.shader) }
-    for item in f.reflectors { p.asset(a,item.value.target_asset); p.asset(a,item.value.target_shader) }
-    if f.caustics is .Some(c) { p.material(a,c.value.target_material) }
-    if f.medium is .Some(m) { p.asset(a,m.value.surface_asset); p.asset(a,m.value.surface_shader) }
-    if f.ocean is .Some(o) { p.asset(a,o.value.shader) }
+    for actor in f.actors { p.asset(a,actor.mesh.asset)?; p.asset(a,actor.mesh.shader)? }
+    for item in f.reflectors { p.asset(a,item.value.target_asset)?; p.asset(a,item.value.target_shader)? }
+    if f.caustics is .Some(c) { p.material(a,c.value.target_material)? }
+    if f.medium is .Some(m) { p.asset(a,m.value.surface_asset)?; p.asset(a,m.value.surface_shader)? }
+    if f.ocean is .Some(o) { p.asset(a,o.value.shader)? }
     for d in f.decals {
-        p.asset(a,d.value.base_color_map)
-        p.asset(a,d.value.normal_map)
-        p.asset(a,d.value.metallic_roughness_map)
+        p.asset(a,d.value.base_color_map)?
+        p.asset(a,d.value.normal_map)?
+        p.asset(a,d.value.metallic_roughness_map)?
     }
-    if f.sky_layer is .Some(sky) && sky.enabled { p.asset(a,sky.shader) }
+    if f.sky_layer is .Some(sky) && sky.enabled { p.asset(a,sky.shader)? }
     for item in f.emissions {
         if !item.value.active { continue }
-        if item.value.target_shader.is_none() { p.material(a,item.value.target_asset) }
-        else { p.asset(a,item.value.target_asset) }
-        p.asset(a,item.value.target_shader)
-        p.asset(a,item.value.shader)
+        if item.value.target_shader.is_none() { p.material(a,item.value.target_asset)? }
+        else { p.asset(a,item.value.target_asset)? }
+        p.asset(a,item.value.target_shader)?
+        p.asset(a,item.value.shader)?
     }
-    for pool in f.particle_pools { p.asset(a,pool.value.image) }
-    for lamp in f.lights { p.asset(a,lamp.light.cookie) }
-    for sprite in f.sprites { p.asset(a,sprite.sprite.texture) }
-    for text in f.texts { p.asset(a,text.style.font) }
-    if f.hdr_effect is .Some(effect) && effect.enabled { p.asset(a,effect.shader) }
+    for pool in f.particle_pools { p.asset(a,pool.value.image)? }
+    for lamp in f.lights { p.asset(a,lamp.light.cookie)? }
+    for sprite in f.sprites { p.asset(a,sprite.sprite.texture)? }
+    for text in f.texts { p.asset(a,text.style.font)? }
+    if f.hdr_effect is .Some(effect) && effect.enabled { p.asset(a,effect.shader)? }
     p.bytes.push_u64_le(mycelium.schema.AssetId.NONE.value)
+    p.geometry(chunks,revision)?
     p.bytes.push_u64_le(f.tick)
     p.bytes.push_u32_le(f.size.to_bits())
     let row = [0u8;256]
@@ -224,15 +290,20 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
     p.bytes.push_u64_le(f.bursts.len())
     for item in f.bursts { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
     let size = p.bytes.len()-8
+    if size > MAX_CLIP_PACKET_BYTES { fail std.sys.io(.Invalid,"clip frame too large") }
     p.bytes.put_u64_le(0,size)
 }
 
-pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycelium.render.AssetSource) -> Option<DecodedFrame> {
+pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycelium.render.AssetSource,
+    mut chunks:Vec<mycelium.api.ChunkVisualMesh>) -> Option<DecodedFrame> {
     let b = std.bytes.Reader.new(data)
     let size = [b.u32_le()?,b.u32_le()?]
     let frame_time_ms = std.f32.from_bits(b.u32_le()?)
     let elapsed_seconds = std.f64.from_bits(b.u64_le()?)
-    let reset = b.u8()? == 1
+    let reset = b.bool()?
+    let still = b.bool()?
+    f.history_preview = b.bool()?
+    if reset { chunks.clear(); a = mycelium.render.AssetSource.new() }
     loop {
         let id = mycelium.schema.AssetId {value:b.u64_le()?}
         if id == mycelium.schema.AssetId.NONE { break }
@@ -244,6 +315,7 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
         if path.is_empty() { a.put(id,move bytes) }
         else { a.put_path(path,move bytes) }
     }
+    read_geometry(mut b,mut chunks)?
     f.tick = b.u64_le()?
     f.size = std.f32.from_bits(b.u32_le()?)
     f.preloads.clear()
@@ -332,5 +404,57 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
     for _ in 0..b.u64_le()? { f.emissions.push(read_placed<mycelium.api.RayEmission3d>(mut b,{ src => mycelium.api.RayEmission3d.read_bytes(src) })?) }
     f.bursts.clear()
     for _ in 0..b.u64_le()? { f.bursts.push(read_placed<mycelium.api.ParticleBurst3d>(mut b,{ src => mycelium.api.ParticleBurst3d.read_bytes(src) })?) }
-    .Some(DecodedFrame {size,frame_time_ms,elapsed_seconds,reset})
+    .Some(DecodedFrame {size,still,frame_time_ms,elapsed_seconds,reset})
+}
+
+// A still returns a full source table, including holes. GPU IDs are one-based
+// indices into this exact table, even if a different scene is already active.
+pub const CAPTURE_HEADER_BYTES:u64 = 56
+pub fn encode_still(mut data:Vec<u8>,frame:mycelium.director.Readback,size:[u32;2]) fails { std.sys.IoError } {
+    let n = size[0].to_u64()*size[1].to_u64()
+    if n > MAX_CLIP_PACKET_BYTES/24 || frame.rgba.len() != n*4 || frame.ids.len() != n ||
+        frame.depth.len() != n || frame.normals.len() != n*3 { fail std.sys.io(.Invalid,"incomplete capture layers") }
+    if 12+n*24+frame.sources.len()*13 > MAX_CLIP_PACKET_BYTES { fail std.sys.io(.Invalid,"capture reply too large") }
+    data.clear()
+    data.reserve(12+n*24+frame.sources.len()*13)
+    data.push_u32_le(frame.origin.x.to_u32())
+    data.push_u32_le(frame.origin.y.to_u32())
+    data.push_u32_le(frame.origin.z.to_u32())
+    data.push_bytes(frame.rgba)
+    for id in frame.ids { data.push_u32_le(id) }
+    for z in frame.depth { data.push_u32_le(z.to_bits()) }
+    for v in frame.normals { data.push_u32_le(v.to_bits()) }
+    for row in frame.sources {
+        data.push(if row.is_some() { 1 } else { 0 })
+        if row is .Some(p) {
+            data.push_u64_le(mycelium.schema.PodEntityId.from_option(p.entity).value)
+            data.push_u32_le(p.lineage.value)
+        } else {
+            data.push_u64_le(0)
+            data.push_u32_le(0)
+        }
+    }
+}
+fn decode_still(data:[u8],r:mycelium.director.ViewRequest) -> Option<mycelium.director.Readback> {
+    let n = r.width.to_u64()*r.height.to_u64()
+    if n > data.len()/24 { return .None }
+    let b = std.bytes.Reader.new(data)
+    let origin = mycelium.schema.ChunkCoord.new(b.u32_le()?.to_i32(),b.u32_le()?.to_i32(),b.u32_le()?.to_i32())
+    let frame = mycelium.director.Readback {origin,rgba:std.slice.to_vec(b.take(n*4)?)}
+    frame.ids.reserve(n)
+    frame.depth.reserve(n)
+    frame.normals.reserve(n*3)
+    for _ in 0..n { frame.ids.push(b.u32_le()?) }
+    for _ in 0..n { frame.depth.push(std.f32.from_bits(b.u32_le()?)) }
+    for _ in 0..n*3 { frame.normals.push(std.f32.from_bits(b.u32_le()?)) }
+    if b.remaining()%13 != 0 { return .None }
+    frame.sources.reserve(b.remaining()/13)
+    while b.remaining() != 0 {
+        if !b.bool()? { b.skip(12)?; frame.sources.push(.None); continue }
+        let raw = b.u64_le()?
+        let entity:Option<mycelium.schema.EntityId> = if raw == 0 { .None } else { .Some(mycelium.schema.EntityId.from_raw(raw)?) }
+        let lineage = mycelium.schema.LineageId {value:b.u32_le()?}
+        frame.sources.push(.Some(mycelium.render.gpu.Pick {entity,lineage}))
+    }
+    .Some(move frame)
 }

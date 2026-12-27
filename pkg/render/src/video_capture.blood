@@ -2,6 +2,10 @@
 namespace mycelium.render
 
 pub struct ClipConfig {
+    /// When following gameplay, use this pose only if there is no active camera.
+    pub camera:mycelium.render.gpu.Camera3d = mycelium.render.gpu.Camera3d {},
+    pub subject:Option<mycelium.schema.ChunkCoord> = .None,
+    pub follow_primary:bool = true,
     /// Optional replay inputs sampled before each fixed simulation tick.
     pub inputs:Vec<mycelium.ecs.PlayerInputState> = [],
     pub width:u32, pub height:u32, pub fps:u32, pub tick_hz:u32, pub total_ticks:u64,
@@ -108,6 +112,7 @@ pub struct CaptureFrame {
 /// supplies GPU counters, capture assigns their frame number and committed tick.
 pub fn capture_clip(mut sim:mycelium.sim.Simulation,mut audio:AudioBridge,assets:AssetSource,config:ClipConfig,
     step_fn:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     render_frame_fn:(u64,CaptureFrame,mut [u8]) -> Option<GpuTelemetry> fails E) -> ClipManifest
     needs { std.sys.Fs,std.sys.Process } fails { CaptureError, E } {
     let video = sgl.capture.VideoConfig {width:config.width,height:config.height,fps:config.fps,
@@ -158,6 +163,14 @@ pub fn capture_clip(mut sim:mycelium.sim.Simulation,mut audio:AudioBridge,assets
         audio.apply_settings(presentation.audio)
         bounce.advance(mut audio,assets,committed_tick,Listener3d {pose:presentation.primary.pose},presentation.size,presentation.emitters,presentation.sounds)
         let frame_time_ms = 1000.0/config.fps.to_f32()
+        // Audio follows the player even when the video uses another camera.
+        if frame*hz < (i+1)*fps {
+            let fixed = !config.follow_primary || !presentation.has_camera
+            if fixed { presentation.primary = config.camera.clone() }
+            presentation.primary.pose.normalize(presentation.size)
+            let subject:Option<mycelium.schema.ChunkCoord> = if fixed { config.subject } else { .None }
+            if !sim.stream_visuals(presentation.primary.pose.chunk,generate,std.u64.MAX,subject) { fail .InvalidFrame }
+        }
         // Sample every video timestamp in this tick's half-open interval.
         while frame*hz < (i+1)*fps {
             if render_frame_fn(frame,CaptureFrame {sim,index:frame,scene:.Some(presentation),frame_time_ms,

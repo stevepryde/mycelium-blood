@@ -9,20 +9,19 @@ pub struct Request {
     pub tool: str, pub args: std.json.Value, pub now_seconds: u64,
     pub preview_bound:bool = false, pub inspected: Option<u64> = .None, pub status: mycelium.render.gpu.RenderStatus = mycelium.render.gpu.RenderStatus {},
     archive:Option<TapePlayer> = .None,
+    pub replay:Option<SequenceReplay> = .None,
 }
 pub fn Request.bind_archive(mut q:Request,p:TapePlayer) {
     if q.tool == "save_tape" && string(q.args,"from") == "director" { q.archive = .Some(p.clone()) }
 }
 pub fn ToolDispatcher.dispatch(mut t: ToolDispatcher,mut live: mycelium.sim.Simulation,mut pool: ForkPool,
     mut d: Director,mut drawer: TunerDrawer,assets: mycelium.render.AssetSource,q: Request,
-    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>)
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>)
     -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } {
-    try { t.route(mut live,mut pool,mut d,mut drawer,assets,q,run,probe,capture)? } catch { e => .Error(e.message.clone()) }
+    try { t.route(mut live,mut pool,mut d,mut drawer,assets,q,run,probe,generate,capture)? } catch { e => .Error(e.message.clone()) }
 }
-priv fn ToolDispatcher.route(mut t: ToolDispatcher,mut live: mycelium.sim.Simulation,mut pool: ForkPool,
-    mut d: Director,mut drawer: TunerDrawer,assets: mycelium.render.AssetSource,q: Request,
-    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>)
-    -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } fails { Error } {
+priv fn Request.validate(q:Request) fails { Error } {
     if !q.args.is_object() { fail invalid("expected object") }
     for key in ["from","name","lineage","filter","view","preset","target","op","kind","probe","path"] {
         if q.tool == "read_trace" && key == "kind" { continue }
@@ -31,6 +30,13 @@ priv fn ToolDispatcher.route(mut t: ToolDispatcher,mut live: mycelium.sim.Simula
     for key in ["include_hud","annotated","capture_clip","verify_digests","include_audio"] {
         if q.args.get_view(key) is .Some(v) && v.as_bool().is_none() { fail invalid("expected boolean $key") }
     }
+}
+priv fn ToolDispatcher.route(mut t: ToolDispatcher,mut live: mycelium.sim.Simulation,mut pool: ForkPool,
+    mut d: Director,mut drawer: TunerDrawer,assets: mycelium.render.AssetSource,q: Request,
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>)
+    -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    q.validate()?
     pool.expire(q.now_seconds)
     let target = if q.args.get_view("target") is .Some(v) { v.as_str() ?? fail invalid("invalid target") } else { "live" }
     if target.is_empty() { fail invalid("empty target") }
@@ -52,7 +58,7 @@ priv fn ToolDispatcher.route(mut t: ToolDispatcher,mut live: mycelium.sim.Simula
                 pool.rows.push_linear(move b)
             }
             let local = Director { paused:b.paused,camera:d.camera.clone(),pins:d.pins.clone(),zones:d.zones.clone() }
-            let response = t.execute(mut b.sim,mut local,mut drawer,assets,q,run,probe,capture)?
+            let response = t.execute(mut b.sim,mut local,mut drawer,assets,q,run,probe,generate,capture)?
             b.paused = local.paused
             return move response
         }
@@ -73,24 +79,25 @@ priv fn ToolDispatcher.route(mut t: ToolDispatcher,mut live: mycelium.sim.Simula
         match q.tool {
             "step_sim" | "run_sequence" | "patch_world" | "run_probe" | "commit_tuners" | "set_tuner" | "teleport" => fail invalid("live edits disabled during history preview"),
             _ if q.inspection() => {
-                if q.preview_bound { return t.execute(mut live,mut d,mut drawer,assets,q,run,probe,capture)? }
+                if q.preview_bound { return t.execute(mut live,mut d,mut drawer,assets,q,run,probe,generate,capture)? }
                 let .Some(ring) = live.recording else { fail invalid("history disabled") }
                 let HistoryPreview { snapshot } = reconstruct(live,ring,q.inspected ?? live.world.tick(),run)?
                 defer mycelium.sim.Simulation.release(move snapshot)
-                return t.execute(mut snapshot,mut d,mut drawer,assets,q,run,probe,capture)?
+                return t.execute(mut snapshot,mut d,mut drawer,assets,q,run,probe,generate,capture)?
             },
             _ => (),
         }
     }
-    t.execute(mut live,mut d,mut drawer,assets,q,run,probe,capture)?
+    t.execute(mut live,mut d,mut drawer,assets,q,run,probe,generate,capture)?
 }
 priv fn ToolDispatcher.execute(mut t: ToolDispatcher,mut s: mycelium.sim.Simulation,mut d: Director,
     mut drawer: TunerDrawer,assets: mycelium.render.AssetSource,q: Request,
-    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>)
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>)
     -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } fails { Error } {
     let a = q.args
     let tool = q.tool
-    if s.recording.is_none() && q.archive.is_none() { record_history(mut s) }
+    if s.recording.is_none() && q.archive.is_none() && q.replay.is_none() { record_history(mut s) }
     if tool == "query_entities" || tool == "inspect_entity" || tool == "spatial_query" || tool == "audit_region" || tool == "observe_view" { s.prewarm(0,0,0) }
     if tool == "get_director_focus" || tool == "inspect_entity" { d.bind_anchors(s) }
     match tool {
@@ -119,10 +126,10 @@ priv fn ToolDispatcher.execute(mut t: ToolDispatcher,mut s: mycelium.sim.Simulat
         "read_trace" => result(trace(s.world,a)?),
         "spatial_query" => result(spatial(s,a)?),
         "patch_world" => result(patch(mut s,d.mode,mut d.paused,mut t.scale,a)?),
-        "observe_view" => observe(s,d,a,mut t.previous,capture)?,
-        "pick_pixel" => result(pick(s,d,a,t.previous,capture)?),
+        "observe_view" => observe(s,d,a,mut t.previous,generate,capture)?,
+        "pick_pixel" => result(pick(s,d,a,t.previous,generate,capture)?),
         "audit_region" => result(audit(s,d,a,q.status,string(a,"target") != "" && string(a,"target") != "live" && string(a,"target") != t.process_id)?),
-        "capture_clip" => result(clip(s,s,d,a,t.root,assets,run,probe,capture)?),
+        "capture_clip" => result(clip(s,[],d,a,t.root,assets,run,probe,generate,capture)?),
         "step_sim" => {
             let ticks = count(a,"ticks",1,1,100000)?
             let checks = watches(s.world,a)?
@@ -131,21 +138,19 @@ priv fn ToolDispatcher.execute(mut t: ToolDispatcher,mut s: mycelium.sim.Simulat
                 ("faulted",.Bool(r.faulted)),("matched_watchpoint",optional(r.matched_watchpoint))]))
         },
         "run_sequence" => {
-            let save_clip = field(a,"capture_clip").as_bool() ?? false
-            let before: Option<mycelium.sim.Simulation> = if save_clip { .Some(s.fork()) } else { .None }
-            defer { if move before is .Some(sim) { mycelium.sim.Simulation.release(move sim) } }
-            let report = sequence(mut s,d,a,run)?
-            let out = std.json.object()
-            out.push("ticks_run",uint(report.ticks_run))
-            out.push("final_tick",uint(report.final_tick))
-            out.push("passed",.Bool(report.passed))
-            out.push("message",.Str(report.message.clone()))
-            out.push("matched_watchpoint",optional(report.matched_watchpoint))
-            out.push("digest",.Str(report.digest.to_hex()))
-            if before is .Some(start) && report.ticks_run > 0 {
-                out.push("clip",clip(start,s,d,obj([("duration_ticks",uint(report.ticks_run))]),t.root,assets,run,probe,capture)?)
+            if q.replay is .Some(replay) {
+                let media = clip(s,replay.inputs,d,replay.options(),t.root,assets,run,probe,generate,capture)?
+                return replay.response(.Some(move media))
             }
-            result(out.finish())
+            if field(a,"capture_clip").as_bool() != .Some(true) {
+                return sequence_response(sequence(mut s,d,a,run)?,.None)
+            }
+            let before = s.fork()
+            defer mycelium.sim.Simulation.release(move before)
+            let replay = record_sequence(mut s,d,a,run)?
+            if replay.report.ticks_run == 0 { return replay.response(.None) }
+            let media = clip(before,replay.inputs,d,replay.options(),t.root,assets,run,probe,generate,capture)?
+            replay.response(.Some(move media))
         },
         "run_probe" | "sim_batch" => result(probe_report(s,a,tool == "sim_batch",run,probe)?),
         "save_tape" => result(save_tape(s,t.root,location(t.root,a)?,t.actions,d,q,run)?),
@@ -163,4 +168,44 @@ pub fn Request.inspection(q:Request) -> bool {
         "save_tape" => q.archive.is_some(),
         _ => false,
     }
+}
+
+// The worker owns the pre-sequence simulation. Send only the committed input
+// prefix and the authoritative stop reason, never the tactical plan to rerun.
+pub struct SequenceReplay {
+    pub report:mycelium.sim.SequenceReport,
+    inputs:Vec<mycelium.ecs.PlayerInputState>,
+}
+pub fn Request.record_live_sequence(q:Request,mut s:mycelium.sim.Simulation,d:Director,
+    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    -> SequenceReplay fails { Error } {
+    q.validate()?
+    if s.recording.is_none() { record_history(mut s) }
+    record_sequence(mut s,d,q.args,run)?
+}
+priv fn record_sequence(mut s:mycelium.sim.Simulation,d:Director,a:std.json.Value,
+    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    -> SequenceReplay fails { Error } {
+    let start = s.world.tick()
+    let report = sequence(mut s,d,a,run)?
+    if report.ticks_run > MAX_CLIP_TICKS { fail invalid("invalid duration_ticks") }
+    let inputs = replay_inputs(s,start,report.ticks_run)?
+    SequenceReplay {report,inputs}
+}
+priv fn SequenceReplay.options(r:SequenceReplay) -> std.json.Value {
+    obj([("duration_ticks",uint(r.report.ticks_run))])
+}
+pub fn SequenceReplay.response(r:SequenceReplay,move media:Option<std.json.Value>) -> mycelium.protocol.ToolOutcome {
+    sequence_response(r.report,move media)
+}
+priv fn sequence_response(report:mycelium.sim.SequenceReport,move media:Option<std.json.Value>) -> mycelium.protocol.ToolOutcome {
+    let out = std.json.object()
+    out.push("ticks_run",uint(report.ticks_run))
+    out.push("final_tick",uint(report.final_tick))
+    out.push("passed",.Bool(report.passed))
+    out.push("message",.Str(report.message.clone()))
+    out.push("matched_watchpoint",optional(report.matched_watchpoint))
+    out.push("digest",.Str(report.digest.to_hex()))
+    if move media is .Some(clip_data) { out.push("clip",clip_data) }
+    result(out.finish())
 }

@@ -42,6 +42,34 @@ fn Unproject.tangent(u:Unproject,x:u32,y:u32,dx:i64,dy:i64,ids:[u32],depths:[f32
     best
 }
 
+fn Unproject.new(camera:Camera3d,origin:mycelium.schema.ChunkCoord,chunk_size:f32,size:[u32;2]) -> Option<Unproject> {
+    let c = lens(camera,origin,chunk_size,size)
+    let inv = c.projection.mul(c.view).try_inverse()?
+    .Some(Unproject {inv,projection:c.projection,width:size[0],height:size[1]})
+}
+
+/// Single-pixel readback from the last submitted view. The host must finish
+/// this pick before another frame can reassign a source slot.
+pub fn RenderBridge.pick_sample(b:RenderBridge,x:u32,y:u32,object:u32,depth_bits:u32,normal_rg:u32,
+    camera:Camera3d,chunk_size:f32) -> Option<PickHit> {
+    let hit = b.pick(object)?
+    let size = b.diagnostic_target(0,.SourceId)?.size
+    if x >= size[0] || y >= size[1] { return .None }
+    let raw = [0u8;8]
+    std.bytes.store_u32_le_slice(mut raw,0,depth_bits)
+    let depth = Vec.new<f32>()
+    let lens = camera.lens
+    sgl.r3d.decode_diagnostic_depth(raw,[1,1],lens.near,lens.far,lens.orthographic,mut depth) ?? return .None
+    std.bytes.store_u32_le_slice(mut raw,0,normal_rg)
+    let rgb = Vec.new<f32>()
+    sgl.r3d.decode_diagnostic_normals(raw,[1,1],mut rgb) ?? return .None
+    let normal = math.Vec3.new(rgb[0],rgb[1],rgb[2])
+    let origin = b.render_origin_chunk
+    let p = Unproject.new(camera,origin,chunk_size,size)?.point(x,y,depth[0])?
+    let world_pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(origin,p,chunk_size)
+    .Some(PickHit {entity:hit.entity,lineage:hit.lineage,world_pos,normal,depth:depth[0]})
+}
+
 pub fn pick_pixel(x:u32,y:u32,width:u32,height:u32,source_ids:[u32],linear_depths:[f32],normals:Option<[f32]>,
     camera:Camera3d,origin:mycelium.schema.ChunkCoord,chunk_size:f32,sources:[Option<Pick>]) -> Option<PickHit> {
     let n = width.to_u64()*height.to_u64()
@@ -52,9 +80,7 @@ pub fn pick_pixel(x:u32,y:u32,width:u32,height:u32,source_ids:[u32],linear_depth
     let id = source_ids[i].to_u64()
     if id == 0 || id > sources.len() { return .None }
     let .Some(hit) = sources[id-1] else { return .None }
-    let c = lens(camera,origin,chunk_size,[width,height])
-    let inv = c.projection.mul(c.view).try_inverse()?
-    let u = Unproject {inv,projection:c.projection,width,height}
+    let u = Unproject.new(camera,origin,chunk_size,[width,height])?
     let depth = linear_depths[i]
     let p = u.point(x,y,depth)?
     let normal = math.Vec3.ZERO

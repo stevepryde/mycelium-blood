@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+priv fn annotation_action(mut s:DevSession,action:mycelium.director.Action)
+    needs { std.sys.Fs,std.sys.Clock,mycelium.loader.Native,sgl.gpu.Driver } fails { mycelium.director.Error } {
+    s.perform(action,{ _,_,_,_,_ => },{ _,_,_,_ => false },{ _,_,_,_ =>
+        assert false
+        .Err(error("unexpected host capture"))
+    })?
+}
+priv fn serve_annotations(jobs:std.sync.Channel<Experiment>,started:std.sync.Channel<u64>,resume:std.sync.Channel<u64>)
+    needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
+    serve_experiments(jobs,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ shot,r,_,_ =>
+        assert shot.sim.world.tick() == 2
+        if r.subject is .Some(target) {
+            assert r.width == 384 && r.height == 384
+            assert target.local == math.Vec3.X || target.local == math.Vec3.Y
+            if target.local == math.Vec3.X {
+                let _ = started.try_send(std.perf.thread_id())
+                let _ = resume.recv_timeout(5000000000)
+            }
+        } else { assert r.camera.pose.local.position == math.Vec3.Z }
+        .Ok(mycelium.director.Readback {rgba:Vec.filled(4*r.width.to_u64()*r.height.to_u64(),255u8)})
+    })
+}
+test "annotation workers freeze preview pins and preserve instruction order during a stalled thumbnail" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        s.ticket = "session"
+        let path = tmp.join("world.annotations.json")?
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        for _ in 0..4 { cycle(mut s,[])? }
+        s.toggle()
+        s.scrub_history(2,{ _,_,_,_,_ => })?
+        s.director.camera.pose.local.position = math.Vec3.Z
+        s.director.editor.compose(s.director.cursor,false)
+        s.director.editor.insert("Move @1 beside @2")
+        s.director.pins.push(mycelium.protocol.DirectorPin {name:"@1",local_pos:math.Vec3.X})
+        s.director.pins.push(mycelium.protocol.DirectorPin {name:"@2",local_pos:math.Vec3.Y})
+        s.director.bookmark_clip(1,2)?
+        let slow = s.open_workers()
+        defer drain(move slow)
+        annotation_action(mut s,.Save {kind:.Instruction})?
+        let pending = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?
+        assert pending.len() == 1 && pending[0].tick == 2 && pending[0].tape_path.is_some()
+        assert s.outgoing.is_empty() && !s.director.editor.typing()
+        s.leave_preview()
+        s.director.camera.pose.local.position = math.Vec3.ZERO
+        let started = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move started)
+        let resume = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(move resume)
+        scope {
+            let task = fork { serve_annotations(slow,started,resume) }
+            defer { slow.close(); resume.close(); std.tasks.Task.join_ok(move task) }
+            let .Ok(worker) = started.recv_timeout(3000000000) else { assert false; return }
+            assert worker != std.perf.thread_id()
+            host_message(mut s,.HeartbeatPing(55))
+            annotation_action(mut s,.Open {index:0})?
+            annotation_action(mut s,.Retry)?
+            let fast = s.open_workers()
+            defer drain(move fast)
+            s.director.editor.compose(s.director.cursor,false)
+            s.director.editor.insert("Second")
+            annotation_action(mut s,.Save {kind:.Instruction})?
+            fast.close()
+            serve_experiments(fast,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no GPU")) })
+            s.collect_workers()
+            assert s.outgoing.len() == 1 && s.outgoing[0] is .HeartbeatPong {seq:55,tick:4}
+            s.director.editor.compose(s.director.cursor,false)
+            s.director.editor.insert("Next draft")
+            s.director.pins.push(mycelium.protocol.DirectorPin {name:"@3",local_pos:math.Vec3.Z})
+        }
+        s.collect_workers()
+        assert s.director.editor.draft == "Next draft" && s.director.pins[2].local_pos == math.Vec3.Z
+        let saved = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?
+        assert saved.len() == 2 && saved[0].pins.len() == 2 && saved[1].text == "Second"
+        assert saved[0].screenshot_path is .Some(view_path) && std.sys.Fs.exists(tmp.join(view_path)?)?
+        assert saved[0].pins[0].thumbnail_path != saved[0].pins[1].thumbnail_path
+        for pin in saved[0].pins { assert pin.thumbnail_path is .Some(file) && std.sys.Fs.exists(tmp.join(file)?)? }
+        assert s.outgoing.len() == 3
+        assert s.outgoing[1] is .DirectorInstruction {id,revision,..} && id == saved[0].id && revision == saved[0].revision
+        assert s.outgoing[2] is .DirectorInstruction {id,..} && id == saved[1].id
+    }
+}
+
+test "annotation workers discard stale images and never dispatch an undone instruction" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        s.toggle()
+        let jobs = s.open_workers()
+        defer drain(move jobs)
+        s.director.editor.compose(s.director.cursor,false)
+        s.director.editor.insert("Early")
+        annotation_action(mut s,.Save {kind:.Note})?
+        s.director.editor.compose(s.director.cursor,false)
+        s.director.editor.insert("Undo this")
+        annotation_action(mut s,.Save {kind:.Instruction})?
+        annotation_action(mut s,.Undo)?
+        let other = mycelium.director.Director.new()
+        let first = s.director.annotations[0]
+        other.save_note(s.tools.root,first.id,first.revision,"Revised",0)?
+        jobs.close()
+        serve_experiments(jobs,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,r,_,_ =>
+            .Ok(mycelium.director.Readback {rgba:Vec.filled(4*r.width.to_u64()*r.height.to_u64(),255u8)})
+        })
+        s.collect_workers()
+        let saved = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(tmp.join("world.annotations.json")?)?)?
+        assert saved.len() == 1 && saved[0].text == "Revised" && saved[0].screenshot_path.is_none()
+        assert s.outgoing.is_empty()
+    }
+}
+
+test "window close forwards the last Send once and retains images after a fast agent answer" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        s.ticket = "session"
+        s.toggle()
+        let jobs = s.open_workers()
+        defer drain(move jobs)
+        s.director.editor.compose(s.director.cursor,false)
+        s.director.editor.insert("Restore the bridge")
+        s.director.pins.push(mycelium.protocol.DirectorPin {name:"@bridge",local_pos:math.Vec3.X})
+        annotation_action(mut s,.Save {kind:.Instruction})?
+        assert s.outgoing.is_empty()
+        assert s.step_frame([.CloseRequested],.None,[],frame(),{ _,_,_,_,_ => })? == .Closed
+        let path = tmp.join("world.annotations.json")?
+        let saved = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?
+        assert saved.len() == 1 && saved[0].screenshot_path.is_none()
+        let sent = 0u64
+        for m in s.outgoing {
+            if m is .DirectorInstruction {id,revision,..} {
+                assert id == saved[0].id && revision == saved[0].revision
+                sent += 1
+            }
+        }
+        assert sent == 1
+        s.outgoing.clear()
+        // The supervisor finishes while both PNGs are still queued.
+        let store = mycelium.protocol.AnnotationStore.from_json(std.sys.Fs.read_text(path)?)?
+        let next = saved[0].clone()
+        next.status = .Ready
+        next.replies.push(mycelium.protocol.AnnotationReply {author:"agent",text:"Restored."})
+        let answer = store.replace_annotation(saved[0].id,saved[0].revision,move next)?
+        std.sys.Fs.write_atomic(path,mycelium.protocol.encode_annotations_json(store.records())?)?
+        jobs.close()
+        serve_experiments(jobs,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,r,_,_ =>
+            .Ok(mycelium.director.Readback {rgba:Vec.filled(4*r.width.to_u64()*r.height.to_u64(),255u8)})
+        })
+        s.collect_workers()
+        assert s.outgoing.is_empty()
+        let final = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?
+        assert final[0].screenshot_path is .Some(view) && std.sys.Fs.exists(tmp.join(view)?)?
+        assert final[0].pins[0].thumbnail_path is .Some(pin) && std.sys.Fs.exists(tmp.join(pin)?)?
+        assert final[0].revision == answer.revision && final[0].status == .Ready
+        assert final[0].replies.len() == 1 && final[0].replies[0].text == "Restored."
+    }
+}
+
+test "annotation worker cannot attach a late view after a replacement, resolution or human reply" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let d = mycelium.director.Director.new()
+        let root = tmp.path()
+        let path = tmp.join("world.annotations.json")?
+        d.pins.push(mycelium.protocol.DirectorPin {name:"@bridge",local_pos:math.Vec3.X})
+        let _ = d.submit_instruction(root,5,"director-871-5","ticket","Restore the bridge")?
+        let saved = d.annotations[0].clone()
+        let dir = ".mycelium/annotations/${saved.id}"
+        for change in ["replacement","text","pin","reply","resolved","revision","path"] {
+            let latest = saved.clone()
+            latest.status = .Working
+            latest.revision += 1
+            match change {
+                "replacement" => { latest = saved.clone(); latest.text = "Rebuild the gate" },
+                "text" => latest.text = "Move the bridge",
+                "pin" => latest.pins[0].local_pos = math.Vec3.Y,
+                "reply" => latest.replies.push(mycelium.protocol.AnnotationReply {author:"human",text:"Leave the wood"}),
+                "resolved" => latest.status = .Resolved,
+                "revision" => latest.status = .Queued,
+                _ => latest.screenshot_path = .Some("alternate.png"),
+            }
+            std.sys.Fs.write_atomic(path,mycelium.protocol.encode_annotations_json([latest.clone()])?)?
+            d.attach_images(root,saved,.Some("$dir/view.png"),["$dir/pin_0.png"])?
+            assert mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?[0] == latest
+        }
+    }
+}
+
+test "annotation workers retain a failed draft and save without images if the queue rejects the job" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        s.toggle()
+        let jobs = std.sync.Channel.new<Experiment>(1)
+        defer drain(move jobs)
+        let old = std.mem.replace(mut s.jobs,.Some(jobs.sink()))
+        if move old is .Some(sink) { std.sync.Sink.release(move sink) }
+        let path = tmp.join("world.annotations.json")?
+        std.sys.Fs.write_atomic(path,"invalid")?
+        s.director.editor.compose(s.director.cursor,false)
+        s.director.editor.insert("Keep this text")
+        assert (try annotation_action(mut s,.Save {kind:.Instruction})).is_err()
+        assert s.director.editor.draft == "Keep this text" && s.outgoing.is_empty()
+        std.sys.Fs.write_atomic(path,"[]")?
+        s.queue(41,"observe_view","live",std.json.Value.parse("{}")?,0)
+        assert s.outgoing.is_empty()
+        annotation_action(mut s,.Save {kind:.Instruction})?
+        let notes = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?
+        assert notes.len() == 1 && notes[0].text == "Keep this text" && notes[0].screenshot_path.is_none()
+        assert s.outgoing.len() == 1 && s.outgoing[0] is .DirectorInstruction {id,..} && id == notes[0].id
+    }
+}

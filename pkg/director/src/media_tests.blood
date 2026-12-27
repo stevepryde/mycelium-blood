@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+priv fn ridge(i:u64,ctx:mycelium.api.ChunkGenCtx,seed:u64,mut out:mycelium.api.ChunkGenOutput) -> bool {
+    let height = ctx.world_seed.to_f32()
+    let mesh = mycelium.api.ChunkVisualMesh {
+        positions:[math.Vec3.new(1.0,1.0,2.0),math.Vec3.new(5.0,1.0,2.0),math.Vec3.new(3.0,height,2.0)],indices:[0,1,2],
+    }
+    out.meshes.push(mycelium.api.ProcMeshData {tag:"ridge",mesh})
+    true
+}
+
+priv fn add_hill(mut s:mycelium.sim.Simulation) fails { mycelium.world.Error } {
+    let stamp = r#"(slug:"ground",stamps:[(key:"hill",shape:Sphere(center:(752,0,16),radius:3),op:AddHeight(delta_y:5))])"#
+    let _ = s.regions.load_region_ron("hill.region.ron",stamp,32.0)?
+}
+priv fn has_hill(shot:mycelium.render.CaptureFrame) -> bool {
+    shot.sim.visual_meshes.any({ mesh =>
+        mesh.chunk == mycelium.schema.ChunkCoord.new(23,0,0) && mesh.positions.contains(math.Vec3.new(16.0,5.0,16.0))
+    })
+}
+
+test "AgentView fresh seed picks retain the distant chunk's origin outside the player stream" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        let live = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+        defer live.release()
+        live.configure_visuals(0,0)
+        let _ = live.apply_module_manifest(mycelium.api.ModuleManifest {
+            procgen_stages:[mycelium.api.ProcGenDescriptor {slug:"mountains"}] })?
+        assert live.stream_visuals(mycelium.schema.ChunkCoord.ZERO,ridge)
+        add_hill(mut live)?
+        let branch = fresh(live,9)?
+        defer branch.release()
+        let entity = branch.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let probe = branch.world.resolve_id("live_specular_probe3d").get()?
+        let row = Vec.zeroed_u8(mycelium.api.LiveSpecularProbe3d.ROW_SIZE)
+        mycelium.api.LiveSpecularProbe3d {face_size:64,refresh_pace:mycelium.api.ProbeRefreshPace3d.Whole.tag()}.write_bytes(mut row)
+        assert branch.world.insert_raw(entity,probe,row)
+        let before = branch.world.state_digest()
+        let previous:Option<Observation> = .None
+        let args = json(r#"{"width":64,"height":64,"eye_chunk":[20,0,0],"eye_local":[3,3,5]}"#)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = mycelium.render.gpu.RenderBridge.new(sgl.r3d.UploadContext {device:1,queue:2},.Rgba8Unorm,[64;2],
+            mycelium.api.GraphicsSettings3d {preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:.Off})?
+        defer b.release()
+        let _ = observe(branch,Director {},args,mut previous,ridge,{ shot,r,_ =>
+            let .Some(f) = shot.scene else { return .Err(invalid("no scene")) }
+            let chunks = shot.sim.visual_meshes
+            assert chunks.len() == 1 && chunks[0].chunk.x == 20 && chunks[0].positions[2].y == 9.0
+            let target = sgl.r3d.ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm}
+            let frame = mycelium.render.gpu.Frame {encoder:1,target,director:.Some(r.camera.clone()),picking:true}
+            assert (try b.render_frame(f,mycelium.render.AssetSource.new(),chunks,frame,[])).is_ok()
+            assert b.finish_frame() && b.render_status().primary.counters.opaque_draws > 0
+            // Publishing a new reflection here would change subsequent angles.
+            assert f.live_probes.len() == 1 && b.published_probe_count() == 0
+            let sources = mycelium.render.gpu.Sources.new()
+            b.snapshot_sources(mut sources)
+            .Ok(Readback {rgba:Vec.zeroed_u8(64*64*4),ids:Vec.filled(64*64,1u32),depth:Vec.filled(64*64,3.0f32),
+                origin:b.render_origin_chunk,sources:std.slice.to_vec(sources.entries())})
+        })?
+        let hit = pick(branch,Director {},json(r#"{"x":32,"y":32}"#)?,previous,
+            { _,_,_,_ => false },{ _,_,_ => .Err(invalid("unexpected recapture")) })?
+        let info = mycelium.protocol.LineageInfo.from_json(field(hit,"lineage_info").encode())?
+        assert info is .ProcGen {stage_slug,chunk,rule_tag,..} && chunk.x == 20 && stage_slug == "mountains" && rule_tag == "ridge"
+        // The 40 m map camera is above this 32 m layer. The region at
+        // x=752 should still raise terrain directly underneath it.
+        let map = json(r#"{"width":64,"height":64,"eye_chunk":[23,0,0],"eye_local":[16,2,21],"preset":"ortho_top_map"}"#)?
+        let _ = observe(branch,Director {},map,mut previous,ridge,{ shot,r,_ =>
+            assert has_hill(shot) && r.camera.pose.chunk.y == 1
+            assert shot.sim.visual_meshes.any({ mesh => mesh.chunk.y == 1 && mesh.positions[2].y == 9.0 })
+            .Ok(Readback {rgba:Vec.zeroed_u8(64*64*4)})
+        })?
+        assert branch.visual_meshes.is_empty() && branch.world.state_digest() == before
+        assert live.visual_meshes.len() == 1 && live.visual_meshes[0].chunk.x == 0
+    }
+}
+
+test "AgentView aimed shots and every turntable angle retain the stamped subject at radius zero" {
+    let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+    defer s.release()
+    s.configure_visuals(0,0)
+    add_hill(mut s)?
+    let d = Director {}
+    let chunk = mycelium.schema.ChunkCoord.new(23,0,0)
+    let local = math.Vec3.new(16.0,0.0,16.0)
+    d.pins.push(mycelium.protocol.DirectorPin {name:"hill",chunk,local_pos:local})
+    d.zones.push(mycelium.protocol.DirectorZone {name:"park",center_chunk:chunk,center_local:local})
+    let previous:Option<Observation> = .None
+    let before = s.world.state_digest()
+    let angles = Vec.new<mycelium.schema.ChunkCoord>()
+    for args in [
+        r#"{"width":64,"height":64,"eye":[752,40,16],"look_at":[752,0,16]}"#,
+        r#"{"width":64,"height":64,"eye":[716,8,16],"pin":"hill"}"#,
+        r#"{"width":64,"height":64,"eye":[716,8,16],"zone":"park"}"#,
+        r#"{"width":64,"height":64,"orbit":{"target":[752,0,16],"radius":40}}"#,
+        r#"{"width":64,"height":64,"preset":"turntable_4","orbit":{"radius":40},"look_at":[752,0,16]}"#,
+    ] {
+        let _ = observe(s,d,json(args)?,mut previous,ridge,{ shot,r,_ =>
+            assert has_hill(shot) && r.camera.pose.chunk != chunk
+            angles.push(r.camera.pose.chunk)
+            .Ok(Readback {rgba:Vec.zeroed_u8(64*64*4),ids:Vec.filled(64*64,0u32)})
+        })?
+    }
+    assert angles.len() == 8 && angles[4].z > 0 && angles[5].x > 23 && angles[6].z < 0 && angles[7].x < 23
+    // Resizing forces a recapture of the last turntable angle.
+    let recaptured = false
+    let _ = pick(s,d,json(r#"{"width":128,"x":32,"y":32}"#)?,previous,ridge,{ shot,_,_ =>
+        recaptured = has_hill(shot)
+        .Ok(Readback {rgba:[]})
+    })?
+    assert recaptured && s.world.state_digest() == before && s.visual_meshes.is_empty()
+}
+
+test "AgentView clips follow the game camera across distant chunks unless a pose was supplied" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+        defer s.release()
+        s.configure_visuals(0,0)
+        let _ = s.apply_module_manifest(mycelium.api.ModuleManifest {
+            systems:[mycelium.api.SystemDescriptor {slug:"move"}],
+            procgen_stages:[mycelium.api.ProcGenDescriptor {slug:"mountains"}] })?
+        add_hill(mut s)?
+        assert s.stream_visuals(mycelium.schema.ChunkCoord.ZERO,ridge)
+        let actor = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let camera = s.world.resolve_id("camera3d").get()?
+        let transform = s.world.resolve_id("world_transform3d").get()?
+        let row = Vec.zeroed_u8(mycelium.api.Camera3d.ROW_SIZE)
+        mycelium.api.Camera3d {}.write_bytes(mut row)
+        assert s.world.insert_raw(actor,camera,row)
+        let before = s.world.state_digest()
+        for fixed in [false,true] {
+            let args = json(r#"{"width":64,"height":64,"duration_ticks":2,"fps":60,"include_audio":false}"#)?
+            if fixed { args = json(r#"{"camera":{"eye":[752,40,16],"look_at":[752,0,16]},"width":64,"height":64,"duration_ticks":2,"fps":60,"include_audio":false}"#)? }
+            let seen = Vec.new<i32>()
+            let _ = clip(s,[],Director {},args,tmp.path(),mycelium.render.AssetSource.new(),{ _,f,_,_,mut q =>
+                let pose = mycelium.api.WorldTransform3d {}
+                pose.chunk.x = if f.tick == 1 { -12 } else { 6 }
+                let bytes = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+                pose.write_bytes(mut bytes)
+                q.insert(actor,transform,bytes)
+            },{ _,_,_ => .None },ridge,{ shot,r,mut pixels =>
+                let chunks = shot.sim.visual_meshes
+                assert chunks.any({ mesh => mesh.chunk == r.camera.pose.chunk })
+                if fixed { assert has_hill(shot) && r.camera.pose.chunk.y == 1 }
+                else { assert chunks.len() == 1 }
+                seen.push(r.camera.pose.chunk.x)
+                std.slice.fill(mut pixels,0u8)
+                .Ok(Readback {rgba:[]})
+            })?
+            if fixed { assert seen == [23,23] } else { assert seen == [-12,6] }
+            assert s.world.state_digest() == before && s.visual_meshes[0].chunk.x == 0
+        }
+    }
+}

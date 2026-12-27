@@ -193,10 +193,10 @@ fn sgl_dep(member: str, extra: str = "") -> str {
 fn package_text(name: str, deps: Vec<str>, shell: bool) -> str {
     let entry = if shell { "\n    entry: \"$name.main\"" } else { "" }
     let caps = match name {
-        "server" | "client" | "client_web" | "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
+        "server" | "client" | "client_web" | "client_web_dev" | "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
         _ => "[]",
     }
-    let exports = if name == "client_web" {
+    let exports = if name == "client_web" || name == "client_web_dev" {
         r#"
     ffi: Ffi { symbols: ["mycelium_*"], common: Link { c_sources: ["state.c"], ld_flags: ["--allow-undefined","--export-memory"] } }"#
     } else { "" }
@@ -245,7 +245,7 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
     p.create("pkg/game_logic/package.blood", move logic_package)?
     p.create("pkg/game_logic/src/game.blood", move source)?
     for (path,text) in files { p.create(path,text.clone())? }
-    for name in ["server", "client", "client_dev","client_web"] {
+    for name in ["server", "client", "client_dev","client_web","client_web_dev"] {
         let deps: Vec<str> = [game.clone()]
         if name != "client" { deps.push(dependency(engine, "engine", ", caps: [.Clock, .Net, .Random, .Scheduler]")) }
         if name == "client" || name == "client_dev" {
@@ -265,13 +265,19 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
             deps.push(sgl_dep("net", ", caps: [.Clock, .Net, .Random, .Scheduler]"))
             p.create("shells/$name/src/bundle.blood","namespace $name\n$BUNDLE")?
         }
-        if name == "client_web" {
+        let web = name == "client_web" || name == "client_web_dev"
+        if web {
             for member in ["gpu","audio"] { deps.push(sgl_dep(member,", allow_ffi: true")) }
             deps.push(dependency(engine,"web",", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"))
-            p.create("shells/client_web/state.c", STATE.clone())?
-            p.create("shells/client_web/src/web.blood", WEB.clone())?
+            let dev = name == "client_web_dev"
+            if dev {
+                deps.push(dependency(engine,"director",", allow_ffi: true, caps: $DEV_CAPS"))
+                p.create("shells/$name/src/director.blood", WEB_DIRECTOR.clone())?
+            }
+            p.create("shells/$name/state.c", STATE.clone())?
+            p.create("shells/$name/src/web.blood", web_shell(name,dev))?
         } else { p.create("shells/$name/src/main.blood", shell_source(name))? }
-        p.create("shells/$name/package.blood", package_text(name, deps, name != "client_web"))?
+        p.create("shells/$name/package.blood", package_text(name, deps, !web))?
     }
     let dev = dependency(engine, "dev", ", allow_ffi: true, caps: $DEV_CAPS")
     p.create("shells/dev/package.blood", package_text("dev", [dev], true))?
@@ -328,8 +334,14 @@ pub fn move_player<W: mycelium.api.WorldView,Q: mycelium.api.CommandQueue>(playe
     if !world.read_component(avatar,id,mut bytes) { return }
     let pose = mycelium.api.WorldTransform3d.read_bytes(bytes)
     let distance = frame.fixed_dt*speed(world)
-    pose.local.position.x = std.num.clamp(pose.local.position.x + dx*distance,-11.0,11.0)
-    pose.local.position.y = std.num.clamp(pose.local.position.y + dy*distance,-6.0,6.0)
+    // The play area straddles chunk zero. Network snapshots normalize
+    // positions, so a small negative Y may arrive in the preceding chunk.
+    let origin = mycelium.schema.ChunkCoord.new(0,0,pose.chunk.z)
+    let position = pose.relative_to_chunk(origin,frame.chunk_size)
+    pose.chunk = origin
+    pose.local.position.x = std.num.clamp(position.x + dx*distance,-11.0,11.0)
+    pose.local.position.y = std.num.clamp(position.y + dy*distance,-6.0,6.0)
+    pose.normalize(frame.chunk_size)
     pose.write_bytes(mut bytes)
     q.insert(avatar,id,bytes)
 }
@@ -337,6 +349,9 @@ pub fn move_player<W: mycelium.api.WorldView,Q: mycelium.api.CommandQueue>(playe
 // @system(domain = Predicted)
 pub fn tick_actor<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
     frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
+    for player in world.players() {
+        if world.player_avatar(player) is .Some(id) { move_player(player,id,frame,world,mut q) }
+    }
     let actor_id = world.component_id("sample_actor") ?? return
     let (dx,dy) = movement(world,1)
     if frame.role == .Standalone && (dx != 0.0 || dy != 0.0) {

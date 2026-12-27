@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.net
+
+fn attachment_target(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> Option<mycelium.schema.EntityId> {
+    let row = [0u8;56]
+    let .Some(cid) = w.resolve_id("bone_attachment3d") else { assert false; return .None }
+    assert w.read_raw(id,cid,mut row)
+    mycelium.api.BoneAttachment3d.read_bytes(row).parent_entity.get()
+}
+
+test "parent replication composes a late root with its child and holds unchanged bones until the gesture" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { aoi:AoiConfig { max_spawns_per_tick:1 } })
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let root = place(mut s.sim.world,math.Vec3.ZERO)
+    put_rig(mut s.sim.world,root,0.0)
+    // The persistent child enters first. Its local ID collides with the
+    // server's root ID, and its two references must wait independently.
+    let child = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR.with(mycelium.schema.EntityFlags.PERSISTENT,true))
+    let local = [0u8;40]
+    mycelium.api.Transform3d.from_xyz(2.0,0.0,0.0).write_bytes(mut local)
+    store(mut s.sim.world,child,"transform3d",local)
+    let socket = [0u8;56]
+    mycelium.api.BoneAttachment3d { parent_entity:mycelium.schema.PodEntityId.some(root),bone_index:2 }.write_bytes(mut socket)
+    store(mut s.sim.world,child,"bone_attachment3d",socket)
+    assert s.sim.world.set_parent(child,.Some(root))
+    let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
+    let bones = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+    let path = Vec.new<mycelium.schema.EntityId>()
+    c.poll_and_step(mut client,0,PlayerInputFrame {},{ _,_,_,_,_ => })
+    for t in 1..13u64 {
+        set_pose(mut s.sim.world,root,mycelium.api.WorldTransform3d { local:mycelium.api.Transform3d.from_xyz(t.to_f32(),0.0,0.0) })
+        if t == 10 { put_rig(mut s.sim.world,root,1.0) }
+        s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+        c.poll_and_step(mut client,t,PlayerInputFrame {},{ _,_,_,_,_ => })
+        let id = c.local_entity(child).get()?
+        if t == 1 {
+            assert c.local_entity(root).is_none()
+            assert c.sim.world.header(id).get()?.parent.is_none() && attachment_target(c.sim.world,id).is_none()
+        }
+        if t < 10 { continue }
+        let mapped = c.local_entity(root).get()?
+        assert mapped != root && c.sim.world.header(id).get()?.parent.get() == .Some(mapped)
+        assert attachment_target(c.sim.world,id) == .Some(mapped)
+        c.sample_remote_poses(0.5,mut roots,mut bones)
+        let pose = c.sim.hierarchy.sampled_pose(id,roots,mut path).get()?
+        assert pose.local.position.x == t.to_f32()+0.5
+        assert bones.lookup(mapped).get()?.weight == [0.0f32,0.5,1.0][t-10]
+    }
+    let id = c.local_entity(child).get()?
+    let avatar = s.avatar(1).get()?
+    let own = c.avatar().get()?
+    let old = c.local_entity(root).get()?
+    assert s.sim.world.set_parent(avatar,.Some(root))
+    for t in 13..16 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.sim.world.header(own).get()?.parent.get() == .Some(old)
+    set_pose(mut s.sim.world,root,mycelium.api.WorldTransform3d { chunk:mycelium.schema.ChunkCoord.new(8,0,0) })
+    for t in 16..19 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.local_entity(root).is_none() && c.sim.world.header(old).is_none()
+    assert c.sim.world.header(own).get()?.parent.is_none() && c.sim.world.header(id).get()?.parent.is_none()
+    assert attachment_target(c.sim.world,id).is_none()
+    set_pose(mut s.sim.world,root,mycelium.api.WorldTransform3d {})
+    for t in 19..22 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let back = c.local_entity(root).get()?
+    assert back != old && c.sim.world.header(own).get()?.parent.get() == .Some(back)
+    assert c.sim.world.header(id).get()?.parent.get() == .Some(back) && attachment_target(c.sim.world,id) == .Some(back)
+    // Reparent only the hierarchy. The socket still targets the old rig.
+    assert s.sim.world.set_parent(avatar,.None) && s.sim.world.set_parent(child,.Some(avatar))
+    for t in 22..25 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.sim.world.header(id).get()?.parent.get() == .Some(own) && attachment_target(c.sim.world,id) == .Some(back)
+    assert s.sim.world.set_parent(child,.Some(root))
+    for t in 25..28 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,28,PlayerInputFrame {},{ _,_,_,_,_ => })
+    assert c.sim.world.header(id).get()?.parent.get() == .Some(back)
+    // The replacement enters before the child's new parent arrives.
+    // Neither stale link can bind to the reused slot.
+    assert s.sim.world.set_parent(child,.Some(avatar))
+    assert s.sim.world.despawn(root)
+    let next = place(mut s.sim.world,math.Vec3.X)
+    let changed = capture_tick(mut s,mut server,mut client,29)
+    for packet in changed.reliable { server.send(sgl.net.SOLO_CONNECTION,sgl.net.RELIABLE_ORDERED,packet,29)? }
+    deliver(mut c,mut client,mut server,29)
+    assert next.slot() == root.slot() && c.local_entity(next).is_some()
+    assert c.sim.world.header(id).get()?.parent.is_none() && attachment_target(c.sim.world,id).is_none()
+    for packet in changed.fast { server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,30)? }
+    deliver(mut c,mut client,mut server,30)
+    assert c.sim.world.header(id).get()?.parent.get() == .Some(own) && attachment_target(c.sim.world,id).is_none()
+}
+
+test "parent replication retries a lost detach when the reversed edge arrives first" {
+    let reference: Option<sgl.core.Digest> = .None
+    for lost in [false,true] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { aoi:AoiConfig { max_unreliable_bytes:46 } })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        let a = place(mut s.sim.world,math.Vec3.ZERO)
+        let b = place(mut s.sim.world,math.Vec3.X)
+        assert s.sim.world.set_parent(b,.Some(a))
+        for t in 0..8 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        c.poll_and_step(mut client,8,PlayerInputFrame {},{ _,_,_,_,_ => })
+        let x = c.local_entity(a).get()?
+        let y = c.local_entity(b).get()?
+        assert c.sim.world.header(y).get()?.parent.get() == .Some(x)
+        assert s.sim.world.set_parent(b,.None) && s.sim.world.set_parent(a,.Some(b))
+        let batch = capture_tick(mut s,mut server,mut client,9)
+        assert batch.fast.len() == 2
+        for packet in batch.fast {
+            if lost && std.bytes.load_u64_le(packet,26) == b.raw() { continue }
+            server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,9)?
+        }
+        deliver(mut c,mut client,mut server,9)
+        if lost { assert c.sim.world.header(y).get()?.parent.get() == .Some(x) }
+        s.poll_and_step(mut server,10,{ _,_,_,_,_ => })
+        c.poll_and_step(mut client,10,PlayerInputFrame {},{ _,_,_,_,_ => })
+        assert c.sim.world.header(x).get()?.parent.get() == .Some(y) && c.sim.world.header(y).get()?.parent.is_none()
+        let digest = c.sim.world.state_digest()
+        if reference is .Some(expected) { assert digest == expected }
+        else { reference = .Some(digest) }
+        let quiet = capture_tick(mut s,mut server,mut client,11)
+        assert quiet.fast.len() == 1 && quiet.fast[0].len() == 26 && quiet.reliable.is_empty()
+    }
+}
+
+fn switch_parent(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServerIo, mut client: sgl.net.MemoryClientIo,
+    root: mycelium.schema.EntityId, child: mycelium.schema.EntityId, now: u64) {
+    assert s.sim.world.set_parent(child,if now%2 == 0 { .Some(root) } else { .None })
+    set_cut(mut s.sim.world,child,now%4 == 0)
+    s.poll_and_step(mut server,now,{ _,_,_,_,_ => })
+    c.poll_and_step(mut client,now,PlayerInputFrame {},{ _,_,_,_,_ => })
+}
+
+@budget(max_heap_allocs: 0)
+fn warmed_parents(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServerIo, mut client: sgl.net.MemoryClientIo,
+    root: mycelium.schema.EntityId, child: mycelium.schema.EntityId) {
+    let .Some(mapped) = c.local_entity(root) else { assert false; return }
+    let .Some(id) = c.local_entity(child) else { assert false; return }
+    for t in 161..193u64 {
+        switch_parent(mut s,mut c,mut server,mut client,root,child,t)
+        let .Some(h) = c.sim.world.header(id) else { assert false; return }
+        if t%2 == 1 { assert h.parent.is_none() } else { assert h.parent.get() == .Some(mapped) }
+    }
+}
+
+test "parent replication uses reliable baselines under a header-only budget without warmed allocations" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { aoi:AoiConfig { max_unreliable_bytes:26 } })
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let root = place(mut s.sim.world,math.Vec3.ZERO)
+    let child = attach_camera(mut s.sim.world,root)
+    c.poll_and_step(mut client,0,PlayerInputFrame {},{ _,_,_,_,_ => })
+    for t in 1..161u64 { switch_parent(mut s,mut c,mut server,mut client,root,child,t) }
+    let before = std.perf.heap_allocs()
+    warmed_parents(mut s,mut c,mut server,mut client,root,child)
+    assert std.perf.heap_allocs() == before
+}
+
+fn set_cut(mut w: mycelium.ecs.World, id: mycelium.schema.EntityId, cut: bool) {
+    let lens = [0u8;28]
+    mycelium.api.Camera3d {camera_cut:cut}.write_bytes(mut lens)
+    store(mut w,id,"camera3d",lens)
+}
+
+fn attach_local(mut w: mycelium.ecs.World, parent: mycelium.schema.EntityId) -> mycelium.schema.EntityId {
+    let camera = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let local = [0u8;40]
+    mycelium.api.Transform3d.from_xyz(1.0,0.0,0.0).write_bytes(mut local)
+    store(mut w,camera,"transform3d",local)
+    assert w.set_parent(camera,.Some(parent))
+    camera
+}
+
+fn attach_camera(mut w: mycelium.ecs.World, parent: mycelium.schema.EntityId) -> mycelium.schema.EntityId {
+    let camera = attach_local(mut w,parent)
+    set_cut(mut w,camera,false)
+    camera
+}
+
+test "child camera cut resets only the contributing remote root across split datagrams" {
+    let reference: Option<sgl.core.Digest> = .None
+    for first in [false,true] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { max_datagrams_per_client_per_tick:3, aoi:AoiConfig {max_unreliable_bytes:96} })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        // No local transform on the root, so this ancestor has its own delay.
+        let ancestor = place(mut s.sim.world,math.Vec3.ZERO)
+        let root = place(mut s.sim.world,math.Vec3.ZERO)
+        assert s.sim.world.set_parent(root,.Some(ancestor))
+        let child = attach_camera(mut s.sim.world,root)
+        let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
+        let bones = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+        let path = Vec.new<mycelium.schema.EntityId>()
+        c.poll_and_step(mut client,0,PlayerInputFrame {},{ _,_,_,_,_ => })
+        for t in 1..11u64 {
+            set_pose(mut s.sim.world,ancestor,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(t.to_f32(),0.0,0.0)})
+            if t == 8 || t == 9 {
+                set_cut(mut s.sim.world,child,t == 8)
+                set_pose(mut s.sim.world,root,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(if t == 8 { 10.0 } else { 12.0 },0.0,0.0)})
+            }
+            if t == 8 {
+                let batch = capture_tick(mut s,mut server,mut client,t)
+                assert batch.fast.len() == 3
+                for camera in [first,!first] {
+                    for packet in batch.fast {
+                        if (std.bytes.load_u64_le(packet,26) == child.raw()) != camera { continue }
+                        server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,t)?
+                    }
+                    deliver(mut c,mut client,mut server,t)
+                }
+            } else {
+                s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+                c.poll_and_step(mut client,t,PlayerInputFrame {},{ _,_,_,_,_ => })
+            }
+            if t < 8 { continue }
+            c.sample_remote_poses(0.5,mut roots,mut bones)
+            let expected = if t == 10 { 11.0f32 } else { 10.0f32 }
+            let camera = c.sim.hierarchy.sampled_pose(c.local_entity(child).get()?,roots,mut path).get()?
+            assert roots.lookup(c.local_entity(root).get()?).get()?.local.position.x == expected
+            assert camera.local.position.x == expected+1.0
+            if t == 8 { assert roots.lookup(c.local_entity(ancestor).get()?).get()?.local.position.x == 7.0 }
+        }
+        let digest = c.sim.world.state_digest()
+        if reference is .Some(expected) { assert digest == expected }
+        else { reference = .Some(digest) }
+    }
+}
+
+test "child camera cut on the avatar survives a clearing update within the same poll" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let avatar = s.avatar(1).get()?
+    let child = attach_camera(mut s.sim.world,avatar)
+    for t in 4..8 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,8,PlayerInputFrame {},{ _,_,_,_,_ => })
+    set_pose(mut s.sim.world,avatar,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(10.0,0.0,0.0)})
+    for t in 9..11u64 {
+        set_cut(mut s.sim.world,child,t == 9)
+        s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+    }
+    c.poll_and_step(mut client,10,PlayerInputFrame {},{ _,_,_,_,_ => })
+    let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
+    let bones = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+    c.sample_remote_poses(0.5,mut roots,mut bones)
+    assert roots.lookup(c.avatar().get()?).get()?.local.position.x == 10.0
+}
+
+test "a split avatar cut survives reconciliation and lens clearing in the next poll" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { aoi:AoiConfig {max_unreliable_bytes:96} })
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let avatar = s.avatar(1).get()?
+    let child = attach_camera(mut s.sim.world,avatar)
+    for t in 4..8 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,8,PlayerInputFrame {},{ _,_,_,_,_ => })
+    set_pose(mut s.sim.world,avatar,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(10.0,0.0,0.0)})
+    set_cut(mut s.sim.world,child,true)
+    let cut = capture_tick(mut s,mut server,mut client,9)
+    assert cut.fast.len() == 2
+    let lens = if std.bytes.load_u64_le(cut.fast[0],26) == child.raw() { 0u64 } else { 1u64 }
+    server.send(sgl.net.SOLO_CONNECTION,fast_lane(),cut.fast[lens],9)?
+    deliver(mut c,mut client,mut server,9)
+    set_cut(mut s.sim.world,child,false)
+    let clear = capture_tick(mut s,mut server,mut client,10)
+    server.send(sgl.net.SOLO_CONNECTION,fast_lane(),cut.fast[1-lens],10)?
+    for packet in clear.fast {
+        if std.bytes.load_u64_le(packet,26) == child.raw() { server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,10)? }
+    }
+    deliver(mut c,mut client,mut server,10)
+    let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
+    let bones = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+    let id = c.avatar().get()?
+    c.sample_remote_poses(0.5,mut roots,mut bones)
+    assert roots.lookup(id).get()?.local.position.x == 10.0
+    // The next ordinary correction still fades in.
+    set_pose(mut s.sim.world,avatar,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(12.0,0.0,0.0)})
+    for t in 11..13u64 {
+        s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+        deliver(mut c,mut client,mut server,t)
+    }
+    c.sample_remote_poses(0.5,mut roots,mut bones)
+    let x = roots.lookup(id).get()?.local.position.x
+    assert x > 10.0 && x < 12.0
+}
+
+test "a split camera cut follows an intermediate reparent in the next poll" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { max_datagrams_per_client_per_tick:3, aoi:AoiConfig {max_unreliable_bytes:90} })
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let a = place(mut s.sim.world,math.Vec3.X)
+    let b = place(mut s.sim.world,math.Vec3.ZERO)
+    let pivot = attach_local(mut s.sim.world,a)
+    let camera = attach_camera(mut s.sim.world,pivot)
+    let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
+    let bones = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+    let path = Vec.new<mycelium.schema.EntityId>()
+    c.poll_and_step(mut client,0,PlayerInputFrame {},{ _,_,_,_,_ => })
+    for t in 1..8u64 {
+        set_pose(mut s.sim.world,a,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(t.to_f32(),0.0,0.0)})
+        s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+        deliver(mut c,mut client,mut server,t)
+    }
+    assert s.sim.world.set_parent(pivot,.Some(b))
+    set_pose(mut s.sim.world,b,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(10.0,0.0,0.0)})
+    set_cut(mut s.sim.world,camera,true)
+    let cut = capture_tick(mut s,mut server,mut client,8)
+    for lens in [true,false] {
+        for packet in cut.fast {
+            if (std.bytes.load_u64_le(packet,26) == camera.raw()) == lens {
+                server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,8)?
+            }
+        }
+        deliver(mut c,mut client,mut server,8)
+    }
+    let id = c.local_entity(camera).get()?
+    c.sample_remote_poses(0.5,mut roots,mut bones)
+    assert c.sim.hierarchy.sampled_pose(id,roots,mut path).get()?.local.position.x == 12.0
+    set_cut(mut s.sim.world,camera,false)
+    set_pose(mut s.sim.world,b,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(12.0,0.0,0.0)})
+    for t in 9..11u64 {
+        s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+        deliver(mut c,mut client,mut server,t)
+    }
+    c.sample_remote_poses(0.5,mut roots,mut bones)
+    assert c.sim.hierarchy.sampled_pose(id,roots,mut path).get()?.local.position.x == 13.0
+}
+
+test "a delayed sibling cannot replay a cut over newer remote movement or avatar correction" {
+    for owned in [true,false] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { max_datagrams_per_client_per_tick:3, aoi:AoiConfig {max_unreliable_bytes:96} })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        let ancestor = place(mut s.sim.world,math.Vec3.ZERO)
+        let root = if owned { s.avatar(1).get()? } else { place(mut s.sim.world,math.Vec3.ZERO) }
+        // The absolute root does not inherit its ancestor's movement.
+        assert s.sim.world.set_parent(root,.Some(ancestor))
+        let child = attach_camera(mut s.sim.world,root)
+        for t in 4..7 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        c.poll_and_step(mut client,7,PlayerInputFrame {},{ _,_,_,_,_ => })
+        let id = c.local_entity(root).get()?
+        let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
+        let bones = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+        set_pose(mut s.sim.world,ancestor,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(3.0,0.0,0.0)})
+        set_pose(mut s.sim.world,root,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(10.0,0.0,0.0)})
+        set_cut(mut s.sim.world,child,true)
+        let cut = capture_tick(mut s,mut server,mut client,8)
+        assert cut.fast.len() == 3
+        for packet in cut.fast {
+            if std.bytes.load_u64_le(packet,26) != ancestor.raw() { server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,8)? }
+        }
+        deliver(mut c,mut client,mut server,8)
+        c.sample_remote_poses(0.5,mut roots,mut bones)
+        assert roots.lookup(id).get()?.local.position.x == 10.0
+        set_cut(mut s.sim.world,child,false)
+        set_pose(mut s.sim.world,root,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(12.0,0.0,0.0)})
+        put_rig(mut s.sim.world,root,1.0)
+        let next = capture_tick(mut s,mut server,mut client,9)
+        for packet in next.reliable { server.send(sgl.net.SOLO_CONNECTION,sgl.net.RELIABLE_ORDERED,packet,9)? }
+        // On the avatar the reliable correction can also land in its
+        // own poll while the previous lens row still says camera_cut.
+        if owned { deliver(mut c,mut client,mut server,9) }
+        for packet in cut.fast {
+            if std.bytes.load_u64_le(packet,26) == ancestor.raw() { server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,9)? }
+        }
+        for packet in next.fast {
+            if std.bytes.load_u64_le(packet,26) == child.raw() { server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,9)? }
+        }
+        deliver(mut c,mut client,mut server,9)
+        assert pose_of(c.sim.world,c.local_entity(ancestor).get()?).local.position.x == 3.0
+        assert pose_of(c.sim.world,id).local.position.x == 12.0
+        c.sample_remote_poses(0.5,mut roots,mut bones)
+        let start = roots.lookup(id).get()?.local.position.x
+        if owned { assert start > 10.0 && start < 12.0 } else { assert start == 10.0 }
+        s.poll_and_step(mut server,10,{ _,_,_,_,_ => })
+        deliver(mut c,mut client,mut server,10)
+        c.sample_remote_poses(0.5,mut roots,mut bones)
+        let x = roots.lookup(id).get()?.local.position.x
+        if owned { assert x > start && x < 12.0 } else { assert x == 11.0 }
+    }
+}
+
+fn mount_avatar(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServerIo, mut client: sgl.net.MemoryClientIo,
+    parent: mycelium.schema.EntityId) -> Option<(mycelium.schema.EntityId,mycelium.schema.EntityId)> {
+    for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let avatar = s.avatar(1)?
+    let local = [0u8;40]
+    mycelium.api.Transform3d {}.write_bytes(mut local)
+    store(mut s.sim.world,avatar,"transform3d",local)
+    assert s.sim.world.set_parent(avatar,.Some(parent))
+    let camera = attach_camera(mut s.sim.world,avatar)
+    for t in 4..20 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,20,PlayerInputFrame {},{ _,_,_,_,_ => })
+    .Some((avatar,camera))
+}
+
+test "a split avatar cut snaps when a platform moves, changes or loses its pose after the lens" {
+    for change in ["move","reparent","remove"] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { aoi:AoiConfig {max_unreliable_bytes:96} })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        let start = if change == "remove" { 10.0f32 } else { 0.0f32 }
+        let a = place(mut s.sim.world,math.Vec3.new(start,0.0,0.0))
+        if change == "remove" { put_rig(mut s.sim.world,a,1.0) }
+        let b = place(mut s.sim.world,math.Vec3.new(10.0,0.0,0.0))
+        let (avatar,camera) = mount_avatar(mut s,mut c,mut server,mut client,a).get()?
+        if change == "reparent" { assert s.sim.world.set_parent(avatar,.Some(b)) }
+        else if change == "remove" {
+            let cid = s.sim.world.resolve_id("world_transform3d").get()?
+            assert s.sim.world.remove(a,cid)
+        }
+        else { set_pose(mut s.sim.world,a,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(10.0,0.0,0.0)}) }
+        set_cut(mut s.sim.world,camera,true)
+        let cut = capture_tick(mut s,mut server,mut client,21)
+        assert cut.fast.len() == 2
+        let lens = if std.bytes.load_u64_le(cut.fast[0],26) == camera.raw() { 0u64 } else { 1u64 }
+        let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
+        let bones = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+        let id = c.avatar().get()?
+        for part in [lens,1-lens] {
+            server.send(sgl.net.SOLO_CONNECTION,fast_lane(),cut.fast[part],21)?
+            deliver(mut c,mut client,mut server,21)
+            let expected = if part == lens { start } else { 10.0-start }
+            assert c.sim.hierarchy.world_pos(id).get()?.local.x == expected
+            c.sample_remote_poses(0.5,mut roots,mut bones)
+            let x = roots.lookup(id).get()?.local.position.x
+            assert x == expected
+        }
+    }
+}
+
+test "a split avatar cut preserves predicted motion when a late parent row leaves its pose unchanged" {
+    for collider in [false,true] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { aoi:AoiConfig {max_unreliable_bytes:112} })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        let m = mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug:"walk",domain:.Predicted }] }
+        let _ = install(mut s.sim,m)
+        let _ = install(mut c.sim,m)
+        let parent = place(mut s.sim.world,math.Vec3.X)
+        let (_,camera) = mount_avatar(mut s,mut c,mut server,mut client,parent).get()?
+        if collider {
+            let row = [0u8;64]
+            mycelium.api.Collider3d {}.write_bytes(mut row)
+            store(mut s.sim.world,parent,"collider3d",row)
+        } else {
+            let row = [0u8;24]
+            mycelium.api.Transform2d {}.write_bytes(mut row)
+            store(mut s.sim.world,parent,"transform2d",row)
+        }
+        set_cut(mut s.sim.world,camera,true)
+        let cut = capture_tick(mut s,mut server,mut client,21)
+        assert cut.fast.len() == 2
+        let lens = if std.bytes.load_u64_le(cut.fast[0],26) == camera.raw() { 0u64 } else { 1u64 }
+        server.send(sgl.net.SOLO_CONNECTION,fast_lane(),cut.fast[lens],21)?
+        deliver(mut c,mut client,mut server,21)
+        let id = c.avatar().get()?
+        let cid = c.sim.world.resolve_id("transform3d").get()?
+        let local = [0u8;40]
+        mycelium.api.Transform3d.from_xyz(2.0,0.0,0.0).write_bytes(mut local)
+        server.send(sgl.net.SOLO_CONNECTION,fast_lane(),cut.fast[1-lens],22)?
+        server.flush(22)
+        c.poll_and_step(mut client,22,PlayerInputFrame {},{ _,_,_,_,mut q => q.insert(id,cid,local) })
+        assert c.sim.hierarchy.world_pos(id).get()?.local.x == 3.0
+        let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
+        let bones = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+        c.sample_remote_poses(0.5,mut roots,mut bones)
+        let x = roots.lookup(id).get()?.local.position.x
+        assert x == 2.0
+    }
+}

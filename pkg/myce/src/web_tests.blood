@@ -174,6 +174,13 @@ for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["w
   const game = await boot(connect);
   const ws = opened.at(-1);
   assert.equal(ws.url, expected);
+  // Before socket Open even a zero-duration setup tick could drain a tap.
+  const submitted = stats.submits;
+  await schedule(0);
+  await schedule(100);
+  assert.equal(stats.submits,submitted);
+  assert.equal(canvas2dUsed,prev2d);
+  ws.onopen();
   if (deviceUsed) {
     // The only submission during planning should be the progress overlay.
     const loading = draw(0);
@@ -181,14 +188,10 @@ for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["w
     assert.equal(stats.submits,1);
     assert.ok(stats.quads >= 2 && stats.draws === stats.quads);
     await loading;
-    // The setup tick creates the starter scene for the first visible frame.
-    assert.equal(game.instance.exports.mycelium_step(0),1);
   }
-  ws.onopen();
   await draw(0);
   const empty = presented;
   await draw(20);
-  assert.equal(game.instance.exports.mycelium_step(0), 1);
   if (!modeIndex++) {
     assert.ok(deviceUsed instanceof GPUDevice);
     assert.equal(canvas2dUsed,prev2d);
@@ -425,17 +428,29 @@ try {
     deviceUsed = null;
     const before = stats.submits;
     const session = await boot("ws://127.0.0.1:" + port);
-    let i = 0;
-    for (; i < 150 && sent.length < 3; i++) {
+    const api = session.instance.exports, size = 320*180*4;
+    const ptr = api.mycelium_alloc(size);
+    // Complete a left tap before the event loop delivers Open. It must
+    // reach the joined avatar, in both the GPU and software hosts.
+    handlers.get("keydown")({code:"KeyA",preventDefault(){}});
+    handlers.get("keyup")({code:"KeyA",preventDefault(){}});
+    await schedule(0);
+    await schedule(100);
+    let movedLeft = false;
+    let i = 7;
+    for (; i < 150 && (sent.length < 3 || !movedLeft); i++) {
       await delay(15);
       await draw(i*17);
+      if (sent.length < 2) continue;
+      assert.equal(api.mycelium_render_frame(ptr,320,180),0);
+      const marker = new Uint32Array(api.memory.buffer,ptr,size/4).indexOf(0xffffffff);
+      if (marker >= 0 && marker % 320 < 160) movedLeft = true;
     }
+    assert.ok(movedLeft,"a pre-open tap never reached the connected avatar");
     // Only a decoded welcome enables the continuous input stream.
     assert.ok(received.length > 0 && sent.length >= 3,document.body.textContent);
     withhold = true;
     handlers.get("keydown")({code:"KeyD",preventDefault(){}});
-    const api = session.instance.exports, size = 320*180*4;
-    const ptr = api.mycelium_alloc(size);
     // Inspect the predicted avatar through the software ABI in both modes.
     const beforeQuads = stats.quads;
     let moved = false;

@@ -93,6 +93,52 @@ test "Director image completion during an active send retains the reply and ques
         }
     }
 }
+test "Director image completion after MCP progress preserves the CLI result or question route" {
+    provide {std.sys.Host} {
+        for status in ["working","needs_input",""] {
+            let ask = status == "needs_input"
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let root = t.path()
+            let s = image_clients()
+            let images = pending_image(root,mut s)?
+            let .Some((job,_)) = s.select_job(root,"paint",.Some(Target {connection:.Connected,run:"",request:""}))? else { assert false; return }
+            let store = load_notes(root)?
+            let args = std.json.object()
+            args.push("id",.Str(images.id.clone()))
+            args.push("revision",num(images.revision))
+            if !status.is_empty() { args.push("status",.Str(status.clone())) }
+            args.push("reply",.Str(if ask { "How far?" } else { "Moving." }))
+            let updated = edit_notes(mut store,"update_annotation",args.finish())?
+            save_notes(root,store)?
+            s.progress(root,images.id,images.revision,updated)?
+            let progress = annotation(store,images.id)?
+            progress.screenshot_path = images.screenshot_path.clone()
+            progress.pins[0].thumbnail_path = images.pins[0].thumbnail_path.clone()
+            save_image_record(root,progress)?
+            let result = try finish_instruction(root,s.deliveries[0],TurnResult {
+                status:if ask { .NeedsInput } else { .Ready },reply:if ask { "How far?" } else { "Moved." },run:"turn",request:"distance",
+            })
+            s.finish_job(0,job,result)
+            let saved = annotation(load_notes(root)?,images.id)?
+            assert saved.screenshot_path.is_some() && saved.pins[0].thumbnail_path.is_some()
+            if !ask {
+                assert saved.status == .Ready && saved.replies.len() == 2
+                assert saved.replies[0].text == "Moving." && saved.replies[1].text == "Moved."
+                continue
+            }
+            assert saved.status == .NeedsInput && saved.replies.len() == 1
+            saved.replies.push(mycelium.protocol.AnnotationReply {author:"human",text:"Four metres"})
+            saved.status = .Queued
+            saved.revision += 1
+            save_image_record(root,saved)?
+            s.enqueue(root,1,saved.id,saved.revision)?
+            let target = Target {connection:.NeedsInput,run:"turn",request:"distance"}
+            let .Some((_,answer)) = s.select_job(root,"paint",.Some(target))? else { assert false; return }
+            assert answer == "Four metres"
+        }
+    }
+}
 test "Director image completion cannot hide edits or unexpected attachment paths" {
     provide {std.sys.Host} {
         for change in ["text","anchor","revision","path"] {

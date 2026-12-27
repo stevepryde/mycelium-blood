@@ -96,7 +96,7 @@ Every `params` takes a start point as `origin` (aliases `from`, `center`, `posit
 
 ## Offscreen inspection and QA
 
-[Camera and capture handler](../pkg/director/src/media.blood). `observe_view` leaves the player camera in place. All arguments are optional.
+[Camera and capture handler](../pkg/director/src/media.blood). `observe_view` leaves the player camera in place. A worker loads the terrain around both the eye and the subject, including shots above the subject’s chunk. It uses the selected simulation, assets and logic generation. All arguments are optional.
 
 ```json
 {
@@ -106,15 +106,15 @@ Every `params` takes a start point as `origin` (aliases `from`, `center`, `posit
 ```
 
 - Start from the Director camera. Put pose fields inside `pose` or at top level. `eye` and `look_at` are vector aliases for `eye_local` and `look_at_local`. Chunks default to zero. `fov_y` is in degrees, strictly between 0 and 180.
-- Aim at a `pin` or `zone` by name. For an orbit supply `"orbit":{"target":{"pin":"@1"},"radius":5,"azimuth_deg":0,"elevation_deg":20}`. The three numbers shown are defaults. Radius must be positive and elevation within ±90°. `target` can also be a point. Center precedence is orbit target, zone, pin, then five units forward.
+- Aim at a `pin` or `zone` by name. For an orbit supply `"orbit":{"target":{"pin":"@1"},"radius":5,"azimuth_deg":0,"elevation_deg":20}`. The three numbers shown are defaults. Radius must be positive and elevation within ±90°. `target` can also be a point. The center is the first available orbit target, zone, pin or explicit `look_at`. It defaults to five metres forward.
 - `width` and `height` default to 384 each, range 64–2048. `channels` is an array of `rgb` (default), `annotated`, `depth`, `normal` or `segmentation`. `annotated=true` adds that channel. `include_hud` and `annotated` default false.
-- `preset` is `single` (default), `turntable_4`, `ortho_top_map` or `before_after`. The comparison requires a previous observation of the same size. Only HUD-free captures update the cached last frame.
+- `preset` is `single` (default), `turntable_4`, `ortho_top_map` or `before_after`. The comparison requires a previous observation of the same size. Only HUD-free captures update the cached last frame. A fork has its own observation cache. A matching pick reuses the captured geometry and origin records even if the live scene has since moved. A different size requests another render.
 
 | Tool | Arguments |
 | --- | --- |
 | `pick_pixel` | In-bounds integers `x`, `y`, optional `width`, `height` and `view` (`agent` default or `director`). Agent picks reuse the last camera and dimensions when available. Returns hit pose, normal, depth, entity and lineage or null. |
 | `audit_region` | `center_chunk` (default zero), `radius_chunks=1` (0–1024), or `zone:"@zone_1"`. `bounds` accepts a zone name, `{"center":[0,0,0],"radius":10}` or `{"chunks":[[0,0,0],[1,0,1]]}`. For a two-entity finding, `entity` and `other_entity` identify both participants. Fork reports have no GPU telemetry. |
-| `capture_clip` | `duration_ticks` (1–3600), `width=384` (64–1920), `height=216` (64–1080), `fps=30` (1–120), `include_audio=true`, `camera?` using pose fields. Optionally choose `probe` slug or `sequence` step array. Writes MP4 and PNG under `.mycelium/captures/`. |
+| `capture_clip` | `duration_ticks` (1–3600), `width=384` (64–1920), `height=216` (64–1080), `fps=30` (1–120), `include_audio=true`, `camera?` using pose fields. Without `camera`, play follows the primary game camera when available and Director holds the inspected view. Optionally choose `probe` slug or `sequence` step array. Writes MP4 and PNG under `.mycelium/captures/`. |
 
 ## Isolated playtests and tapes
 
@@ -123,7 +123,7 @@ Every `params` takes a start point as `origin` (aliases `from`, `center`, `posit
 | `fork_world` | `from` defaults to `live`. Also `director`, `tick:120`, `rewind:30`, `clip:@clip_1` (start), `fresh_seed:7`. `name?` is advertised, but use the returned `fork_id`. Default pool limit 8, idle expiry 300 seconds. |
 | `dispose_fork` | Required `target` equal to the fork ID. Release it in cleanup even on failure. |
 | `step_sim` | `ticks=1` (1–100000), `watchpoints?`. Check `faulted`, `matched_watchpoint`, `ticks_run` and `digest`. |
-| `run_sequence` | `steps` array, optional `watchpoints` and `capture_clip=false`. Check `passed`, `message` and `matched_watchpoint`. |
+| `run_sequence` | `steps` array, optional `watchpoints` and `capture_clip=false`. Check `passed`, `message` and `matched_watchpoint`. With `capture_clip:true` the live controller runs once. A worker replays the committed inputs from the starting snapshot for video. |
 | `run_probe` | `probe` slug, `max_ticks=600` (1–100000). Runs a detached copy. |
 | `sim_batch` | `probe`, nonempty `seeds` array of u64s, `max_ticks=1200` (1–100000). Fresh simulations per seed. |
 | `save_tape` | `path` such as `tapes/arrival.tape.ron`, `from` defaults to `live` or use `director`, a clip name or `clip:<name>`. Keep any snapshot sidecar. |
@@ -197,13 +197,19 @@ Use **Ctrl** or **Cmd** for shortcuts. **Shift+Enter** inserts a line break. Dra
 
 Drag the timeline through up to 60 seconds of read-only history. Blue marks show events, gold marks show annotations and green bars show clips. **Left/Right** steps one tick, or one second with **Shift**. **Space** plays or pauses. Cycle replay speed from 0.25× to 2×. **Latest** returns to the live tick and leaves standalone paused.
 
-Choose **Select clip**, then drag a range. **Save clip** creates a session bookmark such as `@clip_1`. **Annotate** attaches the interval to a draft. Saving or sending attempts to archive the tape, view and pin thumbnails in `.mycelium/annotations/<id>/`. A capture failure leaves the annotation available. For a range crossing a world edit, choose a shorter interval on one side of the edit. **Replay** uses the archived tape when present. Without one, replay requires the original bookmark and retained history.
+Choose **Select clip**, then drag a range. **Save clip** creates a session bookmark such as `@clip_1`. **Annotate** attaches the interval to a draft. Save writes the annotation and available tape first. Workers add the view and pin thumbnails under `.mycelium/annotations/<id>/` while play continues. A capture failure leaves the annotation available. For a range crossing a world edit, choose a shorter interval on one side of the edit. **Replay** uses the archived tape when present. Without one, replay requires the original bookmark and retained history.
 
 ## Browser Director
 
 Run `myce dev --web` or use `myce dev --web --no-open` and open the exact printed URL directly in a top-level tab. The host supplies the launch proof once in the page. The tab keeps it in session storage for reloads. Keep the URL private. Use **Reconnect** after a socket interruption. If the proof is missing or refused, return to the connected tab or rerun `myce dev --web` once it disconnects.
 
-Press **Tab** or choose **Director** to open the [shared inbox](../pkg/dev/src/browser_shell.blood). Local play pauses and gameplay input is released. New entries record the current tick. Use the same send, save and newline shortcuts as native. Select a record to edit or reply. **Undo** reverses the last saved change in the connected session. **Cancel** discards the draft, and **Close** or **Esc** returns to play. A pending build reload waits for the draft to be saved or cancelled. Use native Director for spatial selection, camera comparison, timeline playback and tuning.
+Press **Tab** or choose **Director** to open the [shared inbox](../pkg/dev/src/browser_shell.blood). Local play pauses and gameplay input is released. Use the same send, save and newline shortcuts as native. Select a record to edit or reply. **Copy thread** includes replies, the annotation ID and tick.
+
+- **Add pin** or **Zone** uses WebGPU object, depth and normal data to pick a visible opaque or masked surface, even without a collider. Click the scene or move the crosshair with the arrow keys and press **Enter**. Hold **Shift** for single-pixel steps. Repeat to add more pins. Adjust the cylindrical zone’s radius and height in metres.
+- New annotations record the tick and available camera pose and field of view. **View** restores the saved camera or approaches the first pin. View and replay wait for the live scene to finish loading.
+- In local play, choose **Clip** and set the first and last ticks before saving or sending. **Replay** uses this tab’s retained history. Reloading ends the recording. **Return live** or **Esc** exits the preview.
+
+**Undo** reverses the last saved change in the connected session. **Cancel** discards the draft. **Close** or **Esc** from the inbox returns to play. A pending build reload waits for draft text and attachments to be saved or cancelled. Use native Director for screenshot comparison, archived tapes, timeline scrubbing and tuning.
 
 ## Playbooks
 

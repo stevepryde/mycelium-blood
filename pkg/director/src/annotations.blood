@@ -123,11 +123,17 @@ pub fn Director.opened(d:Director) -> Option<view mycelium.protocol.DirectorAnno
     }
     .None
 }
-pub fn Director.refresh_annotations(mut d:Director,root:str) needs { std.sys.Fs } fails { Error } {
+priv fn load_annotations(root:str) -> Vec<mycelium.protocol.DirectorAnnotation> needs { std.sys.Fs } fails { Error } {
     let path = project_path(root,"world.annotations.json")?
     let data = if std.sys.Fs.exists(path) ?? fail invalid("annotation read failed") { read(path)? } else { "[]" }
-    d.annotations = try { mycelium.protocol.parse_annotations_json(data)? }
+    try { mycelium.protocol.parse_annotations_json(data)? }
         catch { e => fail invalid(e.message.clone()) }
+}
+pub fn Director.refresh_annotations(mut d:Director,root:str) needs { std.sys.Fs } fails { Error } {
+    d.install_annotations(load_annotations(root)?)
+}
+priv fn Director.install_annotations(mut d:Director,move records:Vec<mycelium.protocol.DirectorAnnotation>) {
+    d.annotations = move records
     let _ = d.sync_anchors(d.editor.panel == .Compose)
     // The version an edit or reply started against is immutable.
     if d.editor.panel == .Detail && d.opened() is .Some(note) { d.editor.revision = note.revision }
@@ -329,4 +335,40 @@ pub fn Director.apply_annotation(mut d:Director,root:str,action:Action,new_id:st
         return .Some(.DirectorInstruction {revision,ticket:ticket.clone(),id})
     }
     .None
+}
+
+priv fn capture_matches(current:mycelium.protocol.DirectorAnnotation,saved:mycelium.protocol.DirectorAnnotation) -> bool {
+    if current == saved { return true }
+    if saved.revision != 1 || current.revision <= saved.revision || !saved.awaiting_instruction_images() ||
+        !current.awaiting_instruction_images() { return false }
+    let original = current.clone()
+    original.revision = saved.revision
+    original.status = saved.status
+    original.replies.clear()
+    original == saved
+}
+
+/// Merge only image paths into the latest locked record. Closing can dispatch
+/// before capture, so the agent's answer may already be on disk.
+pub fn Director.attach_images(mut d:Director,root:str,saved:mycelium.protocol.DirectorAnnotation,screenshot:Option<str>,thumbnails:[str])
+    needs { std.sys.Fs } fails { Error } {
+    let lock = project_path(root,".mycelium/annotations.lock",true)?
+    try {
+        std.sys.Fs.with_lock(lock,.Exclusive) {
+            let records = load_annotations(root)?
+            for n in mut records {
+                if n.id != saved.id || n.pins.len() < thumbnails.len || !capture_matches(n,saved) { continue }
+                if screenshot.is_none() && thumbnails.is_empty() { break }
+                n.screenshot_path = screenshot.clone()
+                for i in 0..thumbnails.len { n.pins[i].thumbnail_path = .Some(thumbnails[i].clone()) }
+                write(project_path(root,"world.annotations.json")?,mycelium.protocol.encode_annotations_json(records)?)?
+                break
+            }
+            d.install_annotations(move records)
+        }?
+    } catch {
+        std.sys.IoError {..} => fail invalid("annotation lock failed"),
+        mycelium.protocol.Error {message} => fail invalid(message.clone()),
+        _ => ?,
+    }
 }

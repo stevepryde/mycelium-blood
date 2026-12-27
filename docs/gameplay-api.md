@@ -4,11 +4,15 @@
 
 In a local engine snapshot, add `test_deps: [Dep { name: "mycelium.sim" }]` with `test_caps: []` to run `mycelium.sim.Simulation` from gameplay tests. Keep `mycelium.net` and `sgl.net` in host packages. The client and server types are `mycelium.net.NetClient` and `mycelium.net.NetServer`.
 
-A custom client can call `Session.apply_events`, then `advance_frame`, synchronize scene assets and chunks from the resulting world, and call `present_frame`. Settle only a rendered frame. Use this sequence in place of `encode_frame` when a level or epoch can change during a tick.
+For a custom network host, call `NetClient.sample_remote_poses(alpha, mut presentation.remote_roots, mut presentation.remote_bones)` before extraction. Use the fraction of a network tick elapsed since the last poll. Remote rigs play two ticks behind the server and hold during packet gaps. The predicted avatar stays on its own clock.
+
+For a custom client, call `Session.apply_events` and `advance_frame`, synchronize the assets for the new tick, then call `present_frame`. Pass the active module’s generator and an empty mesh slice for automatic camera streaming. Passing meshes directly makes the caller responsible for residency. Settle only a rendered frame. Use the split calls when changing levels or generations, or when the game generates chunks.
+
+In a predicted system, iterate `world.players()` and look up each `world.player_avatar(player)`. The host supplies the local entity for the current world. Player IDs, server entity IDs and client entity IDs are distinct. An unbound or despawned avatar returns `.None`. Read that player’s actions and aim through the same view on authority, prediction and replay.
 
 ## Add a system, probe and terrain stage
 
-Append this block to the generated `pkg/game_logic/src/game.blood`, inside its existing `namespace game_logic`. Keep the starter functions, including `move_player` and `visit_actors` used by the shells. The system creates one charge reserve on tick 1. Run `reserve_exists` on a fresh standalone seed to check the spawn after the phase barrier.
+Append this block to the generated `pkg/game_logic/src/game.blood`, inside its existing `namespace game_logic`. The starter’s predicted `tick_actor` calls `move_player`. Keep `visit_actors` for the shells’ fallback view. The system creates one charge reserve on tick 1. Run `reserve_exists` on a fresh standalone seed to check the spawn after the phase barrier.
 
 ```blood
 @repr(C)
@@ -151,6 +155,7 @@ pub trait WorldView {
     fn resolve_symbol(w: Self, id: mycelium.schema.SymbolId) -> Option<view str> from { w }
     fn read_blob(w: Self, id: mycelium.schema.BlobId) -> Option<[u8]> from { w }
     fn players(w: Self) -> [u32] from { w }
+    fn player_avatar(w: Self, player: u32) -> Option<mycelium.schema.EntityId>
     fn player_aim(w: Self, player: u32) -> PlayerAim
     fn action_held(w: Self, player: u32, action: u64) -> bool
     fn action_value(w: Self, player: u32, action: u64) -> f32
@@ -227,7 +232,7 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `CrushEvent3d` | `crush3d` | `victim`, `crusher`, `support_entity`, `press_translation`, `from_carrier` |
 | `PlaySoundEvent` | `play_sound` | One-shot `clip`, `bus`, `chunk`, `local_position`, `volume`, `range`, `spatial` and `replicated` |
 
-Field definitions live in [spatial components](../pkg/api/src/builtins.blood), [rendering](../pkg/api/src/builtins_render.blood), [media and events](../pkg/api/src/builtins_media.blood), [environment](../pkg/api/src/environment.blood) and [graphics](../pkg/api/src/graphics.blood).
+Field definitions live in [spatial components](../pkg/api/src/builtins.blood), [rendering](../pkg/api/src/builtins_render.blood), [media and events](../pkg/api/src/builtins_media.blood), [particle pools and fog fields](../pkg/api/src/particle_pool.blood), [environment](../pkg/api/src/environment.blood) and [graphics](../pkg/api/src/graphics.blood).
 
 ## Scene loading
 

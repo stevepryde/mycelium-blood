@@ -95,8 +95,13 @@ test "client keeps ticking while the director is detached" {
         let s = session(.Client)?
         defer DevSession.release(move s)
         assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        s.session.apply_events([key(.KeyW)],.None,0.0)
+        let action = [mycelium.ecs.Action {hash:0,held:false,value:0.0}]
+        assert s.session.input.tick_actions(mut action) == 1
         cycle(mut s,[key(.Tab)])?
         assert !s.director.paused && s.tick() == 1
+        assert s.session.input.tick_actions(mut action) == 0
+        s.session.sim.world.visit({ v,_ => assert v.players().is_empty() })
     }
 }
 test "history scrubs to the sixty-second boundary without editing the live world" {
@@ -170,7 +175,7 @@ test "host handles failed swap, asset refresh, request, heartbeat and shutdown w
             mycelium.protocol.HostMessage.Request { id:8,tool:"step_sim",args:std.json.Value.parse("{\"ticks\":2}")? },
             mycelium.protocol.HostMessage.HeartbeatPing(9),mycelium.protocol.HostMessage.Shutdown]
         for m in messages {
-            s.handle_host(m,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
+            s.handle_host(m,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })
         }
         assert s.outgoing[0] is .Diagnostic(_) && s.loader.generation() == 0 && s.director.pill()
         assert s.session.assets.resolve_bytes(mycelium.schema.AssetId.from_path("scene.ron")).is_some()
@@ -185,25 +190,32 @@ test "native trap rolls back the tick, skips the faulting system and resumes aft
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move dir)?
         sgl.gpu_mock.Record.reset(67108864)
-        let s = session(.Standalone)?
+        let s = session(.Standalone,true)?
         defer DevSession.release(move s)
         let first = mycelium.loader.fixture(dir,"SYSTEM_TRAP")?
-        let second = mycelium.loader.fixture(dir,"VALID")?
-        s.handle_host(.SwapLogic { generation:1,dylib_path:first },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
+        let second = mycelium.loader.fixture(dir,"SYSTEM_VALID")?
+        s.handle_host(.SwapLogic { generation:1,dylib_path:first },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })
         assert s.loader.generation() == 1
         let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
         let .Some(cid) = s.session.sim.world.resolve_id("health") else { assert false; return }
         assert s.session.sim.world.insert_raw(actor,cid,[44u8,0,0,0])
-        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        let setup = frame()
+        setup.dt_seconds = 0.0
+        let jump = mycelium.schema.fnv1a_64("jump")
+        let tap = [key(.Space),mycelium.client.Event.Key { token:.Space,down:false,repeat:false }]
         let before = s.session.sim.world.state_digest()
-        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .SkippedOccluded
+        assert s.step_frame(tap,.None,[],setup,{ _,_,_,_,_ => })? == .SkippedOccluded
         assert before == s.session.sim.world.state_digest() && s.tick() == 0
-        assert s.outgoing[1] is .SystemPanicked { rolled_back:true,system_slug:"damage",.. } && s.director.pill()
-        cycle(mut s,[])?
+        assert s.session.is_loading() && !s.session.sim.world.scene_load_requested()
+        assert s.outgoing[1] is .SystemPanicked { tick:0,rolled_back:true,system_slug:"damage",.. } && s.director.pill()
+        assert s.step_frame([],.None,[],setup,{ _,_,_,_,_ => })? == .LoadingGate
         let row = [0u8;4]
         assert s.tick() == 1 && s.session.sim.world.read_raw(actor,cid,mut row) && row[0] == 44
+        assert s.session.sim.world.input().action(0,jump).held && !s.session.is_loading()
+        cycle(mut s,[])?
+        assert s.tick() == 2 && !s.session.sim.world.input().action(0,jump).held && s.outgoing.len() == 2
         let resources = sgl.gpu_mock.Record.resources()
-        s.handle_host(.SwapLogic { generation:2,dylib_path:second },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
+        s.handle_host(.SwapLogic { generation:2,dylib_path:second },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })
         assert s.loader.generation() == 2 && sgl.gpu_mock.Record.resources() == resources
         cycle(mut s,[])?
         assert s.session.sim.world.read_raw(actor,cid,mut row) && row[0] == 37
@@ -219,7 +231,7 @@ test "a blocked offscreen worker leaves the control loop and live tick responsiv
         defer DevSession.release(move s)
         s.tools.root = dir.path().clone()
         let library = mycelium.loader.fixture(dir,"STEADY")?
-        s.handle_host(.SwapLogic { generation:1,dylib_path:library },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
+        s.handle_host(.SwapLogic { generation:1,dylib_path:library },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })
         assert s.loader.is_loaded()
         s.outgoing.clear()
         let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
@@ -249,7 +261,7 @@ test "a blocked offscreen worker leaves the control loop and live tick responsiv
             s.session.assets.put(key,[0u8])
             let row = [0u8;4]
             assert s.session.sim.world.read_raw(actor,cid,mut row) && row[0] == 44
-            s.handle_host(.HeartbeatPing(7),{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
+            s.handle_host(.HeartbeatPing(7),{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })
             assert s.outgoing[0] is .HeartbeatPong { seq:7,tick:0 }
             proceed.close()
             let .Ok(done) = s.completed.recv_timeout(3000000000) else { assert false; return }
@@ -263,7 +275,7 @@ priv fn blocked_capture(jobs:std.sync.Channel<Experiment>,
     entered:std.sync.Channel<u64>,proceed:std.sync.Channel<u64>,actor:mycelium.schema.EntityId,cid:mycelium.schema.ComponentId)
     needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
     let frames = 0u64
-    serve_experiments(jobs,{ _,_,_,_,_ => },{ _,_,_ => .None },{ frame,_,assets,mut rgba =>
+    serve_experiments(jobs,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ frame,_,assets,mut rgba =>
         let row = [0u8;4]
         if frames == 0 && frame.sim.world.read_raw(actor,cid,mut row) { let _ = entered.try_send(row[0].to_u64()) }
         let _ = try proceed.recv()

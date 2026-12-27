@@ -64,25 +64,73 @@ fn network_input(controls:mycelium.render.InputBridge) -> mycelium.net.PlayerInp
 
 pub fn Session.failed(s:Session) -> bool { s.client.rejected.is_some() || s.client.disconnected }
 
-// Read the same predicted row in both presenters. Keep the marker out of
-// replication and the authoritative ECS so it cannot affect reconciliation.
-pub fn actor_position(mut world:mycelium.ecs.World,avatar:Option<mycelium.schema.EntityId>,
+// Both fallback markers follow the same presentation sample as a mesh.
+pub fn Session.avatar_pose(s:Session) -> Option<mycelium.api.WorldTransform3d> {
+    let id = s.client.avatar()?
+    if s.gpu.is_empty() { s.scene.remote_roots.lookup(id) }
+    else { s.gpu[0].presentation.remote_roots.lookup(id) }
+}
+pub fn actor_position(mut world:mycelium.ecs.World,avatar:Option<mycelium.api.WorldTransform3d>,
     local_actor:(mycelium.ecs.SystemView,(f32,f32) -> ()) -> ()) -> Option<(f32,f32)> {
-    if avatar is .Some(id) {
-        let cid = world.resolve_id("world_transform3d") ?? return .None
-        let row = [0u8;52]
-        if !world.read_raw(id,cid,mut row) { return .None }
-        let t = mycelium.api.WorldTransform3d.read_bytes(row)
-        return .Some((t.local.position.x,t.local.position.y))
+    if avatar is .Some(t) {
+        let p = mycelium.api.WorldPos3d {chunk:t.chunk,local:t.local.position}
+        let point = p.relative_to(mycelium.schema.ChunkCoord.ZERO,world.chunk_size())
+        return .Some((point.x,point.y))
     }
     let pos:Option<(f32,f32)> = .None
     world.visit({ mut v,_ => local_actor(v,{ x,y => pos = .Some((x,y)) }) })
     pos
 }
 
+/// The network and standalone worlds trade places only during frame encoding.
+pub fn Session.simulation(s:Session) -> view mycelium.sim.Simulation {
+    if s.connected { return s.client.sim }
+    if !s.gpu.is_empty() { return s.gpu[0].sim }
+    s.local
+}
+
+pub fn Session.bridge(s:Session) -> Option<view mycelium.render.gpu.RenderBridge> {
+    if s.gpu.is_empty() || s.gpu[0].is_loading() { return .None }
+    .Some(s.gpu[0].bridge)
+}
+
+pub fn Session.render_status(s:Session) -> Option<view mycelium.render.gpu.RenderStatus> {
+    if s.gpu.is_empty() { return .None }
+    .Some(s.gpu[0].bridge.render_status())
+}
+
+pub fn Session.visual_failure(s:Session) -> Option<mycelium.schema.ChunkCoord> {
+    // While awaiting welcome the GPU still presents the standalone scene.
+    if s.client.welcome.is_some() { return s.client.sim.visual_failure() }
+    if s.gpu.is_empty() { return .None }
+    s.gpu[0].sim.visual_failure()
+}
+
+pub fn Session.camera(s:Session) -> Option<mycelium.render.gpu.Camera3d> {
+    if s.connected && s.client.welcome.is_none() { return .None }
+    if s.gpu.is_empty() || !s.gpu[0].presentation.has_camera { return .None }
+    .Some(s.gpu[0].presentation.primary.clone())
+}
+
+pub fn Session.asset_source(s:Session) -> view mycelium.render.AssetSource {
+    if s.gpu.is_empty() { return s.assets }
+    s.gpu[0].assets
+}
+
+pub fn actor_sprite(point:(f32,f32),w:u32,h:u32) -> mycelium.render.gpu.Sprite {
+    let position = math.Vec2.new(w.to_f32()*(0.5+point.0*0.04),h.to_f32()*(0.5+point.1*0.07))
+    mycelium.render.gpu.Sprite {
+        pose:mycelium.api.Transform2d {position},
+        sprite:mycelium.api.Sprite2d {screen_space:true,color:math.Vec4.new(0.25,0.85,0.73,1.0)}
+    }
+}
+
 pub fn Session.render_gpu(mut s:Session,encoder:u64,target:u64,w:u32,h:u32,dt_ms:f32,elapsed:f64,
     local_actor:(mycelium.ecs.SystemView,(f32,f32) -> ()) -> (),
-    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> i32 needs { sgl.gpu.Driver } {
+    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    camera:Option<mycelium.render.gpu.Camera3d> = .None, scene:Option<view mycelium.render.gpu.Presentation> = .None,
+    picking:bool = false, supervised:bool = false) -> i32 needs { sgl.gpu.Driver } {
     if s.gpu.is_empty() || !dt_ms.is_finite() || dt_ms < 0.0 { return -1 }
     let _ = s.pads.poll()
     let pad:Option<view sgl.input.Gamepad> = if s.pads.gamepads().is_empty() { .None } else { s.pads.gamepad(s.pads.gamepads()[0].id) }
@@ -96,21 +144,22 @@ pub fn Session.render_gpu(mut s:Session,encoder:u64,target:u64,w:u32,h:u32,dt_ms
     let online = s.client.welcome.is_some()
     let frame = mycelium.client.Frame {encoder,elapsed_seconds:elapsed,dt_seconds:dt/1000.0,
         target:sgl.r3d.ViewTarget {view_id:target,size:[w,h],format:s.config.format}}
-    let avatar = s.client.avatar()
+    let avatar = s.avatar_pose()
     if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
     // Network prediction owns online ticks. Presentation still needs real dt
     // for emission, particle integration, camera motion and the audio mixer.
     if !s.connected && (try s.gpu[0].advance_frame(frame.dt_seconds,run)).is_err() { return -4 }
+    // Opening the picker pauses standalone play at the committed tick.
+    let options = mycelium.client.PresentOptions {picking,snap:picking && !s.connected,recover_visuals:supervised}
     let result = try s.gpu[0].present_frame([],frame,{ mut world =>
         let point = actor_position(mut world,avatar,local_actor) ?? return .None
-        let position = math.Vec2.new(w.to_f32()*(0.5+point.0*0.04),h.to_f32()*(0.5+point.1*0.07))
-        .Some(mycelium.render.gpu.Sprite {
-            pose:mycelium.api.Transform2d {position},
-            sprite:mycelium.api.Sprite2d {screen_space:true,color:math.Vec4.new(0.25,0.85,0.73,1.0)}
-        })
-    })
+        .Some(actor_sprite(point,w,h))
+    },generate,camera,scene,options)
     if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
-    if s.gpu[0].bridge.render_status().failed_uploads != 0 { return -3 }
+    if !supervised && s.gpu[0].bridge.render_status().failed_uploads != 0 {
+        if result is .Ok(.Rendered) { let _ = s.gpu[0].settle_frame(false) }
+        return -3
+    }
     match result {
         .Ok(.Rendered) => 0, .Ok(.LoadingGate) => 1, .Ok(.SkippedOccluded) => 2, _ => -4,
     }

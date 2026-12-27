@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+const SURVEY_GREEN:str = r#"(name:"Survey",base_color:(0,0,0,1),emissive_color:(0,1,0),emissive_strength:1)"#
+
+// The submitted view is outside the live render radius. A bright pixel on
+// its own cannot distinguish the intended surface from another object.
+fn survey_panel(addr:str,green:bool) needs { std.sys.Net,std.sys.Clock } fails { Error,std.NotFound } {
+    let view = std.json.Value.parse(r#"{"eye_chunk":[20,0,0],"look_at_chunk":[20,0,0],
+        "eye":[4,4,6],"look_at":[4,4,2],"width":97,"height":65}"#) ?? fail problem("survey camera")
+    let encoded = call_tool(addr,"observe_view",view)?.get("content")?.at(0)?.get("data")?
+    let png = std.enc.base64_decode_vec(encoded.as_str() ?? "",.Standard) ?? fail problem("survey PNG")
+    let image_data = image.decode(png,image.Caps.default()) ?? fail problem("survey image")
+    let i = (32*97+48)*4
+    let red = image_data.pixels[i].to_u32()
+    let lime = image_data.pixels[i+1].to_u32()
+    if green { assert lime > 140 && lime > red+60 } else { assert red > 140 && red > lime+60 }
+    let pixel = std.json.Value.parse(r#"{"x":48,"y":32}"#) ?? fail problem("survey pixel")
+    let pick = game_result(call_tool(addr,"pick_pixel",pixel)?)?
+    let info = pick.get("lineage_info")?
+    assert info.get("stage_slug")? == .Str("hills") && info.get("rule_tag")? == .Str("survey")
+    assert info.get("chunk")?.get("x")?.as_i64() == .Some(20)
+}
+
+fn verify_procedural_edit(root:str,addr:str,game:str,source:str) needs { std.sys.Net,std.sys.Clock,std.sys.Fs }
+    fails { Error,std.NotFound,std.sys.IoError } {
+    survey_panel(addr,true)?
+    let empty = std.json.object().finish()
+    let initial = processes(addr)?.at(0)?
+    let status = call_tool(addr,"build_status",empty)?.get("structuredContent")?
+    let old = status.get("runtime_diagnostics")?.len()
+    // A live stage returning a malformed grid must not bring down the host.
+    std.sys.Fs.write_atomic(game,source.replace("height_grid_resolution = 8","height_grid_resolution = 7"))?
+    let started = std.sys.Clock.now()
+    loop {
+        let build = call_tool(addr,"build_status",empty)?.get("structuredContent")?
+        assert build.get("last_build_ok")? == .Bool(true)
+        if build.get("runtime_diagnostics")?.len() > old { break }
+        assert std.sys.Clock.now()-started < 15000000000
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let _ = call_tool(addr,"step_sim",empty)?
+    std.sys.Fs.write_atomic("$root/assets/survey.mat.ron",SURVEY_GREEN.replace("(0,1,0)","(1,0,0)"))?
+    std.sys.Fs.write_atomic(game,source)?
+    let _ = call_tool(addr,"describe_schemas",empty)?
+    survey_panel(addr,false)?
+    let repaired = processes(addr)?.at(0)?
+    assert repaired.get("pid")? == initial.get("pid")? && repaired.get("watchdog_restarts")? == initial.get("watchdog_restarts")?
+    let final_build = call_tool(addr,"build_status",empty)?.get("structuredContent")?
+    assert final_build.get("runtime_diagnostics")?.len() == old+1
+}

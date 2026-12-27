@@ -84,6 +84,7 @@ Dependencies flow strictly downward. Cycles, upward imports, and GPU/FFI/network
   - `mycelium.engine`: headless simulation + `mycelium.net` server loop (zero `sgl.gpu`, `sgl.host`, or windowing).
   - `mycelium.client`: release presentation shared by standalone and network hosts (`mycelium.sim` + `mycelium.render`; zero dev/Director/loader packages).
   - `mycelium.client_dev`: development client adding `mycelium.director`, `mycelium.protocol`, and native `mycelium.loader`.
+  - `shells/client_web_dev` links the browser Director to the shared `mycelium.web` session. The separate `shells/client_web` release entry omits the Director and the control channel.
 - **ARCH-7 — Release stripping (`D-11`).** Release client shells (`shells/client` importing `mycelium.host` and `shells/client_web` without any native host) and server shells (`shells/server` importing `mycelium.engine`) must contain zero control-channel sockets, zero file watchers, zero `mycelium.loader`, zero `mycelium.director`, and zero `mycelium.protocol` code.
 - **ARCH-8 — Threading model.**
   - **Main / Render Thread:** Owns `sgl.host.Window` / browser event loop, GPU device/queue/surface, `sgl.r3d` views, `mycelium.director` UI, and frame encoding/settlement.
