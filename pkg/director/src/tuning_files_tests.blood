@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+test "tuner discovery only admits the regular files used by the loose host" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        for name in ["regular","linked","dangling"] {
+            let root = tmp.join(name)?
+            let dir = "$root/world/tuning"
+            let local = "$root/world/.local"
+            std.sys.Fs.make_dir_all(local)?
+            std.sys.Fs.write_atomic("$local/draft.ron","(exposure_stops: 4.0)")?
+            if name == "linked" { std.sys.Fs.symlink(local,dir)? }
+            else if name == "dangling" { std.sys.Fs.symlink("$local/missing",dir)? }
+            else {
+                std.sys.Fs.make_dir_all("$dir/subdir.ron")?
+                std.sys.Fs.symlink("$local/draft.ron","$dir/light.ron")?
+                std.sys.Fs.write_atomic("$dir/.ignored.ron","(exposure_stops: 3.0)")?
+                std.sys.Fs.write_atomic("$dir/sky.tape.ron","(exposure_stops: 2.0)")?
+            }
+            let w = mycelium.ecs.World.new(1,60,.Standalone)
+            defer w.release()
+            let before = w.state_digest()
+            let drawer = TunerDrawer {}
+            drawer.discover(root,mut w)?
+            assert w.state_digest() == before
+            if name == "regular" {
+                std.sys.Fs.write_atomic("$dir/saved.ron","(exposure_stops: 1.0)")?
+                drawer.discover(root,mut w)?
+                let reg = w.tuners()
+                let row = reg.read(mycelium.schema.fnv1a_64("environment3d_tuner")) ?? fail invalid("missing lighting")
+                assert mycelium.api.Environment3d.read_bytes(row).exposure_stops == 1.0
+            }
+        }
+    }
+}

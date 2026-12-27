@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.engine
+
+test "bundle tuner lighting reaches presentation and survives revert and client join" {
+    let local = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+    defer local.release()
+    let client = mycelium.sim.Simulation.new(1,60,.Client,32.0)
+    defer client.release()
+    let game = mycelium.api.ModuleManifest { tuners:mycelium.api.builtin_tuner_descriptors() }
+    game.tuners.push(mycelium.schema.Descriptor.new("weather",16,[
+        mycelium.schema.FieldDescriptor.new("sky",.AssetId,0),
+        mycelium.schema.FieldDescriptor.new("season",.SymbolId,8)], Vec.zeroed_u8(16)))
+    let _ = local.apply_module_manifest(game)?
+    let _ = client.apply_module_manifest(game)?
+    let _ = local.world.intern_symbol("prefab")
+    let tuning = BundleTuners {}
+    assert tuning.add("world/tuning/lighting.ron","(bloom_intensity: 0.08)")
+    assert tuning.add("world/tuning/weather.ron",r#"(sky: "assets/winter.hdr", season: "winter", exposure_stops: -2)"#)
+    assert tuning.add("world/tuning/sub/old.ron","(bloom_intensity: 0.4)")
+    tuning.apply(mut local.world)?
+    local.world.visit({ v,_ =>
+        assert v.resolve_asset_path(mycelium.schema.AssetId.from_path("assets/winter.hdr")) is .Some(path) && path == "assets/winter.hdr"
+    })
+    let mounted = local.world.state_digest()
+    let hash = mycelium.schema.fnv1a_64("environment3d_tuner")
+    let edited = mycelium.api.Environment3d { bloom_intensity:0.6 }
+    let bytes = Vec.zeroed_u8(std.mem.size_of<mycelium.api.Environment3d>())
+    edited.write_bytes(mut bytes.view_of_mut())
+    assert local.world.write_tuner_raw(hash,bytes) && local.world.tuners().is_dirty(hash)
+    assert client.inherit_tuning(local)
+    assert client.world.state_digest() == mounted
+    client.world.visit({ v,_ =>
+        let .Some(row) = v.tuner_override("environment3d_tuner") else { assert false; return }
+        let env = mycelium.api.Environment3d.read_bytes(row)
+        assert env.bloom_intensity == 0.08 && env.exposure_stops == -2.0
+        let weather = [0u8;16]
+        assert v.read_tuner(mycelium.schema.fnv1a_64("weather"),mut weather)
+        let sky = mycelium.schema.AssetId { value:std.bytes.load_u64_le(weather,0) }
+        assert v.resolve_asset_path(sky) is .Some(path) && path == "assets/winter.hdr"
+        let season = mycelium.schema.SymbolId { value:std.bytes.load_u32_le(weather,8) }
+        assert v.resolve_symbol(season) is .Some(name) && name == "winter"
+    })
+    local.world.revert_tuner(hash)
+    assert local.world.state_digest() == mounted && !local.world.tuners().is_dirty(hash)
+}
+
+test "bundle tuner admission rejects conflicting or invalid sources without publishing other rows" {
+    let w = mycelium.ecs.World.new(1,60,.Server)
+    defer w.release()
+    let speed = mycelium.schema.FieldDescriptor.new("speed",.F32,0)
+    speed.tune = .Some(mycelium.schema.TuneRange { min:0.0,max:12.0,step:0.5,unit:"m/s" })
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {tuners:[
+        mycelium.schema.Descriptor.new("movement",4,[speed],Vec.zeroed_u8(4))]})?
+    let before = w.state_digest()
+    for bad in ["(speed: 5)","(bloom_intensity: 0.2)","(master_volume: 10)","(muted: 1)"] {
+        let tuning = BundleTuners {}
+        assert tuning.add("world/tuning/lighting.ron","(bloom_intensity: 0.08)")
+        assert tuning.add("world/tuning/other.ron",bad)
+        assert (try tuning.apply(mut w)).is_err()
+        assert w.state_digest() == before
+        w.revert_tuner(mycelium.schema.fnv1a_64("environment3d_tuner"))
+        assert w.state_digest() == before
+    }
+}

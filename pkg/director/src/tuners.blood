@@ -304,6 +304,8 @@ pub fn TunerDrawer.refresh(drawer:TunerDrawer,mut w:mycelium.ecs.World,revert:bo
             for src in drawer.sources {
                 if src.key != "${t.slug}.${f.name}" { continue }
                 let node = disk_value(src,f,read(project_path(drawer.root,src.path)?)?)?
+                if src.path.ends_with(".ron") && f.tune is .Some(range) && node.as_finite_f64() is .Some(n) &&
+                    (n < range.min || n > range.max) { fail invalid("out of range tuner ${src.key}") }
                 if (try mycelium.schema.decode_field_ron(f.kind,node,mut row[f.offset..f.offset+f.size],mut syms)).is_err() { fail invalid("invalid disk value") }
                 found = true
             }
@@ -323,6 +325,7 @@ pub fn TunerDrawer.refresh(drawer:TunerDrawer,mut w:mycelium.ecs.World,revert:bo
             }
         } else if revert { w.revert_tuner(t.slug_hash) }
     }
+    mycelium.sim.import_symbols(mut w,syms)
 }
 pub fn TunerDrawer.revert_tuners(drawer:TunerDrawer,mut w:mycelium.ecs.World,mode:Mode) needs { std.sys.Fs } fails { Error } {
     if mode == .HistoryPreview { fail invalid("read-only preview") }
@@ -330,16 +333,18 @@ pub fn TunerDrawer.revert_tuners(drawer:TunerDrawer,mut w:mycelium.ecs.World,mod
 }
 pub fn TunerDrawer.discover(mut drawer:TunerDrawer,root:str,mut w:mycelium.ecs.World) needs { std.sys.Fs } fails { Error } {
     drawer.root = root.clone()
-    let dir = project_path(root,"world/tuning")?
     let sources = Vec.new<TunerSource>()
     for src in drawer.sources { if !src.path.starts_with("world/tuning/") && !src.path.starts_with("pkg/game_logic/src/") { sources.push(src.clone()) } }
     for src in w.manifest().tuner_sources {
         sources.push(TunerSource { key:src.key.clone(),path:src.path.clone(),literal:.Some((src.start,src.end)) }) }
-    if std.sys.Fs.exists(dir) ?? false {
+    // The loose host visits real directories and regular files only. Do not
+    // add linked settings that were absent from its multiplayer digest.
+    if (try std.sys.Fs.lstat("$root/world/tuning")) is .Ok(info) && info.kind == .Dir {
+        let dir = project_path(root,"world/tuning")?
         let files = std.sys.Fs.list(dir) ?? fail invalid("cannot list tuners")
         for entry in files {
-            if !entry.name.ends_with(".ron") { continue }
             let path = "world/tuning/${entry.name}"
+            if entry.kind != .File || !mycelium.schema.world_file(path) { continue }
             let doc = mycelium.ron.parse(read(project_path(root,path)?)?) ?? fail invalid("invalid tuner file")
             for t in descriptors(w) {
                 for f in t.fields {

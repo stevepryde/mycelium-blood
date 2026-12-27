@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.engine
+
+test "world handshake admits matching loose and packed inputs and refuses changed files before prediction" {
+    let game = mycelium.api.ModuleManifest { tuners:[
+        mycelium.schema.Descriptor.new("weather",4,[mycelium.schema.FieldDescriptor.new("season",.SymbolId,0)],Vec.zeroed_u8(4))
+    ] }
+    let prefab = "world/prefabs/props/block.prefab.ron"
+    let region_path = "world/regions/start.region.ron"
+    let weather = "world/tuning/weather.ron"
+    let block = r#"(slug:"block",components:{"world_transform3d":()})"#
+    let start = r#"(slug:"start",stamps:[])"#
+    let winter = r#"(season:"winter",bloom_intensity:0.12)"#
+    let bytes = mycelium.schema.pack_bundle([
+        mycelium.schema.BundleFile {path:weather.clone(),bytes:winter},
+        mycelium.schema.BundleFile {path:region_path.clone(),bytes:start},
+        mycelium.schema.BundleFile {path:prefab.clone(),bytes:block},
+    ])?
+    let reader = mycelium.schema.BundleReader.from_bytes(bytes)?
+    reader.verify_hashes()?
+    for change in ["none","symbol","number","prefab","region","rename","explicit"] {
+        let files = std.BTreeMap.new<str,str>()
+        files.insert("world/prefabs/export/old.prefab.ron",block.clone())
+        files.insert("world/tuning/.unsaved.ron","(season: 3)")
+        files.insert("world/tuning/recording.tape.ron","not a tuner")
+        files.insert(prefab.clone(),if change == "prefab" { r#"(slug:"stone",components:{"world_transform3d":()})"# } else { block.clone() })
+        files.insert(region_path.clone(),if change == "region" { r#"(slug:"field",stamps:[])"# } else { start.clone() })
+        let settings = match change {
+            "symbol" | "explicit" => winter.replace("winter","summer"),
+            "number" => winter.replace("0.12","0.24"),
+            _ => winter.clone(),
+        }
+        files.insert(if change == "rename" { "world/tuning/climate.ron" } else { weather.clone() },move settings)
+        let source = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer source.release()
+        assert mount_world(mut source,files,game,false)
+        let config = mycelium.net.NetConfig {}
+        let hello = mycelium.net.ClientHello {}
+        if change == "explicit" {
+            config.content_manifest_hash = [7;32]
+            hello.content_manifest_hash = [7;32]
+        }
+        let s = DedicatedServer.new(RuntimeManifest {},config)
+        defer s.release()
+        assert mount_bundle_world(mut s.server.sim,reader,game)
+        let c = mycelium.net.NetClient.new(1,60,32.0,hello)
+        defer c.release()
+        let _ = c.sim.apply_module_manifest(game)?
+        assert c.sim.inherit_tuning(source)
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        for t in 0..5 {
+            c.poll_and_step(mut client,t,mycelium.net.PlayerInputFrame {},{ _,_,_,_,_ => })
+            s.server.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+        }
+        if change == "none" || change == "explicit" {
+            assert c.welcome.is_some() && c.local_tick > 0 && s.server.players() == 1
+        } else {
+            assert c.rejected == .Some(.ContentMismatch) && c.local_tick == 0 && s.server.players() == 0
+        }
+    }
+}

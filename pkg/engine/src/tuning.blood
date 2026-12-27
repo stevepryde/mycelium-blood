@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.engine
+
+pub struct BundleTuners { docs: Vec<mycelium.ron.Node> = [] }
+
+/// All other world records still need to parse, but only direct tuning files
+/// participate in the Director's field-name discovery.
+pub fn BundleTuners.add(mut t:BundleTuners,path:str,text:str) -> bool {
+    let doc = mycelium.ron.parse(text) ?? return false
+    if doc.root.as_struct_fields().is_none() { return false }
+    t.add_record(path,move doc.root)
+    true
+}
+
+pub fn BundleTuners.add_record(mut t:BundleTuners,path:str,move root:mycelium.ron.Node) {
+    let dir = "world/tuning/"
+    if path.starts_with(dir) && path.ends_with(".ron") && !path[dir.len()..].contains("/") {
+        t.docs.push(move root)
+    }
+}
+
+pub fn BundleTuners.is_empty(t:BundleTuners) -> bool { t.docs.is_empty() }
+
+/// Apply only after prefabs and region stamps have established their symbols.
+/// Visit fields in descriptor order, independent of archive or directory order.
+pub fn BundleTuners.apply(t:BundleTuners,mut w:mycelium.ecs.World) fails { Error } {
+    if t.docs.is_empty() { return }
+    let snap = w.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move snap)
+    let edited = w.edited
+    errdefer { w.restore(snap); w.edited = edited }
+    let reg = w.tuners()
+    let symbols = w.symbols()
+    let game = w.manifest()
+    for d in mycelium.sim.tuner_descriptors(game) {
+        let .Some(base) = reg.baseline(d.slug_hash) else { fail invalid("missing tuner ${d.slug}") }
+        let row = std.slice.to_vec(base)
+        for f in d.fields {
+            let found = false
+            for doc in t.docs {
+                let .Some(value) = doc.field(f.name) else { continue }
+                let key = "${d.slug}.${f.name}"
+                // Generated game fields with ranges have a Blood literal
+                // owner even when release builds omit the source spans.
+                if found || game.tuner_sources.any({ src => src.key == key }) ||
+                    (f.tune.is_some() && !mycelium.api.builtin_tuner_descriptors().any({ b => b.slug == d.slug })) {
+                    fail invalid("ambiguous tuner $key")
+                }
+                if f.tune is .Some(range) && value.as_finite_f64() is .Some(n) && (n < range.min || n > range.max) {
+                    fail invalid("out of range tuner $key")
+                }
+                if (try mycelium.schema.decode_field_ron(f.kind,value,mut row[f.offset..f.offset+f.size],mut symbols)).is_err() {
+                    fail invalid("invalid tuner $key")
+                }
+                found = true
+            }
+        }
+        if std.bytes.eq(row,base) { continue }
+        if !w.write_tuner_raw(d.slug_hash,row) { fail invalid("cannot apply tuner ${d.slug}") }
+        w.commit_tuner(d.slug_hash)
+    }
+    mycelium.sim.import_symbols(mut w,symbols)
+}

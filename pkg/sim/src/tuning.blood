@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+pub fn tuner_descriptors(game:mycelium.api.ModuleManifest) -> Vec<mycelium.schema.Descriptor> {
+    let rows = mycelium.api.builtin_tuner_descriptors()
+    for d in game.tuners {
+        if !rows.any({ known => known.slug == d.slug }) { rows.push(d.clone()) }
+    }
+    move rows
+}
+
+/// Rows contain symbol IDs allocated against the source table, in order.
+pub fn import_symbols(mut w:mycelium.ecs.World,symbols:mycelium.schema.SymbolTable) {
+    let id = 1u32
+    while symbols.resolve_symbol(mycelium.schema.SymbolId {value:id}) is .Some(symbol) {
+        let _ = w.intern_symbol(symbol.to_owned())
+        id += 1
+    }
+    // AssetId paths live separately in the codec, but the ECS resolves them
+    // from the same arena. Append them only after preserving every SymbolId.
+    symbols.visit_asset_paths({ path => let _ = w.intern_symbol(path) })
+}
+
+/// A fresh network client has the same module as the mounted game, but its
+/// own world. Only carry over persisted values, never standalone live edits.
+pub fn Simulation.inherit_tuning(mut dst:Simulation,src:Simulation) -> bool {
+    let reg = src.world.tuners()
+    for d in tuner_descriptors(src.world.manifest()) {
+        let .Some(row) = reg.baseline(d.slug_hash) else { return false }
+        if std.bytes.eq(row,d.default_bytes) { continue }
+        if !dst.world.write_tuner_raw(d.slug_hash,row) { return false }
+        dst.world.commit_tuner(d.slug_hash)
+    }
+    import_symbols(mut dst.world,src.world.symbols())
+    dst.content_manifest_hash = src.content_manifest_hash
+    true
+}

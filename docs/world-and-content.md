@@ -198,7 +198,7 @@ Check `RenderStatus.material_fallbacks` for newly rejected revisions. An explici
 
 ## Tuning and regression tapes
 
-- For a Blood default, declare a `// @tune` struct and a ranged field with a literal. For a RON source, use a top-level record such as `(exposure_stops: 0.5)` in `world/tuning/lighting.ron`. [Discovery](../pkg/director/src/tuners.blood) matches root field names across tuner descriptors in direct `*.ron` files. Keep each `slug.field` source unique, including generated Blood spans.
+- For a Blood default, declare a `// @tune` struct and a ranged field with a literal. For a RON source, use a top-level record such as `(exposure_stops: 0.5)` in `world/tuning/lighting.ron`. [Discovery](../pkg/director/src/tuners.blood) matches root field names across tuner descriptors in direct `*.ron` files. Keep each `slug.field` source unique, including generated Blood spans. The browser, native client and server apply these values when mounting a bundle. New network clients start from the same saved settings.
 - Experiment on a fork. To persist approved live changes, inspect `dirty_tuners`, use `commit_tuners` and review the resulting RON or Blood literal edits. Run `myce gen` again. History preview is read-only.
 - Use `save_tape` under `tapes/*.tape.ron`. A [tape](../pkg/protocol/src/tape.blood) records seed, tick rate, interval, input edges, aim, presentation and BLAKE3 checkpoints. Keep the referenced `base_snapshot` JSON alongside it when present. Replay with `replay_tape` or `myce test <filter>`. External edits can move the recording start to the post-edit snapshot.
 

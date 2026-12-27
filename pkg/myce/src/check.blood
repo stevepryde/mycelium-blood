@@ -10,47 +10,47 @@ fn config(root: str) -> mycelium.protocol.EngineConfig needs { std.sys.Fs } fail
     try { mycelium.protocol.EngineConfig.from_ron_str(input)? } catch { e => fail problem("engine.ron: ${e.message}") }
 }
 
-fn validate_tree(dir: str, tapes: bool, filter: str = "") -> bool needs { std.sys.Fs } fails { Error } {
+fn validate_tapes(dir: str, filter: str = "") -> bool needs { std.sys.Fs } fails { Error } {
     if kind(dir)?.is_none() { return false }
     let matched = false
     for entry in entries(dir)? {
         let path = "$dir/${entry.name}"
         if entry.kind == .Dir {
-            if validate_tree(path, tapes, filter)? { matched = true }
-        } else if entry.kind == .File && entry.name.ends_with(if tapes { ".tape.ron" } else { ".ron" }) {
+            if validate_tapes(path, filter)? { matched = true }
+        } else if entry.kind == .File && entry.name.ends_with(".tape.ron") {
             let input = read(path)?
-            if tapes {
-                let tape = try { mycelium.protocol.ReplayTape.from_ron_str(input)? } catch { e => fail problem("$path: ${e.message}") }
-                if tape.tick_hz > 2000000000 || tape.total_ticks > std.u64.MAX - tape.start_tick {
-                    fail problem("$path: invalid tape interval or rate")
-                }
-                if tape.base_snapshot is .Some(base) && base.trim().is_empty() { fail problem("$path: empty base snapshot") }
-                for cp in tape.checkpoints {
-                    if cp.tick < tape.start_tick || cp.tick > tape.start_tick + tape.total_ticks {
-                        fail problem("$path: checkpoint outside tape interval")
-                    }
-                    if cp.blake3_hex.len() != 64 { fail problem("$path: expected 64 hex digits") }
-                    let bytes: [u8] = cp.blake3_hex
-                    for b in bytes {
-                        if !std.text.is_ascii_hexdigit(b) { fail problem("$path: invalid checkpoint hex digit") }
-                    }
-                }
-                if entry.name.contains(filter) || tape.name.contains(filter) { matched = true }
-            } else {
-                let doc = try { mycelium.ron.parse(input)? } catch { e => fail problem("$path: ${e.message}") }
-                if doc.root.as_struct_fields().is_none() { fail problem("$path: expected a RON record") }
+            let tape = try { mycelium.protocol.ReplayTape.from_ron_str(input)? } catch { e => fail problem("$path: ${e.message}") }
+            if tape.tick_hz > 2000000000 || tape.total_ticks > std.u64.MAX - tape.start_tick {
+                fail problem("$path: invalid tape interval or rate")
             }
+            if tape.base_snapshot is .Some(base) && base.trim().is_empty() { fail problem("$path: empty base snapshot") }
+            for cp in tape.checkpoints {
+                if cp.tick < tape.start_tick || cp.tick > tape.start_tick + tape.total_ticks {
+                    fail problem("$path: checkpoint outside tape interval")
+                }
+                if cp.blake3_hex.len() != 64 { fail problem("$path: expected 64 hex digits") }
+                let bytes: [u8] = cp.blake3_hex
+                for b in bytes {
+                    if !std.text.is_ascii_hexdigit(b) { fail problem("$path: invalid checkpoint hex digit") }
+                }
+            }
+            if entry.name.contains(filter) || tape.name.contains(filter) { matched = true }
         }
     }
     matched
 }
 
-fn validate_project(root: str) needs { std.sys.Fs } fails { Error } {
-    let cfg = config(root)?
-    let regions = mycelium.world.RegionRegistry.new()
-    let _ = load_regions(root,"",cfg.chunk_size.to_f32(),mut regions)?
-    let _ = validate_tree("$root/world", false)?
-    let _ = validate_tree("$root/tapes", true)?
+fn read_world(root: str) -> mycelium.engine.BundleTuners needs { std.sys.Fs } fails { Error } {
+    let files = Vec.new<str>()
+    world_files(root, "world", ".ron", mut files)?
+    let tuning = mycelium.engine.BundleTuners {}
+    for file in files {
+        let input = read("$root/$file")?
+        let doc = try { mycelium.ron.parse(input)? } catch { e => fail problem("$file: ${e.message}") }
+        if doc.root.as_struct_fields().is_none() { fail problem("$file: expected a RON record") }
+        tuning.add_record(file,move doc.root)
+    }
+    move tuning
 }
 
 fn require_gpu_compiler(root:str) needs { std.sys.Env,std.sys.Fs } fails { Error } {
@@ -89,14 +89,20 @@ fn ensure_lock(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fai
 }
 
 fn check_game(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
-    validate_project(root)?
+    let cfg = config(root)?
+    let tuning = read_world(root)?
+    let regions = mycelium.world.RegionRegistry.new()
+    let _ = load_regions(root,"",cfg.chunk_size.to_f32(),mut regions)?
+    let _ = validate_tapes("$root/tapes")?
     let report = AuditReport {}
     report.assets(root)?
     if report.errors > 0 { fail problem(report.text) }
     ensure_lock(root)?
     let members = boundary(root)?
     let checked = blood(root, ["check"])?
-    let _ = load_prefabs(root,project_manifest(root)?)?
+    let game = project_manifest(root)?
+    let _ = load_prefabs(root,game)?
+    try { mycelium.dev.validate_tuners(tuning,game)? } catch { e => fail problem(e.message) }
     let args: Vec<str> = ["lint"]
     for name in move members { args.push(move name) }
     let lint = blood(root, move args)?
@@ -104,7 +110,7 @@ fn check_game(root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env
 }
 
 fn test_game(root: str, filter: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
-    let replay = validate_tree("$root/tapes", true, filter)?
+    let replay = validate_tapes("$root/tapes", filter)?
     ensure_lock(root)?
     let args: Vec<str> = ["test"]
     if !filter.is_empty() {

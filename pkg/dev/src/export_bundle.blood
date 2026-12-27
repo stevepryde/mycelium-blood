@@ -26,22 +26,21 @@ pub fn parse_prefabs(sources: std.BTreeMap<str,str>, game: mycelium.api.ModuleMa
     }
     registry
 }
+
+pub fn validate_tuners(tuning: mycelium.engine.BundleTuners, game: mycelium.api.ModuleManifest) fails { Error } {
+    if tuning.is_empty() { return }
+    let w = mycelium.ecs.World.with_header(1,60,.Server,game.header)
+    defer w.release()
+    try { let _ = w.apply_module_manifest(game)? } catch { e => fail problem("game_logic manifest: $e") }
+    try { tuning.apply(mut w)? } catch { e => fail problem("world/tuning: $e") }
+}
+
 struct RuntimeFile { path: str, bytes: Vec<u8> }
 struct ReleaseContent {
     title: str,
     files: Vec<RuntimeFile> = [],
     prefabs: std.BTreeMap<str,str> = std.BTreeMap.new<str,str>(),
-}
-
-fn excluded(path: str) -> bool {
-    for part in path.split("/") {
-        match part {
-            "tapes" | "world.annotations.json" | ".mycelium" | ".mcp.json" | "AGENTS.md" |
-            "CLAUDE.md" | "pkg" | "shells" | "export" => return true,
-            _ => (),
-        }
-    }
-    path.ends_with(".tape.ron") || path == "assets/LICENSES.ron"
+    tuning: mycelium.engine.BundleTuners = mycelium.engine.BundleTuners {},
 }
 
 // Only the collision spans in a compiled mesh belong on a server. Rebase
@@ -81,11 +80,11 @@ fn release_content(root: str, server: bool) -> ReleaseContent needs { std.sys.Fs
     try { scan(root,"world",".ron",mut world,false)? } catch { e => fail io(e) }
     let regions = mycelium.world.RegionRegistry.new()
     for path in world.keys_cloned() {
-        if excluded(path) { continue }
         let data = asset_bytes(root,path)?
         let input = std.bytes.to_str(data) ?? fail problem("$path: invalid UTF-8")
         let doc = try { mycelium.ron.parse(input)? } catch { e => fail problem("$path: ${e.message}") }
         if doc.root.as_struct_fields().is_none() { fail problem("$path: expected a RON record") }
+        c.tuning.add_record(path,move doc.root)
         if path.starts_with("world/regions/") && path.ends_with(".region.ron") {
             try { let _ = regions.load_region_ron(path,input,cfg.chunk_size.to_f32())? }
             catch { e => fail problem("$path: ${e.message}") }
@@ -94,7 +93,7 @@ fn release_content(root: str, server: bool) -> ReleaseContent needs { std.sys.Fs
         c.files.push(RuntimeFile {path:path.clone(),bytes:move data})
     }
     for asset in daemon.assets {
-        if excluded(asset.rel_path) || (server && asset.kind != .Model && asset.kind != .Shader) { continue }
+        if mycelium.schema.excluded_from_release(asset.rel_path) || (server && asset.kind != .Model && asset.kind != .Shader) { continue }
         let (source,expected) = if !server && asset.kind == .Model {
             model_payload(asset.rel_path,asset.runtime_path,asset.runtime_hash)?
         } else { (asset.cache_path.clone(),asset.artifact_hash.clone()) }
@@ -113,10 +112,11 @@ fn release_content(root: str, server: bool) -> ReleaseContent needs { std.sys.Fs
 }
 
 fn ReleaseContent.pack(c: ReleaseContent, root: str, env: Option<Vec<str>> = .None) -> Vec<u8> needs { std.sys.Process } fails { Error } {
-    if !c.prefabs.is_empty() {
+    if !c.prefabs.is_empty() || !c.tuning.is_empty() {
         let out = release_command(root,env,["run","server.main","--","--module-manifest"])?
         let game = mycelium.api.ModuleManifest.from_json(json(out)?) ?? fail problem("invalid game_logic manifest")
         let _ = parse_prefabs(c.prefabs,game)?
+        validate_tuners(c.tuning,game)?
     }
     let files = std.buf.new<mycelium.schema.BundleFile>()
     for i in 0..c.files.len() { files.push(mycelium.schema.BundleFile {path:c.files[i].path.clone(),bytes:c.files[i].bytes.view_of()}) }
