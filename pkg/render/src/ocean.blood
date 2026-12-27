@@ -13,10 +13,10 @@ fn RenderBridge.remove_patch(mut b:RenderBridge) needs { sgl.gpu.Driver } fails 
     retire(mut b.scene,mut b.objects.kits,p.ids)?
     b.scene.remove_shader(p.program)?
 }
-fn ocean_grid(extent:f32) -> mycelium.api.ChunkVisualMesh {
-    let mesh = mycelium.api.ChunkVisualMesh {double_sided:true,roughness:0.15}
+fn ocean_grid(v:mycelium.api.Ocean3d) -> mycelium.api.ChunkVisualMesh {
+    let mesh = mycelium.api.ChunkVisualMesh {double_sided:true,base_color:v.base_color,roughness:v.roughness}
     let side = 128u32
-    let step = extent/side.to_f32()
+    let step = v.extent/side.to_f32()
     mesh.positions.reserve(129*129)
     mesh.uvs.reserve(129*129)
     mesh.indices.reserve(128*128*6)
@@ -33,8 +33,8 @@ fn ocean_grid(extent:f32) -> mycelium.api.ChunkVisualMesh {
 }
 fn RenderBridge.patch_bound(b:RenderBridge,f:Presentation,v:mycelium.api.Ocean3d,authored:f32) -> f32 {
     let required = 2.0*v.height
-    if f.medium is .Some(m) && m.value.use_ocean && m.value.use_water_field {
-        if f.water is .Some(w) { required += w.value.displacement_bound }
+    if f.medium is .Some(m) && m.value.active && m.value.use_ocean && m.value.use_water_field {
+        if f.water is .Some(w) && w.value.active { required += w.value.displacement_bound }
     }
     std.num.max(b.objects.displacement.lookup(v.shader) ?? authored,required)
 }
@@ -51,7 +51,7 @@ fn RenderBridge.stage_patch(mut b:RenderBridge,a:mycelium.render.AssetSource,f:P
     meta.displacement = b.patch_bound(f,v,authored_bound)
     let program = b.scene.add_shader(source,b.objects.inputs.resolve(meta)?)?
     errdefer { let _ = try b.scene.remove_shader(program) }
-    let parts = [ocean_grid(v.extent)]
+    let parts = [ocean_grid(v)]
     let ids = upload_parts(mut b.scene,mut b.objects.kits,a,parts,.Some(program),meta,true)?
     errdefer { let _ = try retire(mut b.scene,mut b.objects.kits,ids) }
     let state = sgl.r3d.InstanceState.new(ids.model)
@@ -89,13 +89,37 @@ fn RenderBridge.sync_ocean(mut b:RenderBridge,f:Presentation,a:mycelium.render.A
     }
     if v.shader.is_none() { b.remove_patch()?; return }
     if b.water.patch is .Some(p) && p.entity == row.id && p.shader == v.shader && p.revision == a.revision(v.shader) &&
-        p.meta.displacement == b.patch_bound(f,v,p.authored_bound) && p.extent == v.extent && p.meta.ior == .Some(v.ior) && p.meta.transmission == .Some(v.transmission) {
+        p.meta.displacement == b.patch_bound(f,v,p.authored_bound) && p.extent == v.extent {
+        // SGL recreates material bindings on set_material. Retain the patch
+        // and its program, and update the surface only on an authored edit.
+        let id = p.ids.materials[0]
+        let surface = b.scene.material(id)?.values.clone()
+        if surface.base != rgba(v.base_color) || surface.roughness != v.roughness ||
+            surface.ior != v.ior || surface.transmission != v.transmission {
+            surface.base = rgba(v.base_color)
+            surface.roughness = v.roughness
+            surface.ior = v.ior
+            surface.transmission = v.transmission
+            // SGL validates existing plane references during the edit, before sync_planes.
+            if !eligible_plane(surface) { surface.planar_reflector = .None }
+            if (try b.scene.set_material(id,sgl.r3d.AssetMaterial.default(),surface,[])) is .Err(error) {
+                b.objects.diagnostics.push(ShaderDiagnostic {asset:v.shader,error:move error})
+                b.status.reject_asset(v.shader,.Shader)
+            }
+        }
         if p.pose != row.pose {
             let state = sgl.r3d.InstanceState.new(p.ids.model)
             state.pose = math.Mat4.from_translation(relative(row.pose,b.render_origin_chunk,f.size))
             b.scene.set_instance(p.instance,state)?
             if b.water.patch.take() is .Some(current) { current.pose = row.pose; b.water.patch = .Some(move current) }
         }
+        return
+    }
+    // A field-dependent patch stays dormant while the spectrum keeps running.
+    // Only defer a valid header. Shader errors still follow normal admission.
+    if b.objects.inputs.field.is_none() &&
+        (try b.objects.header(a,v.shader,a.revision(v.shader))) is .Ok(meta) && meta.uses(false) {
+        b.remove_patch()?
         return
     }
     if b.budget.max_upload_bytes_per_frame == 0 { b.status.pending += 1; return }

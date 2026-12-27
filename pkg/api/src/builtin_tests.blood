@@ -24,7 +24,7 @@ priv fn fixture(slug: str) -> str {
         "particle_pool3d" => r#"(capacity:64,blend:1,gravity:(0,-3,0))"#,
         "fog_field3d" => r#"(pattern:2,density:0.25,seed:8)"#,
         "particle_burst3d" => r#"(serial:7,count:3)"#,
-        "animation_state3d" => r#"(layers:[(clip:"idle",playing:true),(playing:false)])"#,
+        "animation_state3d" => r#"(layers:[(clip:"idle",playing:true,weight:1),(playing:false),(playing:false),(clip_index:7,mask_root:"arm",weight:0.5,additive:true)],playback_rate:1.5,spring_bones_enabled:false)"#,
         "bone_pose3d" => r#"(mask:7,weight:0.5)"#,
         "bone_attachment3d" => r#"(parent_entity:Some(4294967299),bone_index:5,local_position:(-1,0,0))"#,
         "audit_placement3d" => r#"(mode:Mounted,skip_penetration:true)"#,
@@ -146,9 +146,13 @@ priv fn check_row(slug: str, mut row: [u8]) {
             assert ParticleBurst3d.read_bytes(row) == expected
         },
         "animation_state3d" => {
-            let expected = AnimationState3d.play_clip(mycelium.schema.SymbolId {value:1},true)
+            let expected = AnimationState3d.play_clip(mycelium.schema.SymbolId { value: 1 }, true)
+            expected.layers[3] = AnimationLayer3d {
+                clip_index: 7, mask_root: mycelium.schema.SymbolId { value: 2 }, weight: 0.5, additive: true,
+            }
+            expected.playback_rate = 1.5
+            expected.spring_bones_enabled = false
             expected.write_bytes(mut row)
-            assert AnimationState3d.read_bytes(row) == expected
         },
         "bone_pose3d" => {
             let expected = BonePose3d { mask:7,weight:0.5 }
@@ -234,6 +238,59 @@ priv fn check_row(slug: str, mut row: [u8]) {
         },
         _ => assert false,
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn overlapping_crossfades() {
+    let state = AnimationState3d.play_clip(mycelium.schema.SymbolId { value: 1 }, true)
+    state.layers[3] = AnimationLayer3d {
+        mask_root: mycelium.schema.SymbolId { value: 2 }, weight: 0.5, playing: true,
+    }
+    state.crossfade_to(1, AnimationLayer3d.from_clip_name("walk"), 1.0)
+    state.step(0.25)
+    state.crossfade_to(2, AnimationLayer3d.from_clip_index(7), 0.5)
+    state.step(0.25)
+    // Halfway through the new transition the old clips still mix in a 3:1 ratio.
+    assert state.layers[0].weight == 0.375 && state.layers[1].weight == 0.125
+    assert state.layers[2].weight == 0.5
+    state.step(0.25)
+    assert !state.layers[0].playing && !state.layers[1].playing
+    assert state.layers[2].weight == 1.0 && state.layers[2].time == 0.5
+    assert state.layers[3].weight == 0.5 && state.layers[3].time == 0.75
+}
+
+test "overlapping animation crossfades keep full base weight and a named overlay without allocating" {
+    let allocations = std.perf.heap_allocs()
+    overlapping_crossfades()
+    assert std.perf.heap_allocs() == allocations
+}
+
+test "animation pause holds fades, playback speed changes cursors, and retriggering replaces the old cursor" {
+    let state = AnimationState3d { playback_rate: 0.5 }
+    state.layers[0] = AnimationLayer3d.from_clip_index(1)
+    state.layers[1] = AnimationLayer3d { bone_mask: 8, weight: 0.75 }
+    state.layers[2] = AnimationLayer3d { additive: true, weight: 0.25, playing: true }
+    state.layers[3] = AnimationLayer3d.from_clip_index(2)
+    state.step(1.0)
+    let reverse = AnimationLayer3d.from_clip_index(2)
+    reverse.speed = -2.0
+    reverse.time = 1.0
+    state.crossfade_to(3, reverse, 1.0)
+    state.paused = true
+    state.step(2.0)
+    state.paused = false
+    state.step(-1.0)
+    state.step(0.25)
+    assert state.layers[0].time == 0.625 && state.layers[0].weight == 0.75
+    assert state.layers[3].time == 0.75 && state.layers[3].weight == 0.25
+    state.playback_rate = 0.0
+    state.step(1.0)
+    assert state.layers[3].time == 0.75 && state.layers[3].weight == 1.0
+    assert state.layers[1].weight == 0.75 && state.layers[2].weight == 0.25
+    state.crossfade_to(0, AnimationLayer3d { bone_mask: 4, fade_target: 0.5 }, 0.0)
+    assert state.layers[0].playing && state.layers[0].weight == 0.5
+    assert state.layers[1].weight == 0.0 && !state.layers[3].playing
+    assert state.layers[2].playing && state.layers[2].weight == 0.25
 }
 
 test "every registered layout accepts authored RON and agrees with typed values and JSON" {

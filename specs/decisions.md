@@ -40,7 +40,7 @@ Durable architectural decisions for Mycelium Engine for Blood (ported from [myce
   *Why:* Keeps the entire simulation layer 100% pure Blood, deterministic across native and `wasm32`, zero-FFI, and free of cross-language rigid-body solver dependencies.
 - **D-19** Built-in off-thread tiled NavMesh generation (derived directly from each chunk's walkable `sgl.physics` geometry and `Mover3d` capsule metrics), hierarchical pathfinding (HPA\*), and crowd steering.
   *Why:* Agents and NPCs need out-of-the-box 3D navigation, reachability auditing, and closed-loop `MoveTo` tactical control on any procedural or imported geometry.
-- **D-20** World architecture and props default to `sgl.r3d.Mobility.Static`; skeletal `Pose` and `SpringBones` updates are dirty-checked before calling `Scene.set_instance_deformation`.
+- **D-20** World architecture and props default to `sgl.r3d.Mobility.Static`; skeletal `Pose` and `SpringBones` updates are dirty-checked before calling `Scene.set_instance_deformation`. Four authored layers live in the predicted and replicated animation component. Display cursors and spring state belong only to the renderer. Share each evaluated pose between the mesh and its attached children.
   *Why:* Preserves `sgl.r3d` static local-shadow caching, static BVH/BLAS reuse, and TAA footprint budgets.
 - **D-21** Zero steady-state per-frame and per-tick heap allocations or GPU resource creations on simulation and rendering hot paths, verified via Blood's `@budget(max_heap_allocs: 0)` and `std.perf.heap_allocs()` / `buffer_copies()`.
   *Why:* Extends `sgl-blood`'s zero-allocation discipline across ECS iteration, transform propagation, spatial queries, and render extraction.

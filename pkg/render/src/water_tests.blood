@@ -12,6 +12,33 @@ fn resource_reply(source:str,kinds:[u32]) needs { sgl.gpu_mock.Record } {
     reply.push_bytes(source)
     sgl.gpu_mock.Record.validation(reply)
 }
+test "water selects the lowest visible active owner independently for each component" {
+    let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+    defer sim.release()
+    let hidden = sim.world.spawn(mycelium.schema.EntityFlags.ENABLED)
+    let first = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let next = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let last = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    for id in [hidden,first,next,last] {
+        insert(mut sim.world,id,"water_field3d",mycelium.api.WaterField3d.schema().default_bytes)
+        insert(mut sim.world,id,"water_medium3d",mycelium.api.WaterMedium3d.schema().default_bytes)
+        insert(mut sim.world,id,"water_caustics3d",mycelium.api.WaterCaustics3d.schema().default_bytes)
+        insert(mut sim.world,id,"ocean3d",mycelium.api.Ocean3d.schema().default_bytes)
+    }
+    let f = Presentation {}
+    f.extract(mut sim,false)
+    assert f.water is .Some(field) && field.id == first
+    assert f.medium is .Some(medium) && medium.id == first
+    assert f.caustics is .Some(c) && c.id == first
+    assert f.ocean is .Some(o) && o.id == first
+    insert(mut sim.world,first,"water_field3d",lighting_row(mycelium.api.WaterField3d.schema(),"(active:false)")?)
+    insert(mut sim.world,first,"water_medium3d",lighting_row(mycelium.api.WaterMedium3d.schema(),"(active:false)")?)
+    f.extract(mut sim,false)
+    assert f.water is .Some(field) && field.id == next
+    assert f.medium is .Some(medium) && medium.id == next
+    assert f.caustics is .Some(c) && c.id == first
+    assert f.ocean is .Some(o) && o.id == first
+}
 test "water components bind resources, mask obstacles and retire referenced surfaces across resets" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
@@ -41,7 +68,7 @@ test "water components bind resources, mask obstacles and retire referenced surf
             half_extents_xz:math.Vec2.splat(2.0),use_water_field:true}})
         let frame = test_frame()
         frame.frame_time_ms = 40.0
-        f.sun = .Some(Sun {rotation:math.Quat.from_rotation_x(-1.2),light:mycelium.api.DirectionalLight3d {shadow_cascades:0}})
+        f.suns[0] = .Some(Sun {rotation:math.Quat.from_rotation_x(-1.2),light:mycelium.api.DirectionalLight3d {shadow_cascades:0}})
         resource_reply(source,[4,1])
         b.render_frame(f,a,chunks,frame,[])?
         assert b.finish_frame() && b.status.failed_uploads == 0
@@ -66,6 +93,15 @@ test "water components bind resources, mask obstacles and retire referenced surf
         assert values.receives_screen_space_reflections() && values.ior == 1.333 && values.transmission == 0.92
         assert values.shader is .Some(prog) && prog.displacement_bound == 0.45
         let plane = values.planar_reflector ?? fail sgl.r3d.SceneError.InvalidPlanarReflector
+        f.suns[1] = .Some(Sun {rotation:math.Quat.from_rotation_x(-0.8),light:mycelium.api.DirectionalLight3d {illuminance:1300.0}})
+        f.caustics = .Some(Placed {id,pose,value:mycelium.api.WaterCaustics3d {target_material:kit,extent:4.0,light_slot:1}})
+        f.medium = .Some(Placed {id,pose,value:mycelium.api.WaterMedium3d {surface_asset:key,surface_shader:shader,
+            half_extents_xz:math.Vec2.splat(2.0),use_water_field:true,active:false}})
+        b.prepare(f,a,chunks,frame,[])?
+        assert b.scene.water.caustics is .Some(changed) && changed.light == 1
+        assert b.scene.water.medium.is_none() && b.water.body == .Some(first)
+        f.medium = .Some(Placed {id,pose,value:mycelium.api.WaterMedium3d {surface_asset:key,surface_shader:shader,
+            half_extents_xz:math.Vec2.splat(2.0),use_water_field:true}})
         f.reflectors[0].pose.local.position.y = 1.0
         f.obstacles.clear()
         v.foam = true
@@ -87,9 +123,139 @@ test "water components bind resources, mask obstacles and retire referenced surf
         b.prepare(f,a,chunks,frame,[])?
         let .Some(next) = b.scene.water.medium else { assert false; return }
         assert b.scene.material(next.surface)?.values.transmission == 0.75
-        f.water = .None
+        v.active = false
+        f.water = .Some(Placed {id,pose,value:v})
         b.prepare(f,a,[],frame,[])?
         assert b.scene.water.medium.is_none() && b.scene.water.caustics.is_none() && b.water.body.is_none()
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "water selects the lowest eligible mesh and shader and the lowest active plane owner" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let pose = mycelium.api.WorldTransform3d {}
+        let low = mycelium.schema.EntityId.new(1,1).get()?
+        let high = mycelium.schema.EntityId.new(2,1).get()?
+        let key = mycelium.schema.AssetId {value:10}
+        let other = mycelium.schema.AssetId {value:11}
+        let shader = mycelium.schema.AssetId {value:2}
+        let later = mycelium.schema.AssetId {value:3}
+        let dry = mycelium.schema.AssetId {value:1}
+        b.register_mesh(key,triangle(0))?
+        b.register_mesh(other,triangle(0))?
+        f.reflectors.push(Placed {id:high,pose,value:mycelium.api.PlanarReflector3d {target_asset:key,clip_margin:0.2}})
+        f.reflectors.push(Placed {id:low,pose,value:mycelium.api.PlanarReflector3d {target_asset:key}})
+        f.reflectors[1].pose.local.position.y = 2.0
+        let source = "// mycelium: (reflective_blend:true, transmission:0.6)\n$SURFACE"
+        a.put(shader,std.slice.to_vec<u8>(source))
+        a.put(later,std.slice.to_vec<u8>(source))
+        let blend = "// mycelium: (reflective_blend:true)\n$SURFACE"
+        a.put(dry,std.slice.to_vec<u8>(blend))
+        let programs = [shader,later,dry,shader]
+        for i in 0..programs.len() {
+            let id = mycelium.schema.EntityId.new(i.to_u32()+1,1).get()?
+            let asset = if i == 0 { other } else { key }
+            let program = programs[i]
+            f.actors.push(Actor {id,mesh:mycelium.api.Mesh3d {asset,shader:program}})
+            validated(if program == dry { blend } else { source })
+            b.prepare(f,a,[],test_frame(),[])?
+        }
+        let top = b.instance(f.actors[3].id) ?? fail sgl.r3d.SceneError.UnknownInstance
+        let mat = b.scene.models.get_view(b.scene.instance(top)?.model)?.meshes[0].material
+        let glass = b.instance(f.actors[2].id) ?? fail sgl.r3d.SceneError.UnknownInstance
+        let skipped = b.scene.models.get_view(b.scene.instance(glass)?.model)?.meshes[0].material
+        assert b.scene.material(skipped)?.values.planar_reflector.is_none()
+        let plane = b.scene.material(mat)?.values.planar_reflector ?? fail sgl.r3d.SceneError.InvalidPlanarReflector
+        assert b.scene.planar_reflector(plane)?.origin.y == 2.0 && b.scene.planar_reflector(plane)?.clip_margin.is_none()
+        f.reflectors[1].value.active = false
+        for value in [mycelium.api.WaterMedium3d {surface_asset:key},mycelium.api.WaterMedium3d {surface_shader:shader}] {
+            f.medium = .Some(Placed {id:low,pose,value})
+            b.prepare(f,a,[],test_frame(),[])?
+            assert b.scene.water.medium is .Some(m) && m.surface == mat
+        }
+        let next = b.scene.material(mat)?.values.planar_reflector ?? fail sgl.r3d.SceneError.InvalidPlanarReflector
+        assert b.scene.planar_reflector(next)?.clip_margin == .Some(0.2)
+        assert (try b.scene.planar_reflector(plane)) is .Err(.UnknownPlanarReflector)
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        for _ in 0..8 { b.prepare(f,a,[],test_frame(),[])? }
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+test "ocean patch tracks transmission and waits for a missing water field without rejecting the shader" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let pose = mycelium.api.WorldTransform3d {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let shader = mycelium.schema.AssetId {value:2}
+        let source = "// mycelium: (resources:[\"ocean\",\"water_field\"])\n$SURFACE"
+        a.put(shader,std.slice.to_vec<u8>(source))
+        let field = mycelium.api.WaterField3d {resolution:16}
+        f.water = .Some(Placed {id,pose,value:field})
+        f.reflectors.push(Placed {id,pose,value:mycelium.api.PlanarReflector3d {target_shader:shader,clip_margin:-2.0}})
+        let medium = mycelium.api.WaterMedium3d {use_ocean:true,use_water_field:true,surface_shader:shader}
+        f.medium = .Some(Placed {id,pose,value:medium})
+        let value = mycelium.api.Ocean3d {shader,transmission:0.0}
+        f.ocean = .Some(Placed {id,pose,value})
+        resource_reply(source,[5,4])
+        b.prepare(f,a,[],test_frame(),[])?
+        let .Some(patch) = b.water.patch else { assert false; return }
+        let mat = patch.ids.materials[0]
+        let instance = patch.instance
+        let spectrum = b.water.ocean
+        assert b.scene.material(mat)?.values.planar_reflector.is_none() && b.scene.water.medium.is_none()
+        for t in [0.7f32,0.0,0.8] {
+            value.transmission = t
+            f.ocean = .Some(Placed {id,pose,value})
+            b.prepare(f,a,[],test_frame(),[])?
+            assert b.status.failed_uploads == 0 && b.scene.material(mat)?.values.transmission == t
+            assert b.scene.material(mat)?.values.planar_reflector.is_some() == (t > 0.0)
+            assert b.scene.water.medium.is_some() == (t > 0.0)
+        }
+        let missing = medium
+        missing.surface_asset = mycelium.schema.AssetId {value:42}
+        f.medium = .Some(Placed {id,pose,value:missing})
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.water.medium.is_none()
+        f.medium = .Some(Placed {id,pose,value:medium})
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame()
+        field.active = false
+        f.water = .Some(Placed {id,pose,value:field})
+        for _ in 0..8 {
+            b.render_frame(f,a,[],test_frame(),[])?
+            assert b.finish_frame() && b.status.failed_uploads == 0 && b.status.pending == 0
+        }
+        assert b.water.patch.is_none() && b.scene.water.medium.is_none() && b.water.ocean == spectrum
+        assert (try b.scene.instance(instance)) is .Err(.UnknownInstance)
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        for _ in 0..8 {
+            b.render_frame(f,a,[],test_frame(),[])?
+            assert b.finish_frame()
+        }
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        a.put(shader,b"// mycelium: (resources:[\"water_field\",\"unknown\"])")
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.failed_uploads == 1 && b.status.failed_asset == shader
+        a.put(shader,std.slice.to_vec<u8>(source))
+        field.active = true
+        f.water = .Some(Placed {id,pose,value:field})
+        resource_reply(source,[5,4])
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && b.status.failed_uploads == 0 && b.water.ocean == spectrum
+        assert b.scene.water.medium is .Some(m) && b.scene.material(m.surface)?.values.planar_reflector.is_some()
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -110,12 +276,28 @@ test "ocean patch renders and retires when quality switches off or the entity di
         f.medium = .Some(Placed {id,pose,value:mycelium.api.WaterMedium3d {use_ocean:true,depth:6.0}})
         f.ocean = .Some(Placed {id,pose,value})
         resource_reply(source,[5])
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame()
+        let .Some(initial) = b.water.patch else { assert false; return }
+        let material = initial.ids.materials[0]
+        let instance_id = initial.instance
+        let spectrum = b.water.ocean
+        let before = b.scene.material(material)?.values
+        assert before.base == [0.02,0.12,0.16,1.0] && before.roughness == 0.1
+        value.base_color = math.Vec4.new(0.08,0.22,0.3,0.95)
+        value.roughness = 0.4
+        value.ior = 1.45
+        value.transmission = 0.7
         for _ in 0..12 {
             value.seconds += 0.02
             f.ocean = .Some(Placed {id,pose,value})
             b.render_frame(f,a,[],test_frame(),[])?
             assert b.finish_frame()
         }
+        assert b.water.ocean == spectrum && b.water.patch is .Some(current) && current.instance == instance_id
+        let updated = b.scene.material(material)?.values
+        assert updated.base == [0.08,0.22,0.3,0.95] && updated.roughness == 0.4
+        assert updated.ior == 1.45 && updated.transmission == 0.7
         let heap = std.perf.heap_allocs()
         let gpu = sgl.gpu_mock.Record.resources()
         for _ in 0..12 {
@@ -127,6 +309,11 @@ test "ocean patch renders and retires when quality switches off or the entity di
         assert std.perf.heap_allocs() == heap
         assert sgl.gpu_mock.Record.resources() == gpu
         assert b.scene.water.medium.is_some()
+        value.transmission = 1.1
+        f.ocean = .Some(Placed {id,pose,value})
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.failed_uploads == 1 && b.scene.material(material)?.values.transmission == 0.7
+        value.transmission = 0.7
         value.height = 2.0
         f.ocean = .Some(Placed {id,pose,value})
         resource_reply(source,[5])

@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.api
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct AnimationLayer3d {
+    pub clip_hash: u64 = 0,
+    /// Bit 63 also controls all higher node indices.
+    pub bone_mask: u64 = std.u64.MAX,
+    /// An interned name takes precedence over the hash and then the index.
+    pub clip: mycelium.schema.SymbolId = mycelium.schema.SymbolId.EMPTY,
+    pub mask_root: mycelium.schema.SymbolId = mycelium.schema.SymbolId.EMPTY,
+    pub time: f32 = 0.0,
+    pub speed: f32 = 1.0,
+    pub weight: f32 = 0.0,
+    pub fade_target: f32 = 1.0,
+    pub fade_rate: f32 = 0.0,
+    pub clip_index: u16 = 0,
+    pub looping: bool = true,
+    pub additive: bool = false,
+    pub playing: bool = false,
+}
+
+pub fn AnimationLayer3d.from_clip_name(name: str) -> AnimationLayer3d {
+    AnimationLayer3d { clip_hash: mycelium.schema.fnv1a_64(name), weight: 1.0, playing: true }
+}
+
+pub fn AnimationLayer3d.from_clip_index(index: u16) -> AnimationLayer3d {
+    AnimationLayer3d { clip_index: index, weight: 1.0, playing: true }
+}
+
+pub fn AnimationLayer3d.masked(layer: AnimationLayer3d) -> bool {
+    layer.bone_mask != std.u64.MAX || layer.mask_root != mycelium.schema.SymbolId.EMPTY
+}
+
+/// Gameplay and display clocks must agree on which overlays keep their own fade.
+pub fn AnimationLayer3d.fades_out_for(layer: AnimationLayer3d, next: AnimationLayer3d) -> bool {
+    !layer.additive && (next.masked() || !layer.masked()) && (layer.weight > 0.0 || layer.playing)
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct AnimationState3d {
+    pub layers: [AnimationLayer3d; 4] = [AnimationLayer3d {}; 4],
+    pub playback_rate: f32 = 1.0,
+    pub spring_bones_enabled: bool = true,
+    pub paused: bool = false,
+}
+
+pub fn AnimationState3d.play_clip(clip: mycelium.schema.SymbolId, looping: bool) -> AnimationState3d {
+    let state = AnimationState3d {}
+    state.layers[0] = AnimationLayer3d { clip, looping, weight: 1.0, playing: true }
+    state
+}
+
+pub fn AnimationState3d.play_clip_name<Q: CommandQueue>(mut q: Q, name: str, looping: bool) -> AnimationState3d {
+    AnimationState3d.play_clip(q.intern_symbol(name), looping)
+}
+
+/// Fade out the base clips together. A full-body transition keeps masked overlays.
+pub fn AnimationState3d.crossfade_to(mut a: AnimationState3d, slot: u64, next: AnimationLayer3d, duration_sec: f32) {
+    if slot >= a.layers.len() { return }
+    let rate = if duration_sec > 0.0001 { 1.0 / duration_sec } else { 0.0f32 }
+    for i in 0..a.layers.len() {
+        let layer = a.layers[i]
+        if i == slot || !layer.fades_out_for(next) { continue }
+        layer.fade_target = 0.0
+        if rate > 0.0 {
+            // Scale each outgoing ramp from its current share during overlapping fades.
+            layer.fade_rate = if layer.weight > 0.0 { std.f32.max(layer.weight, 0.001) / duration_sec } else { rate }
+        } else {
+            layer.weight = 0.0
+            layer.fade_rate = 0.0
+            layer.playing = false
+        }
+        a.layers[i] = layer
+    }
+    let entering = next
+    entering.fade_target = if next.fade_target > 0.0 { std.f32.min(next.fade_target, 1.0) } else { 1.0 }
+    entering.playing = true
+    entering.weight = if rate > 0.0 { 0.0 } else { entering.fade_target }
+    entering.fade_rate = rate
+    a.layers[slot] = entering
+}
+
+/// Playback speed affects cursors only. Fades advance in unscaled seconds.
+pub fn AnimationState3d.step(mut a: AnimationState3d, dt: f32) {
+    if a.paused || dt <= 0.0 { return }
+    for i in 0..a.layers.len() {
+        let layer = a.layers[i]
+        if layer.playing { layer.time += dt * layer.speed * a.playback_rate }
+        if layer.fade_rate > 0.0 {
+            let target = std.f32.clamp(layer.fade_target, 0.0, 1.0)
+            let delta = layer.fade_rate * dt
+            if layer.weight < target {
+                layer.weight = std.f32.min(layer.weight + delta, target)
+            } else if layer.weight > target {
+                layer.weight = std.f32.max(layer.weight - delta, target)
+            }
+            if std.f32.abs(layer.weight - target) <= 0.000001 { layer.weight = target }
+            if layer.fade_target <= 0.0 && layer.weight <= 0.0 {
+                layer.weight = 0.0
+                layer.playing = false
+            }
+        }
+        a.layers[i] = layer
+    }
+}
+
+pub const AnimationLayer3d.ROW_SIZE: u64 = std.mem.size_of<AnimationLayer3d>()
+pub fn AnimationLayer3d.write_bytes(v: AnimationLayer3d, mut dst: [u8])
+    requires dst.len() == AnimationLayer3d.ROW_SIZE {
+    std.bytes.store_u64_le_slice(mut dst, 0, v.clip_hash)
+    std.bytes.store_u64_le_slice(mut dst, 8, v.bone_mask)
+    put_symbol(mut dst, 16, v.clip)
+    put_symbol(mut dst, 20, v.mask_root)
+    put_f32(mut dst, 24, v.time)
+    put_f32(mut dst, 28, v.speed)
+    put_f32(mut dst, 32, v.weight)
+    put_f32(mut dst, 36, v.fade_target)
+    put_f32(mut dst, 40, v.fade_rate)
+    std.bytes.store_u16_le_slice(mut dst, 44, v.clip_index)
+    put_bool(mut dst, 46, v.looping)
+    put_bool(mut dst, 47, v.additive)
+    put_bool(mut dst, 48, v.playing)
+    std.slice.fill(mut dst[49..56], 0u8)
+}
+pub fn AnimationLayer3d.read_bytes(src: [u8]) -> AnimationLayer3d
+    requires src.len() == AnimationLayer3d.ROW_SIZE {
+    AnimationLayer3d {
+        clip_hash: std.bytes.load_u64_le(src, 0),
+        bone_mask: std.bytes.load_u64_le(src, 8),
+        clip: get_symbol(src, 16),
+        mask_root: get_symbol(src, 20),
+        time: get_f32(src, 24),
+        speed: get_f32(src, 28),
+        weight: get_f32(src, 32),
+        fade_target: get_f32(src, 36),
+        fade_rate: get_f32(src, 40),
+        clip_index: std.bytes.load_u16_le(src, 44),
+        looping: get_bool(src, 46),
+        additive: get_bool(src, 47),
+        playing: get_bool(src, 48),
+    }
+}
+pub fn AnimationLayer3d.schema() -> mycelium.schema.Descriptor {
+    let row = Vec.zeroed_u8(AnimationLayer3d.ROW_SIZE)
+    AnimationLayer3d {}.write_bytes(mut row.view_of_mut())
+    let d = mycelium.schema.Descriptor.new("animation_layer3d", std.mem.align_of<AnimationLayer3d>(), [
+        field("clip_hash", .U64, 0),
+        field("bone_mask", .U64, 8),
+        field("clip", .SymbolId, 16),
+        field("mask_root", .SymbolId, 20),
+        field("time", .F32, 24),
+        field("speed", .F32, 28),
+        field("weight", .F32, 32),
+        field("fade_target", .F32, 36),
+        field("fade_rate", .F32, 40),
+        field("clip_index", .U16, 44),
+        field("looping", .Bool, 46),
+        field("additive", .Bool, 47),
+        field("playing", .Bool, 48),
+    ], move row)
+    d.flags = mycelium.schema.ComponentFlags.REPLICATED
+    d
+}
+
+pub const AnimationState3d.ROW_SIZE: u64 = std.mem.size_of<AnimationState3d>()
+pub fn AnimationState3d.write_bytes(v: AnimationState3d, mut dst: [u8])
+    requires dst.len() == AnimationState3d.ROW_SIZE {
+    for i in 0..v.layers.len() {
+        let offset = i * AnimationLayer3d.ROW_SIZE
+        v.layers[i].write_bytes(mut dst[offset..offset + AnimationLayer3d.ROW_SIZE])
+    }
+    put_f32(mut dst, 224, v.playback_rate)
+    put_bool(mut dst, 228, v.spring_bones_enabled)
+    put_bool(mut dst, 229, v.paused)
+    std.slice.fill(mut dst[230..232], 0u8)
+}
+pub fn AnimationState3d.read_bytes(src: [u8]) -> AnimationState3d
+    requires src.len() == AnimationState3d.ROW_SIZE {
+    let value = AnimationState3d {
+        playback_rate: get_f32(src, 224),
+        spring_bones_enabled: get_bool(src, 228),
+        paused: get_bool(src, 229),
+    }
+    for i in 0..value.layers.len() {
+        let offset = i * AnimationLayer3d.ROW_SIZE
+        value.layers[i] = AnimationLayer3d.read_bytes(src[offset..offset + AnimationLayer3d.ROW_SIZE])
+    }
+    value
+}
+pub fn AnimationState3d.schema() -> mycelium.schema.Descriptor {
+    let row = Vec.zeroed_u8(AnimationState3d.ROW_SIZE)
+    AnimationState3d {}.write_bytes(mut row.view_of_mut())
+    let layer = AnimationLayer3d.schema()
+    let d = mycelium.schema.Descriptor.new("animation_state3d", std.mem.align_of<AnimationState3d>(), [
+        field("layers", .Array { elem: Box.new(mycelium.schema.FieldKind.Record {
+            slug: layer.slug, size: layer.size, fields: layer.fields,
+        }), len: 4, stride: AnimationLayer3d.ROW_SIZE }, 0),
+        tuned(field("playback_rate", .F32, 224), 0.0, 4.0, 0.05, ""),
+        field("spring_bones_enabled", .Bool, 228),
+        field("paused", .Bool, 229),
+    ], move row)
+    d.flags = mycelium.schema.ComponentFlags.REPLICATED.union(mycelium.schema.ComponentFlags.PREDICTED)
+    d
+}

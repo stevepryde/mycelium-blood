@@ -102,16 +102,21 @@ fn illuminate(mut input:sgl.r3d.FrameInput, lighting:ProbeLighting, origin_y:f32
     input.color_grading.midtones = grading_section(env.cg_midtones)
     input.color_grading.highlights = grading_section(env.cg_highlights)
     input.color_grading.agx_look = match env.cg_agx_look { .None => .None, .Punchy => .Punchy, .Golden => .Golden }
-    if lighting.sun is .Some(d) {
-        let light = sgl.r3d.DirectionalLight.default()
-        light.direction = d.rotation.mul_vec3(math.Vec3.NEG_Z)
-        light.color = rgb(d.light.color)
-        light.illuminance = d.light.illuminance
-        light.fog_energy = d.light.fog_energy
-        if d.light.shadow_cascades > 0 {
-            light.shadow = .Some(sgl.r3d.DirectionalShadow { distance:d.light.shadow_distance,cascades:d.light.shadow_cascades })
+    for slot in 0..lighting.suns.len() {
+        let .Some(d) = lighting.suns[slot] else {
+            input.directional_lights[slot] = .None
+            continue
         }
-        input.directional_lights[0] = .Some(move light)
+        let light = sgl.r3d.DirectionalLight.default()
+        light.direction = d.rotation.normalize_or_identity().mul_vec3(math.Vec3.NEG_Z)
+        light.color = rgb(d.light.color.max(math.Vec3.ZERO))
+        light.illuminance = d.light.illuminance
+        light.fog_energy = std.num.max(d.light.fog_energy,0.0)
+        if d.light.shadow_distance > 0.0 && d.light.shadow_cascades > 0 {
+            light.shadow = .Some(sgl.r3d.DirectionalShadow { distance:std.num.clamp(d.light.shadow_distance,0.1,8192.0),
+                cascades:std.num.min(d.light.shadow_cascades,4) })
+        }
+        input.directional_lights[slot] = .Some(move light)
     }
 }
 fn local_light(l:Lamp,cookie:Option<sgl.r3d.DecalImageId>) -> sgl.r3d.Light {
@@ -201,12 +206,12 @@ fn sync_lights(mut slots:Vec<Option<LampSlot>>,mut scene:sgl.r3d.Scene,f:Present
     fx.collect_images(mut scene)?
 }
 @derive(Eq)
-struct ProbeLighting { env:mycelium.api.Environment3d, sun:Option<Sun>, layer:Option<sgl.r3d.SkyLayer> }
+struct ProbeLighting { env:mycelium.api.Environment3d, suns:[Option<Sun>;2], layer:Option<sgl.r3d.SkyLayer> }
 
 // Probe faces capture scene radiance before camera exposure, grading and
 // post-processing. Varying those controls must not keep a static probe dirty.
 fn ProbeLighting.same_radiance(a:ProbeLighting,b:ProbeLighting) -> bool {
-    a.sun == b.sun && a.layer == b.layer && a.env.procedural_sky == b.env.procedural_sky &&
+    a.suns == b.suns && a.layer == b.layer && a.env.procedural_sky == b.env.procedural_sky &&
         a.env.sky_color == b.env.sky_color && a.env.ground_color == b.env.ground_color &&
         a.env.hemisphere_intensity == b.env.hemisphere_intensity &&
         a.env.diffuse_env_intensity == b.env.diffuse_env_intensity &&
@@ -223,7 +228,7 @@ fn RenderBridge.resolve_lighting(mut b:RenderBridge,f:Presentation,settings:sgl.
         env.diffuse_env_intensity = 0.0
         env.reflection_env_intensity = 0.0
     }
-    let lighting = ProbeLighting {env,sun:f.sun,layer:.None}
+    let lighting = ProbeLighting {env,suns:f.suns,layer:.None}
     if env.procedural_sky && !(f.sky_layer is .Some(row) && !row.enabled) && b.sky is .Some(id) {
         lighting.layer = .Some(sgl.r3d.SkyLayer {id,parameters:b.sky_parameters})
     }

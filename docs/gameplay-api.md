@@ -198,21 +198,21 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `Camera3d` | `camera3d` | Pose plus `active`, `priority`, `fov_y_degrees`, `near`, `far` or `orthographic` and `ortho_height`. Mark discontinuities with `camera_cut`. |
 | `Mesh3d` | `mesh3d` | `asset` and `shader` are `AssetId` values. Update `shader_data` (Vec4) for per-instance shader values. `primitive_kind` is a u32 defaulting to 0. The [renderer](../pkg/render/src/instances.blood) selects registered or loaded geometry by `asset` and has no numeric primitive dispatch. |
 | `PreloadAsset3d` | `preload_asset3d` | Keep one [asset declaration](#scene-loading) per entity. Set `kind`, `asset` and optionally a model `shader`. |
-| `WaterField3d` | `water_field3d` | Center the square field on the entity. Set positive `extent`, `depth`, `displacement_bound` and a grid `resolution` of at least 2. Toggle `foam` independently. Increment `reset_revision` to reset waves. |
+| `WaterField3d` | `water_field3d` | Center the square field on the entity. Set positive `extent`, `depth`, `displacement_bound` and a grid `resolution` of at least 2. Set `active: false` to release the field. Toggle `foam` independently. Increment `reset_revision` to reset waves. |
 | `WaterObstacle3d` | `water_obstacle3d` | World-axis `half_extents` around the entity. Only active boxes intersecting the basin block cells. |
-| `PlanarReflector3d` | `planar_reflector3d` | Local `normal` defaults to +Y. Set `clip_margin`, `target_asset` and/or `target_shader`. Empty targets select reflective shaders. |
-| `WaterCaustics3d` | `water_caustics3d` | Set `target_material` to the floor kit or receiver mesh, match field extent, and set the depth interval, IOR and attenuation. |
-| `WaterMedium3d` | `water_medium3d` | Identify the surface by `surface_asset` and `surface_shader`. The volume extends down by `depth`. Set `half_extents_xz`, `extinction`, `in_scattering`, `use_water_field` and `use_ocean`. |
-| `Ocean3d` | `ocean3d` | Set `shader` for the centered patch. Drive `seconds` in simulation time. Height, wind, extent, foam, IOR and transmission describe the sea. Disable via `active` or `GraphicsSettings3d.ocean = .Off`. |
+| `PlanarReflector3d` | `planar_reflector3d` | Local `normal` defaults to +Y. Use a negative `clip_margin` (the default) for automatic clipping. Set `target_asset`, `target_shader` or both. Empty targets select reflective shaders. The lowest matching reflector entity ID wins. |
+| `WaterCaustics3d` | `water_caustics3d` | Set `target_material` to the floor kit or receiver mesh, match field extent, set the depth interval, IOR and attenuation, and select a directional light with `light_slot` (default 0). |
+| `WaterMedium3d` | `water_medium3d` | Identify a transmitting surface by `surface_asset`, `surface_shader` or both. Ties use the lowest asset and shader IDs. With `use_ocean` and no asset selector, the ocean patch can supply the surface. The volume extends down by `depth`. Set `half_extents_xz`, `extinction`, `in_scattering`, `use_water_field` and `use_ocean`. Set `active: false` to disable the medium. |
+| `Ocean3d` | `ocean3d` | Set `shader` for the centered patch. A patch needing `water_field` waits until its field is active. Drive `seconds` in simulation time. Set height, wind, extent and foam for the waves. Set `base_color`, `roughness`, `ior` and `transmission` for the surface. Disable via `active` or `GraphicsSettings3d.ocean = .Off`. |
 | `Decal3d` | `decal3d` | Set `base_color_map`, optional `normal_map` and `metallic_roughness_map`, projection size, tint, mix and fades. |
 | `Glow3d` | `glow3d` | Use `GlowShape3d.Billboard.tag()`, `.TaperedPlume` or `.Line`. The first two use width and height in `extent_or_tail.xy`. Lines use a local tail vector. |
 | `ParticlePool3d` | `particle_pool3d` | Set `pool_tag`, `capacity` and world-axis `half_extents`. Increment `reset_revision` to clear the pool. |
 | `ParticleBurst3d` | `particle_burst3d` | Set `pool_tag`, positive `count`, `velocity` and nonnegative `spread`. Change `serial` for each burst. |
 | `FogField3d` | `fog_field3d` | Local box with full `size`, `density`, `albedo`, linear `emission`, `edge_fade`, `pattern`, `seed` and `phase`. |
-| `AnimationState3d` | `animation_state3d` | Two ordered `AnimationLayer3d` values per rigged mesh. Use `play_clip_name(mut commands,"idle",true)` or `play_clip(symbol,true)`, then `state.step(dt)` each tick. |
+| `AnimationState3d` | `animation_state3d` | Four `AnimationLayer3d` slots per rigged mesh. Use `play_clip_name(mut commands,"idle",true)` or `play_clip(symbol,true)`, then `state.step(dt)` each tick. See [layered animation](#layered-animation). |
 | `BonePose3d` | `bone_pose3d` | Bit i in `mask` selects local GLB node i in `rotations` (0–31). Independently, set `translation_node` to any source node index and `translation` to its absolute position in parent space. The default −1 disables translation. `weight` blends both overrides after the clips. |
 | `BoneAttachment3d` | `bone_attachment3d` | Place on a child mesh. Set `parent_entity` with `mycelium.schema.PodEntityId.some(parent)`, plus an interned `bone_name` or zero-based `bone_index`. |
-| `DirectionalLight3d` | `directional_light3d` | Orient via pose. Set `color`, `illuminance`, `shadow_distance` and `shadow_cascades`. |
+| `DirectionalLight3d` | `directional_light3d` | Orient via pose. The two lowest visible entity IDs with positive `illuminance` fill slots 0 and 1 for lighting and water caustics. Set `color`, `fog_energy`, `shadow_distance` and `shadow_cascades`. Set distance or cascades to zero to disable shadows. |
 | `PointSpotLight3d` | `light3d` | `shape` 0 point, 1 spot, 2 rectangle. Use `intensity`, `range`, `inner_angle_deg` / `outer_angle_deg` or `rect_size`. |
 | `LiveSpecularProbe3d` | `live_specular_probe3d` | Local reflection capture. Set `capture_offset`, `influence_min`, `influence_max`, `blend` and optional `proxy_min` / `proxy_max`. |
 | `SkyLayer3d` | `sky_layer3d` | One procedural sky overlay. Set `shader`, `enabled` and `params` (six Vec4s). |
@@ -273,6 +273,27 @@ Use `Environment3d` for exposure, grading, sky, hemisphere light, fog and mist. 
 ### Audio
 
 Route emitters and one-shots to `Sfx` (default), `Ambience`, `Music` or `Ui`. The [mixer](../pkg/api/src/audio_settings.blood) uses linear `master_volume` and per-bus gains. Muting advances voices silently. Pausing holds their positions. Use `muted` / `paused` globally or fields such as `music_muted` and `music_paused`. Host mute and pause still apply, and host gain multiplies master gain. Choose `Stereo` or `Binaural`, set `reverb_wet` and `reverb_damping` from 0 to 1, and give `reverb_decay` and `reverb_predelay` in seconds. Offline clips follow the same mix.
+
+## Layered animation
+
+Add `animation_state3d` to the entity with the rigged `mesh3d`. Author all four layer records. Set `weight` on every layer you want to see. An unused slot defaults to zero weight. With `playing: false` a weighted layer holds its pose.
+
+```ron
+"animation_state3d": (
+    layers: [
+        (clip: "idle", playing: true, weight: 1),
+        (playing: false),
+        (clip: "look", mask_root: "Spine", time: 0.3, weight: 0.5),
+        (clip_index: 7, additive: true, playing: true, weight: 0.2),
+    ],
+    playback_rate: 1,
+    spring_bones_enabled: true,
+),
+```
+
+Use `AnimationState3d.play_clip_name(mut commands,"idle",true)` to start from gameplay. When a transition begins, call `state.crossfade_to(1,mycelium.api.AnimationLayer3d.from_clip_name("walk"),0.25)` once. Choose a free slot so the outgoing clip stays available during the fade. Call `state.step(frame.fixed_dt)` each simulation tick and write the row back. This keeps playback reproducible for forks and recordings. Speed and `playback_rate` scale clip time. Fades use unscaled seconds. Set `paused` to hold both.
+
+An interned clip name takes priority over `clip_hash` and then `clip_index`. Base layers share their combined weight, leaving unused weight at the rest pose. A full-body crossfade leaves masked and additive layers running. A named `mask_root` includes its descendants. The `bone_mask` bits select rig node indices within that subtree, with bit 63 covering indices 63 and higher. Masked layers override the base in slot order, then additive layers apply changes from their first frame. The mesh and attached children use the same pose after spring motion and bone overrides.
 
 ## Attachments, particles, fog and reflections
 

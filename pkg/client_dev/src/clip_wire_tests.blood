@@ -27,7 +27,9 @@ test "clip worker reconstructs effects, animated actors and changing asset depen
     f.bursts.push(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.ParticleBurst3d {serial:71,count:17}})
     f.actors.push(mycelium.render.gpu.Actor {id,pose,mesh:mycelium.api.Mesh3d {},motion:.Some(0)})
     f.clip_names = "reachturn"
-    let motion = mycelium.render.gpu.Motion {clips:[[0,5],[5,9]]}
+    let motion = mycelium.render.gpu.Motion {}
+    motion.clips[0] = [0,5]
+    motion.clips[1] = [5,9]
     motion.state.layers[1].time = 1.5
     motion.bones.mask = 0x80000000
     motion.bones.rotations[31].x = 0.5
@@ -63,6 +65,62 @@ priv fn warm_clip(mut packet:Packet,f:mycelium.render.gpu.Presentation,request:m
     mut chunks:Vec<mycelium.api.ChunkVisualMesh>,resident:[mycelium.api.ChunkVisualMesh] = [],revision:u64 = 0) -> bool fails { std.sys.IoError } {
     packet.encode(f,request,a,16.0,false,0.0,resident,revision)?
     decode_frame(packet.bytes[8..],mut dst,mut remote,mut chunks).is_some()
+}
+
+test "clip worker moves a socket only when the fourth layer targets its named subtree" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let bridge = mycelium.render.gpu.RenderBridge.new(sgl.r3d.UploadContext {device:1,queue:2},.Rgba8Unorm,[64;2],
+            mycelium.api.GraphicsSettings3d {preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:.Off})?
+        defer bridge.release()
+        let frame = mycelium.render.gpu.Frame {encoder:1,target:sgl.r3d.ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm}}
+        let request = mycelium.director.ViewRequest {camera:mycelium.render.gpu.Camera3d {},width:64,height:64}
+        let packet = Packet {}
+        let a = mycelium.render.AssetSource.new()
+        let remote = mycelium.render.AssetSource.new()
+        let chunks = Vec.new<mycelium.api.ChunkVisualMesh>()
+        let f = mycelium.render.gpu.Presentation.new()
+        let dst = mycelium.render.gpu.Presentation.new()
+        let rig = mycelium.schema.AssetId {value:40}
+        let prop = mycelium.schema.AssetId {value:50}
+        // The first two position records double as arm keys, the last contains times 0 and 1.
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                {"bufferView":0,"byteOffset":24,"componentType":5126,"count":2,"type":"SCALAR"},
+                {"bufferView":0,"componentType":5126,"count":2,"type":"VEC3"}],
+            "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0,"children":[1,2]},{"name":"arm"},{"name":"leg"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "animations":[{"name":"reach","samplers":[{"input":1,"output":2}],
+                "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}]}"#
+        a.put(rig,prop_with_nodes(json,12.0))
+        a.put(prop,prop_glb(1.0))
+        let parent = mycelium.schema.EntityId.new(1,1).get()?
+        let child = mycelium.schema.EntityId.new(2,1).get()?
+        let pose = mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d {position:math.Vec3.new(-12.0,0.0,-4.0)}}
+        f.actors.push(mycelium.render.gpu.Actor {id:parent,pose,mesh:mycelium.api.Mesh3d {asset:rig,visible:false},motion:.Some(0)})
+        f.actors.push(mycelium.render.gpu.Actor {id:child,mesh:mycelium.api.Mesh3d {asset:prop},socket:.Some(0)})
+        f.sockets.push(mycelium.render.gpu.Socket {actor:1,value:mycelium.api.BoneAttachment3d {
+            parent_entity:mycelium.schema.PodEntityId.some(parent),bone_index:1}})
+        f.clip_names = "legreacharm"
+        let motion = mycelium.render.gpu.Motion {}
+        motion.state.layers[3] = mycelium.api.AnimationLayer3d {clip:mycelium.schema.SymbolId {value:1},
+            mask_root:mycelium.schema.SymbolId {value:2},weight:1.0,looping:false,time:1.0}
+        motion.clips[3] = [3,8]
+        f.motions.push(motion)
+        // The parent never moves. Changing the cursor can move the child only
+        // when the decoded mask reaches the arm. Holding the pose makes no edit.
+        for (arm,time,edits) in [(false,0.0f32,0u64),(false,0.5,0),(true,0.5,1),(true,0.5,0),(true,1.0,1),(false,1.0,1)] {
+            f.motions[0].state.layers[3].time = time
+            f.motions[0].roots[3] = if arm { [8,11] } else { [0,3] }
+            packet.encode(f,request,a)?
+            let _ = decode_frame(packet.bytes[8..],mut dst,mut remote,mut chunks).get()?
+            bridge.render_frame(dst,remote,chunks,frame,[])?
+            assert bridge.finish_frame()
+            assert bridge.render_status().failed_uploads == 0 && bridge.instance(child).is_some()
+            assert bridge.render_status().instance_edits == edits
+        }
+    }
 }
 
 test "clip worker admits only referenced visual preloads and follows kit edits, repairs and discovery" {

@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+// The ECS may step time and fades itself, independently. Advance only the
+// values it left unchanged since the previous display sample.
+struct Playback {
+    authored:Option<mycelium.api.AnimationState3d> = .None,
+    times:[f32;4] = [0.0;4], weights:[f32;4] = [0.0;4],
+    rates:[f32;4] = [0.0;4], fade_starts:[f32;4] = [0.0;4],
+}
+fn same_clip(a:mycelium.api.AnimationLayer3d,b:mycelium.api.AnimationLayer3d) -> bool {
+    a.clip == b.clip && a.clip_hash == b.clip_hash && a.clip_index == b.clip_index
+}
+fn restarting(a:mycelium.api.AnimationLayer3d,b:mycelium.api.AnimationLayer3d) -> bool {
+    (!b.playing && a.playing) || (b.fade_target <= 0.0 && a.fade_target > 0.0)
+}
+fn Playback.advance(mut p:Playback,state:mycelium.api.AnimationState3d,dt:f32,preview:bool) {
+    let display = state
+    if !preview && p.authored is .Some(previous) {
+        // A second crossfade can start before the ECS has stepped the first.
+        // Use the incoming ramp's duration for all outgoing display shares.
+        let incoming:Option<mycelium.api.AnimationLayer3d> = for i in 0..4 {
+            let a = state.layers[i]
+            let b = previous.layers[i]
+            if a.weight == 0.0 && a.fade_target > 0.0 && a.fade_rate > 0.0 &&
+                (restarting(a,b) || !same_clip(a,b)) { break .Some(a) }
+        } else { .None }
+        for i in 0..4 {
+            let a = state.layers[i]
+            let b = previous.layers[i]
+            let same = same_clip(a,b)
+            let restart = restarting(a,b)
+            if same && a.time == b.time && !restart {
+                display.layers[i].time = p.times[i]
+                if a.fade_target <= 0.0 && a.fade_rate > 0.0 && p.weights[i] <= 0.0 {
+                    display.layers[i].playing = false
+                }
+            } else { display.layers[i].playing = false }
+            // Start an incoming fade on the same frame as its outgoing layers.
+            let entering = a.weight == 0.0 && a.fade_target > 0.0 && (restart || !same)
+            let stopped = !a.playing && b.playing && a.weight == 0.0 && a.fade_target <= 0.0
+            if same && a.weight == b.weight && a.fade_rate > 0.0 && !restart && !stopped {
+                display.layers[i].weight = p.weights[i]
+                if incoming is .Some(next) && a.fade_target <= 0.0 && a.fades_out_for(next) {
+                    display.layers[i].fade_rate = next.fade_rate*p.weights[i]
+                    p.fade_starts[i] = p.weights[i]
+                } else if a.fade_rate == b.fade_rate && a.fade_target == b.fade_target {
+                    display.layers[i].fade_rate = p.rates[i]
+                } else { p.fade_starts[i] = p.weights[i] }
+            } else {
+                p.fade_starts[i] = a.weight
+                if !entering { display.layers[i].fade_rate = 0.0 }
+            }
+        }
+        display.step(dt)
+    } else {
+        for i in 0..4 { p.fade_starts[i] = state.layers[i].weight }
+    }
+    for i in 0..4 {
+        let layer = display.layers[i]
+        p.times[i] = layer.time
+        p.weights[i] = if layer.weight > 0.0 { std.num.min(layer.weight,1.0) } else { 0.0f32 }
+        p.rates[i] = if layer.fade_rate > 0.0 { layer.fade_rate } else { state.layers[i].fade_rate }
+    }
+    p.authored = if preview { .None } else { .Some(state) }
+}
+
+fn rewind_offset(authored:f32,display:f32,amount:f32) -> f32 {
+    if display > authored { std.num.max(authored,display-amount) }
+    else { std.num.min(authored,display+amount) }
+}
+fn Playback.rewind(p:Playback,mut state:mycelium.api.AnimationState3d,seconds_back:f32) {
+    let .Some(previous) = p.authored else { return }
+    if state.paused { return }
+    let seconds = std.num.max(0.0,seconds_back)
+    for i in 0..4 {
+        let a = state.layers[i]
+        let b = previous.layers[i]
+        if !same_clip(a,b) { continue }
+        if a.playing && b.playing && a.time == b.time {
+            state.layers[i].time = rewind_offset(a.time,p.times[i],seconds*std.f32.abs(a.speed*state.playback_rate))
+        }
+        if a.fade_rate > 0.0 && a.weight == b.weight && a.fade_target == b.fade_target {
+            let rate = if a.fade_rate == b.fade_rate { p.rates[i] } else { a.fade_rate }
+            state.layers[i].weight = rewind_offset(p.fade_starts[i],p.weights[i],seconds*rate)
+        }
+    }
+}
+
+fn resolve_clip(rig:sgl.r3d.Rig,layer:mycelium.api.AnimationLayer3d,span:[u64;2],names:str) -> Option<u64> {
+    if layer.clip != mycelium.schema.SymbolId.EMPTY {
+        if span[0] >= span[1] || span[1] > names.len() { return .None }
+        for i in 0..rig.clips.len() {
+            if rig.clips[i].name is .Some(name) && name == names[span[0]..span[1]] { return .Some(i) }
+        }
+    } else if layer.clip_hash != 0 {
+        for i in 0..rig.clips.len() {
+            if rig.clips[i].name is .Some(name) && mycelium.schema.fnv1a_64(name) == layer.clip_hash { return .Some(i) }
+        }
+    } else if layer.clip_index.to_u64() < rig.clips.len() { return .Some(layer.clip_index.to_u64()) }
+    .None
+}
+
+fn Animation.select_nodes(mut anim:Animation,rig:sgl.r3d.Rig,layer:mycelium.api.AnimationLayer3d,span:[u64;2],names:str) -> bool {
+    if layer.mask_root != mycelium.schema.SymbolId.EMPTY {
+        if span[0] >= span[1] || span[1] > names.len() { return false }
+        let .Some(root) = rig.node_index(names[span[0]..span[1]]) else { return false }
+        for i in 0..rig.nodes.len() { anim.mask.set_node(i,0.0) }
+        anim.mask.set_subtree(rig,root,1.0)
+    }
+    for i in 0..rig.nodes.len() {
+        if (layer.bone_mask & (1u64 << std.num.min(i,63))) == 0 { anim.mask.set_node(i,0.0) }
+        else if layer.mask_root == mycelium.schema.SymbolId.EMPTY { anim.mask.set_node(i,1.0) }
+    }
+    true
+}
+
+fn Animation.overlay(mut anim:Animation,rig:sgl.r3d.Rig,additive:bool,weight:f32) {
+    if additive { anim.pose.add_masked(anim.layer,anim.reference,anim.mask,weight) }
+    else { anim.pose.blend_masked(anim.layer,anim.mask,weight) }
+    // SGL's single morph factor stays at zero. Each glTF morph belongs
+    // to a specific node, which must pass the same mask as its transform.
+    for i in 0..rig.morph_weights.len() {
+        if anim.mask.weight(rig.morph_weights[i].node) == 0.0 { continue }
+        let from = if additive { anim.reference.morph_weights[i] } else { anim.pose.morph_weights[i] }
+        anim.pose.morph_weights[i] += (anim.layer.morph_weights[i]-from)*weight
+    }
+}
+
+fn Animation.blend_layers(mut anim:Animation,rig:sgl.r3d.Rig,m:Motion,names:str) {
+    let total = 0.0f32
+    for i in 0..4 {
+        let layer = m.state.layers[i]
+        let weight = anim.playback.weights[i]
+        if weight <= 0.0 || layer.additive || layer.masked() { continue }
+        let .Some(index) = resolve_clip(rig,layer,m.clips[i],names) else { continue }
+        let wrap = if layer.looping { sgl.r3d.Wrap.Loop } else { sgl.r3d.Wrap.Clamp }
+        if total == 0.0 { anim.pose.sample(rig,rig.clips[index],anim.playback.times[i],wrap) }
+        else {
+            anim.layer.sample(rig,rig.clips[index],anim.playback.times[i],wrap)
+            anim.pose.blend(anim.layer,weight/(total+weight))
+        }
+        total += weight
+    }
+    if total == 0.0 { anim.pose.set_rest(rig) }
+    else if total < 1.0 {
+        anim.reference.set_rest(rig)
+        anim.pose.blend(anim.reference,1.0-total)
+    }
+    // Masked overrides precede additive deltas, regardless of slot order.
+    for additive in [false,true] {
+        for i in 0..4 {
+            let layer = m.state.layers[i]
+            let weight = anim.playback.weights[i]
+            let masked = layer.masked()
+            if weight <= 0.0 || layer.additive != additive || (!additive && !masked) { continue }
+            let .Some(index) = resolve_clip(rig,layer,m.clips[i],names) else { continue }
+            if masked && !anim.select_nodes(rig,layer,m.roots[i],names) { continue }
+            anim.layer.sample(rig,rig.clips[index],anim.playback.times[i],if layer.looping { .Loop } else { .Clamp })
+            if additive { anim.reference.sample(rig,rig.clips[index],0.0,.Clamp) }
+            if masked { anim.overlay(rig,additive,weight) }
+            else { anim.pose.add(anim.layer,anim.reference,weight) }
+        }
+    }
+}

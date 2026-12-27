@@ -3,16 +3,29 @@ namespace mycelium.render.gpu
 
 /// Pose and joint storage survive clip changes on the same rig.
 pub struct Animation {
-    pub pose:sgl.r3d.Pose, priv layer:sgl.r3d.Pose = sgl.r3d.Pose.default(), priv springs:sgl.r3d.SpringBones, priv joints:sgl.r3d.JointMatrices = sgl.r3d.JointMatrices.new(),
+    pub pose:sgl.r3d.Pose, priv layer:sgl.r3d.Pose, priv reference:sgl.r3d.Pose,
+    priv mask:sgl.r3d.BoneMask, priv playback:Playback = Playback {},
+    priv springs:Option<sgl.r3d.SpringBones> = .None, priv joints:sgl.r3d.JointMatrices = sgl.r3d.JointMatrices.new(),
+}
+fn Animation.scratch(rig:sgl.r3d.Rig) -> Animation {
+    Animation {pose:sgl.r3d.Pose.rest(rig),layer:sgl.r3d.Pose.rest(rig),reference:sgl.r3d.Pose.rest(rig),
+        mask:sgl.r3d.BoneMask.none(rig)}
 }
 pub fn Animation.new(rig:sgl.r3d.Rig) -> Animation fails { sgl.r3d.SpringBonesError } {
-    Animation {pose:sgl.r3d.Pose.rest(rig),springs:sgl.r3d.SpringBones.from_rig(rig,[])?}
+    let anim = Animation.scratch(rig)
+    anim.springs = .Some(sgl.r3d.SpringBones.from_rig(rig,[])?)
+    move anim
+}
+priv fn Animation.solve(mut anim:Animation,rig:sgl.r3d.Rig,world:math.Mat4,force:math.Vec3,dt:f32,reset:bool,enabled:bool) {
+    let .Some(springs) = anim.springs.take() else { return }
+    if reset || !enabled { springs.reset() }
+    if enabled { springs.step(rig,mut anim.pose,world,force,dt) }
+    anim.springs = .Some(move springs)
 }
 pub fn Animation.sample(mut anim:Animation,rig:sgl.r3d.Rig,clip:sgl.r3d.Clip,time:f32,wrap:sgl.r3d.Wrap,
     world:math.Mat4,force:math.Vec3,dt:f32,cut:bool) {
     anim.pose.sample(rig,clip,time,wrap)
-    if cut { anim.springs.reset() }
-    anim.springs.step(rig,mut anim.pose,world,force,dt)
+    anim.solve(rig,world,force,dt,cut,true)
 }
 /// Apply optional replicated local bone edits to pose before submitting.
 pub fn RenderBridge.animate(mut b:RenderBridge,id:mycelium.schema.EntityId,rig:sgl.r3d.Rig,mut anim:Animation)
@@ -26,19 +39,17 @@ pub fn RenderBridge.ray_positions(mut b:RenderBridge,id:mycelium.schema.EntityId
     b.scene.set_instance_ray_positions(instance,points)?
 }
 
-fn Animation.evaluate(mut anim:Animation,rig:sgl.r3d.Rig,m:Motion,names:str) {
-    anim.pose.set_rest(rig)
-    for i in 0..2 {
-        let layer = m.state.layers[i]
-        let span = m.clips[i]
-        if span[0] >= span[1] || span[1] > names.len() || layer.weight <= 0.0 { continue }
-        for clip in rig.clips {
-            if clip.name is .Some(name) && name == names[span[0]..span[1]] {
-                anim.layer.sample(rig,clip,layer.time,if layer.looping { .Loop } else { .Clamp })
-                anim.pose.blend(anim.layer,layer.weight)
-                break
-            }
-        }
+@derive(Copy,Eq)
+enum PoseSample { Live, ResetSprings, Preview }
+fn Animation.evaluate(mut anim:Animation,rig:sgl.r3d.Rig,m:Motion,names:str,world:math.Mat4,dt:f32,mode:PoseSample) {
+    let preview = mode == .Preview
+    let elapsed = if m.state.paused || preview || !dt.is_finite() || dt <= 0.0 { 0.0f32 } else { dt }
+    anim.playback.advance(m.state,elapsed,preview)
+    anim.blend_layers(rig,m,names)
+    // The solver stores tails in render-origin space. A rebase invalidates
+    // that history without invalidating the current clip time.
+    if !preview && !rig.springs.springs.is_empty() {
+        anim.solve(rig,world,math.Vec3.ZERO,elapsed,mode == .ResetSprings,m.state.spring_bones_enabled)
     }
     let bones = m.bones
     if !bones.weight.is_finite() || bones.weight <= 0.0 { return }
@@ -57,10 +68,52 @@ fn Animation.evaluate(mut anim:Animation,rig:sgl.r3d.Rig,m:Motion,names:str) {
         anim.pose.nodes[i].translation = sampled.scale(1.0-weight).add(bones.translation.scale(weight))
     }
 }
-fn Objects.animate(mut o:Objects,mut s:sgl.r3d.Scene,f:Presentation,actor:Actor) fails { sgl.r3d.SceneError } {
+
+// Only playback and the spring solver carry live state across a seek. Pose
+// scratch stays with the instance and can be reused by every preview sample.
+struct LiveMotion {
+    asset:mycelium.schema.AssetId, revision:u64, origin:[f64;3], wanted:bool = false,
+    playback:Playback, springs:Option<sgl.r3d.SpringBones>,
+}
+fn Objects.save_live(mut o:Objects,origin:[f64;3]) {
+    for cell in mut o.slots {
+        let .Some(obj) = cell.take() else { continue }
+        defer cell = .Some(move obj)
+        let .Some(anim) = obj.animation.take() else { continue }
+        defer obj.animation = .Some(move anim)
+        if anim.playback.authored.is_none() { continue }
+        for model in o.models {
+            if model.ids.model != obj.model { continue }
+            o.live.insert(obj.actor.id,LiveMotion {asset:model.key,revision:model.asset_revision,origin,
+                playback:std.mem.replace(mut anim.playback,Playback {}),springs:anim.springs.take()})
+            break
+        }
+    }
+}
+// An upload may be deferred beyond the first live frame. Keep only pending
+// actors that still request their original rig, never retired generations.
+fn Objects.retain_live(mut o:Objects,f:Presentation,assets:mycelium.render.AssetSource) {
+    if o.live.is_empty() { return }
+    let entries = o.live.values_view_mut()
+    for saved in mut entries { saved.wanted = false }
+    for actor in f.actors {
+        if actor.motion.is_none() { continue }
+        let _ = o.live.modify(actor.id,{ mut saved => saved.wanted = saved.asset == actor.mesh.asset })
+    }
+    // Map.retain allocates in Blood 0.0.25. Sweep backwards to keep this storage across seeks.
+    let i = o.live.len()
+    while i > 0 {
+        i -= 1
+        let id = o.live.keys_view()[i]
+        if o.live.get_view(id) is .Some(saved) && saved.wanted && saved.revision == assets.revision(saved.asset) { continue }
+        let _ = o.live.remove(id)
+    }
+}
+fn Objects.animate(mut o:Objects,mut s:sgl.r3d.Scene,f:Presentation,actor:Actor,dt:f32,reset_motion:bool) fails { sgl.r3d.SceneError } {
     let i = slot(actor.id)
     let .Some(obj) = o.slots[i].take() else { return }
     defer o.slots[i] = .Some(move obj)
+    if obj.actor.mesh.asset != actor.mesh.asset { return }
     if actor.motion.is_none() && obj.animation.is_none() && !obj.restore_rest { return }
     // SGL reuses compatible palettes on a model swap. Empty palettes are
     // invalid for deforming meshes, so evaluate the new rig from rest once.
@@ -68,13 +121,32 @@ fn Objects.animate(mut o:Objects,mut s:sgl.r3d.Scene,f:Presentation,actor:Actor)
     for model in o.models {
         if model.ids.model != obj.model { continue }
         let .Some(rig) = model.rig else { return }
-        let anim = if obj.animation.take() is .Some(previous) { move previous } else {
-            let .Ok(created) = try Animation.new(rig) else { fail .InvalidFrame }
-            move created
-        }
+        let anim = if obj.animation.take() is .Some(previous) { move previous } else { Animation.scratch(rig) }
         let motion = actor.motion ?? f.motions.len()
-        if motion < f.motions.len() { anim.evaluate(rig,f.motions[motion],f.clip_names) }
-        else { anim.pose.set_rest(rig) }
+        if motion < f.motions.len() {
+            let sample = f.motions[motion]
+            let elapsed = dt
+            let reset = reset_motion
+            if f.history_preview {
+                if o.live.get_view(actor.id) is .Some(live) && live.asset == model.key && live.revision == model.asset_revision {
+                    live.playback.rewind(mut sample.state,f.history_seconds_back)
+                }
+            } else {
+                if o.live.remove(actor.id) is .Some(live) && live.asset == model.key && live.revision == model.asset_revision {
+                    let LiveMotion {playback,springs,origin,..} = move live
+                    anim.playback = move playback
+                    anim.springs = move springs
+                    elapsed = 0.0
+                    reset = origin != s.render_origin()
+                }
+                if anim.springs.is_none() && !rig.springs.springs.is_empty() {
+                    let .Ok(springs) = try sgl.r3d.SpringBones.from_rig(rig,[]) else { fail .InvalidFrame }
+                    anim.springs = .Some(move springs)
+                }
+            }
+            let mode:PoseSample = if f.history_preview { .Preview } else if reset { .ResetSprings } else { .Live }
+            anim.evaluate(rig,sample,f.clip_names,s.instance(obj.instance)?.pose,elapsed,mode)
+        } else { anim.pose.set_rest(rig) }
         // A rigid GLB may still animate nodes that carry attachments.
         if !rig.joints.is_empty() || !rig.morph_weights.is_empty() {
             if (try anim.pose.joint_matrices(rig,mut anim.joints)).is_err() { fail .InvalidFrame }

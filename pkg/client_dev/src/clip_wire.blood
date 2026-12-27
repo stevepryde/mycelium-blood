@@ -116,6 +116,7 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
     p.bytes.push(if reset { 1 } else { 0 })
     p.bytes.push(if still { 1 } else { 0 })
     p.bytes.push(if f.history_preview { 1 } else { 0 })
+    p.bytes.push_u32_le(f.history_seconds_back.to_bits())
     // A deleted file can stop appearing in discovery or fall through to an
     // alias. Remove its physical ID even when the request now resolves elsewhere.
     let remaining = p.sent.len()
@@ -191,13 +192,15 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
         g.write_bytes(mut row[..mycelium.api.GraphicsSettings3d.ROW_SIZE])
         p.bytes.push_bytes(row[..mycelium.api.GraphicsSettings3d.ROW_SIZE])
     }
-    p.bytes.push(if f.sun.is_some() { 1 } else { 0 })
-    if f.sun is .Some(s) {
-        let pose = mycelium.api.Transform3d {rotation:s.rotation}
-        pose.write_bytes(mut row[..mycelium.api.Transform3d.ROW_SIZE])
-        p.bytes.push_bytes(row[..mycelium.api.Transform3d.ROW_SIZE])
-        s.light.write_bytes(mut row[..mycelium.api.DirectionalLight3d.ROW_SIZE])
-        p.bytes.push_bytes(row[..mycelium.api.DirectionalLight3d.ROW_SIZE])
+    for sun in f.suns {
+        p.bytes.push(if sun.is_some() { 1 } else { 0 })
+        if sun is .Some(s) {
+            let pose = mycelium.api.Transform3d {rotation:s.rotation}
+            pose.write_bytes(mut row[..mycelium.api.Transform3d.ROW_SIZE])
+            p.bytes.push_bytes(row[..mycelium.api.Transform3d.ROW_SIZE])
+            s.light.write_bytes(mut row[..mycelium.api.DirectionalLight3d.ROW_SIZE])
+            p.bytes.push_bytes(row[..mycelium.api.DirectionalLight3d.ROW_SIZE])
+        }
     }
     p.bytes.push_u64_le(f.actors.len())
     for actor in f.actors {
@@ -251,6 +254,7 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
         motion.state.write_bytes(mut row[..mycelium.api.AnimationState3d.ROW_SIZE])
         p.bytes.push_bytes(row[..mycelium.api.AnimationState3d.ROW_SIZE])
         for span in motion.clips { p.bytes.push_u64_le(span[0]); p.bytes.push_u64_le(span[1]) }
+        for span in motion.roots { p.bytes.push_u64_le(span[0]); p.bytes.push_u64_le(span[1]) }
         let start = p.bytes.len()
         p.bytes.resize_u8(start+mycelium.api.BonePose3d.ROW_SIZE,0)
         motion.bones.write_bytes(mut p.bytes[start..])
@@ -303,6 +307,7 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
     let reset = b.bool()?
     let still = b.bool()?
     f.history_preview = b.bool()?
+    f.history_seconds_back = std.f32.from_bits(b.u32_le()?)
     if reset { chunks.clear(); a = mycelium.render.AssetSource.new() }
     loop {
         let id = mycelium.schema.AssetId {value:b.u64_le()?}
@@ -325,10 +330,12 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
     f.environment = mycelium.api.Environment3d.read_bytes(b.take(mycelium.api.Environment3d.ROW_SIZE)?)
     f.sky_layer = if b.u8()? == 1 { .Some(mycelium.api.SkyLayer3d.read_bytes(b.take(mycelium.api.SkyLayer3d.ROW_SIZE)?)) } else { .None }
     f.graphics = if b.u8()? == 1 { .Some(mycelium.api.GraphicsSettings3d.read_bytes(b.take(mycelium.api.GraphicsSettings3d.ROW_SIZE)?)) } else { .None }
-    f.sun = if b.u8()? == 1 {
-        let pose = mycelium.api.Transform3d.read_bytes(b.take(mycelium.api.Transform3d.ROW_SIZE)?)
-        .Some(mycelium.render.gpu.Sun {rotation:pose.rotation,light:mycelium.api.DirectionalLight3d.read_bytes(b.take(mycelium.api.DirectionalLight3d.ROW_SIZE)?)})
-    } else { .None }
+    for sun in mut f.suns {
+        sun = if b.u8()? == 1 {
+            let pose = mycelium.api.Transform3d.read_bytes(b.take(mycelium.api.Transform3d.ROW_SIZE)?)
+            .Some(mycelium.render.gpu.Sun {rotation:pose.rotation,light:mycelium.api.DirectionalLight3d.read_bytes(b.take(mycelium.api.DirectionalLight3d.ROW_SIZE)?)})
+        } else { .None }
+    }
     f.actors.clear()
     for _ in 0..b.u64_le()? {
         let id = mycelium.schema.EntityId.from_raw(b.u64_le()?)?
@@ -370,9 +377,11 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
     f.motions.clear()
     for _ in 0..b.u64_le()? {
         let state = mycelium.api.AnimationState3d.read_bytes(b.take(mycelium.api.AnimationState3d.ROW_SIZE)?)
-        let clips = [[b.u64_le()?,b.u64_le()?],[b.u64_le()?,b.u64_le()?]]
-        let bones = mycelium.api.BonePose3d.read_bytes(b.take(mycelium.api.BonePose3d.ROW_SIZE)?)
-        f.motions.push(mycelium.render.gpu.Motion {state,clips,bones})
+        let motion = mycelium.render.gpu.Motion {state}
+        for span in mut motion.clips { span = [b.u64_le()?,b.u64_le()?] }
+        for span in mut motion.roots { span = [b.u64_le()?,b.u64_le()?] }
+        motion.bones = mycelium.api.BonePose3d.read_bytes(b.take(mycelium.api.BonePose3d.ROW_SIZE)?)
+        f.motions.push(motion)
     }
     f.sockets.clear()
     for i in 0..b.u64_le()? {

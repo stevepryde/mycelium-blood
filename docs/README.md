@@ -72,6 +72,8 @@ myce help
 
 This engine uses Blood 0.0.25, logic ABI 4 and gameplay protocol 4. Rebuild clients, server and hot modules together. To update an older scaffold, create a fresh sibling project with the same template and dependency mode. Use its workspace entries, matching engine and SGL revisions, shell packages and hot adapter as the reference. Keep game-specific callbacks and content. For a local snapshot, refresh the engine packages too.
 
+For a Git dependency, grant each shared transitive package once in `workspace.blood` and refresh both web shells. The shells own the raw audio buffer. Run `blood pkg lock` to resolve the new package graph and commit the lock. If gameplay uses fixed byte arrays, resize the rows for `Mover3d` (72 bytes), `BonePose3d` (536), `AnimationState3d` (232) and `Ocean3d` (64). Update [animation layers](gameplay-api.md#layered-animation) in prefabs and gameplay. Recheck recorded actions before replacing old state digests, since the new rows change them.
+
 Run `myce gen` and `myce check` in the game root. `myce gen` refreshes registration and the hot adapter. `myce init` refreshes editor and agent integrations. Neither command replaces custom shells.
 
 ## Local multiplayer

@@ -12,7 +12,8 @@ pub struct Placed<T> {
 @derive(Copy)
 pub struct Motion {
     pub state:mycelium.api.AnimationState3d = mycelium.api.AnimationState3d {},
-    pub clips:[[u64;2];2] = [[0;2];2],
+    pub clips:[[u64;2];4] = [[0;2];4],
+    pub roots:[[u64;2];4] = [[0;2];4],
     pub bones:mycelium.api.BonePose3d = mycelium.api.BonePose3d {},
 }
 pub struct Actor {
@@ -35,6 +36,7 @@ pub struct Presentation {
     pub paused:bool = false, pub motions:Vec<Motion> = [], pub clip_names:str = "",
     pub sockets:Vec<Socket> = [],
     pub history_preview:bool = false,
+    pub history_seconds_back:f32 = 0.0,
     pub remote_roots:Map<mycelium.schema.EntityId,mycelium.api.WorldTransform3d> = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>(),
     priv remote_path:Vec<mycelium.schema.EntityId> = [],
     pub remote_bones:Map<mycelium.schema.EntityId,mycelium.api.BonePose3d> = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>(),
@@ -57,7 +59,7 @@ pub struct Presentation {
     pub sky_layer:Option<mycelium.api.SkyLayer3d> = .None,
     pub audio:Option<mycelium.api.AudioSettings> = .None,
     pub environment:mycelium.api.Environment3d = mycelium.api.Environment3d {},
-    pub graphics:Option<mycelium.api.GraphicsSettings3d> = .None, pub sun:Option<Sun> = .None,
+    pub graphics:Option<mycelium.api.GraphicsSettings3d> = .None, pub suns:[Option<Sun>;2] = [.None,.None],
     pub hdr_effect:Option<mycelium.api.HdrEffect3d> = .None,
     pub texts:Vec<Text> = [], pub text_buffer:str = "",
     pub actors:Vec<Actor> = [], pub lights:Vec<Lamp> = [], pub sprites:Vec<Sprite> = [],
@@ -109,6 +111,7 @@ pub fn Presentation.extract(mut f:Presentation, mut sim:mycelium.sim.Simulation,
     sim.hierarchy.update(mut sim.world,f.size)
     f.paused = paused
     f.history_preview = false
+    f.history_seconds_back = 0.0
     let alpha = if paused || interpolation == .Snap { 1.0f32 } else { sim.clock.alpha }
     f.read_world(mut sim.world,sim.hierarchy,alpha,loading)
 }
@@ -156,7 +159,7 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
     f.lights.clear()
     f.emitters.clear()
     f.sounds.clear()
-    f.sun = .None
+    f.suns = [.None,.None]
     f.primary = Camera3d {}
     f.has_camera = false
     world.visit({ mut v, _ =>
@@ -207,16 +210,23 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
             })
         }
         if v.component_id("directional_light3d") is .Some(cid) {
+            // Moving a light between archetypes must not retarget a caustic projection.
+            let owners = [std.u64.MAX;2]
             v.read_pages(cid,{ ids,rows =>
                 let n = mycelium.api.DirectionalLight3d.ROW_SIZE
                 for i in 0..ids.len() {
                     let id = ids[i]
                     let flags = flags_of(v,id)
                     let value = mycelium.api.DirectionalLight3d.read_bytes(rows[i*n..(i+1)*n])
-                    if value.visible && visible(flags) {
-                        let pose = hierarchy.sampled_pose(id,f.remote_roots,mut f.remote_path) ?? world_pose(hierarchy,id)
-                        f.sun = .Some(Sun { rotation:pose.local.rotation, light:value })
-                    }
+                    if !value.visible || !visible(flags) || !(value.illuminance > 0.0) || id.raw() >= owners[1] { continue }
+                    let slot = if id.raw() < owners[0] {
+                        owners[1] = owners[0]
+                        f.suns[1] = f.suns[0]
+                        0u64
+                    } else { 1u64 }
+                    owners[slot] = id.raw()
+                    let pose = hierarchy.sampled_pose(id,f.remote_roots,mut f.remote_path) ?? world_pose(hierarchy,id)
+                    f.suns[slot] = .Some(Sun { rotation:pose.local.rotation, light:value })
                 }
             })
         }
@@ -314,16 +324,21 @@ fn Presentation.socket(mut f:Presentation,v:mycelium.ecs.SystemView,id:mycelium.
     let row = [0u8;56]
     if !v.read_component(id,cid,mut row) { return .None }
     let value = mycelium.api.BoneAttachment3d.read_bytes(row)
-    let start = f.clip_names.len()
-    if v.resolve_symbol(value.bone_name) is .Some(name) { std.text.push(mut f.clip_names,name) }
-    f.sockets.push(Socket {actor:f.actors.len(),value,name:[start,f.clip_names.len()]})
+    let name = f.motion_name(v,value.bone_name)
+    f.sockets.push(Socket {actor:f.actors.len(),value,name})
     .Some(f.sockets.len()-1)
+}
+
+fn Presentation.motion_name(mut f:Presentation,v:mycelium.ecs.SystemView,key:mycelium.schema.SymbolId) -> [u64;2] {
+    let start = f.clip_names.len()
+    if key != mycelium.schema.SymbolId.EMPTY && v.resolve_symbol(key) is .Some(name) { std.text.push(mut f.clip_names,name) }
+    [start,f.clip_names.len()]
 }
 
 fn Presentation.motion(mut f:Presentation,v:mycelium.ecs.SystemView,id:mycelium.schema.EntityId,
     animation:Option<mycelium.schema.ComponentId>,bones:Option<mycelium.schema.ComponentId>) -> Option<u64> {
-    let data = [0u8;40]
-    // BonePose3d.ROW_SIZE must be a literal for a fixed array in Blood 0.0.25.
+    // Blood 0.0.25 requires literal array lengths for the two stack rows.
+    let data = [0u8;232]
     let overrides = [0u8;536]
     let animated = animation is .Some(cid) && v.read_component(id,cid,mut data)
     let posed = bones is .Some(cid) && v.read_component(id,cid,mut overrides)
@@ -331,11 +346,10 @@ fn Presentation.motion(mut f:Presentation,v:mycelium.ecs.SystemView,id:mycelium.
     let motion = Motion {}
     if animated {
         motion.state = mycelium.api.AnimationState3d.read_bytes(data)
-        for i in 0..2 {
-            let .Some(name) = v.resolve_symbol(motion.state.layers[i].clip) else { continue }
-            let start = f.clip_names.len()
-            std.text.push(mut f.clip_names,name)
-            motion.clips[i] = [start,f.clip_names.len()]
+        for i in 0..motion.state.layers.len() {
+            let layer = motion.state.layers[i]
+            motion.clips[i] = f.motion_name(v,layer.clip)
+            motion.roots[i] = f.motion_name(v,layer.mask_root)
         }
     }
     if posed { motion.bones = f.remote_bones.lookup(id) ?? mycelium.api.BonePose3d.read_bytes(overrides) }
@@ -368,6 +382,7 @@ fn Presentation.extract_effects(mut f:Presentation,v:mycelium.ecs.SystemView,hie
                 let flags = flags_of(v,id)
                 if !visible(flags) { continue }
                 let value = mycelium.api.WaterField3d.read_bytes(rows[i*n..(i+1)*n])
+                if !value.active || (f.water is .Some(old) && old.id.raw() < id.raw()) { continue }
                 f.water = .Some(Placed {id,pose:f.pose(hierarchy,id,flags,alpha,false),value})
             }
         })
@@ -406,7 +421,7 @@ fn Presentation.extract_effects(mut f:Presentation,v:mycelium.ecs.SystemView,hie
                 let flags = flags_of(v,id)
                 if !visible(flags) { continue }
                 let value = mycelium.api.WaterCaustics3d.read_bytes(rows[i*n..(i+1)*n])
-                if !value.active { continue }
+                if !value.active || (f.caustics is .Some(old) && old.id.raw() < id.raw()) { continue }
                 f.caustics = .Some(Placed {id,pose:f.pose(hierarchy,id,flags,alpha,false),value})
             }
         })
@@ -419,6 +434,7 @@ fn Presentation.extract_effects(mut f:Presentation,v:mycelium.ecs.SystemView,hie
                 let flags = flags_of(v,id)
                 if !visible(flags) { continue }
                 let value = mycelium.api.WaterMedium3d.read_bytes(rows[i*n..(i+1)*n])
+                if !value.active || (f.medium is .Some(old) && old.id.raw() < id.raw()) { continue }
                 f.medium = .Some(Placed {id,pose:f.pose(hierarchy,id,flags,alpha,false),value})
             }
         })
@@ -431,7 +447,7 @@ fn Presentation.extract_effects(mut f:Presentation,v:mycelium.ecs.SystemView,hie
                 let flags = flags_of(v,id)
                 if !visible(flags) { continue }
                 let value = mycelium.api.Ocean3d.read_bytes(rows[i*n..(i+1)*n])
-                if !value.active { continue }
+                if !value.active || (f.ocean is .Some(old) && old.id.raw() < id.raw()) { continue }
                 f.ocean = .Some(Placed {id,pose:f.pose(hierarchy,id,flags,alpha,false),value})
             }
         })
