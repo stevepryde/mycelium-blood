@@ -116,7 +116,7 @@ Fill [ChunkGenOutput](../pkg/api/src/procgen.blood) in chunk-local space.
 - `scatter` holds `ScatterPlacement` with `tag`, `prefab_or_asset`, `local_position` and deterministic `instance_seed`. Optional `rotation`, `scale` and `lod_group` default to identity, one and 0. Stable tags let stamps filter placements.
 - `static_colliders` holds `sgl.physics.Collider<math.Vec3>` values. `nav_from_meshes` defaults false. Keep collision data partitioned by chunk.
 
-`Simulation.stream_visuals` evaluates the nearest queued chunks first. A directed view can include both the eye and a distant subject. The two rings share one queue. The visual stream keeps its own generated meshes and origins, so moving a camera cannot move gameplay entities or change the simulation digest. When providing meshes directly to the renderer, assign each sibling a distinct `part_index` within its chunk generation.
+`Simulation.stream_visuals` evaluates the nearest queued chunks first. A directed view can include both the eye and a distant subject. The two rings share one queue. The visual stream keeps its own generated meshes and origins, so moving a camera cannot move gameplay entities or change the simulation digest. When providing meshes directly to the renderer, assign each sibling a distinct `part_index` within its chunk generation. Reserve `mycelium.api.TERRAIN_PART_INDEX` for the single height grid. Its slot remains stable when a stamp or a sibling mesh disappears.
 
 ## Ingest media and shaders
 

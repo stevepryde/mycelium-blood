@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+test "procedural mesh history forks cannot mask a region edit on the live stream" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let assets = mycelium.render.AssetSource.new()
+        let live = mycelium.sim.Simulation.new(123,60,.Standalone,32.0)
+        defer mycelium.sim.Simulation.release(move live)
+        live.configure_visuals(0,0)
+        let hill = r#"(slug:"hill",stamps:[
+            (key:"lift",shape:Sphere(center:(16,0,16),radius:4),op:AddHeight(delta_y:2))])"#
+        let _ = live.regions.load_region_ron("hill",hill,32.0)?
+        let history = live.fork()
+        defer mycelium.sim.Simulation.release(move history)
+        let coord = mycelium.schema.ChunkCoord.ZERO
+        assert history.stream_visuals(coord,{ _,_,_,_ => false })
+        let f = Presentation {history_preview:true}
+        b.prepare(f,assets,history.visual_meshes,test_frame(),[])?
+        let old = b.stream.residents[0].instance
+        assert b.scene.instance(old)?.local_bounds[1].y == 2.0
+
+        // Only the fork has visited this chunk. Both streamers issue generation one.
+        let changed = live.regions.load_region_ron("hill",hill.replace("delta_y:2","delta_y:6"),32.0)?
+        live.invalidate_visual_chunks(changed)
+        assert live.stream_visuals(coord,{ _,_,_,_ => false })
+        f.history_preview = false
+        b.budget.max_upload_bytes_per_frame = 0
+        b.prepare(f,assets,live.visual_meshes,test_frame(),[])?
+        assert b.status.pending == 1 && b.scene.instance(old)?.placement.visible
+        b.budget.max_upload_bytes_per_frame = 1
+        b.prepare(f,assets,live.visual_meshes,test_frame(),[])?
+        assert b.scene.instance(b.stream.residents[0].instance)?.local_bounds[1].y == 6.0
+        f.history_preview = true
+        b.prepare(f,assets,history.visual_meshes,test_frame(),[])?
+        assert b.scene.instance(b.stream.residents[0].instance)?.local_bounds[1].y == 2.0
+    }
+}
+
+test "procedural mesh parts from one stamp survive out of order admission and replacement" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let regions = mycelium.world.RegionRegistry.new()
+        let lineage = mycelium.world.LineageTable.new()
+        let _ = regions.load_region_ron("slab.ron",r#"(slug:"slab",stamps:[
+            (key:"parts",shape:Box3d(center:(1,1,1),half_extents:(1,1,1)),op:RunGenerator(stage_slug:"stone"))])"#,32.0)?
+        let coord = mycelium.schema.ChunkCoord.ZERO
+        let base = mycelium.world.derive_chunk_stage_seed(42,"stone",coord)
+        let slab = mycelium.world.triangulate_height_grid(16,[0.0;256],[0;256],1.0)?
+        slab.ray_displacement = true
+        let result = mycelium.world.evaluate_chunk_with(42,coord,32.0,1,
+            [mycelium.api.ProcGenDescriptor {slug:"stone"}],regions,mut lineage,{ _,_,seed,mut out =>
+                if seed == base { return true }
+                let cap = triangle(0)
+                cap.ray_displacement = true
+                for p in mut cap.positions { p.y += 1.0 }
+                out.meshes.push(mycelium.api.ProcMeshData {tag:"slab",mesh:slab.clone()})
+                out.meshes.push(mycelium.api.ProcMeshData {tag:"cap",mesh:move cap})
+                true
+            })?
+        // Exercise the capture worker payload on the same GPU path as live play.
+        let chunks = Vec.new<mycelium.api.ChunkVisualMesh>()
+        chunks.push(triangle(-1))
+        for mesh in result.visual_meshes { chunks.push(mycelium.api.ChunkVisualMesh.decode(mesh.encode()).get()?) }
+        // After the base triangle, the cap fits but the slab does not.
+        b.budget.max_upload_bytes_per_frame = 4096
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.status.admitted == 2 && b.status.pending == 1
+        let cap_id = b.stream.residents[1].instance
+        assert b.scene.models.get_view(b.stream.residents[1].ids.model)?.bounds[0].y == 1.0
+        let points = Vec.new<[f32;3]>()
+        for p in slab.positions { points.push([p.x,0.5,p.z]) }
+        assert (try b.chunk_ray_positions(chunks[1],.Some(points))) is .Err(.UnknownInstance)
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.scene.models.get_view(b.stream.residents[2].ids.model)?.vertex_count == 256
+        b.chunk_ray_positions(chunks[1],.Some(points))?
+        assert b.scene.ray_displacement(cap_id)? == .Rest
+        assert b.scene.ray_displacement(b.stream.residents[2].instance)? != .Rest
+        // The resident order differs from the stream order even after warmup.
+        let heap = std.perf.heap_allocs()
+        let copies = std.perf.buffer_copies()
+        let resources = sgl.gpu_mock.Record.resources()
+        let uploads = sgl.gpu_mock.Record.uploads()
+        for _ in 0..8 { b.prepare(f,a,chunks,test_frame(),[])? }
+        assert std.perf.heap_allocs() == heap && std.perf.buffer_copies() == copies
+        assert sgl.gpu_mock.Record.resources() == resources && sgl.gpu_mock.Record.uploads() == uploads
+
+        // Evict the base and upload the replacement slab first. The previous cap must remain visible.
+        for i in 1..chunks.len() { chunks[i].generation += 1 }
+        b.budget.max_chunk_uploads_per_frame = 1
+        b.prepare(f,a,chunks[1..],test_frame(),[])?
+        assert b.scene.instance(cap_id)?.placement.visible
+        b.prepare(f,a,chunks[1..],test_frame(),[])?
+        assert (try b.scene.instance(cap_id)) is .Err(.UnknownInstance) && b.status.pending == 0
+    }
+}
+
+test "procedural mesh terrain survives removing a rock from a terrain stamp until the new ground uploads" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        // Remove a mesh-only stamp, a mesh from a mixed stamp, or the
+        // entire mixed stamp (which also changes the ground's lineage).
+        for (terrain_stamp,remove_stamp) in [(false,true),(true,false),(true,true)] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let b = test_bridge()?
+            defer b.release()
+            let assets = mycelium.render.AssetSource.new()
+            let f = Presentation {}
+            let regions = mycelium.world.RegionRegistry.new()
+            let lineage = mycelium.world.LineageTable.new()
+            let coord = mycelium.schema.ChunkCoord.ZERO
+            let base = mycelium.world.derive_chunk_stage_seed(42,"ground",coord)
+            let _ = regions.load_region_ron("hill",r#"(slug:"hill",stamps:[
+                (key:"rock",shape:Box3d(center:(1,1,1),half_extents:(1,1,1)),op:RunGenerator(stage_slug:"ground"))])"#,32.0)?
+            let chunks = Vec.new<mycelium.api.ChunkVisualMesh>()
+            for generation in 1u64..3 {
+                let result = mycelium.world.evaluate_chunk_with(42,coord,32.0,generation,
+                    [mycelium.api.ProcGenDescriptor {slug:"ground"}],regions,mut lineage,{ _,_,seed,mut out =>
+                        if seed == base || terrain_stamp {
+                            out.height_grid_resolution = 2
+                            out.height_samples = Vec.filled<mycelium.api.TerrainSample>(4,
+                                mycelium.api.TerrainSample {height:generation.to_f32(),material_id:0})
+                        }
+                        if seed != base && generation == 1 { out.meshes.push(mycelium.api.ProcMeshData {tag:"rock",mesh:triangle(0)}) }
+                        true
+                    })?
+                if generation == 1 {
+                    b.prepare(f,assets,result.visual_meshes,test_frame(),[])?
+                    if remove_stamp { let _ = regions.load_region_ron("hill",r#"(slug:"hill",stamps:[])"#,32.0)? }
+                } else { chunks = move result.visual_meshes }
+            }
+            let rock = b.stream.residents[0].instance
+            let ground = b.stream.residents[1].instance
+            b.budget.max_upload_bytes_per_frame = 0
+            b.prepare(f,assets,chunks,test_frame(),[])?
+            assert b.status.pending == 1 && b.status.evicted == 1
+            assert (try b.scene.instance(rock)) is .Err(.UnknownInstance)
+            assert b.scene.instance(ground)?.placement.visible
+            let heap = std.perf.heap_allocs()
+            let resources = sgl.gpu_mock.Record.resources()
+            for _ in 0..4 { b.prepare(f,assets,chunks,test_frame(),[])? }
+            assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == resources
+
+            b.budget.max_upload_bytes_per_frame = 1
+            let valid = chunks[0].indices[0]
+            chunks[0].indices[0] = 99
+            b.prepare(f,assets,chunks,test_frame(),[])?
+            assert b.status.failed_uploads == 1 && b.scene.instance(ground)?.placement.visible
+            chunks[0].indices[0] = valid
+            b.prepare(f,assets,chunks,test_frame(),[])?
+            assert b.status.pending == 0 && b.status.chunks == 1
+            assert (try b.scene.instance(ground)) is .Err(.UnknownInstance)
+            assert b.scene.instance(b.stream.residents[0].instance)?.local_bounds[1].y == 2.0
+        }
+    }
+}
+
+test "procedural mesh moved siblings leave exact and same-slot replacements alone" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let assets = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let chunks = [triangle(0),triangle(0),triangle(0),triangle(0),triangle(1)]
+        for i in 0..4 { chunks[i].part_index = i }
+        b.prepare(f,assets,chunks,test_frame(),[])?
+        let same_slot = b.stream.residents[2].instance
+        let exact = b.stream.residents[3].instance
+        let neighbor = b.stream.residents[4].instance
+        // Two moved requests precede a same-slot revision and an unchanged sibling.
+        chunks[0].part_index = 4
+        chunks[1].part_index = 5
+        for i in 0..3 { chunks[i].generation += 1 }
+        b.budget.max_chunk_uploads_per_frame = 1
+        for _ in 0..2 {
+            b.prepare(f,assets,chunks[..4],test_frame(),[])?
+            assert b.status.chunks == 4 && b.status.admitted == 1
+            assert (try b.scene.instance(neighbor)) is .Err(.UnknownInstance)
+            assert b.scene.instance(exact)?.placement.visible && b.scene.instance(same_slot)?.placement.visible
+        }
+        b.prepare(f,assets,chunks[..4],test_frame(),[])?
+        assert b.status.pending == 0 && b.scene.instance(exact)?.placement.visible
+        assert (try b.scene.instance(same_slot)) is .Err(.UnknownInstance)
+    }
+}
+
+test "procedural mesh retries rotate after a failed replacement without hiding the old part" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let assets = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let chunks = [triangle(2),triangle(1),triangle(0)]
+        b.prepare(f,assets,chunks,test_frame(),[])?
+        let near = b.stream.residents[0].instance
+        let far = b.stream.residents[1].instance
+        for m in mut chunks { m.generation += 1; m.indices[2] = 99 }
+        b.prepare(f,assets,chunks,test_frame(),[])?
+        assert b.status.failed_uploads == 3 && b.status.evicted == 0
+        // Drop one failure and repair the second in line. The nearest still
+        // fails, but cannot starve the repaired part on the following pass.
+        chunks[1].indices[2] = 2
+        b.prepare(f,assets,chunks[1..],test_frame(),[])?
+        assert b.status.failed_uploads == 1 && b.status.pending == 2
+        assert b.scene.instance(far)?.placement.visible && b.scene.instance(near)?.placement.visible
+        b.prepare(f,assets,chunks[1..],test_frame(),[])?
+        assert b.status.failed_uploads == 0 && b.status.pending == 1
+        assert (try b.scene.instance(far)) is .Err(.UnknownInstance) && b.scene.instance(near)?.placement.visible
+    }
+}
+
+test "procedural mesh terrain IDs leave material colors intact alongside authored vertex tints" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let kit = mycelium.schema.AssetId.from_path("stone.mat.ron")
+        a.put(kit,std.slice.to_vec<u8>("(base_color:(0.5,0.25,1,1))"))
+        let grid = mycelium.world.triangulate_height_grid(2,[0.0;4],[0,1,321,65535],32.0)?
+        grid.material_key = kit
+        let tinted = triangle(1)
+        tinted.colors = Vec.filled<[u8;4]>(3,[0,255,0,255])
+        b.prepare(Presentation {},a,[move grid,move tinted],test_frame(),[])?
+        assert b.status.admitted == 2
+        let terrain = b.stream.residents[0].ids
+        assert b.scene.material(terrain.materials[0])?.values.base == [0.5,0.25,1.0,1.0]
+        let bytes = b.scene.models.geometry.source.mirror.bytes
+        for c in b.stream.residents {
+            let mesh = b.scene.models.get_view(c.ids.model)?.meshes[0]
+            // The last word of each packed raster vertex is its sRGBA multiplier.
+            for i in 0..mesh.vertex_count.to_u64() {
+                let end = mesh.vertices.to_u64()*4+(i+1)*sgl.r3d.PackedVertex.BYTE_SIZE
+                let color = std.bytes.load_u32_le(bytes,end-4)
+                if c.ids.model == terrain.model { assert color == 0xffffffff }
+                else { assert color == 0xff00ff00 }
+            }
+        }
+    }
+}

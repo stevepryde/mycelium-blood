@@ -48,20 +48,58 @@ fn retire(mut s:sgl.r3d.Scene,mut kits:Kits, ids:sgl.r3d.AssetIds) needs { sgl.g
     s.remove_model(ids.model)?
     for mat in ids.materials { kits.release_material(mut s,mat)? }
 }
+@derive(Copy,Eq,Hash)
+struct MeshKey {
+    chunk:mycelium.schema.ChunkCoord, generation:u64, part_index:u64, content_revision:u64,
+    lineage:mycelium.schema.LineageId, material:mycelium.schema.AssetId,
+}
+fn MeshKey.of(m:mycelium.api.ChunkVisualMesh) -> MeshKey {
+    MeshKey {chunk:m.chunk,generation:m.generation,part_index:m.part_index,content_revision:m.content_revision,
+        lineage:m.lineage,material:m.material_key}
+}
+@derive(Copy,Eq,Hash)
+struct MeshSlot { chunk:mycelium.schema.ChunkCoord, part:u64, lineage:mycelium.schema.LineageId }
+fn MeshKey.slot(k:MeshKey) -> MeshSlot {
+    // A new topmost stamp changes the pick lineage, but still replaces
+    // the same ground. MeshKey retains the actual identity for publication.
+    let lineage = if k.part_index == mycelium.api.TERRAIN_PART_INDEX { mycelium.schema.LineageId.DYNAMIC } else { k.lineage }
+    MeshSlot {chunk:k.chunk,part:k.part_index,lineage}
+}
+@derive(Copy,Eq,Hash)
+struct MeshOrigin { chunk:mycelium.schema.ChunkCoord, lineage:mycelium.schema.LineageId }
+fn MeshKey.origin(k:MeshKey) -> MeshOrigin { MeshOrigin {chunk:k.chunk,lineage:k.lineage} }
 struct Resident {
-    chunk:mycelium.schema.ChunkCoord, generation:u64, lineage:mycelium.schema.LineageId, material:mycelium.schema.AssetId,
-    row:u64 = 0, instance:sgl.r3d.InstanceId, ids:sgl.r3d.AssetIds, keep:bool = false,
+    key:MeshKey, row:u64 = 0, instance:sgl.r3d.InstanceId, ids:sgl.r3d.AssetIds, keep:bool = false,
+    next:Option<u64> = .None, replacement:Option<u64> = .None,
+}
+fn Resident.retire_chunk(c:Resident,mut scene:sgl.r3d.Scene,mut table:Sources,mut kits:Kits)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    scene.remove_instance(c.instance)?
+    table.rows[c.row] = .None
+    retire(mut scene,mut kits,c.ids)?
 }
 @derive(Copy)
-struct Candidate { replace:Option<sgl.r3d.InstanceId> = .None, index:u64, distance:f32, retry:u64 }
+struct Candidate { replace:Option<u64> = .None, index:u64, distance:f32, retry:u64, next:Option<u64> = .None }
 @derive(Copy)
-struct Failure {
-    chunk:mycelium.schema.ChunkCoord, generation:u64, lineage:mycelium.schema.LineageId, material:mycelium.schema.AssetId,
+struct FailedPart { key:MeshKey, keep:bool = true }
+struct Stream {
+    residents:Vec<Resident> = [], queue:Vec<Candidate> = [], failures:Vec<FailedPart> = [],
+    parts:Map<MeshSlot,u64> = Map.new<MeshSlot,u64>(), retries:Map<MeshKey,u64> = Map.new<MeshKey,u64>(),
+    unmatched:Map<MeshOrigin,u64> = Map.new<MeshOrigin,u64>(),
+    stale:Set<sgl.r3d.MaterialId> = Set.new<sgl.r3d.MaterialId>(),
 }
-fn Failure.matches(key:Failure,m:mycelium.api.ChunkVisualMesh) -> bool {
-    key.chunk == m.chunk && key.generation == m.generation && key.lineage == m.lineage && key.material == m.material_key
+// Generated parts have unique slots. A caller supplying its own chunks can
+// also submit several materials for the same slot, matched exactly first.
+fn Stream.reindex(mut s:Stream) {
+    s.parts.clear()
+    let i = s.residents.len()
+    while i > 0 {
+        i -= 1
+        let key = s.residents[i].key.slot()
+        s.residents[i].next = s.parts.lookup(key)
+        s.parts.insert(key,i)
+    }
 }
-struct Stream { failures:Vec<Failure> = [], residents:Vec<Resident> = [], queue:Vec<Candidate> = [] }
 @derive(Copy)
 pub struct UploadBudget { pub max_chunk_uploads_per_frame:u64 = 16, pub max_upload_bytes_per_frame:u64 = 8388608 }
 // Zero pauses uploads. Otherwise the first asset may consume a frame on its own.
@@ -77,68 +115,103 @@ fn upload_chunk(mut scene:sgl.r3d.Scene,mut kits:Kits,assets:mycelium.render.Ass
     let pos = mycelium.api.WorldPos3d {chunk:m.chunk}
     state.pose = math.Mat4.from_translation(pos.relative_to(origin,size))
     let instance = scene.add_instance(state,.Static)?
-    Resident {chunk:m.chunk,generation:m.generation,lineage:m.lineage,material:m.material_key,instance,ids:move ids}
-}
-fn Resident.matches(c:Resident,m:mycelium.api.ChunkVisualMesh) -> bool {
-    c.chunk == m.chunk && c.generation == m.generation && c.lineage == m.lineage && c.material == m.material_key
+    Resident {key:MeshKey.of(m),instance,ids:move ids}
 }
 /// Submit positions for the exact resident generation that produced them.
 pub fn RenderBridge.chunk_ray_positions(mut b:RenderBridge,m:mycelium.api.ChunkVisualMesh,points:Option<[[f32;3]]>) fails { sgl.r3d.SceneError } {
     if b.recording { fail .InvalidFrame }
-    for c in b.stream.residents {
-        if c.matches(m) { return b.scene.set_instance_ray_positions(c.instance,points)? }
+    let key = MeshKey.of(m)
+    let cursor = b.stream.parts.lookup(key.slot())
+    while cursor is .Some(i) {
+        let c = b.stream.residents[i]
+        if c.key == key { return b.scene.set_instance_ray_positions(c.instance,points)? }
+        cursor = c.next
     }
     fail .UnknownInstance
 }
 fn Stream.update(mut stream:Stream, mut scene:sgl.r3d.Scene, mut table:Sources, mut kits:Kits, assets:mycelium.render.AssetSource, chunks:[mycelium.api.ChunkVisualMesh], camera:mycelium.api.WorldTransform3d,
     origin:mycelium.schema.ChunkCoord, size:f32, budget:UploadBudget, mut status:RenderStatus) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     stream.queue.clear()
-    let j = stream.failures.len()
-    while j > 0 {
-        j -= 1
-        if !chunks.any({ m => stream.failures[j].matches(m) }) {
-            if (try stream.failures.swap_remove(j)).is_err() { fail .InvalidFrame }
+    stream.retries.clear()
+    for i in 0..stream.failures.len() {
+        stream.retries.insert(stream.failures[i].key,i+1)
+        stream.failures[i].keep = false
+    }
+    stream.stale.clear()
+    if !stream.residents.is_empty() {
+        for kit in kits.items {
+            if !kit.key.is_none() && !kit.revision.current(assets,kit.key) { let _ = stream.stale.insert(kit.id) }
         }
     }
-    for c in mut stream.residents { c.keep = false }
+    for c in mut stream.residents { c.keep = false; c.replacement = .None }
     for i in 0..chunks.len() {
         let m = chunks[i]
-        let found = for c in mut stream.residents {
-            if !c.keep && c.matches(m) && kits.current(c.ids.materials[0],assets) {
-                c.keep = true
-                break true
+        let key = MeshKey.of(m)
+        let cursor = stream.parts.lookup(key.slot())
+        let found = false
+        while cursor is .Some(j) {
+            let c = stream.residents[j]
+            if !c.keep && c.key == key && !stream.stale.contains(c.ids.materials[0]) {
+                stream.residents[j].keep = true
+                found = true
+                break
             }
-        } else { false }
+            cursor = c.next
+        }
         if !found {
             let p = mycelium.api.WorldPos3d { chunk:m.chunk, local:math.Vec3.ONE.scale(size*0.5) }
             let delta = p.relative_to(camera.chunk,size).sub(camera.local.position)
-            let retry = for k in 0..stream.failures.len() {
-                if stream.failures[k].matches(m) { break k+1 }
-            } else { 0u64 }
+            let retry = stream.retries.lookup(key) ?? 0
+            if retry != 0 { stream.failures[retry-1].keep = true }
             stream.queue.push(Candidate {index:i,distance:delta.length_sq(),retry})
         }
     }
-    // Reserve a stale resident for each replacement before evicting departures.
-    for q in mut stream.queue {
-        let m = chunks[q.index]
-        for c in mut stream.residents {
-            if !c.keep && c.chunk == m.chunk && c.lineage == m.lineage {
-                c.keep = true
-                q.replace = .Some(c.instance)
+    // Reserve same-slot replacements before considering changed ordinals.
+    stream.unmatched.clear()
+    for i in 0..stream.queue.len() {
+        let key = MeshKey.of(chunks[stream.queue[i].index])
+        let cursor = stream.parts.lookup(key.slot())
+        while cursor is .Some(j) {
+            if !stream.residents[j].keep {
+                stream.residents[j].keep = true
+                stream.residents[j].replacement = .Some(i)
                 break
             }
+            cursor = stream.residents[j].next
+        }
+        if cursor.is_none() && key.part_index != mycelium.api.TERRAIN_PART_INDEX {
+            let group = key.origin()
+            stream.queue[i].next = stream.unmatched.lookup(group)
+            stream.unmatched.insert(group,i)
         }
     }
-    let i = stream.residents.len()
-    while i > 0 {
-        i -= 1
+    // Stamps can shift all later part ordinals. Pair the remaining siblings
+    // one-to-one within each chunk and lineage before compacting the stream.
+    let remaining = stream.residents.len()
+    while remaining > 0 && !stream.unmatched.is_empty() {
+        remaining -= 1
+        if stream.residents[remaining].keep || stream.residents[remaining].key.part_index == mycelium.api.TERRAIN_PART_INDEX { continue }
+        let group = stream.residents[remaining].key.origin()
+        let .Some(q) = stream.unmatched.remove(group) else { continue }
+        if stream.queue[q].next is .Some(next) { stream.unmatched.insert(group,next) }
+        stream.residents[remaining].keep = true
+        stream.residents[remaining].replacement = .Some(q)
+    }
+    defer {
+        if status.evicted != 0 || status.admitted != 0 { stream.reindex() }
+        stream.failures.retain({ failure => failure.keep })
+    }
+    // Compact before uploading, then replace in place so queued indices stay valid.
+    let i = 0u64
+    while i < stream.residents.len() {
         if !stream.residents[i].keep {
-            scene.remove_instance(stream.residents[i].instance)?
-            table.rows[stream.residents[i].row] = .None
-            retire(mut scene,mut kits,stream.residents[i].ids)?
+            stream.residents[i].retire_chunk(mut scene,mut table,mut kits)?
             if (try stream.residents.swap_remove(i)) is .Err(_) { fail .InvalidFrame }
             status.evicted += 1
+            continue
         }
+        if stream.residents[i].replacement is .Some(q) { stream.queue[q].replace = .Some(i) }
+        i += 1
     }
     stream.queue.sort_by { a,b =>
         if a.retry != b.retry { a.retry.cmp(b.retry) }
@@ -152,32 +225,22 @@ fn Stream.update(mut stream:Stream, mut scene:sgl.r3d.Scene, mut table:Sources, 
         defer kits.staged.clear()
         if !budget.admits(status.upload_bytes,bytes+textures) { continue }
         // Untried generations go first. Rotate one failed generation per frame.
-        if q.retry != 0 {
-            if (try stream.failures.remove(q.retry-1)).is_err() { fail .InvalidFrame }
-        }
+        if q.retry != 0 { stream.failures[q.retry-1].keep = false }
         let before = scene.frame_upload_bytes()
         match try upload_chunk(mut scene,mut kits,assets,chunks[q.index..q.index+1],origin,size) {
             .Ok(c) => {
                 status.upload_bytes += bytes+(scene.frame_upload_bytes()-before)
-                c.row = table.add(Pick {instance:c.instance,entity:.None,lineage:c.lineage})
+                c.row = table.add(Pick {instance:c.instance,entity:.None,lineage:c.key.lineage})
                 if q.replace is .Some(old) {
-                    for j in 0..stream.residents.len() {
-                        if stream.residents[j].instance != old { continue }
-                        scene.remove_instance(old)?
-                        table.rows[stream.residents[j].row] = .None
-                        retire(mut scene,mut kits,stream.residents[j].ids)?
-                        if (try stream.residents.swap_remove(j)).is_err() { fail .InvalidFrame }
-                        status.evicted += 1
-                        break
-                    }
-                }
-                stream.residents.push(move c)
+                    stream.residents[old].retire_chunk(mut scene,mut table,mut kits)?
+                    stream.residents[old] = move c
+                    status.evicted += 1
+                } else { stream.residents.push(move c) }
                 status.admitted += 1
             }
             .Err(_) => {
                 status.upload_bytes += bytes+(scene.frame_upload_bytes()-before)
-                let m = chunks[q.index]
-                stream.failures.push(Failure {chunk:m.chunk,generation:m.generation,lineage:m.lineage,material:m.material_key})
+                stream.failures.push(FailedPart {key:MeshKey.of(chunks[q.index])})
                 status.failed_uploads += 1
             }
         }
