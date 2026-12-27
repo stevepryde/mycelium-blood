@@ -1,0 +1,79 @@
+# Game agent reference · Mycelium for Blood
+
+Use the engine checkout matching the game. Paths below are relative to the **game root** unless labelled engine.
+
+| Task | Read |
+| --- | --- |
+| Create a project, attach, work through instructions and close a session | [Mycelium skill](../skills/mycelium/SKILL.md) |
+| Define rows, tuners, events, systems, probes or generators | [Gameplay API and compiled example](gameplay-api.md) |
+| Edit configuration, prefabs, regions, assets, shaders or releases | [World and content](world-and-content.md) |
+| Find a pin, inspect a frame, test a fork or save a tape | [MCP and Director Mode](mcp-and-director.md) |
+| Change the engine itself | [Engine instructions](../AGENTS.md) and [specifications](../specs/README.md) |
+
+## Bootstrap
+
+From the engine root with Blood 0.0.22, build a CLI you can invoke from a game. `blood run` also works for one-off commands in the engine checkout.
+
+```sh
+blood run myce.main -- help
+mkdir -p out
+blood build myce.main -o out/myce
+export PATH="$PWD/out:$PATH"
+myce new ../orchard --engine "$PWD"
+cd ../orchard
+myce gen --check
+myce dev --host-only
+myce status
+```
+
+For native GPU builds, including native headless sessions, set `SGL_BLOOD_DIR` to the matching sgl-blood checkout or `BLOOD_CC` to its `scripts/sgl-cc`. The web shader validator also needs the checkout, discoverable through either path. Use `myce dev` from the game to attach and launch standalone. Read the reported URL, especially after a port override.
+
+## CLI
+
+```text
+myce new <dir> [--engine <url|path>] [--port <n>] [--2d]
+myce init [dir] [--engine <url|path>] [--port <n>] [--2d]
+myce [dev] [--web | --host-only] [--headless] [--port <n>] [--no-open]
+myce status
+myce stop
+myce gen [--check]
+myce check
+myce test [filter]
+myce audit [--region <slug> | --chunks <x,y,z..x,y,z>]
+myce export <native|macos-app|web|server>
+myce help
+```
+
+- **Create.** `new` requires a missing or empty directory. `init` defaults to the current directory. With an existing `engine.ron` it refreshes integrations only and rejects creation options. `--2d` changes the sample pose. A local engine path copies runtime sources and a filtered lock. A URL selects Git dependencies on `main`. Omit `--engine` for the current engine at its root or the default Git URL elsewhere.
+- **Run.** Bare `myce` means `dev`. It reuses the project host and a running role when available. `--web` selects the browser role, `--no-open` suppresses browser launch, `--host-only` starts supervision without a game and `--headless` requests a windowless native game. `--port` selects the MCP listener (1–65535, default 7801). `status` prints session PID and endpoint. `stop` requests host shutdown. Inspect `.mycelium/dev.log` for startup failures.
+- **Generate.** `gen` updates bindings. `gen --check` fails on missing or stale generated output without writing it. `dev`, `check`, `test`, `audit` and `export` generate first.
+- **Verify.** `check` covers configuration, world and tape data, assets, package boundaries, Blood checks and lint, and prefab loading. `test` runs Blood tests and replays matching tapes. A filter passes to Blood `-k` and matches tape filenames or names. `audit` selects affected region chunks or an inclusive box of at most 512 chunks, e.g. `myce audit --chunks -1,0,-1..1,0,1`. Use `audit_region` for a running simulation.
+- **Export.** Choose one [release target](world-and-content.md). `help`, `-h` and `--help` print the [command grammar](../pkg/myce/src/main.blood).
+
+## Generated layout
+
+| Path | Owner and use |
+| --- | --- |
+| `workspace.blood`, `package.lock` | Workspace members, grants and dependency resolution. Git-based creation defers the lock to dependency resolution, e.g. `blood pkg lock`. |
+| `engine.ron` | Simulation, input, presentation and role settings. |
+| `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, `.gitignore` | Managed integrations. Keep project guidance outside the `myce:begin` / `myce:end` block. |
+| `world.annotations.json` | Shared Director notes, rules and instructions. |
+| `pkg/game_logic/package.blood`, `pkg/game_logic/src/game.blood` | Game dependencies and authored Blood. Local snapshots also include engine runtime packages under `pkg/`. |
+| `pkg/game_logic/src/generated_manifest.blood`, `pkg/game_logic_hot/` | Generated registrations, codecs and hot adapter. |
+| `shells/client/`, `shells/client_dev/`, `shells/client_web/` | Release native, development native and browser clients. |
+| `shells/server/`, `shells/dev/` | Multiplayer server and project-pinned dev host. |
+| `world/prefabs/sample.prefab.ron`, `world/regions/start.region.ron`, `world/tuning/` | Entity templates, stamps and tuner overrides. |
+| `assets/`, `shaders/`, `tapes/` | Source media, WGSL and regression recordings. |
+
+## Local multiplayer
+
+For a supervised client, start the exported server first, then `myce dev --host-only` and `start_process` with `{"role":"client","name":"client_one"}`. To launch the server role through the host instead, first run `myce export server` and include `"--bundle","export/server/game.bundle"` in the server role’s `args` alongside its port. Select each process explicitly. The process name identifies a supervised instance. Player names go in shell arguments.
+
+For exported builds, run the server executable with `--port 8801` and the native client with `--connect 127.0.0.1:8801 --name Ada`. Append `?connect=127.0.0.1:8801&name=Ada` to the served web URL (merge with existing query parameters). `?name=` alone sets the name parameter without requesting a connection. The web client accepts `ws://` or `wss://` addresses. Game traffic uses a separate port from MCP.
+
+## Working rules
+
+- Read `list_annotations` before editing, or `world.annotations.json` offline. Preserve human text, anchors, revisions and unrelated instructions.
+- Use `fork_world` before experiments. Pass its `fork_id` as `target` throughout and call `dispose_fork` even on failure. Save lasting changes in Blood, RON or WGSL.
+- Keep `pkg/game_logic` pure (`caps: []`, no FFI). Use host-owned Pod rows with `SymbolId`, `AssetId`, `BlobId` or `SliceId` handles. Never retain borrowed host storage across callbacks.
+- Keep simulation deterministic and chunk-local. Reuse buffers and pools. Warm ticks and frames must allocate zero heap memory and create zero GPU resources.

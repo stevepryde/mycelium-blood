@@ -28,6 +28,7 @@ Never assume a person writes Blood/RON/WGSL by hand or performs authoring steps 
 | Work on `mycelium.dev` MCP server, Director Mode (`@pin`/`@zone`, rewind, `@tune`), `audit_region`, or bots/tapes | [Director and Agent Loop](specs/director-and-agent.md) |
 | Work on `standalone`/`server`/`client` netcode, `Predictor`, or chunk-AOI replication | [Multiplayer](specs/multiplayer.md) |
 | Work on `myce` CLI, game template, automated asset daemon, `game.bundle`, or exports | [Projects and Export](specs/projects-and-export.md) |
+| Build games or update game-facing APIs, directives, content, CLI or MCP tools | [Game Agent Reference](docs/README.md) |
 
 ## Verification Commands
 
