@@ -10,7 +10,8 @@ pub linear struct NetClient {
     pub correction: sgl.core.Correction<math.Vec3> = sgl.core.Correction.new(std.time.nanos(100000000)),
     priv announced: Option<(u64,[u8;32])> = .None, priv retry_at_ms: Option<u64> = .None, priv last_now_ms: u64 = 0,
     priv hello: ClientHello, priv replicas: Replicas = Replicas {}, priv history: Vec<Prediction> = [],
-    priv acks: Vec<(u64,u64)> = [],
+    priv acks: Vec<Receipt> = Vec.with_capacity(ACK_HISTORY),
+    priv deferred: Deferred = Deferred {},
     priv packet: Vec<u8> = [], priv scratch: Vec<u8> = [], priv send_hello: bool = false,
     priv confirmed: u64 = 0, priv intents: Vec<mycelium.schema.Descriptor> = [],
 }
@@ -49,6 +50,8 @@ pub fn NetClient.avatar(c: NetClient) -> Option<mycelium.schema.EntityId> {
 }
 fn NetClient.refresh(mut c: NetClient) {
     c.replicas.reset(mut c.sim)
+    c.acks.clear()
+    c.deferred.count = 0
     c.intents = c.sim.world.manifest().intents
     c.confirmed = 0
     for p in mut c.history { p.digest = .None; p.input.tick = 0 }
@@ -151,8 +154,8 @@ fn NetClient.reconcile(mut c: NetClient, tick: u64,
 }
 fn adjacent(a: u64, b: u64) -> bool { std.num.max(a,b)-std.num.min(a,b) == 1 }
 fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
-    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> Option<u64> {
-    if b.is_empty() || b.len() > 65536 { return .None }
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
+    if b.is_empty() || b.len() > 65536 { return }
     let tag = b[0]
     let reliable = delivery == sgl.net.RELIABLE_ORDERED
     if tag == GENERATION && reliable && b.len() == 41 {
@@ -161,26 +164,26 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
         let schema = hash_at(b,9)
         c.announced = .Some((gen,schema))
         c.send_hello = gen == c.hello.logic_generation && schema == c.sim.replication_schema_digest() && schema == c.hello.replication_schema_digest
-        return .None
+        return
     }
     if c.welcome.is_none() {
-        if !reliable { return .None }
+        if !reliable { return }
         if tag == REJECT {
             let reason = rejection(b)
             if reason is .DevGenerationSkew { expected,got } {
-                if got != c.hello.logic_generation { return .None }
+                if got != c.hello.logic_generation { return }
                 c.rejected = .Some(reason)
                 if c.hello.dev_mode && got == expected+1 { c.retry_at_ms = .Some(c.last_now_ms.saturating_add(250)) }
             } else {
                 c.rejected = .Some(reason)
             }
         } else if tag == WELCOME {
-            let w = ServerWelcome.decode(b,c.sim.replication_schema_digest()) ?? return .None
-            if w.logic_generation != c.hello.logic_generation || c.sim.replication_schema_digest() != c.hello.replication_schema_digest { return .None }
+            let w = ServerWelcome.decode(b,c.sim.replication_schema_digest()) ?? return
+            if w.logic_generation != c.hello.logic_generation || c.sim.replication_schema_digest() != c.hello.replication_schema_digest { return }
             if w.tick_hz != c.sim.world.tick_hz() || w.chunk_size != c.sim.world.chunk_size() ||
-                w.server_tick > std.u64.MAX-1024 { c.rejected = .Some(.InvalidHandshake); return .None }
+                w.server_tick > std.u64.MAX-1024 { c.rejected = .Some(.InvalidHandshake); return }
             if c.announced is .Some(target) {
-                if target.0 != w.logic_generation || target.1 != c.sim.replication_schema_digest() { return .None }
+                if target.0 != w.logic_generation || target.1 != c.sim.replication_schema_digest() { return }
             }
             c.announced = .None
             c.retry_at_ms = .None
@@ -190,35 +193,47 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
             c.send_hello = false
             c.local_tick = w.server_tick+8
         }
-        return .None
+        return
     }
-    let w = c.welcome ?? return .None
-    if c.hello.replication_schema_digest != c.sim.replication_schema_digest() { return .None }
-    if b.len() < 25 || std.bytes.load_u64_le(b,17) != w.logic_generation { return .None }
+    let w = c.welcome ?? return
+    if c.hello.replication_schema_digest != c.sim.replication_schema_digest() { return }
+    if b.len() < 25 || std.bytes.load_u64_le(b,17) != w.logic_generation { return }
     let tick = std.bytes.load_u64_le(b,1)
-    if tick == 0 || tick > std.u64.MAX-1024 { return .None }
+    if tick == 0 || tick > std.u64.MAX-1024 { return }
     let seq = std.bytes.load_u64_le(b,9)
     let delta = tag == DELTA
     if delta {
-        if delivery != fast_lane() || b.len() < 26 || b.len() > MAX_UNRELIABLE_DATAGRAM || b[25] > 1 ||
-            seq != c.replicas.sequence || tick <= c.replicas.latest { return .None }
+        if delivery != fast_lane() || b.len() < DELTA_HEADER || b.len() > MAX_UNRELIABLE_DATAGRAM ||
+            (b[25] >> 1).to_u64() >= MAX_DELTA_PARTS || tick <= w.server_tick || tick < c.replicas.latest { return }
+        // The sequence is the minimum reliable prefix required by this
+        // datagram. Later cues or baselines do not invalidate that prefix.
+        if seq > c.replicas.sequence {
+            c.deferred.hold(seq,tick,b)
+            return
+        }
     } else {
-        if !reliable || seq != c.replicas.sequence+1 { return .None }
+        if !reliable || seq != c.replicas.sequence+1 { return }
+        if tag == SOUNDS {
+            if c.sim.world.ingest_sounds(b[25..]) { c.replicas.sequence = seq }
+            return
+        }
         if tag == DESPAWN && b.len() == 33 {
-            let id = mycelium.schema.EntityId.from_raw(std.bytes.load_u64_le(b,25)) ?? return .None
+            let id = mycelium.schema.EntityId.from_raw(std.bytes.load_u64_le(b,25)) ?? return
             c.replicas.remove(mut c.sim.world,id)
             c.replicas.sequence = seq
-            return .None
+            return
         }
-        if tag != SPAWN && tag != BASELINE { return .None }
+        if tag != SPAWN && tag != BASELINE { return }
     }
-    let start = if delta { 26u64 } else { 25u64 }
-    if !c.replicas.check_records(c.sim,b[start..],tag) { return .None }
+    let start = if delta { DELTA_HEADER } else { 25u64 }
+    if !c.replicas.check_records(c.sim,b[start..],tag,tick,seq) { return }
     let own = c.replicas.apply(mut c.sim,b[start..],tag,tick,w.avatar_entity)
-    c.replicas.sequence = seq
-    if own || (delta && b[25] == 1) { c.reconcile(tick,run) }
-    if delta { c.replicas.latest = tick; return .Some(tick) }
-    .None
+    if !delta { c.replicas.sequence = seq }
+    if own || (delta && b[25] & 1 != 0) { c.reconcile(tick,run) }
+    if delta {
+        c.replicas.latest = tick
+        c.received(tick,b[25] >> 1)
+    }
 }
 fn NetClient.prepare_input(mut c: NetClient, input: PlayerInputFrame) {
     let f = input.clone()
@@ -240,24 +255,37 @@ fn NetClient.prepare_input(mut c: NetClient, input: PlayerInputFrame) {
 pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now_ms: u64, input: PlayerInputFrame,
     run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
     c.last_now_ms = now_ms
+    let previous = c.replicas.newest_tick
     c.correction.advance(c.sim.clock.fixed_step())
     c.acks.clear()
     io.poll_each(now_ms) { event =>
         match event {
             .Connected => { c.disconnected = false; c.welcome = .None; c.announced = .None; c.rejected = .None; c.retry_at_ms = .None; c.send_hello = true },
             .Message { delivery,payload } => {
-                if c.receive(delivery,payload,run) is .Some(tick) {
-                    c.acks.push((c.hello.logic_generation,tick))
+                c.receive(delivery,payload,run)
+                while c.deferred.count > 0 && std.bytes.load_u64_le(c.deferred.packets[0],9) <= c.replicas.sequence {
+                    let packet = std.mem.take(mut c.deferred.packets[0])
+                    c.receive(fast_lane(),packet,run)
+                    c.deferred.packets[0] = move packet
+                    for i in 1..c.deferred.count { c.deferred.packets.swap(i-1,i) }
+                    c.deferred.count -= 1
                 }
             },
             _ => { c.disconnected = !(event is .Reconnecting {..}); c.welcome = .None; c.retry_at_ms = .None; c.send_hello = false },
         }
     }
-    for (generation,tick) in c.acks {
+    // Drain the presentation delay during gaps. A returning sample must
+    // never rewind an override the player has already seen.
+    if c.replicas.newest_tick == previous && c.replicas.display_tick < previous+BONE_DELAY_TICKS {
+        c.replicas.display_tick += 1
+    }
+    for receipt in c.acks {
+        if c.welcome.is_none() { break }
         c.packet.clear()
         c.packet.push(ACK)
-        c.packet.push_u64_le(generation)
-        c.packet.push_u64_le(tick)
+        c.packet.push_u64_le(c.hello.logic_generation)
+        c.packet.push_u64_le(receipt.tick)
+        c.packet.push(receipt.mask)
         if (try io.send(fast_lane(),c.packet,now_ms)) is .Err(.Disconnected) { c.disconnected = true; c.welcome = .None; break }
     }
     if c.welcome.is_none() && c.retry_at_ms is .Some(at) && now_ms >= at {

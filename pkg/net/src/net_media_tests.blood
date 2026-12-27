@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.net
+
+fn play(mut q: mycelium.ecs.CommandBuffer, cue: mycelium.api.PlaySoundEvent) {
+    let row = [0u8;48]
+    cue.write_bytes(mut row)
+    q.emit_event(mycelium.schema.fnv1a_64("play_sound"),row)
+}
+fn cue(id: u64) -> mycelium.api.PlaySoundEvent {
+    mycelium.api.PlaySoundEvent { clip: mycelium.schema.AssetId { value: id }, replicated: true }
+}
+fn heard(w: mycelium.ecs.World, cursor: u64, clips: [u64]) -> u64 {
+    let i = 0u64
+    let next = w.visit_sounds_since(cursor,{ sound =>
+        assert i < clips.len() && sound.clip.value == clips[i]
+        i += 1
+    })
+    assert i == clips.len()
+    next
+}
+test "replicated cues follow each listener at emission across independent source flushes" {
+    let (a,x) = sgl.net.memory_duplex()
+    let (b,y) = sgl.net.memory_duplex()
+    defer a.release()
+    defer b.release()
+    defer x.release()
+    defer y.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let first = NetClient.new(1,60,16.0,ClientHello {})
+    let second = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer first.release()
+    defer second.release()
+    let game = mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "sound" }] }
+    let _ = install(mut s.sim,game)
+    s.step({ _,_,_,_,mut q => play(mut q,cue(99)) })
+    first.poll_and_step(mut a,1,PlayerInputFrame {},{ _,_,_,_,_ => })
+    second.poll_and_step(mut b,1,PlayerInputFrame {},{ _,_,_,_,_ => })
+    s.poll_source(11,mut x,1)
+    s.poll_source(22,mut y,1)
+    let far = mycelium.schema.ChunkCoord.new(-10,1,20)
+    set_pose(mut s.sim.world,s.avatar(2).get()?,mycelium.api.WorldTransform3d { chunk: far })
+    let near = cue(11)
+    near.spatial = true
+    near.bus = .Ambience
+    near.chunk = mycelium.schema.ChunkCoord.new(2,-2,0)
+    near.volume = 0.75
+    near.local_position = math.Vec3.new(1.5,6.0,1.0)
+    s.step({ _,_,_,_,mut q =>
+        play(mut q,cue(0))
+        play(mut q,mycelium.api.PlaySoundEvent { clip: mycelium.schema.AssetId { value: 42 } })
+        play(mut q,near)
+        let sound = cue(12)
+        sound.spatial = true
+        sound.chunk = far
+        play(mut q,sound)
+        play(mut q,cue(13))
+        sound.clip.value = 14
+        sound.range = 0.0
+        play(mut q,sound)
+    })
+    s.flush_source(11,mut x,2)
+    s.flush_source(11,mut x,2)
+    set_pose(mut s.sim.world,s.avatar(2).get()?,mycelium.api.WorldTransform3d {})
+    s.step({ _,_,_,_,_ => })
+    s.flush_source(22,mut y,3)
+    first.poll_and_step(mut a,3,PlayerInputFrame {},{ _,_,_,_,_ => })
+    second.poll_and_step(mut b,3,PlayerInputFrame {},{ _,_,_,_,_ => })
+    let _ = heard(first.sim.world,0,[11,13,14])
+    let _ = heard(second.sim.world,0,[12,13,14])
+    let _ = first.sim.world.visit_sounds_since(0,{ sound => if sound.clip == near.clip { assert sound == near } })
+}
+
+test "reliable backpressure retries whole cues in order and abandons the previous generation" {
+    let config = sgl.net.ReliableConfig { max_message_bytes: 96 }
+    config.lanes[0].outbound_messages = 1
+    let (client,server) = sgl.net.memory_duplex_with(config)?
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true })
+    let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: true })
+    defer s.release()
+    defer c.release()
+    for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    s.sim.world.visit({ _,mut q => for i in 1..5 { play(mut q,cue(i)) } })
+    s.step({ _,_,_,_,_ => })
+    s.flush_source(0,mut server,5)
+    s.flush_source(0,mut server,5)
+    c.poll_and_step(mut client,6,PlayerInputFrame {},{ _,_,_,_,_ => })
+    let cursor = heard(c.sim.world,0,[1])
+    for t in 7..9 {
+        s.flush_source(0,mut server,t)
+        c.poll_and_step(mut client,t,PlayerInputFrame {},{ _,_,_,_,_ => })
+    }
+    let next = heard(c.sim.world,cursor,[2,3])
+    s.set_logic_generation(1,s.sim.replication_schema_digest())
+    s.sim.world.visit({ _,mut q => play(mut q,cue(5)) })
+    s.poll_and_step(mut server,9,{ _,_,_,_,_ => })
+    c.set_logic_generation(1,c.sim.replication_schema_digest())
+    for t in 10..17 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    s.sim.world.visit({ _,mut q => play(mut q,cue(6)) })
+    for t in 17..20 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let _ = heard(c.sim.world,next,[6])
+}
+
+test "sound envelope rejects malformed batches atomically and rejects replay and spoofing" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let before = c.sim.world.state_digest()
+    let packet = Vec.new<u8>()
+    let row = [0u8;48]
+    let seq = c.replicas.sequence+1
+    packet_start(mut packet,SOUNDS,5,seq,0)
+    cue(7).write_bytes(mut row)
+    packet.push_bytes(row)
+    cue(8).write_bytes(mut row)
+    packet.push_bytes(row)
+    for i in 0..10 {
+        let bad = packet.clone()
+        match i {
+            0 => bad.put_u64_le(9,seq+1),
+            1 => bad.put_u64_le(17,1),
+            2 => bad.truncate(25),
+            3 => bad.push(0),
+            4 => bad.put_u64_le(73,0),
+            5 => bad.put_u32_le(73+36,0x7fc00000),
+            6 => bad[73+40] = 2,
+            7 => bad[73+41] = 0,
+            8 => bad.put_u32_le(73+44,4),
+            _ => bad.resize_u8(25+257*48,0),
+        }
+        c.receive(sgl.net.RELIABLE_ORDERED,bad,{ _,_,_,_,_ => })
+    }
+    c.receive(fast_lane(),packet,{ _,_,_,_,_ => })
+    let _ = heard(c.sim.world,0,[])
+    assert !s.receive(0,sgl.net.SOLO_CONNECTION,sgl.net.RELIABLE_ORDERED,packet)
+    for _ in 0..2 { c.receive(sgl.net.RELIABLE_ORDERED,packet,{ _,_,_,_,_ => }) }
+    let _ = heard(c.sim.world,0,[7,8])
+    assert before == c.sim.world.state_digest()
+}
+
+fn put_rig(mut w: mycelium.ecs.World, id: mycelium.schema.EntityId, weight: f32) {
+    let bytes = [0u8;520]
+    mycelium.api.BonePose3d { mask: 4, weight }.write_bytes(mut bytes)
+    store(mut w,id,"bone_pose3d",bytes)
+}
+fn rig(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> Option<mycelium.api.BonePose3d> {
+    let bytes = [0u8;520]
+    if !w.read_raw(id,w.resolve_id("bone_pose3d") ?? return .None,mut bytes) { return .None }
+    .Some(mycelium.api.BonePose3d.read_bytes(bytes))
+}
+
+test "one reliable slot makes progress on both continuous sound and oversized poses" {
+    let config = sgl.net.ReliableConfig {}
+    config.lanes[0].outbound_messages = 1
+    let (client,server) = sgl.net.memory_duplex_with(config)?
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 128 } })
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let avatar = s.avatar(1).get()?
+    let local = c.avatar().get()?
+    for t in 5..17u64 {
+        put_rig(mut s.sim.world,avatar,t.to_f32()/16.0)
+        s.sim.world.visit({ _,mut q => play(mut q,cue(t)) })
+        memory_tick(mut s,mut c,mut server,mut client,t)
+    }
+    assert rig(c.sim.world,local).get()?.weight >= 0.75
+    let count = c.sim.world.visit_sounds_since(0,{ _ => })
+    assert count >= 8
+    for t in 17..21 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let _ = heard(c.sim.world,0,[5,6,7,8,9,10,11,12,13,14,15,16])
+    assert rig(c.sim.world,local) == rig(s.sim.world,avatar)
+}
+
+fn media_tick(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServerIo, mut client: sgl.net.MemoryClientIo,
+    a: mycelium.schema.EntityId, b: mycelium.schema.EntityId, tick: u64, mut display: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
+    s.poll_source(0,mut server,tick)
+    let avatar = s.avatar(1) ?? return
+    let weight = tick.to_f32()/512.0
+    put_rig(mut s.sim.world,a,weight)
+    put_rig(mut s.sim.world,b,1.0-weight)
+    // The avatar's transform and rig together exceed the fast packet budget.
+    set_pose(mut s.sim.world,avatar,mycelium.api.WorldTransform3d {
+        local: mycelium.api.Transform3d.from_xyz((tick%8).to_f32(),0.0,0.0) })
+    put_rig(mut s.sim.world,avatar,weight)
+    s.step({ _,_,_,_,mut q => play(mut q,cue(tick)) })
+    s.flush_source(0,mut server,tick)
+    s.flush_source(0,mut server,tick)
+    c.poll_and_step(mut client,tick,PlayerInputFrame {},{ _,frame,_,_,mut q =>
+        play(mut q,cue(5000))
+        if frame.is_prediction_step { play(mut q,mycelium.api.PlaySoundEvent { clip: mycelium.schema.AssetId { value: 5001 } }) }
+    })
+    c.sample_remote_bones(0.5,mut display)
+}
+
+@budget(max_heap_allocs: 0)
+fn warmed_media(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServerIo, mut client: sgl.net.MemoryClientIo,
+    a: mycelium.schema.EntityId, b: mycelium.schema.EntityId, mut display: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
+    for t in 273..321u64 { media_tick(mut s,mut c,mut server,mut client,a,b,t,mut display) }
+}
+
+test "mixed reliable rigs cues and budgeted deltas converge across replay without warmed allocations" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 570 } })
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let game = mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "effect", domain: .Predicted }] }
+    let _ = install(mut s.sim,game)
+    let _ = install(mut c.sim,game)
+    let a = place(mut s.sim.world,math.Vec3.ZERO)
+    let b = place(mut s.sim.world,math.Vec3.X)
+    let display = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+    c.poll_and_step(mut client,0,PlayerInputFrame {},{ _,_,_,_,_ => })
+    for t in 1..273u64 { media_tick(mut s,mut c,mut server,mut client,a,b,t,mut display) }
+    let cursor = c.sim.world.visit_sounds_since(0,{ _ => })
+    let before = std.perf.heap_allocs()
+    warmed_media(mut s,mut c,mut server,mut client,a,b,mut display)
+    assert std.perf.heap_allocs() == before
+    let expected = 273u64
+    let _ = c.sim.world.visit_sounds_since(cursor,{ sound =>
+        assert sound.clip.value == expected
+        expected += 1
+    })
+    assert expected == 321 && c.replayed > 0 && s.invalid_packets == 0
+    let local_a = c.local_entity(a).get()?
+    let local_b = c.local_entity(b).get()?
+    let own = c.avatar().get()?
+    assert display.lookup(local_a).get()?.weight == 318.5/512.0
+    assert display.lookup(local_b).get()?.weight == 1.0-318.5/512.0
+    assert !display.contains(own)
+    assert rig(c.sim.world,own).get()?.weight == 320.0/512.0
+    for t in 321..325 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert rig(c.sim.world,local_a) == rig(s.sim.world,a)
+    assert rig(c.sim.world,local_b) == rig(s.sim.world,b)
+    let avatar = s.avatar(1).get()?
+    let bone = s.sim.world.resolve_id("bone_pose3d").get()?
+    for id in [avatar,a,b] { assert s.sim.world.remove(id,bone) }
+    for t in 325..329 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.sample_remote_bones(0.0,mut display)
+    for id in [own,local_a,local_b] {
+        assert !display.contains(id) && rig(c.sim.world,id).is_none()
+    }
+    // A recycled local slot must never blend toward an exited rig.
+    put_rig(mut s.sim.world,a,0.25)
+    for t in 329..333 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    set_pose(mut s.sim.world,a,mycelium.api.WorldTransform3d { chunk: mycelium.schema.ChunkCoord.new(9,0,0) })
+    for t in 333..335 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.sample_remote_bones(0.0,mut display)
+    assert c.local_entity(a).is_none() && !display.contains(local_a)
+    put_rig(mut s.sim.world,a,0.875)
+    set_pose(mut s.sim.world,a,mycelium.api.WorldTransform3d {})
+    for t in 335..337 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.sample_remote_bones(0.0,mut display)
+    let resumed = c.local_entity(a).get()?
+    assert resumed != local_a && display.lookup(resumed).get()?.weight == 0.875
+    // With no fast datagrams the final reliable update must still become visible.
+    s.config.aoi.max_unreliable_bytes = 0
+    put_rig(mut s.sim.world,a,0.125)
+    for t in 337..341 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.sample_remote_bones(0.0,mut display)
+    assert display.lookup(resumed).get()?.weight == 0.125
+}
+
+test "reliable slots and byte limits give sounds and large changes turns during continuous AOI churn" {
+    // Three small messages fit in 600 bytes, but one spawn leaves too
+    // little room for a rig. A second flush still sees the charged bytes.
+    for slots in [1u64,3] {
+        let config = sgl.net.ReliableConfig {}
+        config.lanes[0].outbound_messages = slots
+        config.lanes[0].outbound_bytes = 600
+        let (client,server) = sgl.net.memory_duplex_with(config)?
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 128 } })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        let leaving = Vec.new<mycelium.schema.EntityId>()
+        let arriving = Vec.new<mycelium.schema.EntityId>()
+        for _ in 0..16 { leaving.push(place(mut s.sim.world,math.Vec3.ZERO)) }
+        for t in 0..24 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        let avatar = s.avatar(1).get()?
+        let own = c.avatar().get()?
+        for i in 0..16u64 {
+            set_pose(mut s.sim.world,leaving[i],mycelium.api.WorldTransform3d { chunk: mycelium.schema.ChunkCoord.new(9,0,0) })
+            arriving.push(place(mut s.sim.world,math.Vec3.X))
+            put_rig(mut s.sim.world,avatar,(i+1).to_f32()/16.0)
+            s.sim.world.visit({ _,mut q => play(mut q,cue(i+1)) })
+            s.poll_and_step(mut server,i+24,{ _,_,_,_,_ => })
+            s.flush_source(0,mut server,i+24)
+            c.poll_and_step(mut client,i+24,PlayerInputFrame {},{ _,_,_,_,_ => })
+            if (i+1)%4 != 0 { continue }
+            let departed = 0u64
+            let joined = 0u64
+            for id in leaving { if c.local_entity(id).is_none() { departed += 1 } }
+            for id in arriving { if c.local_entity(id).is_some() { joined += 1 } }
+            assert departed >= (i+1)/4 && joined >= (i+1)/4
+            assert rig(c.sim.world,own).get()?.weight >= (i-2).to_f32()/16.0
+            assert c.sim.world.visit_sounds_since(0,{ _ => }) >= i-2
+        }
+        for t in 40..72 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        let _ = heard(c.sim.world,0,[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16])
+        for id in leaving { assert c.local_entity(id).is_none() }
+        for id in arriving { assert c.local_entity(id).is_some() }
+        assert rig(c.sim.world,own) == rig(s.sim.world,avatar)
+    }
+}

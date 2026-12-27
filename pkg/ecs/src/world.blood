@@ -101,6 +101,28 @@ pub fn World.set_input(mut w: World, move input: PlayerInputState) {
 pub fn World.visit_sounds_since(w: World, cursor: u64, visit: mycelium.api.PlaySoundEvent -> ()) -> u64 {
     lease(w.host, { mut p => p.sounds.entries[w.state.sounds].data.read_since(cursor, visit) })
 }
+/// Admit a whole batch to the presentation ring without re-emitting gameplay events.
+pub fn World.ingest_sounds(mut w: World, rows: [u8]) -> bool {
+    let n = mycelium.api.PlaySoundEvent.ROW_SIZE
+    if w.state.role != .Client || rows.is_empty() || rows.len() > SOUND_EVENT_RING_CAP*n { return false }
+    let count = rows.len()/n
+    let p = checkout(w.host)
+    defer checkin(w.host, move p)
+    for stream in p.events.entries[w.state.events].data.streams {
+        if stream.schema.slug_hash != mycelium.schema.fnv1a_64("play_sound") { continue }
+        if !valid_column(stream.schema,rows,count) { return false }
+        for i in 0..count {
+            let cue = mycelium.api.PlaySoundEvent.read_bytes(rows[i*n..(i+1)*n])
+            if !cue.replicated || cue.clip == mycelium.schema.AssetId.NONE { return false }
+        }
+        w.state.sounds = detach_sounds(mut p.sounds,w.state.sounds)
+        for i in 0..count {
+            p.sounds.entries[w.state.sounds].data.push(mycelium.api.PlaySoundEvent.read_bytes(rows[i*n..(i+1)*n]))
+        }
+        return true
+    }
+    false
+}
 pub fn World.sounds(w: World) -> SoundEventRing {
     lease(w.host, { mut p => p.sounds.entries[w.state.sounds].data.clone() })
 }

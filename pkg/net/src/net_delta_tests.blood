@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.net
+
+// Intercept real server output between the memory transport and the client.
+// Requeue selected messages to control loss and ordering independently of SGL.
+struct Traffic { fast: Vec<Vec<u8>> = [], reliable: Vec<Vec<u8>> = [] }
+fn capture_tick(mut s: NetServer, mut server: sgl.net.MemoryServerIo, mut client: sgl.net.MemoryClientIo, now: u64) -> Traffic {
+    s.poll_and_step(mut server,now,{ _,_,_,_,_ => })
+    s.flush_source(0,mut server,now)
+    let traffic = Traffic {}
+    client.poll_each(now,{ event =>
+        if event is .Message { delivery,payload } {
+            if delivery == fast_lane() { traffic.fast.push(payload.clone()) }
+            else { traffic.reliable.push(payload.clone()) }
+        }
+    })
+    move traffic
+}
+fn deliver(mut c: NetClient, mut client: sgl.net.MemoryClientIo, mut server: sgl.net.MemoryServerIo, now: u64) {
+    server.flush(now)
+    c.poll_and_step(mut client,now,PlayerInputFrame {},{ _,_,_,_,_ => })
+}
+
+test "split updates wait for delayed cues without losing siblings or reconciling the avatar twice" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 620 } })
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let actor = place(mut s.sim.world,math.Vec3.ZERO)
+    for t in 0..16 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,16,PlayerInputFrame {},{ _,_,_,_,_ => })
+    let avatar = s.avatar(1).get()?
+    let local = c.local_entity(actor).get()?
+    let own = c.avatar().get()?
+    let previous = Vec.new<u8>()
+    for i in 1..9u64 {
+        let now = 16+2*i
+        put_rig(mut s.sim.world,actor,i.to_f32()/8.0)
+        put_rig(mut s.sim.world,avatar,1.0-i.to_f32()/8.0)
+        set_pose(mut s.sim.world,avatar,mycelium.api.WorldTransform3d {
+            local: mycelium.api.Transform3d.from_xyz(i.to_f32(),0.0,0.0) })
+        s.sim.world.visit({ _,mut q => play(mut q,cue(i)) })
+        let batch = capture_tick(mut s,mut server,mut client,now)
+        assert batch.fast.len() == 2 && batch.reliable.len() == 1
+        // Deliver the remote first, then the avatar, then a duplicate.
+        let remote = if std.bytes.load_u64_le(batch.fast[0],26) == actor.raw() { 0u64 } else { 1u64 }
+        for part in [remote,1-remote,remote] {
+            server.send(sgl.net.SOLO_CONNECTION,fast_lane(),batch.fast[part],now)?
+        }
+        deliver(mut c,mut client,mut server,now)
+        if i == 1 {
+            assert rig(c.sim.world,local).is_none() && rig(c.sim.world,own).is_none()
+        } else {
+            // The next tick's fast packets always lead this dependency.
+            let replayed = c.replayed
+            let pending = c.local_tick-(s.sim.world.tick()-1)
+            server.send(sgl.net.SOLO_CONNECTION,sgl.net.RELIABLE_ORDERED,previous,now+1)?
+            deliver(mut c,mut client,mut server,now+1)
+            assert c.replayed-replayed == pending && pending > 0
+            assert rig(c.sim.world,local).get()?.weight == (i-1).to_f32()/8.0
+            assert rig(c.sim.world,own).get()?.weight == 1.0-(i-1).to_f32()/8.0
+            assert pose_of(c.sim.world,own).local.position.x == (i-1).to_f32()
+        }
+        previous.clear()
+        previous.push_bytes(batch.reliable[0])
+    }
+    server.send(sgl.net.SOLO_CONNECTION,sgl.net.RELIABLE_ORDERED,previous,34)?
+    deliver(mut c,mut client,mut server,34)
+    let _ = heard(c.sim.world,0,[1,2,3,4,5,6,7,8])
+    assert rig(c.sim.world,local) == rig(s.sim.world,actor)
+    assert rig(c.sim.world,own) == rig(s.sim.world,avatar)
+    let quiet = capture_tick(mut s,mut server,mut client,35)
+    assert quiet.fast.len() == 1 && quiet.fast[0].len() == 26 && quiet.reliable.is_empty()
+}
+
+test "losing either split datagram resends only the missing entity and reaches the no-loss digest" {
+    let reference: Option<sgl.core.Digest> = .None
+    for loss in [2u64,0,1] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 570 } })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        let a = place(mut s.sim.world,math.Vec3.X)
+        let b = place(mut s.sim.world,math.Vec3.ZERO)
+        for t in 0..16 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        c.poll_and_step(mut client,16,PlayerInputFrame {},{ _,_,_,_,_ => })
+        put_rig(mut s.sim.world,a,0.25)
+        put_rig(mut s.sim.world,b,0.875)
+        let batch = capture_tick(mut s,mut server,mut client,17)
+        assert batch.fast.len() == 2 && batch.reliable.is_empty()
+        for part in 0..2 {
+            if part != loss { server.send(sgl.net.SOLO_CONNECTION,fast_lane(),batch.fast[part],17)? }
+        }
+        deliver(mut c,mut client,mut server,17)
+        let retry = capture_tick(mut s,mut server,mut client,18)
+        assert retry.fast.len() == 1 && retry.reliable.is_empty()
+        if loss < 2 {
+            let missing = mycelium.schema.EntityId.from_raw(std.bytes.load_u64_le(batch.fast[loss],26)).get()?
+            assert rig(c.sim.world,c.local_entity(missing).get()?).is_none()
+            assert std.bytes.load_u64_le(retry.fast[0],26) == missing.raw()
+        } else { assert retry.fast[0].len() == 26 }
+        server.send(sgl.net.SOLO_CONNECTION,fast_lane(),retry.fast[0],18)?
+        deliver(mut c,mut client,mut server,18)
+        for id in [a,b] { assert rig(c.sim.world,c.local_entity(id).get()?) == rig(s.sim.world,id) }
+        let digest = c.sim.world.state_digest()
+        if reference is .Some(expected) { assert digest == expected }
+        else { reference = .Some(digest) }
+        let quiet = capture_tick(mut s,mut server,mut client,19)
+        assert quiet.fast.len() == 1 && quiet.fast[0].len() == 26 && quiet.reliable.is_empty()
+    }
+}
+
+test "a fresh hello discards waiting splits and restores the configured packet budget" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true, max_datagrams_per_client_per_tick: 3,
+        aoi: AoiConfig { max_unreliable_bytes: 82 } })
+    let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: true })
+    defer s.release()
+    defer c.release()
+    let ids = [place(mut s.sim.world,math.Vec3.ZERO),place(mut s.sim.world,math.Vec3.X),place(mut s.sim.world,math.Vec3.Y)]
+    for t in 0..8 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,8,PlayerInputFrame {},{ _,_,_,_,_ => })
+    for id in ids { set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d.from_xyz(4.0,0.0,0.0) }) }
+    s.sim.world.visit({ _,mut q => play(mut q,cue(42)) })
+    let old = capture_tick(mut s,mut server,mut client,9)
+    assert old.fast.len() == 3 && old.reliable.len() == 1
+    for packet in old.fast { server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,9)? }
+    deliver(mut c,mut client,mut server,9)
+    for id in ids { assert pose_of(c.sim.world,c.local_entity(id).get()?).local.position.x < 2.0 }
+    s.set_logic_generation(1,s.sim.replication_schema_digest())
+    c.set_logic_generation(1,c.sim.replication_schema_digest())
+    for id in ids { set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d.from_xyz(8.0,0.0,0.0) }) }
+    for t in 10..18 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,18,PlayerInputFrame {},{ _,_,_,_,_ => })
+    for id in ids {
+        assert pose_of(c.sim.world,c.local_entity(id).get()?).local.position.x == 8.0
+        set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d.from_xyz(13.0,0.0,0.0) })
+    }
+    let fresh = capture_tick(mut s,mut server,mut client,19)
+    assert fresh.fast.len() == 3
+    for packet in fresh.fast { server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,19)? }
+    for packet in old.fast { server.send(sgl.net.SOLO_CONNECTION,fast_lane(),packet,19)? }
+    deliver(mut c,mut client,mut server,19)
+    for id in ids { assert pose_of(c.sim.world,c.local_entity(id).get()?).local.position.x == 13.0 }
+    let _ = heard(c.sim.world,0,[])
+}
+
+test "remote bone playback holds its last weight when delayed snapshots resume" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let actor = place(mut s.sim.world,math.Vec3.ZERO)
+    let display = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+    c.poll_and_step(mut client,0,PlayerInputFrame {},{ _,_,_,_,_ => })
+    let last = 0.0f32
+    for t in 1..18u64 {
+        if t != 13 && t != 14 {
+            put_rig(mut s.sim.world,actor,(s.sim.world.tick()+1).to_f32()/16.0)
+            s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+        }
+        c.poll_and_step(mut client,t,PlayerInputFrame {},{ _,_,_,_,_ => })
+        let id = c.local_entity(actor).get()?
+        for alpha in [0.0f32,0.5] {
+            c.sample_remote_bones(alpha,mut display)
+            let weight = display.lookup(id).get()?.weight
+            assert weight >= last
+            if t == 12 { assert weight == (10.0+alpha)/16.0 }
+            if t == 14 || t == 15 { assert weight == 12.0/16.0 }
+            if t == 17 { assert weight == (13.0+alpha)/16.0 }
+            last = weight
+        }
+    }
+}
+
+test "losing either datagram continuously still advances two or three movers with two slots" {
+    for (movers,loss) in [(2u64,1u64),(3,1),(3,0)] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 82 } })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        let ids = Vec.new<mycelium.schema.EntityId>()
+        for _ in 0..movers { ids.push(place(mut s.sim.world,math.Vec3.ZERO)) }
+        for t in 0..8 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        c.poll_and_step(mut client,8,PlayerInputFrame {},{ _,_,_,_,_ => })
+        for i in 1..16u64 {
+            for id in ids {
+                set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d {
+                    local: mycelium.api.Transform3d.from_xyz(i.to_f32(),0.0,0.0) })
+            }
+            let batch = capture_tick(mut s,mut server,mut client,i+8)
+            assert batch.fast.len() == 2
+            server.send(sgl.net.SOLO_CONNECTION,fast_lane(),batch.fast[1-loss],i+8)?
+            deliver(mut c,mut client,mut server,i+8)
+            // An oldest mover lost in slot zero may need one extra attempt.
+            let window = if loss == 1 { movers } else { 2*movers }
+            if i < window { continue }
+            for id in ids {
+                assert pose_of(c.sim.world,c.local_entity(id).get()?).local.position.x > (i-window).to_f32()
+            }
+        }
+    }
+}
+
+test "reliable cues and oversized rigs can lead fast updates without backdating positions" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 160 } })
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let actor = place(mut s.sim.world,math.Vec3.ZERO)
+    let heavy = place(mut s.sim.world,math.Vec3.ZERO)
+    for t in 0..8 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,8,PlayerInputFrame {},{ _,_,_,_,_ => })
+    let avatar = s.avatar(1).get()?
+    let previous = Vec.new<u8>()
+    for i in 1..9u64 {
+        let now = 8+2*i
+        for id in [actor,heavy,avatar] {
+            set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d {
+                local: mycelium.api.Transform3d.from_xyz(i.to_f32(),0.0,0.0) })
+        }
+        put_rig(mut s.sim.world,heavy,i.to_f32()/8.0)
+        s.sim.world.visit({ _,mut q => play(mut q,cue(i)) })
+        let batch = capture_tick(mut s,mut server,mut client,now)
+        assert batch.fast.len() == 1 && batch.reliable.len() == 2
+        for packet in batch.reliable { server.send(sgl.net.SOLO_CONNECTION,sgl.net.RELIABLE_ORDERED,packet,now)? }
+        deliver(mut c,mut client,mut server,now)
+        if i > 1 {
+            server.send(sgl.net.SOLO_CONNECTION,fast_lane(),previous,now+1)?
+            deliver(mut c,mut client,mut server,now+1)
+            for id in [actor,avatar] {
+                assert pose_of(c.sim.world,c.local_entity(id).get()?).local.position.x == (i-1).to_f32()
+            }
+            assert rig(c.sim.world,c.local_entity(heavy).get()?).get()?.weight == i.to_f32()/8.0
+            assert c.remote_position(heavy,s.sim.world.tick()+1,0.0) is .Some(.Interpolated(p)) && p.local.x == (i-1).to_f32()
+        }
+        previous.clear()
+        previous.push_bytes(batch.fast[0])
+    }
+    server.send(sgl.net.SOLO_CONNECTION,fast_lane(),previous,26)?
+    deliver(mut c,mut client,mut server,26)
+    let _ = heard(c.sim.world,0,[1,2,3,4,5,6,7,8])
+    let quiet = capture_tick(mut s,mut server,mut client,27)
+    assert quiet.fast.len() == 1 && quiet.fast[0].len() == 26 && quiet.reliable.is_empty()
+}
+
+test "a late mixed packet updates surviving replicas without reviving exits or overwriting reentry" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let left = place(mut s.sim.world,math.Vec3.ZERO)
+    let back = place(mut s.sim.world,math.Vec3.X)
+    let live = place(mut s.sim.world,math.Vec3.Y)
+    for t in 0..8 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,8,PlayerInputFrame {},{ _,_,_,_,_ => })
+    for id in [left,back,live] {
+        set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d.from_xyz(3.0,0.0,0.0) })
+    }
+    put_rig(mut s.sim.world,back,0.25)
+    let delayed = capture_tick(mut s,mut server,mut client,9)
+    assert delayed.fast.len() == 1
+    for id in [left,back] {
+        set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d { chunk: mycelium.schema.ChunkCoord.new(8,0,0) })
+    }
+    let exits = capture_tick(mut s,mut server,mut client,10)
+    for packet in exits.reliable { server.send(sgl.net.SOLO_CONNECTION,sgl.net.RELIABLE_ORDERED,packet,10)? }
+    deliver(mut c,mut client,mut server,10)
+    assert c.local_entity(left).is_none() && c.local_entity(back).is_none()
+    set_pose(mut s.sim.world,back,mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d.from_xyz(7.0,0.0,0.0) })
+    let bone = s.sim.world.resolve_id("bone_pose3d").get()?
+    assert s.sim.world.remove(back,bone)
+    let entry = capture_tick(mut s,mut server,mut client,11)
+    for packet in entry.reliable { server.send(sgl.net.SOLO_CONNECTION,sgl.net.RELIABLE_ORDERED,packet,11)? }
+    deliver(mut c,mut client,mut server,11)
+    server.send(sgl.net.SOLO_CONNECTION,fast_lane(),delayed.fast[0],12)?
+    deliver(mut c,mut client,mut server,12)
+    assert c.local_entity(left).is_none()
+    assert rig(c.sim.world,c.local_entity(back).get()?).is_none()
+    assert pose_of(c.sim.world,c.local_entity(back).get()?).local.position.x == 7.0
+    assert pose_of(c.sim.world,c.local_entity(live).get()?).local.position.x == 3.0
+    let quiet = capture_tick(mut s,mut server,mut client,13)
+    assert quiet.fast.len() == 1 && quiet.fast[0].len() == 26 && quiet.reliable.is_empty()
+}

@@ -31,6 +31,7 @@ pub struct Sun { pub rotation:math.Quat, pub light:mycelium.api.DirectionalLight
 /// Persistent staging shared by the simulation reader, renderer and mixer.
 pub struct Presentation {
     pub paused:bool = false, pub motions:Vec<Motion> = [], pub clip_names:str = "",
+    pub remote_bones:Map<mycelium.schema.EntityId,mycelium.api.BonePose3d> = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>(),
     pub water:Option<Placed<mycelium.api.WaterField3d>> = .None,
     pub obstacles:Vec<Placed<mycelium.api.WaterObstacle3d>> = [],
     pub reflectors:Vec<Placed<mycelium.api.PlanarReflector3d>> = [],
@@ -49,6 +50,7 @@ pub struct Presentation {
     pub actors:Vec<Actor> = [], pub lights:Vec<Lamp> = [], pub sprites:Vec<Sprite> = [],
     pub emitters:Vec<mycelium.render.Emitter> = [], pub sounds:Vec<mycelium.api.PlaySoundEvent> = [],
     priv history:Vec<History> = [], priv last_sound_tick:Option<u64> = .None, priv sound_cursor:u64 = 0,
+    priv network_sound_cursor:u64 = 0,
 }
 fn world_pose(h: mycelium.world.HierarchyTransformCache, id:mycelium.schema.EntityId) -> mycelium.api.WorldTransform3d {
     let .Some(p) = h.pose(id) else { return mycelium.api.WorldTransform3d {} }
@@ -238,12 +240,21 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
             })
         }
     })
-    if f.last_sound_tick != .Some(f.tick) {
+    // The browser switches from a standalone world to the joined world.
+    // A network cue may arrive without advancing the predicted avatar.
+    if world.role() == .Client {
+        f.network_sound_cursor = world.visit_sounds_since(f.network_sound_cursor,{ event => f.sounds.push(event) })
+    } else if f.last_sound_tick != .Some(f.tick) {
         let rewind = f.last_sound_tick is .Some(last) && f.tick < last
         f.sound_cursor = world.visit_sounds_since(f.sound_cursor,{ event => if !rewind { f.sounds.push(event) } })
         f.last_sound_tick = .Some(f.tick)
     }
     for a in mut f.actors { if world.header(a.id) is .Some(header) { a.lineage = header.lineage } }
+}
+/// Called when the host replaces the network world with a new session.
+pub fn Presentation.reset_network(mut f: Presentation) {
+    f.network_sound_cursor = 0
+    f.remote_bones.clear()
 }
 pub fn Presentation.reset_history(mut f: Presentation) {
     for h in mut f.history { h.entity = mycelium.schema.PodEntityId.NONE }
@@ -267,7 +278,7 @@ fn Presentation.motion(mut f:Presentation,v:mycelium.ecs.SystemView,id:mycelium.
             motion.clips[i] = [start,f.clip_names.len()]
         }
     }
-    if posed { motion.bones = mycelium.api.BonePose3d.read_bytes(overrides) }
+    if posed { motion.bones = f.remote_bones.lookup(id) ?? mycelium.api.BonePose3d.read_bytes(overrides) }
     f.motions.push(motion)
     .Some(f.motions.len()-1)
 }

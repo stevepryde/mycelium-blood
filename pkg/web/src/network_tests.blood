@@ -25,3 +25,87 @@ test "each browser connection sends a fresh hello before receiving a welcome" {
         assert !s.failed() && s.poll(mut out) > 0
     }
 }
+
+// Drive the real browser presenter and offline mixer on a memory session.
+// Client prediction advances independently of the server's rig samples.
+test "browser plays replicated audio once and blends remote overrides without changing simulation rows" {
+    provide { sgl.gpu.Driver,sgl.audio.Driver } {
+        let bundle = mycelium.schema.pack_bundle([])?
+        let .Some(s) = move Session.new(bundle,1,60,32.0,mycelium.schema.InputConfig {},mycelium.schema.default_action_bindings()) else { assert false; return }
+        defer s.release()
+        let (client,endpoint) = sgl.net.memory_duplex()
+        defer client.release()
+        defer endpoint.release()
+        let server = mycelium.net.NetServer.new(1,60,32.0,mycelium.net.NetConfig {})
+        defer server.release()
+        let actor = server.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+        mycelium.api.Mesh3d {}.write_bytes(mut mesh)
+        let mesh_id = server.sim.world.resolve_id("mesh3d").get()?
+        assert server.sim.world.insert_raw(actor,mesh_id,mesh)
+        let bone_id = server.sim.world.resolve_id("bone_pose3d").get()?
+        let clip = mycelium.schema.AssetId {value:11}
+        s.audio.load_pcm(clip,[0.5f32;8],.Mono,48000)?
+        let pcm = [0.0f32;32]
+        s.local.world.visit({ _,mut q =>
+            let bytes = [0u8;48]
+            mycelium.api.PlaySoundEvent {clip}.write_bytes(mut bytes)
+            q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
+        })
+        s.advance(0.0,{ _,_,_,_,_ => })
+        s.audio.mix(mut pcm)
+        assert pcm[0] > 0.0
+        let row = [0u8;520]
+        for tick in 1..7u64 {
+            let pose = mycelium.api.BonePose3d { mask: 2, weight: tick.to_f32()/8.0 }
+            if tick > 4 { pose.rotations[1] = math.Quat.from_xyzw(0.0,0.0,1.0,0.0) }
+            pose.write_bytes(mut row)
+            assert server.sim.world.insert_raw(actor,bone_id,row)
+            if tick == 6 {
+                server.sim.world.visit({ _,mut q =>
+                    let bytes = [0u8;48]
+                    mycelium.api.PlaySoundEvent {clip,replicated:true}.write_bytes(mut bytes)
+                    q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
+                })
+            }
+            s.client.poll_and_step(mut client,tick,s.input,{ _,_,_,_,_ => })
+            server.poll_and_step(mut endpoint,tick,{ _,_,_,_,_ => })
+        }
+        s.client.poll_and_step(mut client,7,s.input,{ _,_,_,_,_ => })
+        let truth = s.client.sim.world.state_digest()
+        s.advance(1000.0/120.0,{ _,_,_,_,_ => })
+        s.audio.mix(mut pcm)
+        assert pcm[0] > 0.0 && pcm[15] > 0.0 && pcm[16] == 0.0
+        assert s.scene.actors.len() == 1
+        let motion = s.scene.actors[0].motion.get()?
+        let sampled = s.scene.motions[motion].bones
+        assert sampled.weight == 0.5625 && sampled.mask == 2
+        assert (sampled.rotations[1].z.abs()-0.70710678).abs() < 0.0001
+        let local = s.client.local_entity(actor).get()?
+        let cid = s.client.sim.world.resolve_id("bone_pose3d").get()?
+        assert s.client.sim.world.read_raw(local,cid,mut row)
+        assert mycelium.api.BonePose3d.read_bytes(row).weight == 0.75
+        assert s.client.sim.world.state_digest() == truth
+        s.advance(0.0,{ _,_,_,_,_ => })
+        s.audio.mix(mut pcm)
+        assert !pcm.any({ sample => sample != 0.0 })
+        assert server.sim.world.remove(actor,bone_id)
+        server.sim.world.visit({ _,mut q =>
+            let bytes = [0u8;48]
+            mycelium.api.PlaySoundEvent {clip,replicated:true}.write_bytes(mut bytes)
+            q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
+        })
+        server.poll_and_step(mut endpoint,7,{ _,_,_,_,_ => })
+        s.client.poll_and_step(mut client,8,s.input,{ _,_,_,_,_ => })
+        s.advance(0.0,{ _,_,_,_,_ => })
+        assert s.scene.actors[0].motion.is_none()
+        assert !s.client.sim.world.read_raw(local,cid,mut row)
+        // Leave seven of the eight frames playing when the session is replaced.
+        s.audio.mix(mut pcm[..2])
+        assert pcm[0] > 0.0
+        assert s.connect("Next",mycelium.api.ModuleManifest {}) == 0
+        s.advance(0.0,{ _,_,_,_,_ => })
+        s.audio.mix(mut pcm)
+        assert !pcm.any({ sample => sample != 0.0 })
+    }
+}

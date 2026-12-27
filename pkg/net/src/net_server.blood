@@ -7,18 +7,22 @@ pub struct NetConfig {
     pub allowed_actions: Option<Vec<u64>> = .None,
     pub content_manifest_hash: [u8;32] = [0;32], pub replication_schema_digest: [u8;32] = [0;32],
     pub logic_generation: u64 = 0, pub dev_mode: bool = false, pub max_players: u32 = 64,
+    /// Per-peer delta budget. One receipt mask covers up to eight datagrams.
+    pub max_datagrams_per_client_per_tick: u64 = 2,
     pub aoi: AoiConfig = AoiConfig {},
 }
 struct Peer {
     source: u64, conn: sgl.net.ConnectionId, player: u32, avatar: mycelium.schema.EntityId,
     queue: sgl.core.InputQueue<PlayerInputFrame>, encoder: Encoder, generation: u64,
     awaiting_hello: bool = false, announce: bool = false,
+    sounds: Vec<mycelium.api.PlaySoundEvent> = [],
 }
 struct Reply { conn: sgl.net.ConnectionId, packet: Vec<u8> = [] }
 pub linear struct NetServer {
     priv replies: Vec<Reply> = [],
     pub sim: mycelium.sim.Simulation, priv config: NetConfig, priv tracker: AoiTracker = AoiTracker {},
     priv actions: Vec<u64>,
+    priv sound_cursor: u64 = 0,
     priv inputs: Vec<PlayerInputFrame> = Vec.with_capacity(8), priv peers: Vec<Peer> = [], priv packet: Vec<u8> = [], pub invalid_packets: u64 = 0,
 }
 pub fn NetServer.new(seed: u64, hz: u32, size: f32, config: NetConfig) -> NetServer {
@@ -50,7 +54,8 @@ pub fn NetServer.set_logic_generation(mut s: NetServer, gen: u64, digest: [u8;32
     s.config.replication_schema_digest = digest
     s.tracker = AoiTracker {}
     for p in mut s.peers {
-        p.encoder = Encoder.new()
+        p.encoder = Encoder.new(s.config.max_datagrams_per_client_per_tick)
+        p.sounds.clear()
         p.awaiting_hello = true
         p.announce = true
         s.sim.world.remove_player(p.player)
@@ -95,7 +100,8 @@ fn NetServer.join(mut s: NetServer, source: u64, conn: sgl.net.ConnectionId, b: 
     if s.sim.world.resolve_id("world_transform3d") is .Some(cid) { let _ = s.sim.world.insert_raw(avatar,cid,row) }
     let tick = s.sim.world.tick()
     let generation = s.config.logic_generation
-    s.peers.push(Peer { source,conn,player,avatar,generation, queue: sgl.core.InputQueue.new(tick+1,128), encoder: Encoder.new() })
+    s.peers.push(Peer { source,conn,player,avatar,generation, queue: sgl.core.InputQueue.new(tick+1,128),
+        encoder: Encoder.new(s.config.max_datagrams_per_client_per_tick) })
     ServerWelcome { player_id: player, tick_hz: s.sim.world.tick_hz(), chunk_size: s.sim.world.chunk_size(),
         server_tick: tick, logic_generation: generation, avatar_entity: .Some(avatar) }.encode(h.replication_schema_digest,mut s.packet)
 }
@@ -121,7 +127,7 @@ fn NetServer.receive(mut s: NetServer, source: u64, conn: sgl.net.ConnectionId, 
         if p.awaiting_hello || b.len() < 9 || std.bytes.load_u64_le(b,1) != p.generation { return false }
         if delivery == fast_lane() {
             if b[0] == INPUT { return read_inputs(b,mut s.inputs,mut p.queue) }
-            if b[0] == ACK && b.len() == 17 { p.encoder.acknowledge(std.bytes.load_u64_le(b,9)); return true }
+            if b[0] == ACK && b.len() == 18 && b[17] != 0 { p.encoder.acknowledge(std.bytes.load_u64_le(b,9),b[17]); return true }
         }
         if delivery == sgl.net.RELIABLE_ORDERED && b[0] == INTENT && b.len() >= 17 && b.len() <= 65536 {
             return s.sim.world.ingest_intent(p.player,std.bytes.load_u64_le(b,9),b[17..])
@@ -152,6 +158,56 @@ fn Peer.input(mut p: Peer, mut w: mycelium.ecs.World, allowed: Vec<u64>) {
     frame.count = kept
     frame.apply(mut w,p.player)
 }
+// A flush or tick need not free bytes. Keep a blocked turn until the
+// transport accepts it, skipping only messages above its hard size limit.
+fn Peer.publish_reliable<I: ?Discard + sgl.net.ServerIo>(mut p: Peer, mut io: I, now: u64, a: AoiTracker,
+    tick: u64, pose: mycelium.schema.ComponentId, size: f32, mut b: Vec<u8>) {
+    let .Reliable(lane) = sgl.net.RELIABLE_ORDERED else { return }
+    let kinds = [DESPAWN,SPAWN,BASELINE,SOUNDS]
+    let counts = [p.encoder.interest.exited.len(),p.encoder.interest.entered.len(),p.encoder.large.len()]
+    let skipped = 0u64
+    while skipped < kinds.len() {
+        let turn = (p.encoder.next_reliable+skipped)%kinds.len()
+        let tag = kinds[turn]
+        skipped += 1
+        if tag == SOUNDS {
+            if p.sounds.is_empty() { continue }
+        } else if p.encoder.sent_reliable[turn] == counts[turn] { continue }
+        let room = io.capacity(p.conn,lane)
+        if room.messages == 0 { p.encoder.next_reliable = turn; break }
+        packet_start(mut b,tag,tick,p.encoder.sequence+1,p.generation)
+        let sounds = if tag == SOUNDS { p.write_sounds(room.bytes,mut b) } else { 0u64 }
+        let entity: Option<(mycelium.schema.EntityId,u64)> = .None
+        if tag != SOUNDS {
+            // Leaving swaps active indices. Resolve large records by stable ID.
+            let at = p.encoder.sent_reliable[turn]
+            let id = if tag == DESPAWN { p.encoder.interest.exited[at] }
+                else if tag == SPAWN { p.encoder.interest.entered[at] } else { p.encoder.large[at] }
+            let index = if tag == BASELINE { p.encoder.interest.lookup.lookup(id) ?? continue } else { 0u64 }
+            if tag == DESPAWN { b.push_u64_le(id.raw()) }
+            else {
+                let ack = if tag == BASELINE { p.encoder.interest.active[index].ack } else { 0u64 }
+                write_entity(mut b,id,a.slots[id.slot().to_u64()],ack,pose,size)
+            }
+            entity = .Some((id,index))
+        }
+        let sent = try io.send(p.conn,sgl.net.RELIABLE_ORDERED,b,now)
+        if sent is .Err(.PayloadTooLarge) { continue }
+        if sent.is_err() { p.encoder.next_reliable = turn; break }
+        if entity is .Some((id,index)) {
+            if tag == DESPAWN { p.encoder.interest.leave(id) }
+            else if tag == SPAWN { p.encoder.interest.enter(id,tick) }
+            else { p.encoder.interest.active[index].ack = tick }
+            p.encoder.sent_reliable[turn] += 1
+        } else {
+            for i in sounds..p.sounds.len() { p.sounds[i-sounds] = p.sounds[i] }
+            p.sounds.truncate(p.sounds.len()-sounds)
+        }
+        p.encoder.sequence += 1
+        p.encoder.next_reliable = (turn+1)%kinds.len()
+        skipped = 0
+    }
+}
 fn Peer.publish<I: ?Discard + sgl.net.ServerIo>(mut p: Peer, mut io: I, now: u64, a: AoiTracker,
     w: mycelium.ecs.World, config: NetConfig, schema: [u8;32], mut b: Vec<u8>) {
     let tick = w.tick()
@@ -169,32 +225,21 @@ fn Peer.publish<I: ?Discard + sgl.net.ServerIo>(mut p: Peer, mut io: I, now: u64
     let size = w.chunk_size()
     let slot = p.avatar.slot().to_u64()
     if slot >= a.slots.len() { return }
-    p.encoder.interest.update(a,a.slots[slot].chunk,config.aoi,tick)
-    for i in 0..p.encoder.interest.exited.len() {
-        let id = p.encoder.interest.exited[i]
-        packet_start(mut b,DESPAWN,tick,p.encoder.sequence+1,gen)
-        b.push_u64_le(id.raw())
-        if (try io.send(p.conn,sgl.net.RELIABLE_ORDERED,b,now)).is_err() { return }
-        p.encoder.sequence += 1
-        p.encoder.interest.leave(id)
+    // A second flush can use newly available reliable capacity. Never
+    // replace the entity list covered by an already published tick's ACK.
+    let fresh = p.encoder.history[tick%ACK_HISTORY].tick != tick
+    if fresh {
+        p.encoder.interest.update(a,a.slots[slot].chunk,config.aoi,tick)
+        p.encoder.delta(a,tick,gen,p.avatar,pose,size,config.aoi.max_unreliable_bytes)
+        p.encoder.sent_reliable = [0;3]
     }
-    for i in 0..p.encoder.interest.entered.len() {
-        let id = p.encoder.interest.entered[i]
-        packet_start(mut b,SPAWN,tick,p.encoder.sequence+1,gen)
-        write_entity(mut b,id,a.slots[id.slot().to_u64()],0,pose,size)
-        if (try io.send(p.conn,sgl.net.RELIABLE_ORDERED,b,now)).is_err() { break }
-        p.encoder.sequence += 1
-        p.encoder.interest.enter(id,tick)
-    }
-    p.encoder.delta(a,tick,gen,p.avatar,pose,size,config.aoi.max_unreliable_bytes)
-    if !p.encoder.packet.is_empty() { if (try io.send(p.conn,fast_lane(),p.encoder.packet,now)).is_err() { return } }
-    for i in p.encoder.large {
-        let member = p.encoder.interest.active[i]
-        packet_start(mut b,BASELINE,tick,p.encoder.sequence+1,gen)
-        write_entity(mut b,member.id,a.slots[member.id.slot().to_u64()],member.ack,pose,size)
-        if (try io.send(p.conn,sgl.net.RELIABLE_ORDERED,b,now)).is_err() { break }
-        p.encoder.sequence += 1
-        p.encoder.interest.active[i].ack = tick
+    p.publish_reliable(mut io,now,a,tick,pose,size,mut b)
+    if !fresh { return }
+    for part in 0..p.encoder.packets.len() {
+        if p.encoder.packets[part].is_empty() { break }
+        p.encoder.packets[part].put_u64_le(9,p.encoder.sequence)
+        let sent = try io.send(p.conn,fast_lane(),p.encoder.packets[part],now)
+        p.encoder.published(tick,part,sent.is_ok())
     }
 }
 // Poll separately scoped endpoints before stepping once and flushing each source.
@@ -230,6 +275,7 @@ pub fn NetServer.step(mut s: NetServer,
     s.sim.step_tick(run)
     if !s.sim.faulted {
         s.tracker.sync(mut s.sim)
+        s.sound_cursor = collect_sounds(s.sim.world,s.sound_cursor,s.tracker,s.config.aoi.radius_chunks,mut s.peers)
     }
 }
 pub fn NetServer.flush_source<I: ?Discard + sgl.net.ServerIo>(mut s: NetServer, source: u64, mut io: I, now_ms: u64) {

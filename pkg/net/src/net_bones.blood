@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.net
+
+const BONE_DELAY_TICKS: u64 = 2
+
+// Allocate history only on a rig's first override. A removed component or
+// recycled AOI slot invalidates its samples but retains the backing store.
+fn Replica.record_bones(mut e: Replica, tick: u64, row: [u8]) {
+    if row.is_empty() && e.bones.is_none() { return }
+    let samples = e.bones.take() ?? sgl.core.SnapshotBuffer.new<mycelium.api.BonePose3d>(12,
+        sgl.core.Playback { delay_ticks: BONE_DELAY_TICKS, max_extrapolation_ticks: 0 })
+    if row.is_empty() { samples.clear() }
+    else { let _ = samples.insert_recent(tick,mycelium.api.BonePose3d.read_bytes(row)) }
+    e.bones = .Some(move samples)
+}
+
+fn blend_bones(a: mycelium.api.BonePose3d, b: mycelium.api.BonePose3d, t: f32) -> mycelium.api.BonePose3d {
+    // A mask change is discrete. Never blend through an unauthored rotation.
+    let pose = a
+    pose.weight = a.weight*(1.0-t) + b.weight*t
+    for i in 0..32 {
+        if (a.mask & b.mask & (1u32 << i.to_u32())) == 0 { continue }
+        pose.rotations[i] = a.rotations[i].normalize_or_identity().slerp(b.rotations[i].normalize_or_identity(),t)
+    }
+    pose
+}
+
+/// Fill the presenter's local-ID overrides without writing interpolated
+/// values into replicated rows, prediction state or the simulation digest.
+pub fn NetClient.sample_remote_bones(c: NetClient, alpha: f32,
+    mut out: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
+    out.clear()
+    if c.welcome.is_none() { return }
+    let tick = c.replicas.display_tick
+    let fraction = if tick > c.replicas.newest_tick { 0.0f32 } else { alpha }
+    for e in c.replicas.items {
+        let .Some(history) = e.bones else { continue }
+        let value = history.sample_with(tick,fraction,blend_bones,{ pose,_ => pose }) ?? continue
+        match value {
+            .Early(p) | .Interpolated(p) | .Extrapolated(p) | .Held(p) => out.insert(e.local,p),
+        }
+    }
+}

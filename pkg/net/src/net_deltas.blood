@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.net
+
+// Fast updates may overtake spawns, removals, oversized baselines and
+// sounds on the reliable lane. Keep the earliest dependencies when full.
+// Every occupied slot holds a distinct (tick, packet index) pair.
+struct Deferred {
+    packets: Vec<Vec<u8>> = [], count: u64 = 0,
+}
+fn Deferred.hold(mut d: Deferred, seq: u64, tick: u64, packet: [u8]) {
+    let part = packet[25] >> 1
+    let at = 0u64
+    while at < d.count {
+        let other = d.packets[at]
+        let dependency = std.bytes.load_u64_le(other,9)
+        let time = std.bytes.load_u64_le(other,1)
+        if time == tick && other[25] >> 1 == part { return }
+        if dependency > seq || (dependency == seq && time > tick) { break }
+        at += 1
+    }
+    if at == ACK_HISTORY { return }
+    if d.count < ACK_HISTORY {
+        if d.packets.len() == d.count { d.packets.push(Vec.with_capacity_u8(MAX_UNRELIABLE_DATAGRAM)) }
+        d.count += 1
+    }
+    let i = d.count-1
+    while i > at { d.packets.swap(i,i-1); i -= 1 }
+    d.packets[at].clear()
+    d.packets[at].push_bytes(packet)
+}
+
+@derive(Copy)
+struct Receipt { tick: u64, mask: u8 }
+fn NetClient.received(mut c: NetClient, tick: u64, part: u8) {
+    let bit = 1u8 << part
+    // Deltas apply monotonically within a session. Coalesce all the
+    // siblings delivered in one poll without waiting on missing packets.
+    let n = c.acks.len()
+    if n > 0 && c.acks[n-1].tick == tick {
+        c.acks[n-1].mask |= bit
+        return
+    }
+    if n == ACK_HISTORY && (try c.acks.remove(0)).is_err() { return }
+    c.acks.push(Receipt { tick, mask: bit })
+}

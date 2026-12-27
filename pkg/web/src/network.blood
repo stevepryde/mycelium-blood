@@ -14,6 +14,11 @@ impl sgl.net.BrowserSocket for Bridge {
     fn close(mut b: Bridge) { b.events.clear() }
 }
 
+fn Session.stop_oneshots(mut s:Session) {
+    if s.gpu.is_empty() { s.audio.stop_oneshots() }
+    else { s.gpu[0].audio.stop_oneshots() }
+}
+
 pub fn Session.connect(mut s:Session,name:[u8],game:mycelium.api.ModuleManifest) -> i32 {
     let player = if name.is_empty() { "Player" } else { std.bytes.to_str(name) ?? return -1 }
     if player.len() > 64 { return -1 }
@@ -23,6 +28,9 @@ pub fn Session.connect(mut s:Session,name:[u8],game:mycelium.api.ModuleManifest)
     let io = open_socket() ?? { c.release(); return -1 }
     sgl.net.BrowserWebSocketClient.release(std.mem.replace(mut s.io,move io))
     mycelium.net.NetClient.release(std.mem.replace(mut s.client,move c))
+    s.stop_oneshots()
+    if s.gpu.is_empty() { s.scene.reset_network() }
+    else { s.gpu[0].presentation.reset_network() }
     s.io.socket.events.push(.Open("mycelium.v2"))
     s.connected = true
     0
@@ -74,19 +82,25 @@ pub fn Session.advance(mut s:Session,dt:f64,
     s.debt -= (s.debt/1000.0).to_u64().to_f64()*1000.0
     for _ in 0..steps {
         if s.connected {
+            let joined = s.client.welcome.is_some()
             s.client.poll_and_step(mut s.io,s.elapsed.to_u64(),s.input,run)
+            if joined != s.client.welcome.is_some() || s.failed() { s.stop_oneshots() }
             if s.failed() { s.connected = false; return }
         }
         if s.gpu.is_empty() && s.client.welcome.is_none() {
             s.local.step_tick(run)
         }
     }
+    let alpha = (s.debt/1000.0).to_f32()
     if s.gpu.is_empty() {
+        s.client.sample_remote_bones(alpha,mut s.scene.remote_bones)
         if steps > 0 { s.controls.consume_tick(); s.controls.begin_frame() }
         if s.client.welcome.is_some() { s.scene.extract(mut s.client.sim,false) }
         else { s.scene.extract(mut s.local,false) }
         let listener = mycelium.render.Listener3d {pose:s.scene.primary.pose}
         s.audio.sync(s.assets,listener,s.scene.size,s.scene.emitters,s.scene.sounds,dt.to_f32()/1000.0)
+    } else {
+        s.client.sample_remote_bones(alpha,mut s.gpu[0].presentation.remote_bones)
     }
 }
 

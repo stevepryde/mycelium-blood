@@ -79,23 +79,42 @@ fn decode_pose(src: [u8], size: f32, mut row: [u8]) -> bool {
 // Each packet contains absolute values for every row changed since that
 // entity's acknowledged tick. Losing either packet or ACK simply repeats
 // the changes. A late ACK never covers rows skipped for lack of space.
-struct Sent { tick: u64 = 0, ids: Vec<mycelium.schema.EntityId> = [] }
+struct Sent { tick: u64 = 0, parts: Vec<Vec<mycelium.schema.EntityId>> = [] }
 struct Encoder {
     interest: Interest = Interest {}, history: Vec<Sent> = [], priority: Vec<u64> = [],
-    sequence: u64 = 0, packet: Vec<u8> = [], large: Vec<u64> = [],
+    sequence: u64 = 0, packets: Vec<Vec<u8>> = [], record: Vec<u8> = [],
+    large: Vec<mycelium.schema.EntityId> = [], next_reliable: u64 = 0, sent_reliable: [u64;3] = [0;3],
+    first: Option<mycelium.schema.EntityId> = .None, first_part: u64 = 0,
 }
-fn Encoder.new() -> Encoder {
+fn Encoder.new(max_datagrams: u64) -> Encoder {
     let e = Encoder {}
-    for _ in 0..64 { e.history.push(Sent { ids: Vec.with_capacity(96) }) }
+    let parts = std.num.clamp(max_datagrams,1,MAX_DELTA_PARTS)
+    for _ in 0..parts { e.packets.push(Vec.with_capacity_u8(MAX_UNRELIABLE_DATAGRAM)) }
+    for _ in 0..ACK_HISTORY {
+        let sent = Sent {}
+        // An entity header alone needs 12 bytes, even for a flags-only change.
+        for _ in 0..parts { sent.parts.push(Vec.with_capacity((MAX_UNRELIABLE_DATAGRAM-DELTA_HEADER)/12)) }
+        e.history.push(move sent)
+    }
     move e
 }
-fn Encoder.acknowledge(mut e: Encoder, tick: u64) {
-    let sent = e.history[tick%64]
+fn Encoder.acknowledge(mut e: Encoder, tick: u64, mask: u8) {
+    let sent = e.history[tick%ACK_HISTORY]
     if sent.tick != tick { return }
-    for id in sent.ids {
-        if e.interest.lookup.lookup(id) is .Some(i) {
-            if e.interest.active[i].ack < tick { e.interest.active[i].ack = tick }
+    for part in 0..sent.parts.len() {
+        if mask & (1u8 << part.to_u8()) == 0 { continue }
+        for id in sent.parts[part] {
+            if e.interest.lookup.lookup(id) is .Some(i) {
+                if e.interest.active[i].ack < tick { e.interest.active[i].ack = tick }
+            }
         }
+    }
+}
+fn Encoder.published(mut e: Encoder, tick: u64, part: u64, success: bool) {
+    let h = tick%ACK_HISTORY
+    if !success { e.history[h].parts[part].clear(); return }
+    for id in e.history[h].parts[part] {
+        if e.interest.lookup.lookup(id) is .Some(i) { e.interest.active[i].sent = tick }
     }
 }
 fn packet_start(mut b: Vec<u8>, tag: u8, tick: u64, seq: u64, generation: u64) {
@@ -129,37 +148,62 @@ fn write_entity(mut b: Vec<u8>, id: mycelium.schema.EntityId, e: Indexed, ack: u
 fn Encoder.delta(mut e: Encoder, a: AoiTracker, tick: u64, generation: u64, avatar: mycelium.schema.EntityId,
     pose: mycelium.schema.ComponentId, size: f32, budget: u64) {
     let limit = std.num.min(budget,MAX_UNRELIABLE_DATAGRAM)
-    packet_start(mut e.packet,DELTA,tick,e.sequence,generation)
-    e.packet.push(0)
-    let h = tick%64
+    let h = tick%ACK_HISTORY
     e.history[h].tick = tick
-    e.history[h].ids.clear()
+    for part in 0..e.packets.len() {
+        e.packets[part].clear()
+        e.history[h].parts[part].clear()
+    }
+    if limit >= DELTA_HEADER {
+        packet_start(mut e.packets[0],DELTA,tick,e.sequence,generation)
+        e.packets[0].push(0)
+    }
     e.priority.clear()
     e.large.clear()
     for i in 0..e.interest.active.len() {
         let m = e.interest.active[i]
         if m.seen != tick { continue }
         if a.slots[m.id.slot().to_u64()].changed > m.ack { e.priority.push(i) }
-        else if m.id == avatar { e.packet[25] = 1 }
+        else if m.id == avatar && limit >= DELTA_HEADER { e.packets[0][25] = 1 }
     }
     let members = e.interest.active
     e.priority.sort_unstable_by { i,j =>
-        if members[i].age != members[j].age { members[j].age.cmp(members[i].age) }
+        // A successful send only breaks ties. It cannot make a lost update
+        // less urgent than a more recently acknowledged one.
+        if members[i].ack != members[j].ack { members[i].ack.cmp(members[j].ack) }
+        else if members[i].sent != members[j].sent { members[i].sent.cmp(members[j].sent) }
         else { i.cmp(j) }
     }
     for i in e.priority {
         let m = e.interest.active[i]
-        let at = e.packet.len()
-        write_entity(mut e.packet,m.id,a.slots[m.id.slot().to_u64()],m.ack,pose,size)
-        if e.packet.len() > limit {
-            if 26+e.packet.len()-at > limit { e.large.push(i) }
-            e.packet.truncate(at)
-            e.interest.active[i].age = m.age.saturating_add(1)
-        } else {
-            e.interest.active[i].age = 0
-            e.history[h].ids.push(m.id)
-            if m.id == avatar { e.packet[25] = 1 }
+        e.record.clear()
+        write_entity(mut e.record,m.id,a.slots[m.id.slot().to_u64()],m.ack,pose,size)
+        if DELTA_HEADER+e.record.len() > limit { e.large.push(m.id); continue }
+        for part in 0..e.packets.len() {
+            if e.packets[part].len()+e.record.len() > limit { continue }
+            if e.packets[part].is_empty() {
+                packet_start(mut e.packets[part],DELTA,tick,e.sequence,generation)
+                e.packets[part].push(part.to_u8() << 1)
+            }
+            e.packets[part].push_bytes(e.record)
+            e.history[h].parts[part].push(m.id)
+            break
         }
     }
-    if limit < 26 { e.packet.clear() }
+    // If the first packet itself keeps disappearing, an unacknowledged
+    // leader would stay there forever. Move its records and ACK list together.
+    if e.history[h].parts[0].is_empty() { e.first = .None; return }
+    let first = e.history[h].parts[0][0]
+    let count = 1u64
+    while count < e.packets.len() && !e.packets[count].is_empty() { count += 1 }
+    let part = if e.first == .Some(first) { (e.first_part+1)%count } else { 0u64 }
+    e.first = .Some(first)
+    e.first_part = part
+    if part != 0 {
+        let flags = e.packets[0][25]
+        e.packets.swap(0,part)
+        e.history[h].parts.swap(0,part)
+        e.packets[0][25] = flags
+        e.packets[part][25] = part.to_u8() << 1
+    }
 }
