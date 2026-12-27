@@ -98,47 +98,9 @@ fn progress(s: mycelium.sim.Simulation, limit: Option<u64>) needs { std.sys.Stdi
 
 const CLIENT: str = r#"namespace client
 
-fn play(o: Launch, bytes: [u8]) needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
-    let bad = std.sys.io(.Invalid,o.path)
-    let reader = mycelium.schema.BundleReader.from_bytes(bytes) ?? fail bad
-    let cfg = config(reader) ?? fail bad
-    let sim = mycelium.sim.Simulation.new(cfg.world_seed,cfg.tick_hz,.Standalone,cfg.chunk_size.to_f32())
-    defer mycelium.sim.Simulation.release(move sim)
-    if !mount(mut sim,reader) { fail bad }
-    std.sys.Stdio.write_out("mounted ${o.path} prefabs=${sim.prefabs.slugs().len()} regions=${sim.regions.slugs().len()}\n")?
-    let poll = std.sys.Poll.open()?
-    defer std.sys.Poll.close(mut poll)?
-    let events = Vec.new<std.sys.PollEvent>()
-    let input = std.bytes.Bytes.new()
-    // Regular files and /dev/null may not be pollable. Read them directly.
-    let watch = o.ticks.is_none() && (try std.sys.Poll.register(mut poll,0,std.sys.Token { raw:1 },std.sys.Interest.of(.Readable))).is_ok()
-    let next = std.sys.Clock.now()
-    while sim.world.tick() < (o.ticks ?? std.u64.MAX) {
-        if o.ticks.is_none() && (!watch || std.sys.Poll.wait(mut poll,mut events,.Some(0))? > 0) {
-            input.clear()
-            if std.sys.Stdio.read_in_max(mut input,256)? == 0 { break }
-            let command = input.to_str() ?? ""
-            let key = command.trim()
-            if key == "quit" || key == "q" { break }
-            for (letter,action) in [("w","move_forward"),("s","move_back"),("a","move_left"),("d","move_right")] {
-                let held = key == letter || key == action
-                sim.world.set_action(1,mycelium.ecs.Action {hash:mycelium.schema.fnv1a_64(action),held,value:if held { 1.0 } else { 0.0 }})
-            }
-        }
-        sim.step_tick({ i,f,ids,mut v,mut q => game_logic.run_system(i,f,ids,mut v,mut q) })
-        progress(sim,o.ticks)?
-        next += sim.clock.fixed_step().ns.to_u64()
-        let now = std.sys.Clock.now()
-        if next > now { std.sys.Clock.sleep(std.time.nanos(next-now)) }
-    }
-}
-
 pub fn main() {
-    provide { std.sys.Host } {
-        try {
-            let o = launch()?
-            play(o,std.sys.Fs.read(o.path)?)?
-        } catch { e => { std.sys.Stdio.eprintln("game.bundle: ${e.path}: ${e.kind}"); std.sys.Process.exit(1) } }
+    provide { std.sys.Host, std.tasks.PoolTasks, sgl.host.Native, sgl.gpu.Driver, sgl.audio.Driver, sgl.input.Driver } {
+        mycelium.host.run_client(game_logic.manifest(),{ i,f,ids,mut v,mut q => game_logic.run_system(i,f,ids,mut v,mut q) })
     }
 }
 "#
@@ -204,6 +166,10 @@ fn serve(o: Launch, bytes: [u8]) needs { std.sys.Stdio, std.sys.Clock, std.sys.N
 pub fn main() {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
+            if std.os.args().contains("--module-manifest") {
+                std.sys.Stdio.write_out(game_logic.manifest().to_json().encode())?
+                return
+            }
             let o = launch()?
             serve(o,std.sys.Fs.read(o.path)?)?
         } catch { e => { std.sys.Stdio.eprintln("game.bundle: ${e.path}: ${e.kind}"); std.sys.Process.exit(1) } }

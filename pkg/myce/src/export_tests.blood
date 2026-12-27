@@ -27,7 +27,8 @@ fn check_executable(path: str, dir: str, server: bool) needs { std.sys.Fs, std.s
     assert result.stdout.contains("prefabs=1 regions=1")
     // Same authoritative first barrier as the verified starter replay.
     assert result.stdout.contains("tick=1 entities=1 digest=0832106194c51f315927064b851a2b77ea06bcf82b4e2f2f11b7dfd7d17adf57")
-    assert result.stdout.contains("tick=3 entities=1 digest=") && !result.stdout.contains("tick=4 ")
+    assert result.stdout.contains("tick=3 entities=1 digest=2aa473521b70050aa34aad80328c799cac271bd653b76f775179842111bbab0c")
+    assert !result.stdout.contains("tick=4 ")
     if server { assert result.stdout.starts_with("port=") && !result.stdout.starts_with("port=0") }
     let file = "$dir/game.bundle"
     let bytes = std.sys.Fs.read(file)?
@@ -42,6 +43,31 @@ fn check_executable(path: str, dir: str, server: bool) needs { std.sys.Fs, std.s
     std.sys.Fs.write_atomic(file,bytes)?
 }
 
+fn upload_triangle(side:u32) -> Vec<u8> fails { image.Error } {
+    let pixels = image.png_encode(image.Image {w:side,h:side,pixels:Vec.filled(side.to_u64()*side.to_u64()*4,255u8)})?
+    let size = 60+pixels.len()
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":SIZE}],
+      "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":LENGTH}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
+      "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":0}]}],
+      "images":[{"bufferView":2,"mimeType":"image/png"}],"textures":[{"source":0}],
+      "materials":[{"doubleSided":true,"emissiveFactor":[1,0.3,0.1],"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]}"#.replace("SIZE","$size").replace("LENGTH","${pixels.len()}")
+    let bytes:Vec<u8> = b"glTF"
+    for word in [2u32,0,0] { bytes.push_u32_le(word) }
+    bytes.push_str("JSON")
+    bytes.push_str(json)
+    while bytes.len()%4 != 0 { bytes.push(32) }
+    bytes.put_u32_le(12,(bytes.len()-20).to_u32())
+    bytes.push_u32_le(((size+3)/4*4).to_u32())
+    bytes.push_u32_le(0x004e4942)
+    for v in [-1.0f32,-1.0,0.0,1.0,-1.0,0.0,0.0,1.0,0.0] { bytes.push_u32_le(v.to_bits()) }
+    for v in [0.0f32,0.0,1.0,0.0,0.0,1.0] { bytes.push_u32_le(v.to_bits()) }
+    bytes.push_bytes(pixels)
+    while bytes.len()%4 != 0 { bytes.push(0) }
+    bytes.put_u32_le(8,bytes.len().to_u32())
+    move bytes
+}
 test "starter export builds native app web and headless distributions and preserves good releases" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
@@ -92,14 +118,21 @@ test "starter export builds native app web and headless distributions and preser
         set_mode("$previous/readonly",0o555)?
         let region_file = "$root/world/regions/start.region.ron"
         let empty = read(region_file)?
+        // A stamped mesh must make it through the native loading gate, not
+        // merely be present in the archive under the expected path.
+        let mesh = "$root/assets/triangle.glb"
+        std.sys.Fs.write_atomic(mesh,upload_triangle(1024)?)?
+        std.sys.Fs.write_atomic(prefab,r#"(slug:"sample",components:{"sample_actor":(health:100),"world_transform3d":(),"mesh3d":(asset:"assets/triangle.glb")})"#)?
         std.sys.Fs.write_atomic(region_file,r#"(slug:"start",stamps:[(key:"actor",shape:Sphere(center:(2,2,2),radius:1),op:SpawnPrefab(prefab:"sample"))])"#)?
         let _ = dispatch(root,["export","native"])?
         assert !std.sys.Fs.exists(previous)? && !entries(dir)?.any({ e => e.name.starts_with(".old-") })
         let play = std.sys.command("$dir/native/demo")
-        play.args = ["--max-ticks","1"]
+        play.args = ["--ticks","1"]
         let stamped = std.sys.Process.run_status(play)?
         assert stamped.status == .Code(0) && stamped.stdout.contains("tick=1 entities=2 ")
         std.sys.Fs.write_atomic(region_file,empty)?
+        std.sys.Fs.write_atomic(prefab,authored)?
+        std.sys.Fs.remove(mesh)?
         let _ = dispatch(root,["export","server"])?
         check_executable("$dir/server/demo-server","$dir/server",true)?
         check_distribution("$dir/server",true)?
@@ -123,9 +156,9 @@ test "starter export builds native app web and headless distributions and preser
             verify.args = ["--verify","--deep","--strict",app.clone()]
             assert std.sys.Process.run_status(verify)?.status == .Code(0)
         }
-        let web = "$root/shells/client/src/web.blood"
+        let web = "$root/shells/client_web/src/web.blood"
         let original = read(web)?
-        let permissions = "$root/shells/client/package.blood"
+        let permissions = "$root/shells/client_web/package.blood"
         let grants = read(permissions)?
         std.sys.Fs.write_atomic(permissions,grants.replace("mycelium_*","mycelium_*\", \"other"))?
         std.sys.Fs.write_atomic(web,original.replace("mycelium_init","other"))?
@@ -141,9 +174,10 @@ test "starter export builds native app web and headless distributions and preser
         let headers = read("$dir/web/_headers")?
         assert headers.contains("Cross-Origin-Opener-Policy: same-origin")
         assert headers.contains("Cross-Origin-Embedder-Policy: require-corp")
+        let _ = blood(root,["build","client_dev.main","-o","dev-client"])?
         let node = std.sys.command("node")
         node.cwd = "$dir/web"
-        node.args = ["--input-type=module","-e",WEB_TEST.clone(),"$dir/server/demo-server"]
+        node.args = ["--input-type=module","-e",WEB_TEST.clone(),"$dir/server/demo-server","$dir/native/demo",root.clone()]
         let result = std.sys.Process.run_status(node)?
         if result.status != .Code(0) { std.sys.Stdio.eprintln(result.stderr); assert false }
     }
@@ -157,11 +191,18 @@ test "export refuses invalid credits, symlinks, failed ingestion and direct or i
         let _ = dispatch(tmp.path(),["new","demo","--engine",resolve(".")?])?
         let path = "$root/shells/client/package.blood"
         let original = read(path)?
-        for dep in ["mycelium.protocol","mycelium.director"] {
+        for dep in ["mycelium.protocol","mycelium.director","mycelium.client_dev","mycelium.host_dev","sgl.gpu_mock"] {
             std.sys.Fs.write_atomic(path,original.replace("deps: [","deps: [Dep { name: \"$dep\" }\n"))?
             assert rejection(root,["export","native"]).contains("ARCH-7")
         }
         std.sys.Fs.write_atomic(path,original)?
+        let web = "$root/shells/client_web/package.blood"
+        let browser = read(web)?
+        for dep in ["sgl.host","mycelium.host","mycelium.host_dev","mycelium.loader"] {
+            std.sys.Fs.write_atomic(web,browser.replace("deps: [","deps: [Dep { name: \"$dep\" }\n"))?
+            assert rejection(root,["export","web"]).contains("ARCH-7")
+        }
+        std.sys.Fs.write_atomic(web,browser)?
         let game = "$root/pkg/game_logic/package.blood"
         let clean = read(game)?
         for dep in ["sgl.gpu","mycelium.protocol","mycelium.loader"] {
@@ -204,6 +245,7 @@ import { readFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
+import { createServer } from "node:net";
 const WebSocketImpl = WebSocket;
 let schedule, presented, deviceUsed, canvas2dUsed = 0, bad = false;
 globalThis.fetch = async url => {
@@ -293,7 +335,7 @@ for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["w
   game.stop();
 }
 navigator.gpu = undefined;
-const server = spawn(process.argv[1], ["--port","0","--max-ticks","300"]);
+const server = spawn(process.argv[1], ["--port","0","--max-ticks","1200"]);
 const exit = once(server,"exit");
 try {
   const [line] = await once(server.stdout,"data");
@@ -324,8 +366,38 @@ try {
   }
   assert.ok(new Uint32Array(presented.buffer).indexOf(0xffffffff) > center);
   session.stop();
+  // The client world starts empty. Only a server welcome followed by
+  // replication supplies a player entity and advances prediction.
+  const dev = spawn(process.argv[3]+"/dev-client", ["--connect","127.0.0.1:"+port,
+    "--name","Ada","--headless","--ticks","10"],{cwd:process.argv[3],timeout:12000});
+  let report = "", errors = "";
+  dev.stdout.on("data", data => report += data);
+  dev.stderr.on("data", data => errors += data);
+  assert.equal((await once(dev,"exit"))[0],0,errors);
+  assert.match(report,/role=client tick=[1-9]\d* entities=[1-9]\d*/);
+  const native = spawn(process.argv[2], ["--connect","127.0.0.1:"+port,"--ticks","300"],{timeout:12000});
+  let stderr = "", stdout = "";
+  native.stderr.on("data", b => stderr += b);
+  native.stdout.on("data", b => {
+    stdout += b;
+    if (/tick=\d+ /.test(stdout)) server.kill("SIGTERM");
+  });
+  const [code] = await once(native,"exit");
+  assert.match(stdout,/tick=\d+ /);
+  assert.equal(code,1);
+  assert.match(stderr,/disconnect/i);
 } finally {
   server.kill("SIGTERM");
   assert.deepEqual(await exit, [0,null]);
 }
+const silent = createServer(socket => socket.resume());
+silent.listen(0,"127.0.0.1");
+await once(silent,"listening");
+try {
+  const client = spawn(process.argv[2], ["--connect","127.0.0.1:"+silent.address().port,"--ticks","1"],{timeout:8000});
+  let error = "";
+  client.stderr.on("data", b => error += b);
+  assert.equal((await once(client,"exit"))[0],1);
+  assert.match(error,/handshake timeout/i);
+} finally { silent.close(); }
 "#

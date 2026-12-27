@@ -6,19 +6,25 @@ const DEV_CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]"
 const SGL_REV: str = "62df8c6edc7dd3276d36661b3e7da7120774922f"
 
 fn workspace(local: bool) -> str {
-    let http = r#"        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    let web = r#"        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }"#
-    let grants = r#"        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
-"#
-    grants.push(http)
-    if !local {
-        let nested = grants.replace("via: [", "via: [\"mycelium.dev\", ")
-        grants = r#"        Grant { via: ["mycelium.dev", "watch"], caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    let gpu = r#"        Grant { via: ["sgl.r3d", "fidelity"], allow_ffi: true }
+        Grant { via: ["sgl.r3d", "sgl.post_fx"], allow_ffi: true }"#
+    let grants = if local { "$web\n$gpu" } else {
+        let nested = web.replace("via: [", "via: [\"mycelium.dev\", ")
+        let render = gpu.replace("via: [", "via: [\"mycelium.host\", ")
+        let roots = r#"        Grant { via: ["mycelium.dev", "watch"], caps: [.Clock, .Env, .Fs], allow_ffi: true }
         Grant { via: ["mycelium.dev", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-"#
-        grants.push(nested)
-        grants.push("\n$http")
+        Grant { via: ["mycelium.host", "mycelium.client"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Grant { via: ["mycelium.host", "mycelium.render"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Grant { via: ["mycelium.host", "sgl.r3d"], caps: [.Fs], allow_ffi: true }
+        Grant { via: ["mycelium.host", "mycelium.render", "sgl.r2d"], caps: [.Fs], allow_ffi: true }
+        Grant { via: ["mycelium.host", "mycelium.render", "sgl.capture"], caps: [.Fs, .Process] }
+        Grant { via: ["mycelium.host_dev", "mycelium.client_dev"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Grant { via: ["mycelium.host_dev", "mycelium.director"], caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }"#
+        "$roots\n$nested\n$render"
     }
     "Workspace {\n    toolchain: \"0.0.22\"\n    members: [\"pkg/*\", \"shells/*\"]\n    grants: [\n$grants\n    ]\n}\n"
 }
@@ -124,13 +130,37 @@ fn filter_lock(move text: str, roots: [str]) -> str fails { Error } {
     out
 }
 
+// Engine tests are excluded from local snapshots. Their mock GPU exports
+// collide with the real GPU when Blood links a generated client_dev test.
+fn runtime_package(move text:str) -> str fails { Error } {
+    if !text.contains("test_deps") { return move text }
+    let r = LockReader {text:move text}
+    while r.at < r.text.len() {
+        let t = r.token()?
+        if t == "test_deps" {
+            let start = r.start
+            r.expect(":")?
+            r.expect("[")?
+            let depth = 1u64
+            while depth > 0 {
+                let next = r.token()?
+                if next == "[" { depth += 1 } else if next == "]" { depth -= 1 }
+            }
+            return "${r.text[..start]}${r.text[r.at..]}"
+        }
+        if t == "}" && r.text[r.at..].trim().is_empty() { break }
+    }
+    move r.text
+}
+
 // Blood 0.0.22 only resolves .Path to real directories in this workspace.
 // Materialize the selected checkout's runtime sources, without its tests or CLI.
 fn snapshot_engine(mut p: ProjectFiles, engine: str) needs { std.sys.Fs } fails { Error } {
-    for member in ["api", "schema", "ron", "ecs", "world", "sim", "engine", "protocol", "dev", "loader"] {
+    for member in ["api", "schema", "ron", "ecs", "world", "sim", "engine", "protocol", "dev", "loader",
+        "render", "client", "director", "client_dev", "host", "host_dev"] {
         let base = "pkg/$member"
         if kind("${p.root}/$base")?.is_some() { fail problem("engine package already exists: $base") }
-        p.create("$base/package.blood", read("$engine/$base/package.blood")?)?
+        p.create("$base/package.blood", runtime_package(read("$engine/$base/package.blood")?)?)?
         for file in entries("$engine/$base/src")? {
             if file.kind == .File && file.name.ends_with(".blood") && !file.name.ends_with("_tests.blood") {
                 let path = "$base/src/${file.name}"
@@ -141,6 +171,7 @@ fn snapshot_engine(mut p: ProjectFiles, engine: str) needs { std.sys.Fs } fails 
     p.create("pkg/loader/loader_shim.c", read("$engine/pkg/loader/loader_shim.c")?)?
     let lock = filter_lock(read("$engine/package.lock")?, [
         "http", "math", "sgl.core", "sgl.net", "sgl.physics", "watch", "gltf", "mikktspace", "ktx2", "bcdec", "font", "wgsl", "image",
+        "sgl.host","sgl.gpu","sgl.r3d","sgl.r2d","sgl.audio","sgl.input","sgl.capture",
     ])?
     p.create("package.lock", move lock)?
 }
@@ -161,13 +192,13 @@ fn sgl_dep(member: str, extra: str = "") -> str {
 fn package_text(name: str, deps: Vec<str>, shell: bool) -> str {
     let entry = if shell { "\n    entry: \"$name.main\"" } else { "" }
     let caps = match name {
-        "server" | "client" | "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
+        "server" | "client" | "client_web" | "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
         _ => "[]",
     }
     let exports = if name == "game_logic_hot" {
         r#"
     ffi: Ffi { symbols: ["hot_*"], common: Link { c_sources: ["hot_shim.c"], c_flags: ["-DHOT_RUNTIME"] } }"#
-    } else if name == "client" {
+    } else if name == "client_web" {
         r#"
     ffi: Ffi { symbols: ["mycelium_*"], common: Link { c_sources: ["state.c"] } }"#
     } else { "" }
@@ -187,8 +218,13 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
     } else if kind("${p.root}/package.lock")?.is_some() { fail problem("package.lock already exists") }
     p.create("workspace.blood", workspace(local))?
     let title = std.path.file_name_in(std.path.host_flavor(), p.root) ?? "Mycelium Game"
-    let cfg = mycelium.protocol.EngineConfig { title, mcp_port: port }
-    cfg.roles.insert("standalone", mycelium.protocol.RoleConfig { package: "client_dev.main" })
+    let cfg = mycelium.protocol.EngineConfig { title, mcp_port: port, watchdog_ms: 5000 }
+    for role in ["standalone","client","server","web"] {
+        let .Some(current) = cfg.roles.get_view(role) else { continue }
+        let entry = current.to_owned()
+        entry.package.push(".main")
+        cfg.roles.insert(role.clone(),move entry)
+    }
     let text = try { cfg.to_ron_pretty()? } catch { e => fail problem(e.message) }
     p.create("engine.ron", move text)?
     let api = dependency(engine, "api")
@@ -203,29 +239,30 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
     p.create("pkg/game_logic_hot/hot_shim.c", ADAPTER.clone())?
     p.create("pkg/game_logic_hot/package.blood", package_text("game_logic_hot", [game.clone(), api.clone()], false))?
     p.create("pkg/game_logic_hot/src/hot.blood", HOT.clone())?
-    for name in ["server", "client", "client_dev"] {
-        let deps: Vec<str> = [dependency(engine, "engine", ", caps: [.Clock, .Net, .Random, .Scheduler]"), game.clone()]
-        if name == "client_dev" {
-            deps.push(dependency(engine, "protocol"))
-            deps.push(dependency(engine, "ecs"))
-            deps.push(dependency(engine, "ron"))
-            deps.push(dependency(engine, "schema"))
-            p.create("shells/client_dev/src/replay.blood", REPLAY.clone())?
-            deps.push(dependency(engine, "loader", ", allow_ffi: true"))
-            deps.push(dependency(engine, "api"))
-            deps.push(r#"Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }"#)
+    for name in ["server", "client", "client_dev","client_web"] {
+        let deps: Vec<str> = [game.clone()]
+        if name != "client" { deps.push(dependency(engine, "engine", ", caps: [.Clock, .Net, .Random, .Scheduler]")) }
+        if name == "client" || name == "client_dev" {
+            let host = if name == "client" { "host" } else { "host_dev" }
+            deps.push(dependency(engine,host,", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"))
+            for member in ["host","gpu","audio","input"] { deps.push(sgl_dep(member,", allow_ffi: true")) }
+            if name == "client_dev" {
+                for member in ["protocol","ecs","ron","schema","api"] { deps.push(dependency(engine,member)) }
+                deps.push(dependency(engine,"sim",", caps: [.Clock, .Net, .Random, .Scheduler]"))
+                p.create("shells/client_dev/src/replay.blood", REPLAY.clone())?
+                deps.push(dependency(engine, "loader", ", allow_ffi: true"))
+            }
         } else {
             for member in ["schema","api","ecs","world","ron"] { deps.push(dependency(engine, member)) }
             deps.push(dependency(engine,"sim",", caps: [.Clock, .Net, .Random, .Scheduler]"))
             deps.push(sgl_dep("net", ", caps: [.Clock, .Net, .Random, .Scheduler]"))
             p.create("shells/$name/src/bundle.blood","namespace $name\n$BUNDLE")?
         }
-        if name == "client" {
-            p.create("shells/client/state.c", STATE.clone())?
-            p.create("shells/client/src/web.blood", WEB.clone())?
-        }
-        p.create("shells/$name/package.blood", package_text(name, deps, true))?
-        p.create("shells/$name/src/main.blood", shell_source(name))?
+        if name == "client_web" {
+            p.create("shells/client_web/state.c", STATE.clone())?
+            p.create("shells/client_web/src/web.blood", WEB.clone())?
+        } else { p.create("shells/$name/src/main.blood", shell_source(name))? }
+        p.create("shells/$name/package.blood", package_text(name, deps, name != "client_web"))?
     }
     let dev = dependency(engine, "dev", ", allow_ffi: true, caps: $DEV_CAPS")
     p.create("shells/dev/package.blood", package_text("dev", [dev], true))?
@@ -299,6 +336,10 @@ pub fn run_system<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(index
             q.insert(actor, ids[0], row)
         })
     }
+}
+
+pub fn step_probe<W: mycelium.api.WorldView>(_world: W, _index:u64, _tick:u64) -> Option<mycelium.api.ProbeOutcome> {
+    .None
 }
 
 pub fn visit_actors<W: mycelium.api.WorldView>(w: W, visit: (f32,f32) -> ()) {

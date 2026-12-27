@@ -129,13 +129,13 @@ test "stationary RMB look and keyboard focus publish the changed camera directio
         s.outgoing.clear()
         cycle(mut s,[.MouseButton { button:1,down:true,x:80.0,y:40.0 },
             .PointerMove { x:120.0,y:60.0,dx:40.0,dy:20.0 },.MouseButton { button:1,down:false,x:120.0,y:60.0 }])?
-        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })?
+        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })?
         let turned = s.director.camera.pose.local.rotation.mul_vec3(math.Vec3.new(0.0,0.0,-1.0))
         assert turned != forward && s.director.camera.pose.local.position == pose.local.position
         assert s.outgoing.any({ m => m is .DirectorFocus { inner } && inner.camera_local == pose.local.position && inner.camera_forward == turned })
         s.outgoing.clear()
         cycle(mut s,[press(.KeyF)])?
-        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })?
+        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })?
         assert s.outgoing.any({ m => m is .DirectorFocus { inner } && inner.camera_forward.sub(math.Vec3.X).length() < 0.0001 })
     }
 }
@@ -207,5 +207,27 @@ test "FilesChanged replaces a live prop using loadable model bytes and retains i
         assert s.session.bridge.render_status().failed_uploads == 0
         DevSession.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "focus and key releases survive hidden gameplay and director frames" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        let hash = mycelium.schema.fnv1a_64("move_forward")
+        for director in [false,true] {
+            if director { s.toggle() }
+            cycle(mut s,[press(.KeyW)])?
+            assert if director { s.director.flight.forward } else { s.session.sim.world.input().action(0,hash).held }
+            let hidden = frame()
+            if !director { hidden.target.size = [0,0] }
+            let events = [mycelium.client.Event.Focus {focused:false},up(.KeyW),.Occluded {occluded:director}]
+            assert s.step_frame(events,.None,[],hidden,{ _,_,_,_,_ => })? == .SkippedOccluded
+            assert !s.session.status().focused && !s.director.flight.forward
+            cycle(mut s,[.Occluded {occluded:false},.Focus {focused:true}])?
+            assert !s.session.sim.world.input().action(0,hash).held
+        }
     }
 }

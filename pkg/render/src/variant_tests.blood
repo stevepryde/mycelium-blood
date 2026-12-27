@@ -50,7 +50,7 @@ test "repeated nonempty deformation samples skip SGL posing until a weight chang
         assert b.scene.instance(instance)?.local_bounds[1].x > first
     }
 }
-test "decoded sprite and mesh bytes govern admission even when the file fits" {
+test "oversized sprite and mesh uploads each make progress on an empty frame" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
         let b = test_bridge()?
@@ -62,15 +62,9 @@ test "decoded sprite and mesh bytes govern admission even when the file fits" {
         sprites.sprites.push(Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {texture}})
         b.budget.max_upload_bytes_per_frame = 1
         b.prepare(sprites,a,[],test_frame(),[])?
-        assert b.status.pending == 1 && b.status.upload_bytes == 0 && b.canvas.draws.screen.is_empty()
-        b.budget.max_upload_bytes_per_frame = 4096
-        b.prepare(sprites,a,[],test_frame(),[])?
         assert b.status.upload_bytes == 4096 && b.canvas.draws.screen.len() == 1
         let f = asset_actor(mut a)?
         b.budget.max_upload_bytes_per_frame = glb().len()
-        b.prepare(f,a,[],test_frame(),[])?
-        assert b.status.pending == 1 && b.status.upload_bytes == 0 && b.instance(f.actors[0].id).is_none()
-        b.budget.max_upload_bytes_per_frame = 8192
         b.prepare(f,a,[],test_frame(),[])?
         assert b.status.upload_bytes > glb().len() && b.instance(f.actors[0].id).is_some()
     }
@@ -198,8 +192,8 @@ test "ray emission separates previously shared actors and retires after unbindin
     }
 }
 
-fn textured_triangle() -> Vec<u8> fails { image.Error } {
-    let pixels = png()?
+fn textured_triangle(side:u32 = 32) -> Vec<u8> fails { image.Error } {
+    let pixels = image.png_encode(image.Image {w:side,h:side,pixels:Vec.filled(side.to_u64()*side.to_u64()*4,255u8)})?
     let size = 60+pixels.len()
     let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":SIZE}],
       "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":LENGTH}],
@@ -223,25 +217,24 @@ fn textured_triangle() -> Vec<u8> fails { image.Error } {
     bytes.put_u32_le(8,bytes.len().to_u32())
     move bytes
 }
-test "a textured GLB defers both mip chains before any texture write" {
+test "a GLB over eight MiB admits both mip chains alone and defers the next asset" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
         let b = test_bridge()?
         errdefer RenderBridge.release(move b)
         let a = mycelium.render.AssetSource.new()
         let f = asset_actor(mut a)?
-        a.put(f.actors[0].mesh.asset,textured_triangle()?)
-        let uploads = sgl.gpu_mock.Record.uploads()
+        a.put(f.actors[0].mesh.asset,textured_triangle(1024)?)
+        let second = mycelium.schema.AssetId {value:2}
+        a.put(second,textured_triangle()?)
+        let id = mycelium.schema.EntityId.new(4,1).get()?
+        f.actors.push(Actor {id,mesh:mycelium.api.Mesh3d {asset:second}})
         let bytes = sgl.gpu_mock.Record.upload_bytes()
-        b.budget.max_upload_bytes_per_frame = 9000
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.status.pending == 1 && b.status.upload_bytes == 0 && b.instance(f.actors[0].id).is_none()
-        assert sgl.gpu_mock.Record.uploads() == uploads
-        b.budget.max_upload_bytes_per_frame = 12000
+        assert sgl.gpu_mock.Record.upload_bytes()-bytes > 8388608
+        assert b.instance(f.actors[0].id).is_some() && b.instance(id).is_none() && b.status.pending == 1
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.instance(f.actors[0].id).is_some() && b.status.pending == 0
-        assert sgl.gpu_mock.Record.upload_bytes()-bytes == 10920
-        assert b.status.upload_bytes == sgl.gpu_mock.Record.upload_bytes()-bytes+3*72+3*4
+        assert b.instance(id).is_some() && b.status.pending == 0 && b.status.failed_uploads == 0
         RenderBridge.release(move b)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -371,6 +364,33 @@ test "GLB revisions swap live geometry only after admission and reuse the warmed
         }
         assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
         RenderBridge.release(move b)
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "sprite revision changes replace or evict cached images without leaking GPU resources" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let texture = mycelium.schema.AssetId {value:19}
+        f.sprites.push(Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {texture}})
+        for color in [[255u8,0,0,255],[0u8,255,0,255]] {
+            a.put(texture,encode_png(color,1,1)?)
+            b.prepare(f,a,[],test_frame(),[])?
+            assert b.status.upload_bytes == 4 && b.canvas.draws.screen.len() == 1
+            let heap = std.perf.heap_allocs()
+            let gpu = sgl.gpu_mock.Record.resources()
+            for _ in 0..12 { b.prepare(f,a,[],test_frame(),[])? }
+            assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+            assert b.status.upload_bytes == 0 && b.status.failed_uploads == 0
+        }
+        a.remove(texture)
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.failed_uploads == 1 && b.canvas.draws.screen.is_empty()
+        b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
 }

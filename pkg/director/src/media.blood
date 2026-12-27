@@ -19,6 +19,11 @@ pub fn Readback.pick(frame: Readback,r: ViewRequest,x: u32,y: u32,size: f32) -> 
     mycelium.render.gpu.pick_pixel(x,y,r.width,r.height,frame.ids,frame.depth,
         if frame.normals.is_empty() { .None } else { .Some(frame.normals.view_of()) },r.camera,frame.origin,size,frame.sources)
 }
+priv fn still(s:mycelium.sim.Simulation,r:ViewRequest,
+    capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>) -> Result<Readback,Error> {
+    let empty = Vec.new<u8>()
+    capture(mycelium.render.CaptureFrame {sim:s},r,mut empty)
+}
 priv fn request(d: Director,a: std.json.Value,size: f32) -> ViewRequest fails { Error } {
     let camera = d.camera.clone()
     let pose = a.get("pose") ?? a.clone()
@@ -40,7 +45,7 @@ priv fn request(d: Director,a: std.json.Value,size: f32) -> ViewRequest fails { 
     ViewRequest { camera,width: count(a,"width",384,64,2048)?.to_u32(),height: count(a,"height",384,64,2048)?.to_u32(),
         include_hud: field(a,"include_hud").as_bool() ?? false }
 }
-fn pick(s: mycelium.sim.Simulation,d: Director,a: std.json.Value,previous:Option<Observation>,capture: (mycelium.sim.Simulation,ViewRequest) -> Result<Readback,Error>) -> std.json.Value fails { Error } {
+fn pick(s: mycelium.sim.Simulation,d: Director,a: std.json.Value,previous:Option<Observation>,capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>) -> std.json.Value fails { Error } {
     let r = request(d,a,s.world.chunk_size())?
     let view_name = field(a,"view").as_str() ?? "agent"
     if view_name != "agent" && view_name != "director" { fail invalid("invalid view") }
@@ -54,7 +59,7 @@ fn pick(s: mycelium.sim.Simulation,d: Director,a: std.json.Value,previous:Option
     let y = count(a,"y",std.u64.MAX,0,r.height.to_u64()-1)?.to_u32()
     let selected = if !r.director && previous is .Some(last) && last.request.width == r.width && last.request.height == r.height && !last.frame.ids.is_empty() {
         last.frame.pick(r,x,y,s.world.chunk_size())
-    } else { image_data(capture(s,r))?.pick(r,x,y,s.world.chunk_size()) }
+    } else { image_data(still(s,r,capture))?.pick(r,x,y,s.world.chunk_size()) }
     let .Some(h) = selected else { return .Null }
     obj([("entity",entity_json(h.entity)),("lineage",uint(h.lineage.value.to_u64())),("lineage_info",json(origin(s,h.lineage).to_json())?),
         ("world_pos",pos_json(h.world_pos)),("normal",vec_json(h.normal)),("depth",number(h.depth))])
@@ -97,7 +102,7 @@ priv fn channel(frame: Readback,r: ViewRequest,key: str,d: Director,size: f32) -
     move out
 }
 fn observe(s: mycelium.sim.Simulation,d: Director,a: std.json.Value,mut previous: Option<Observation>,
-    capture: (mycelium.sim.Simulation,ViewRequest) -> Result<Readback,Error>) -> mycelium.protocol.ToolOutcome fails { Error } {
+    capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>) -> mycelium.protocol.ToolOutcome fails { Error } {
     let size = s.world.chunk_size()
     let r = request(d,a,size)?
     let center = if a.get_view("pin").is_some() { d.position(a)? } else { mycelium.api.WorldPos3d { chunk:r.camera.pose.chunk,
@@ -146,7 +151,7 @@ fn observe(s: mycelium.sim.Simulation,d: Director,a: std.json.Value,mut previous
     }
     for cam in cameras {
         r.camera = cam.clone()
-        let frame = image_data(capture(s,r))?
+        let frame = image_data(still(s,r,capture))?
         frame.collect_boxes(s)
         frames.push(move frame)
     }
@@ -166,7 +171,7 @@ fn observe(s: mycelium.sim.Simulation,d: Director,a: std.json.Value,mut previous
     .Ok(move content)
 }
 fn clip(s: mycelium.sim.Simulation,recorded: mycelium.sim.Simulation,d: Director,a: std.json.Value,root: str,assets: mycelium.render.AssetSource,
-    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,ViewRequest) -> Result<Readback,Error>) -> std.json.Value needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.render.CaptureFrame,ViewRequest,mut [u8]) -> Result<Readback,Error>) -> std.json.Value needs { std.sys.Fs,std.sys.Process } fails { Error } {
     let branch = s.fork()
     defer mycelium.sim.Simulation.release(move branch)
     let audio = mycelium.render.AudioBridge.offline()
@@ -201,9 +206,7 @@ fn clip(s: mycelium.sim.Simulation,recorded: mycelium.sim.Simulation,d: Director
         replay_inputs(mut config,recorded,s.world.tick())?
     }
     let manifest = mycelium.render.capture_clip(mut branch,mut audio,assets,config,run,{ _,sim,mut pixels =>
-        let frame = image_data(capture(sim,r))?
-        if frame.rgba.len() != pixels.len() { fail invalid("wrong clip dimensions") }
-        let _ = std.slice.copy_bytes(mut pixels,frame.rgba)
+        let frame = image_data(capture(sim,r,mut pixels))?
         frame.telemetry
     }) ?? fail invalid("clip capture failed")
     json(manifest.to_json())?

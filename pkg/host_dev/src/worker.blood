@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.host_dev
+
+@derive(Copy)
+struct Workers<G> { game:G }
+impl<G:Game> mycelium.client_dev.ExperimentHost for Workers<G> {
+    fn system(host:Workers<G>,i:u64,f:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],
+        mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+        Game.system(host.game,i,f,ids,mut v,mut q)
+    }
+    fn probe(host:Workers<G>,mut sim:mycelium.sim.Simulation,i:u64,tick:u64) -> Option<mycelium.api.ProbeOutcome> {
+        Game.probe(host.game,mut sim,i,tick)
+    }
+}
+
+fn failure(msg:str) -> mycelium.director.Error { mycelium.director.Error {message:msg.clone()} }
+
+fn readback(move p:mycelium.host.Pixels) -> mycelium.director.Readback {
+    mycelium.director.Readback {rgba:move p.rgba,ids:move p.ids,depth:move p.depth,normals:move p.normals,
+        sources:move p.sources,origin:p.origin,telemetry:p.telemetry}
+}
+fn capture(mut renderer:mycelium.host.Capture,assets:mycelium.render.AssetSource,frame:mycelium.render.CaptureFrame,
+    r:mycelium.director.ViewRequest,mut pixels:[u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>
+    needs { sgl.gpu.Driver,sgl.host.Native } {
+    let copy = frame.sim.fork()
+    defer copy.release()
+    let scene = mycelium.render.gpu.Presentation.new()
+    scene.extract(mut copy,true)
+    if (try renderer.submit(scene,assets,r.camera,[r.width,r.height],false)) is .Err(e) { return .Err(failure(e.path)) }
+    match try renderer.collect(r.camera,mut pixels) {
+        .Ok(.Some(p)) => .Ok(readback(move p)),
+        .Ok(.None) => .Err(failure("incomplete readback")),
+        .Err(e) => .Err(failure(e.path)),
+    }
+}
+
+fn render_clip(mut c:mycelium.host.Capture,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
+    size:[u32;2],mut rgba:[u8]) -> mycelium.render.GpuTelemetry
+    needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
+    c.submit(scene,assets,scene.primary,size,true)?
+    loop {
+        if c.collect(scene.primary,mut rgba)? is .Some(p) {
+            return p.telemetry ?? fail std.sys.io(.Invalid,"capture telemetry")
+        }
+    }
+}
+
+fn clip_worker() needs { std.sys.Stdio,sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
+    let c = mycelium.host.Capture.new()
+    defer c.release()
+    let scene = mycelium.render.gpu.Presentation.new()
+    let assets = mycelium.render.AssetSource.new()
+    let input = std.bytes.Bytes.new()
+    let header = Vec.zeroed_u8(48)
+    let rgba = Vec.new<u8>()
+    loop {
+        input.clear()
+        while input.len() < 8 {
+            if std.sys.Stdio.read_in_max(mut input,8-input.len())? == 0 { return }
+        }
+        let length = std.bytes.load_u64_le(input,0)
+        input.clear()
+        while input.len() < length {
+            if std.sys.Stdio.read_in_max(mut input,length-input.len())? == 0 { return }
+        }
+        let size = mycelium.client_dev.decode_frame(input,mut scene,mut assets) ?? fail std.sys.io(.Invalid,"clip data")
+        if size[0] > 16384 || size[1] > 16384 { fail std.sys.io(.Invalid,"clip dimensions") }
+        rgba.resize_u8(size[0].to_u64()*size[1].to_u64()*4,0)
+        match try render_clip(mut c,scene,assets,size,mut rgba) {
+            .Err(e) => {
+                header.put_u32_le(0,e.path.len().to_u32())
+                std.sys.Stdio.write_out(header)?
+                std.sys.Stdio.write_out(e.path)?
+                return
+            },
+            .Ok(g) => {
+                header.put_u32_le(4,g.draws)
+                header.put_u64_le(8,g.frame)
+                header.put_u64_le(16,g.triangles)
+                header.put_u64_le(24,g.instances)
+                header.put_u64_le(32,g.chunks)
+                header.put_u64_le(40,(g.gpu_ms ?? -1.0).to_bits())
+                std.sys.Stdio.write_out(header)?
+                std.sys.Stdio.write_out(rgba)?
+            },
+        }
+    }
+}

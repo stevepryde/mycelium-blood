@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.host_dev
+
+pub trait Game {
+    fn system(game:Self,i:u64,f:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],
+        mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer)
+    fn probe(game:Self,mut sim:mycelium.sim.Simulation,i:u64,tick:u64) -> Option<mycelium.api.ProbeOutcome>
+}
+
+fn collect(mut p:mycelium.host.Project,dir:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with(".") { continue }
+        let path = "$dir/${entry.name}"
+        if entry.kind == .Dir { collect(mut p,path)? }
+        else if entry.kind == .File { p.add(path,std.sys.Fs.read(path)?)? }
+    }
+}
+
+fn hover(mut s:mycelium.client_dev.DevSession,n:mycelium.host.NativeGpu,mut staging:mycelium.host.Readback)
+    needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
+    if s.director.mode == .Playing || s.session.bridge.diagnostic_target(0,.SourceId).is_none() { return }
+    let camera = s.director.camera.clone()
+    let pixels = mycelium.host.Pixels {}
+    if s.picking.take() is .Some(previous) {
+        pixels.ids = move previous.frame.ids
+        pixels.depth = move previous.frame.depth
+        pixels.normals = move previous.frame.normals
+        pixels.sources = move previous.frame.sources
+    }
+    staging.hover(n,s.session.bridge,camera,mut pixels)?
+    let request = mycelium.director.ViewRequest {camera,width:s.session.size[0],height:s.session.size[1],director:true}
+    s.picking = .Some(mycelium.director.Observation {request,frame:readback(move pixels)})
+}
+
+fn poll_network<G:Game>(mut peer:mycelium.host.Network,mut session:mycelium.client.Session,mut loader:mycelium.loader.LogicLoader,game:G)
+    -> bool needs { std.sys.Clock,mycelium.loader.Native } fails { std.sys.IoError } {
+    peer.poll(mut session,{ i,f,ids,mut v,mut q =>
+        if loader.is_loaded() {
+            if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
+        } else { Game.system(game,i,f,ids,mut v,mut q) }
+    })?
+}
+
+@inline
+fn drive<G:Game>(mut dev:mycelium.client_dev.DevSession,mut n:mycelium.host.NativeGpu,game:G,o:mycelium.host.Launch,
+    poll:(mut mycelium.client_dev.DevSession) -> Result<bool,std.sys.IoError>)
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Stdio,mycelium.loader.Native,
+        sgl.host.Native,sgl.gpu.Driver,sgl.audio.Driver,sgl.input.Driver } fails { std.sys.IoError } {
+    let staging = mycelium.host.Readback.new()
+    defer staging.release()
+    let still = mycelium.host.Capture.new()
+    defer still.release()
+    let network = !o.connect.is_empty()
+    let hz = if network { dev.session.sim.world.tick_hz() } else { 60u32 }
+    let steps = 0u64
+    while !dev.shutdown && steps < (o.ticks ?? std.u64.MAX) {
+        let before = dev.session.sim.world.tick()
+        let advanced = match poll(mut dev) { .Ok(value) => value, .Err(e) => fail e }
+        let active = n.begin(mut dev.session,network)?
+        let dt = active.frame.dt_seconds
+        let result = try dev.step_frame(n.events,n.pad(),[],active.frame,{ i,f,ids,mut v,mut q =>
+            Game.system(game,i,f,ids,mut v,mut q)
+        },network)
+        let submitted = n.end(move active,mut dev.session,result is .Ok(.Rendered))
+        if result is .Err(e) { fail std.sys.io(.Invalid,e.message) }
+        if result is .Ok(.Closed) { break }
+        if result is .Ok(.Rendered) {
+            if !dev.settle_frame(submitted) || !submitted { fail std.sys.io(.Invalid,"GPU submission") }
+            if !o.headless { hover(mut dev,n,mut staging)? }
+        }
+        dev.session.pump_audio(dt)
+        if result is .Ok(.LoadingGate) {
+            let status = dev.session.bridge.render_status()
+            if status.failed_uploads != 0 { fail std.sys.io(.Invalid,"GPU asset upload failed") }
+            n.loading_progress(status.pending)?
+        }
+        dev.pump({ i,f,ids,mut v,mut q => Game.system(game,i,f,ids,mut v,mut q) },
+            { mut sim,i,tick => Game.probe(game,mut sim,i,tick) },
+            { frame,r,assets,mut pixels => capture(mut still,assets,frame,r,mut pixels) })?
+        if advanced || (!network && dev.session.sim.world.tick() != before) { steps += 1 }
+        if o.ticks == .Some(steps) {
+            let world = dev.session.sim.world
+            let role = if world.role() == .Client { "client" } else { "standalone" }
+            std.sys.Stdio.write_out("role=$role tick=${world.tick()} entities=${world.entities().len()}\n")?
+            break
+        }
+        if !dev.shutdown { n.pace(hz) }
+    }
+}
+
+fn start<G:Game + std.Shareable + std.Copy>(manifest:mycelium.api.ModuleManifest,game:G)
+    needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Stdio,std.tasks.Tasks,mycelium.loader.Native,
+        sgl.host.Native,sgl.gpu.Driver,sgl.audio.Driver,sgl.input.Driver } fails { std.sys.IoError } {
+    let o = mycelium.host.launch()?
+    let text = std.sys.Fs.read_text("engine.ron") ?? fail std.sys.io(.Invalid,"engine.ron")
+    let project = mycelium.host.Project.new(o,text)?
+    for dir in ["world/prefabs","world/regions","world/tuning","shaders","assets"] { collect(mut project,dir)? }
+    let module = manifest.clone()
+    if std.sys.Env.var("MYCELIUM_HOST_COMPILER") is .Some(version) {
+        module.header = mycelium.api.LogicModuleHeader.for_compiler(version)
+    }
+    project.config.header = module.header
+    let n = mycelium.host.NativeGpu.open(project.title,mut project.config)?
+    defer n.release()
+    let role:mycelium.api.SimRole = if o.connect.is_empty() { .Standalone } else { .Client }
+    let s = mycelium.client_dev.DevSession.new(n.context,project.config,role) ?? fail std.sys.io(.Invalid,"dev session")
+    defer s.release()
+    if role == .Client {
+        let _ = s.session.sim.apply_module_manifest(module) ?? fail std.sys.io(.Invalid,"network manifest")
+    } else if !mycelium.host.mount(mut s.session.sim,project.world,module) { fail std.sys.io(.Invalid,"project world") }
+    s.session.assets = move project.assets
+    s.drawer.discover(".",mut s.session.sim.world) ?? fail std.sys.io(.Invalid,"world/tuning")
+    mycelium.director.record_history(mut s.session.sim)
+    s.connect(project.title)?
+    s.with_workers(Workers<G> {game},{ mut dev =>
+        if role == .Client {
+            mycelium.host.with_server(o,project.config,{ mut peer =>
+                try drive(mut dev,mut n,game,o,{ mut live =>
+                    try poll_network(mut peer,mut live.session,mut live.loader,game)
+                })
+            })?
+        } else { drive(mut dev,mut n,game,o,{ _ => .Ok(false) })? }
+    })
+}
+
+pub fn run_dev<G:Game + std.Shareable + std.Copy>(manifest:mycelium.api.ModuleManifest,game:G)
+    needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Stdio,std.tasks.Tasks,
+        mycelium.loader.Native,sgl.host.Native,sgl.gpu.Driver,sgl.audio.Driver,sgl.input.Driver } {
+    if std.os.args() == ["--capture-worker"] {
+        if (try clip_worker()) is .Err(e) { std.sys.Stdio.eprintln(e.path); std.sys.Process.exit(1) }
+        return
+    }
+    if (try start(manifest,game)) is .Err(e) {
+        std.sys.Stdio.eprintln("client_dev: ${e.path}: ${e.kind}")
+        std.sys.Process.exit(1)
+    }
+}

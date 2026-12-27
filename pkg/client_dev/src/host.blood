@@ -36,8 +36,15 @@ priv fn cached_asset(root:str,path:str,source:[u8],glb:bool) -> Option<Vec<u8>> 
 
 priv fn DevSession.reload(mut s: DevSession,path: str) needs { std.sys.Fs,sgl.gpu.Driver } fails { mycelium.director.Error } {
     if path.starts_with("/") || path.contains("..") { fail error("invalid content path") }
-    let bytes = std.sys.Fs.read(mycelium.director.project_path(s.tools.root,path)?) ?? fail error("cannot read $path")
     let id = mycelium.schema.AssetId.from_path(path)
+    let file = mycelium.director.project_path(s.tools.root,path)?
+    let bytes = match try std.sys.Fs.read(file) {
+        .Ok(data) => move data,
+        .Err(e) => {
+            if e.kind == .NotFound && path.starts_with("assets/") { s.session.assets.remove(id) }
+            fail error("cannot read $path")
+        },
+    }
     if path.starts_with("assets/") {
         let glb = std.text.ascii_lower_str(path).ends_with(".glb")
         if cached_asset(s.tools.root,path,bytes,glb) is .Some(cached) { bytes = move cached }
@@ -70,10 +77,11 @@ priv fn DevSession.diagnostic(mut s: DevSession,message: str,file: Option<str>) 
     s.outgoing.push(.Diagnostic(mycelium.protocol.WireDiagnostic { severity:.Error,message:message.clone(),file:file.clone() }))
 }
 pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessage,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
-    probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     needs { std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native } {
     match msg {
         .Request { id,tool,args } => {
+            s.session.request_timing = true
             let target = if args.get_view("target") is .Some(v) { v.as_str() ?? "" } else { "live" }
             let forked = target != "live" && target != s.tools.process_id
             if !target.is_empty() && (tool == "capture_clip" || tool == "sim_batch" || tool == "replay_tape" ||
@@ -105,6 +113,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
         .SwapLogic { generation,dylib_path } => {
             match try s.loader.swap_and_migrate(mut s.session.sim.world,generation,dylib_path) {
                 .Ok(report) => {
+                    s.session.request_timing = true
                     s.logic_path = dylib_path.clone()
                     s.leave_preview()
                     s.pool.clear()
@@ -120,6 +129,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
             }
         },
         .FilesChanged(paths) => {
+            s.session.request_timing = true
             for path in paths {
                 if path.starts_with("world/tuning/") || s.drawer.sources.any({ src => src.path == path || src.path == "${s.tools.root}/$path" }) {
                     s.discover_tuners()
@@ -138,9 +148,9 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
 }
 priv fn dispatch(mut tools: mycelium.director.ToolDispatcher,mut sim: mycelium.sim.Simulation,assets:mycelium.render.AssetSource,mut pool: mycelium.director.ForkPool,
     mut d: mycelium.director.Director,mut drawer: mycelium.director.TunerDrawer,mut loader: mycelium.loader.LogicLoader,
-    mut outgoing:Vec<mycelium.protocol.GameMessage>,request: mycelium.director.Request,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    mut outgoing:Vec<mycelium.protocol.GameMessage>,request: mycelium.director.Request,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
-    if !loader.is_loaded() { return tools.dispatch(mut sim,mut pool,mut d,mut drawer,assets,request,run,probe,capture) }
+    if !loader.is_loaded() { return tools.dispatch(mut sim,mut pool,mut d,mut drawer,assets,request,run,probe,{ world,r,mut pixels => capture(world,r,assets,mut pixels) }) }
     let faults = std.sync.Mutex.new(Vec.new<mycelium.protocol.GameMessage>())
     defer {
         for msg in std.sync.Mutex.into_inner(move faults) { outgoing.push(msg.clone()) }
@@ -155,9 +165,9 @@ priv fn dispatch(mut tools: mycelium.director.ToolDispatcher,mut sim: mycelium.s
     },{ mut sim,index,tick =>
 
         hot_probe(shared,faults,mut sim,index,tick)
-    },capture)
+    },{ world,r,mut pixels => capture(world,r,assets,mut pixels) })
 }
-pub fn DevSession.pump(mut s: DevSession,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+pub fn DevSession.pump(mut s: DevSession,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     needs { std.sys.Net,std.sys.Random,std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native }
     fails { std.sys.IoError } {
     s.collect_workers()

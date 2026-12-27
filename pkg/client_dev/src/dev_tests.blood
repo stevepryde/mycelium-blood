@@ -133,7 +133,7 @@ test "host handles failed swap, asset refresh, request, heartbeat and shutdown w
             mycelium.protocol.HostMessage.Request { id:8,tool:"step_sim",args:std.json.Value.parse("{\"ticks\":2}")? },
             mycelium.protocol.HostMessage.HeartbeatPing(9),mycelium.protocol.HostMessage.Shutdown]
         for m in messages {
-            s.handle_host(m,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+            s.handle_host(m,{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
         }
         assert s.outgoing[0] is .Diagnostic(_) && s.loader.generation() == 0 && s.director.pill()
         assert s.session.assets.resolve_bytes(mycelium.schema.AssetId.from_path("scene.ron")).is_some()
@@ -152,7 +152,7 @@ test "native trap rolls back the tick, skips the faulting system and resumes aft
         defer DevSession.release(move s)
         let first = mycelium.loader.fixture(dir,"SYSTEM_TRAP")?
         let second = mycelium.loader.fixture(dir,"VALID")?
-        s.handle_host(.SwapLogic { generation:1,dylib_path:first },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+        s.handle_host(.SwapLogic { generation:1,dylib_path:first },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
         assert s.loader.generation() == 1
         let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
         let .Some(cid) = s.session.sim.world.resolve_id("health") else { assert false; return }
@@ -166,7 +166,7 @@ test "native trap rolls back the tick, skips the faulting system and resumes aft
         let row = [0u8;4]
         assert s.tick() == 1 && s.session.sim.world.read_raw(actor,cid,mut row) && row[0] == 44
         let resources = sgl.gpu_mock.Record.resources()
-        s.handle_host(.SwapLogic { generation:2,dylib_path:second },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+        s.handle_host(.SwapLogic { generation:2,dylib_path:second },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
         assert s.loader.generation() == 2 && sgl.gpu_mock.Record.resources() == resources
         cycle(mut s,[])?
         assert s.session.sim.world.read_raw(actor,cid,mut row) && row[0] == 37
@@ -182,7 +182,7 @@ test "a blocked offscreen worker leaves the control loop and live tick responsiv
         defer DevSession.release(move s)
         s.tools.root = dir.path().clone()
         let library = mycelium.loader.fixture(dir,"STEADY")?
-        s.handle_host(.SwapLogic { generation:1,dylib_path:library },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+        s.handle_host(.SwapLogic { generation:1,dylib_path:library },{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
         assert s.loader.is_loaded()
         s.outgoing.clear()
         let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
@@ -205,11 +205,14 @@ test "a blocked offscreen worker leaves the control loop and live tick responsiv
                 jobs.close()
                 std.tasks.Task.join_ok(move task)
             }
-            s.submit(42,"capture_clip","live",std.json.Value.parse("{\"duration_ticks\":2,\"width\":64,\"height\":64}")?)
+            let key = mycelium.schema.AssetId.from_path("assets/triangle.glb")
+            s.session.assets.put(key,[7u8])
+            s.submit(42,"capture_clip","live",std.json.Value.parse("{\"duration_ticks\":6,\"width\":64,\"height\":64}")?)
             assert entered.recv_timeout(3000000000) is .Ok(45)
+            s.session.assets.put(key,[0u8])
             let row = [0u8;4]
             assert s.session.sim.world.read_raw(actor,cid,mut row) && row[0] == 44
-            s.handle_host(.HeartbeatPing(7),{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_ => .Err(error("no capture")) })
+            s.handle_host(.HeartbeatPing(7),{ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })
             assert s.outgoing[0] is .HeartbeatPong { seq:7,tick:0 }
             proceed.close()
             let .Ok(done) = s.completed.recv_timeout(3000000000) else { assert false; return }
@@ -222,10 +225,16 @@ test "a blocked offscreen worker leaves the control loop and live tick responsiv
 priv fn blocked_capture(jobs:std.sync.Channel<Experiment>,
     entered:std.sync.Channel<u64>,proceed:std.sync.Channel<u64>,actor:mycelium.schema.EntityId,cid:mycelium.schema.ComponentId)
     needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
-    serve_experiments(jobs,{ _,_,_,_,_ => },{ _,_,_ => .None },{ sim,r =>
+    let frames = 0u64
+    serve_experiments(jobs,{ _,_,_,_,_ => },{ _,_,_ => .None },{ frame,_,assets,mut rgba =>
         let row = [0u8;4]
-        if sim.world.read_raw(actor,cid,mut row) { let _ = entered.try_send(row[0].to_u64()) }
+        if frames == 0 && frame.sim.world.read_raw(actor,cid,mut row) { let _ = entered.try_send(row[0].to_u64()) }
         let _ = try proceed.recv()
-        .Ok(mycelium.director.Readback { rgba:Vec.filled(r.width.to_u64()*r.height.to_u64()*4,9u8) })
+        let key = mycelium.schema.AssetId.from_path("assets/triangle.glb")
+        assert assets.resolve_bytes(key) is .Some(data) && data[0] == 7
+        frames += 1
+        for v in mut rgba { v = 9 }
+        .Ok(mycelium.director.Readback { rgba:[] })
     })
+    assert frames == 3
 }

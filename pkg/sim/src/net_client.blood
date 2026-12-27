@@ -5,7 +5,7 @@ struct Prediction {
     input: PlayerInputFrame = PlayerInputFrame {}, digest: Option<sgl.core.Digest> = .None,
 }
 pub linear struct NetClient {
-    pub sim: Simulation, pub welcome: Option<ServerWelcome> = .None,
+    pub sim: Simulation, pub disconnected: bool = false, pub welcome: Option<ServerWelcome> = .None,
     pub rejected: Option<RejectReason> = .None, pub local_tick: u64 = 0, pub replayed: u64 = 0,
     pub correction: sgl.core.Correction<math.Vec3> = sgl.core.Correction.new(std.time.nanos(100000000)),
     priv announced: Option<(u64,[u8;32])> = .None, priv retry_at_ms: Option<u64> = .None, priv last_now_ms: u64 = 0,
@@ -246,13 +246,13 @@ pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient,
     c.acks.clear()
     io.poll_each(now_ms) { event =>
         match event {
-            .Connected => { c.welcome = .None; c.announced = .None; c.rejected = .None; c.retry_at_ms = .None; c.send_hello = true },
+            .Connected => { c.disconnected = false; c.welcome = .None; c.announced = .None; c.rejected = .None; c.retry_at_ms = .None; c.send_hello = true },
             .Message { delivery,payload } => {
                 if c.receive(delivery,payload,run) is .Some(tick) {
                     c.acks.push((c.hello.logic_generation,tick))
                 }
             },
-            _ => { c.welcome = .None; c.retry_at_ms = .None; c.send_hello = false },
+            _ => { c.disconnected = !(event is .Reconnecting {..}); c.welcome = .None; c.retry_at_ms = .None; c.send_hello = false },
         }
     }
     for (generation,tick) in c.acks {
@@ -260,7 +260,7 @@ pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient,
         c.packet.push(ACK)
         c.packet.push_u64_le(generation)
         c.packet.push_u64_le(tick)
-        if (try io.send(fast_lane(),c.packet,now_ms)) is .Err(.Disconnected) { c.welcome = .None; break }
+        if (try io.send(fast_lane(),c.packet,now_ms)) is .Err(.Disconnected) { c.disconnected = true; c.welcome = .None; break }
     }
     if c.welcome.is_none() && c.retry_at_ms is .Some(at) && now_ms >= at {
         c.retry_at_ms = .None
@@ -268,12 +268,14 @@ pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient,
     }
     if c.send_hello && c.hello.replication_schema_digest == [0;32] { c.hello.replication_schema_digest = c.sim.schema_digest }
     if c.send_hello && c.hello.encode(mut c.packet) {
-        if (try io.send(sgl.net.RELIABLE_ORDERED,c.packet,now_ms)).is_ok() { c.send_hello = false }
+        let sent = try io.send(sgl.net.RELIABLE_ORDERED,c.packet,now_ms)
+        if sent.is_ok() { c.send_hello = false }
+        if sent is .Err(.Disconnected) { c.disconnected = true }
     }
     if c.welcome.is_some() && c.hello.replication_schema_digest == c.sim.schema_digest {
         c.prepare_input(input)
         let sent = try io.send(fast_lane(),c.packet,now_ms)
-        if sent is .Err(.Disconnected) { c.welcome = .None }
+        if sent is .Err(.Disconnected) { c.disconnected = true; c.welcome = .None }
         else { c.predict(c.local_tick,false,run) }
     }
     io.flush(now_ms)

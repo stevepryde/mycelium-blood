@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.host
+
+pub struct Launch {
+    pub bundle: str = "", pub ticks: Option<u64> = .None, pub headless: bool = false,
+    pub width: u32 = 0, pub height: u32 = 0, pub connect: str = "", pub name: str = "Player",
+}
+
+pub fn launch() -> Launch needs { std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let o = Launch { headless: std.sys.Env.var("MYCELIUM_HEADLESS") == .Some("1") }
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--headless" { o.headless = true; i += 1; continue }
+        let bad = std.sys.io(.Invalid,args[i])
+        if i+1 == args.len() { fail bad }
+        let value = args[i+1]
+        if value.is_empty() { fail bad }
+        match args[i] {
+            "--ticks" | "--max-ticks" => {
+                o.ticks = .Some(std.num.parse_u64(value) ?? fail bad)
+                o.headless = true
+            },
+            "--width" | "--height" => {
+                let n = std.num.parse_u64(value) ?? fail bad
+                if n == 0 || n > 16384 { fail bad }
+                if args[i] == "--width" { o.width = n.to_u32() } else { o.height = n.to_u32() }
+            },
+            "--bundle" => o.bundle = value.clone(),
+            "--connect" => o.connect = value.clone(),
+            "--name" if value.len() <= 64 => o.name = value.clone(),
+            _ => fail bad,
+        }
+        i += 2
+    }
+    o
+}
+
+fn bundle_path(o: Launch) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !o.bundle.is_empty() { return o.bundle.clone() }
+    let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    for path in ["$dir/game.bundle","$dir/../Resources/game.bundle","game.bundle"] {
+        if std.sys.Fs.exists(path)? { return path.clone() }
+    }
+    fail std.sys.io(.NotFound,"game.bundle")
+}
+
+pub struct Project {
+    pub title: str, pub config: mycelium.client.Config,
+    pub world: std.BTreeMap<str,str> = std.BTreeMap.new<str,str>(),
+    pub assets: mycelium.render.AssetSource = mycelium.render.AssetSource.new(),
+}
+
+pub fn Project.new(o: Launch, text: str) -> Project fails { std.sys.IoError } {
+    let cfg = mycelium.engine.RuntimeManifest.from_ron_str(text) ?? fail std.sys.io(.Invalid,"engine.ron")
+    let width = if o.width == 0 { cfg.canvas_width } else { o.width }
+    let height = if o.height == 0 { cfg.canvas_height } else { o.height }
+    let config = mycelium.client.Config { seed:cfg.world_seed,tick_hz:cfg.tick_hz,chunk_size:cfg.chunk_size.to_f32(),
+        actions:cfg.actions,input:cfg.input,size:[width,height],headless:o.headless,player_id:1,
+        format:if o.headless { .Rgba8Unorm } else { .Bgra8Unorm } }
+    Project { title:cfg.title,config }
+}
+
+pub fn Project.add(mut p:Project,path:str,move bytes:Vec<u8>) fails { std.sys.IoError } {
+    if path.starts_with("world/") && path.ends_with(".ron") {
+        let text = std.bytes.to_str(bytes) ?? fail std.sys.io(.Invalid,path)
+        p.world.insert(path.clone(),move text)
+    }
+    p.assets.put(mycelium.schema.AssetId.from_path(path),move bytes)
+}
+
+fn read_bundle(path:str,o:Launch) -> Project needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let bad = std.sys.io(.Invalid,path)
+    let reader = mycelium.schema.BundleReader.from_bytes(bytes) ?? fail bad
+    reader.verify_hashes() ?? fail bad
+    let text = std.bytes.to_str(reader.get("engine.ron") ?? fail bad) ?? fail bad
+    let p = Project.new(o,text)?
+    for e in reader.entries() {
+        p.add(e.path,std.slice.to_vec(bytes[e.offset..e.offset+e.len]))?
+    }
+    move p
+}
+
+pub fn mount(mut sim:mycelium.sim.Simulation,world:std.BTreeMap<str,str>,game:mycelium.api.ModuleManifest) -> bool {
+    if (try sim.apply_module_manifest(game)).is_err() { return false }
+    let descriptors = mycelium.api.builtin_component_descriptors()
+    for d in game.components {
+        if !descriptors.any({ known => known.slug == d.slug }) { descriptors.push(d.clone()) }
+    }
+    let symbols = sim.world.symbols()
+    let pending = Vec.new<str>()
+    let chunks = std.BTreeSet.new<mycelium.schema.ChunkCoord>()
+    for path in world.keys_cloned() {
+        let text = (world.get_view(path) ?? return false).to_owned()
+        if path.ends_with(".prefab.ron") { pending.push(path.clone()) }
+        else if path.ends_with(".region.ron") {
+            let affected = sim.regions.load_region_ron(path,text,sim.world.chunk_size()) ?? return false
+            for chunk in affected { let _ = chunks.insert(chunk) }
+        } else {
+            let doc = mycelium.ron.parse(text) ?? return false
+            if doc.root.as_struct_fields().is_none() { return false }
+        }
+    }
+    while !pending.is_empty() {
+        let retry = Vec.new<str>()
+        for path in pending {
+            let text = (world.get_view(path) ?? return false).to_owned()
+            if (try sim.prefabs.load_prefab_ron(path,text,descriptors,mut symbols)) is .Err(e) {
+                if !e.message.starts_with("unknown prefab ") { return false }
+                retry.push(path.clone())
+            }
+        }
+        if retry.len() == pending.len() { return false }
+        pending = move retry
+    }
+    let id = 1u32
+    while symbols.resolve_symbol(mycelium.schema.SymbolId {value:id}) is .Some(symbol) {
+        let _ = sim.world.intern_symbol(symbol.to_owned())
+        id += 1
+    }
+    while chunks.pop_first() is .Some(chunk) {
+        if (try sim.regions.admit_stamped_prefabs(chunk,mut sim.prefabs,mut sim.world,mut sim.lineage)).is_err() { return false }
+    }
+    true
+}
+

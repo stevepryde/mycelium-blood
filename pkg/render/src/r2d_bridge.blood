@@ -3,16 +3,21 @@ namespace mycelium.render.gpu
 
 @derive(Copy)
 pub struct Camera2d { pub center:math.Vec2 = math.Vec2.ZERO, pub zoom:f32 = 1.0, pub rotation:f32 = 0.0 }
+struct CachedSprite { revision:u64, handle:sgl.r2d.Handle<sgl.r2d.Texture> }
 struct Canvas {
     assets:sgl.r2d.Assets<sgl.r2d.Texture> = sgl.r2d.Assets.new<sgl.r2d.Texture>(),
-    handles:Map<mycelium.schema.AssetId,sgl.r2d.Handle<sgl.r2d.Texture>> = Map.new<mycelium.schema.AssetId,sgl.r2d.Handle<sgl.r2d.Texture>>(),
+    handles:Map<mycelium.schema.AssetId,CachedSprite> = Map.new<mycelium.schema.AssetId,CachedSprite>(),
     draws:sgl.r2d.DrawList = sgl.r2d.DrawList.new(),
 }
 fn Canvas.texture(mut c:Canvas,mut r:sgl.r2d.Renderer,id:mycelium.schema.AssetId,assets:mycelium.render.AssetSource,
     budget:UploadBudget,mut status:RenderStatus) -> Option<sgl.r2d.Handle<sgl.r2d.Texture>> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    if c.handles.lookup(id) is .Some(h) { return .Some(h) }
+    let revision = assets.revision(id)
+    if c.handles.get_view(id) is .Some(entry) {
+        if entry.revision == revision { return .Some(entry.handle) }
+        let _ = c.handles.remove(id)
+    }
     let handle = if id == mycelium.schema.AssetId.NONE {
-        if 4 > budget.max_upload_bytes_per_frame-status.upload_bytes { status.pending += 1; return .None }
+        if !budget.admits(status.upload_bytes,4) { status.pending += 1; return .None }
         let h = try { r.white_texture(mut c.assets)? } catch { _ => fail .GpuAllocation }
         status.upload_bytes += 4
         h
@@ -21,14 +26,16 @@ fn Canvas.texture(mut c:Canvas,mut r:sgl.r2d.Renderer,id:mycelium.schema.AssetId
         let path = "${id.value}"
         let .Ok(tex) = try sgl.r2d.Texture.decode(path,bytes) else { fail .MissingDecodedImage }
         let cost = tex.width.to_u64()*tex.height.to_u64()*4
-        if cost > budget.max_upload_bytes_per_frame-status.upload_bytes { status.pending += 1; return .None }
+        if !budget.admits(status.upload_bytes,cost) { status.pending += 1; return .None }
         status.upload_bytes += cost
+        // SGL reuses the slot for the same path. Upload replaces its atlas
+        // contents and releases dedicated pages when dimensions change.
         let h = c.assets.insert(path,move tex)
         let .Some(image) = c.assets.get(h) else { fail .MissingImage }
         if (try r.upload_texture(h,image)) is .Err(_) { fail .GpuAllocation }
         h
     }
-    c.handles.insert(id,handle)
+    c.handles.insert(id,CachedSprite {revision,handle})
     .Some(handle)
 }
 fn Canvas.prepare(mut c:Canvas,mut r:sgl.r2d.Renderer,assets:mycelium.render.AssetSource,sprites:[Sprite],camera:Camera2d,size:[u32;2],
@@ -41,7 +48,11 @@ fn Canvas.prepare(mut c:Canvas,mut r:sgl.r2d.Renderer,assets:mycelium.render.Ass
     for row in sprites {
         let v = row.sprite
         if !v.visible { continue }
-        let .Some(h) = c.texture(mut r,v.texture,assets,budget,mut status)? else { continue }
+        let h = match try c.texture(mut r,v.texture,assets,budget,mut status) {
+            .Ok(.Some(handle)) => handle,
+            .Ok(.None) => continue,
+            .Err(_) => { status.failed_uploads += 1; continue },
+        }
         let .Some(tex) = c.assets.get(h) else { fail .MissingImage }
         let t = row.pose
         let draw = sgl.r2d.SpriteInstance.new(h,t.position)

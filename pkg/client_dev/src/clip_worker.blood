@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+// SGL's native GPU services are thread-affine. Give each lane a persistent
+// instance of this executable with private pipes and its own GPU owner.
+linear struct ClipWorker {
+    child:Option<std.sys.IoChild> = .None,
+    packet:Packet = Packet {},
+    reply:std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+fn ClipWorker.release(move w:ClipWorker) needs { std.sys.Process } {
+    let ClipWorker {child,..} = move w
+    if move child is .Some(c) {
+        c.close_stdin()
+        // Allow the child to release its persistent GPU resources before reaping.
+        if (try c.wait_within(5000000000)) is .Ok(.Some(_)) { let _ = c.close_exit() ?? return }
+        else { c.abort() }
+    }
+}
+fn ClipWorker.exchange(mut w:ClipWorker,f:mycelium.render.gpu.Presentation,r:mycelium.director.ViewRequest,
+    a:mycelium.render.AssetSource,mut pixels:[u8]) -> mycelium.render.GpuTelemetry
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = if w.child.take() is .Some(child) { move child } else {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args = ["--capture-worker"]
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = .Inherit
+        w.packet.sent.clear()
+        std.sys.spawn_io(cmd,options)?
+    }
+    errdefer c.abort()
+    w.packet.encode(f,r,a)
+    c.write_all(w.packet.bytes)?
+    w.reply.clear()
+    while w.reply.len() < 48 {
+        if c.read_stdout_within(mut w.reply,15000000000)? == 0 { fail std.sys.io(.Invalid,"clip worker stopped") }
+    }
+    let n = std.bytes.load_u32_le(w.reply,0).to_u64()
+    let length = if n == 0 { pixels.len() } else { n }
+    while w.reply.len() < 48+length {
+        if c.read_stdout_within(mut w.reply,15000000000)? == 0 { fail std.sys.io(.Invalid,"clip readback") }
+    }
+    if n != 0 { fail std.sys.io(.Invalid,std.text.from_utf8_lossy(w.reply.view_range(48,48+n))) }
+    let _ = std.slice.copy_bytes(mut pixels,w.reply.view_range(48,48+length))
+    let old = std.mem.replace(mut w.child,.Some(move c))
+    if move old is .Some(previous) { previous.abort() }
+    let ms = std.f64.from_bits(std.bytes.load_u64_le(w.reply,40))
+    mycelium.render.GpuTelemetry {draws:std.bytes.load_u32_le(w.reply,4),frame:std.bytes.load_u64_le(w.reply,8),
+        triangles:std.bytes.load_u64_le(w.reply,16),instances:std.bytes.load_u64_le(w.reply,24),
+        chunks:std.bytes.load_u64_le(w.reply,32),gpu_ms:if ms < 0.0 { .None } else { .Some(ms) }}
+}
+fn ClipWorker.render(mut w:ClipWorker,frame:mycelium.render.CaptureFrame,r:mycelium.director.ViewRequest,
+    a:mycelium.render.AssetSource,mut pixels:[u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>
+    needs { std.sys.Process } {
+    let .Some(f) = frame.scene else { return .Err(error("missing clip scene")) }
+    match try w.exchange(f,r,a,mut pixels) {
+        .Ok(g) => .Ok(mycelium.director.Readback {rgba:[],telemetry:.Some(g)}),
+        .Err(e) => .Err(error(e.path.clone())),
+    }
+}

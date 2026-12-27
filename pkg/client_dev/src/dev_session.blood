@@ -27,7 +27,7 @@ pub fn DevSession.new(gpu: sgl.r3d.UploadContext,config: mycelium.client.Config,
     let session = mycelium.client.Session.new(gpu,inner) ?? fail error("client initialization failed")
     if role != .Standalone {
         mycelium.sim.Simulation.release(std.mem.replace(mut session.sim,
-            mycelium.sim.Simulation.new(config.seed,config.tick_hz,role,config.chunk_size)))
+            mycelium.sim.Simulation.with_header(config.seed,config.tick_hz,role,config.chunk_size,config.header)))
     }
     session.input.tab_releases_lock = true
     session.sim.world.enable_trace()
@@ -39,7 +39,7 @@ pub fn DevSession.new(gpu: sgl.r3d.UploadContext,config: mycelium.client.Config,
     if (try drawer.discover(".",mut session.sim.world)) is .Err(e) { director.error = e.message.clone() }
     let completed = std.sync.Channel.new<Completion>(0)
     let results = completed.sink()
-    DevSession { completed,results,drawer,director,player_id:config.player_id,pool:mycelium.director.ForkPool.new(),session: move session,hud: move hud,loader: mycelium.loader.LogicLoader.new(mycelium.api.LogicModuleHeader.current()),
+    DevSession { completed,results,drawer,director,player_id:config.player_id,pool:mycelium.director.ForkPool.new(),session: move session,hud: move hud,loader: mycelium.loader.LogicLoader.new(config.header),
         tools: mycelium.director.ToolDispatcher.new(move actions) }
 }
 pub fn DevSession.release(move s: DevSession) needs { sgl.gpu.Driver,sgl.audio.Driver,mycelium.loader.Native,std.sys.Net } {
@@ -186,7 +186,7 @@ priv fn DevSession.event(mut s: DevSession,e: mycelium.client.Event,run:(u64,myc
     }
 }
 pub fn DevSession.step_frame(mut s: DevSession,events: [mycelium.client.Event],pad: Option<view sgl.input.Gamepad>,
-    chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),network:bool = false)
     -> mycelium.client.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Fs,std.sys.Clock } fails { mycelium.director.Error } {
     if s.pending { fail error("unsettled frame") }
     s.pool.expire(std.sys.Clock.now()/1000000000)
@@ -196,10 +196,16 @@ pub fn DevSession.step_frame(mut s: DevSession,events: [mycelium.client.Event],p
     for e in events { s.event(e,run)? }
     if old_pose != s.director.camera.pose { s.camera_changed = true }
     if s.shutdown { return .Closed }
-    if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
+    let hidden = s.session.status().occluded
+    for e in s.events { if e is .Occluded {occluded} { hidden = occluded } }
+    if hidden || frame.target.size[0] == 0 || frame.target.size[1] == 0 {
+        s.session.apply_events(s.events,if s.director.mode == .Playing && !s.director.locked { pad } else { .None },frame.dt_seconds)
+        return .SkippedOccluded
+    }
     let f = frame.clone()
     f.target = s.hud.target(frame.target.size)?
-    f.dt_seconds = if s.director.paused { 0.0 } else { frame.dt_seconds*s.tools.scale }
+    // Network prediction already stepped the client. Keep real dt for camera motion.
+    f.dt_seconds = if s.director.paused || network { 0.0 } else { frame.dt_seconds*s.tools.scale }
     let outcome = encode(mut s.session,mut s.loader,mut s.director,mut s.preview,mut s.history_frame,
         s.events,pad,chunks,f,frame.dt_seconds,mut s.interactive,run)?
     if s.session.sim.faulted {

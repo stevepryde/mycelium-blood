@@ -11,6 +11,7 @@ pub struct ProcessInfo {
     pub connected: bool = false,
     pub url: Option<str> = .None,
     pub watchdog_restarts: u64 = 0,
+    pub headless: bool = false,
     pub last_tick: u64 = 0,
     pub generation: u64 = 0,
 }
@@ -117,12 +118,13 @@ pub fn Host.new(root: str, config: mycelium.protocol.EngineConfig, control_url: 
     let timeout = std.num.max(2000u64, std.num.min(config.watchdog_ms, std.u64.MAX / 4) * 4)
     let env = Vec.new<str>()
     for entry in std.sys.Env.vars() {
-        if entry.0 != "MYCELIUM_HOST_COMPILER" && entry.0 != "MYCELIUM_RECOVER_CHECKPOINT"
+        if entry.0 != "BLOOD_CC" && entry.0 != "MYCELIUM_HOST_COMPILER" && entry.0 != "MYCELIUM_RECOVER_CHECKPOINT"
             && entry.0 != mycelium.protocol.ENV_PROCESS_ID && entry.0 != mycelium.protocol.ENV_CONTROL_URL
             && entry.0 != mycelium.protocol.ENV_DATA_DIR {
             env.push("${entry.0}=${entry.1}")
         }
     }
+    if resolve_sgl_cc(dir)? is .Some(cc) { env.push("BLOOD_CC=$cc") }
     let compiler = Compiler.new(dir, package)?
     Host {
         root: dir, environment: env, checkpoint: std.sys.Env.var("MYCELIUM_RECOVER_CHECKPOINT"), config: config.clone(), compiler,
@@ -209,7 +211,7 @@ pub fn Host.register_external_process(h: Host, id: str, role: str) -> ProcessInf
     }
 }
 
-fn Host.launch(h: Host, id: str, role: str, mode: Launch) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+fn Host.launch(h: Host, id: str, role: str, mode: Launch, headless:bool = false) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
     if h.stopped() { fail problem("host shutting down") }
     let external = mode == .External
     check_id(id)?
@@ -221,7 +223,7 @@ fn Host.launch(h: Host, id: str, role: str, mode: Launch) -> ProcessInfo needs {
         }
     }
     let data_dir = "${h.root}/.mycelium/data/$id"
-    let info = ProcessInfo { id: id.clone(), role: role.clone(), data_dir: data_dir.clone() }
+    let info = ProcessInfo { headless,id: id.clone(), role: role.clone(), data_dir: data_dir.clone() }
     if cfg.browser {
         let proof = token()?
         check_id(role)?
@@ -235,6 +237,7 @@ fn Host.launch(h: Host, id: str, role: str, mode: Launch) -> ProcessInfo needs {
         let cmd = std.sys.command(path)
         cmd.cwd = h.root.clone()
         cmd.args = cfg.args.clone()
+        if headless && !cmd.args.contains("--headless") { cmd.args.push("--headless") }
         let env = h.environment.clone()
         if try { std.sys.Fs.exists("$path.compiler")? } catch { e => fail io(e) } {
             let version = read_text("$path.compiler")?
@@ -262,7 +265,7 @@ fn Host.launch(h: Host, id: str, role: str, mode: Launch) -> ProcessInfo needs {
 
 // Serialize name selection and builds, but leave the lifecycle lock free for
 // watchdog, child reaping and control handshakes throughout compilation.
-fn Host.build_and_launch(h: Host, id: str, role: str) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+fn Host.build_and_launch(h: Host, id: str, role: str,headless:bool) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
     check_id(id)?
     let .Some(cfg) = h.config.roles.get_view(role) else { fail problem("unknown role $role") }
     for info in h.list_processes() {
@@ -277,15 +280,19 @@ fn Host.build_and_launch(h: Host, id: str, role: str) -> ProcessInfo needs { std
         let version = try { compiler_identity(h.root)? } catch { e => fail io(e) }
         let cmd = std.sys.command("blood")
         cmd.cwd = h.root.clone()
+        if cfg.package == "client_dev.main" || cfg.package == "client.main" || cfg.package == "client_dev" || cfg.package == "client" {
+            require_native_compiler(h.environment)?
+            cmd.env = .Some(h.environment.clone())
+        }
         cmd.args = ["build", cfg.package.clone(), "--dev", "-o", "$dir/$id"]
         let output = try { std.sys.Process.run_status(cmd)? } catch { e => fail io(e) }
         if output.status != .Code(0) { fail problem("${output.stdout}${output.stderr}") }
         try { std.sys.Fs.write_atomic("$dir/$id.compiler", version)? } catch { e => fail io(e) }
     }
-    h.lifecycle.with { mut guard => let _ = guard; h.launch(id, role, .Build)? }
+    h.lifecycle.with { mut guard => let _ = guard; h.launch(id, role, .Build,headless)? }
 }
 
-pub fn Host.start_process(h: Host, role: str, name: str = "") -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+pub fn Host.start_process(h: Host, role: str, name: str = "",headless:bool = false) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
     h.launch_lock.with { mut guard =>
         let _ = guard
         let id = if name.is_empty() { role.clone() } else { name.clone() }
@@ -296,7 +303,7 @@ pub fn Host.start_process(h: Host, role: str, name: str = "") -> ProcessInfo nee
             while used.contains("client-$n") { n += 1 }
             id = "client-$n"
         }
-        h.build_and_launch(id, role)?
+        h.build_and_launch(id, role,headless)?
     }
 }
 
@@ -309,20 +316,22 @@ fn Host.grace(h: Host, targets: [str]) needs { std.sys.Clock } {
         ids
     }
     let waiting = h.state.with { mut s =>
-        let indices = Vec.new<u64>()
+        let indices = Vec.new<(u64,bool)>()
         for id in targets {
             let .Ok(i) = (try s.index(id)) else { continue }
             let has_child = live.contains(s.processes[i].info.id)
             if !s.processes[i].info.connected && !has_child { continue }
             s.processes[i].info.state = "stopping"
             if s.processes[i].info.connected { s.processes[i].queue.push(.Shutdown) }
-            indices.push(i)
+            indices.push((i,has_child && s.processes[i].info.connected))
         }
         indices
     }
     if waiting.is_empty() { return }
     let start = now_ms()
-    while now_ms() - start < 1000 {
+    // A client closes its control socket before Metal serializes its
+    // pipeline archive. Only allow extra time after that acknowledgement.
+    while now_ms() - start < 15000 {
         let exited = h.poll_children()
         let still_alive = h.children.with { children =>
             let ids = std.BTreeSet.new<str>()
@@ -331,11 +340,14 @@ fn Host.grace(h: Host, targets: [str]) needs { std.sys.Clock } {
         }
         let busy = h.state.with { mut s =>
             let pending = false
-            for i in waiting {
+            let initial = now_ms() - start < 1000
+            for (i,managed) in waiting {
                 let key = s.processes[i].info.id
                 if exited.get_cloned(key) is .Some(exit) {
                     s.processes[i].info.exit_status = .Some(exit_text(exit))
-                } else if s.processes[i].info.connected || still_alive.contains(key) { pending = true }
+                } else if initial || (managed && !s.processes[i].info.connected) {
+                    if s.processes[i].info.connected || still_alive.contains(key) { pending = true }
+                }
             }
             pending
         }
@@ -382,7 +394,7 @@ pub fn Host.restart_process(h: Host, process: str) -> ProcessInfo needs { std.sy
         let _ = guard
         let prior = h.graceful_stop(process)?
         if prior.1 { h.register_external_process(prior.0.id, prior.0.role)? }
-        else { h.build_and_launch(prior.0.id, prior.0.role)? }
+        else { h.build_and_launch(prior.0.id, prior.0.role,prior.0.headless)? }
     }
 }
 

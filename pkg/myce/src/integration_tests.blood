@@ -76,9 +76,8 @@ test "the first hot tick creates a healthy actor and survives a missing generati
         let loader = mycelium.loader.LogicLoader.new(header)
         defer mycelium.loader.LogicLoader.release(move loader)
         let _ = loader.swap_and_migrate(mut rt.world, 1, ARTIFACT)?
-        let missing = swap_logic(mut rt, mut loader, 2, ".mycelium/missing-library")
-        assert missing is .Log { level: .Error, .. }
-        assert step(mut rt, mut loader) is .None
+        assert (try loader.swap_and_migrate(mut rt.world,2,".mycelium/missing-library")).is_err()
+        assert loader.step_world_loaded(mut rt.world) == .Ok
         let id = rt.world.resolve_id("sample_actor").get()?
         let actors = 0u64
         rt.world.visit({ mut v, mut _q =>
@@ -139,13 +138,9 @@ test "host-only delegation reuses the checkout host and runs a connected standal
         defer std.r#test.TempDir.close(move t)?
         let root = "${t.path()}/live"
         let _ = dispatch(t.path(), ["new", "live", "--engine", resolve(".")?])?
-        // A deterministic Director response exercises the real MCP/control transport
-        // without requiring a GPU or driver in the CLI test process.
-        let fixture = r##"if tool == "audit_region" {
-        return .Ok([.Text(r#"{"failed_uploads":2,"gpu_ms":7.25,"frame":81,"instances":42}"#)])
-    }
-    if tool != "step_sim""##
-        std.sys.Fs.write_atomic("$root/shells/client_dev/src/main.blood",CONTROL.replace("if tool != \"step_sim\"",fixture))?
+        std.sys.Fs.write_atomic("$root/assets/triangle.glb",upload_triangle(1024)?)?
+        std.sys.Fs.write_atomic("$root/world/prefabs/sample.prefab.ron",r#"(slug:"sample",components:{"sample_actor":(health:100),"world_transform3d":(),"mesh3d":(asset:"assets/triangle.glb")})"#)?
+        std.sys.Fs.write_atomic("$root/world/regions/start.region.ron",r#"(slug:"start",stamps:[(key:"actor",shape:Sphere(center:(2,2,2),radius:1),op:SpawnPrefab(prefab:"sample"))])"#)?
         assert rejection(root, ["dev", "--port", "0"]).contains("port out of range")
         let port = {
             let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -156,7 +151,7 @@ test "host-only delegation reuses the checkout host and runs a connected standal
         errdefer { let _ = try mycelium.dev.shutdown_session(root) }
         let s = mycelium.dev.read_session(root)?
         assert s.pid != std.sys.Process.pid() && processes(s.mcp_addr)?.len() == 0
-        let _ = dispatch(root, ["dev", "--no-open"])?
+        let _ = dispatch(root, ["dev", "--headless", "--no-open"])?
         let start = std.sys.Clock.now()
         loop {
             let list = processes(s.mcp_addr)?
@@ -164,25 +159,55 @@ test "host-only delegation reuses the checkout host and runs a connected standal
             assert proc.get("state")? == .Str("running")
             if proc.get("connected")? == .Bool(true) && (proc.get("last_tick")?.as_u64() ?? 0) > 0 &&
                 (proc.get("generation")?.as_u64() ?? 0) > 0 { break }
-            assert std.sys.Clock.now() - start < 10000000000
+            assert std.sys.Clock.now() - start < 15000000000
         }
         let empty = std.json.object().finish()
         let schemas = call_tool(s.mcp_addr, "describe_schemas", empty)?
         assert schemas.encode().contains("sample_actor") && !schemas.encode().contains("extra_actor")
         let build = call_tool(s.mcp_addr, "build_status", empty)?.get("structuredContent")?
         let artifact = build.get("last_dylib_path")?.encode()
-        let health = rejection(root,["audit"])
-        assert health.contains("GPU upload failures") && health.contains("\"gpu_ms\":7.25") && health.contains("\"live_instances\":42")
+        let health = RenderHealth {}
+        let telemetry = live_render(root,mycelium.schema.ChunkCoord.ZERO)?
+        health.telemetry(telemetry)
+        assert telemetry.get("mode")? == .Str("live") && (health.frame ?? 0) > 0 && health.failed_uploads == .Some(0)
+        assert health.gpu_ms is .Some(ms) && ms.is_finite() && ms >= 0.0
+        let spawn = std.json.Value.parse(r#"{"op":"spawn","name":"probe"}"#)?
+        let _ = call_tool(s.mcp_addr,"patch_world",spawn)?
+        let query = call_tool(s.mcp_addr,"query_entities",std.json.Value.parse(r#"{"name":"probe"}"#)?)?
+        assert query.encode().contains("probe")
+        let view_args = std.json.Value.parse(r#"{"eye":[2,2,5],"look_at":[2,2,2],"width":97,"height":65,"channels":["rgb","segmentation","depth","normal"]}"#)?
+        let images = call_tool(s.mcp_addr,"observe_view",view_args)?.get("content")?
+        assert images.len() == 4
+        for i in 0..4 {
+            let data = images.at(i)?.get("data")?
+            let png = std.enc.base64_decode_vec(data.as_str() ?? "",.Standard)?
+            let decoded = image.decode(png,image.Caps.default())?
+            assert decoded.w == 97 && decoded.h == 65 && !decoded.pixels.is_empty()
+            if i < 2 { assert decoded.pixels[(32*97+48)*4] != 0 }
+        }
+        let pick = game_result(call_tool(s.mcp_addr,"pick_pixel",std.json.Value.parse(r#"{"x":48,"y":32}"#)?)?)?
+        assert pick.get("entity")?.as_u64().is_some() && pick.get("lineage_info")?.get("stamp_key")? == .Str("actor")
+        let bad = call_tool(s.mcp_addr,"patch_world",std.json.Value.parse(r#"{"op":"spawn","component":"world_transform3d","fields":{}}"#)?)?
+        let id = game_result(bad)?.get("entity")?.encode()
+        let patch = r#"{"op":"set_component","entity":ID,"component":"mesh3d","fields":{"asset":"assets/missing.glb"}}"#
+        let _ = call_tool(s.mcp_addr,"patch_world",std.json.Value.parse(patch.replace("ID",id))?)?
+        assert (try call_tool(s.mcp_addr,"observe_view",view_args)) is .Err(e) && e.message.contains("capture asset upload failed")
+        let _ = call_tool(s.mcp_addr,"patch_world",std.json.Value.parse(r#"{"op":"despawn","entity":ID}"#.replace("ID",id))?)?
+        verify_frozen(root,s.mcp_addr)?
         verify_swaps(root, s.mcp_addr)?
         let stepped = call_tool(s.mcp_addr, "step_sim", std.json.Value.parse("{\"ticks\":3}")?)?
         let block = stepped.get("content")?.at(0)?.get("text")?
         let ticks = std.json.Value.parse(block.as_str() ?? "")?
-        assert (ticks.get("tick")?.as_u64() ?? 0) == (ticks.get("start_tick")?.as_u64() ?? 0) + 3
+        assert ticks.get("ticks_run")?.as_u64() == .Some(3) && ticks.get("faulted")? == .Bool(false)
         let _ = dispatch(root, ["dev", "--web", "--no-open"])?
         let both = processes(s.mcp_addr)?
         assert both.len() == 2
         let web = both.at(1)?
         assert web.get("role")? == .Str("web") && web.get("state")? == .Str("running")
+        assert live_render(root,mycelium.schema.ChunkCoord.ZERO)?.get("mode")? == .Str("live")
+        let client = call_tool(s.mcp_addr,"start_process",std.json.Value.parse(r#"{"role":"client","headless":true}"#)?)?
+        assert client.get("structuredContent")?.get("state")? == .Str("running")
+        let _ = call_tool(s.mcp_addr,"stop_process",std.json.Value.parse(r#"{"process":"client-1"}"#)?)?
         let stop = call_tool(s.mcp_addr, "stop_process", std.json.Value.parse(r#"{"process":"standalone"}"#)?)?
         let stopped = stop.get("structuredContent")?
         assert stopped.get("state")? == .Str("stopped") && stopped.get("exit_status")? == .Str("exit 0")
@@ -192,6 +217,112 @@ test "host-only delegation reuses the checkout host and runs a connected standal
         std.sys.Fs.lock(lock, .Exclusive)?
         assert !std.sys.Fs.exists("$root/.mycelium/session.json")?
         std.sys.Fs.write_atomic("$root/shells/client_dev/src/loader_tests.blood", CHECK_HOT_ACTOR.replace("ARTIFACT", artifact))?
-        let _ = blood(root, ["test", "client_dev"])?
+        std.sys.Fs.write_atomic("$root/pkg/host/src/capture_tests.blood",CHECK_CAPTURE)?
+        let _ = blood(root, ["test", "client_dev","mycelium.host"])?
     }
 }
+
+fn game_result(reply:std.json.Value) -> std.json.Value fails { Error,std.NotFound } {
+    let text = reply.get("content")?.at(0)?.get("text")?
+    std.json.Value.parse(text.as_str() ?? "") ?? fail problem("invalid game response")
+}
+
+fn verify_frozen(root:str,addr:str) needs { std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Net,std.tasks.Tasks }
+    fails { Error,std.sys.IoError,std.NotFound,std.sys.Nonzero } {
+    let args = std.json.Value.parse(r#"{"camera":{"eye":[2,2,5],"look_at":[2,2,2]},"duration_ticks":120,"width":128,"height":96,"fps":30}"#)
+        ?? fail problem("clip arguments")
+    let path = "$root/assets/triangle.glb"
+    let original = std.sys.Fs.read(path)?
+    let changed = original.clone()
+    let start = 28+std.bytes.load_u32_le(changed,12).to_u64()
+    for i in 0..3 { changed.put_u32_le(start+12*i,(12.0f32+i.to_f32()).to_bits()) }
+    let captures = "$root/.mycelium/captures"
+    let clip = scope {
+        let job = fork { call_tool(addr,"capture_clip",args)? }
+        let concurrent = fork { call_tool(addr,"capture_clip",args)? }
+        let edited:Option<()> = try {
+            let begin = std.sys.Clock.now()
+            while !std.sys.Fs.exists(captures)? || std.sys.Fs.list(captures)?.len() < 2 {
+                assert std.sys.Clock.now()-begin < 10000000000
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            std.sys.Fs.write_atomic(path,changed)?
+            let live = call_tool(addr,"observe_view",args.get("camera")?)?.get("content")?.at(0)?.get("data")?
+            let png = std.enc.base64_decode_vec(live.as_str() ?? "",.Standard) ?? fail problem("live PNG")
+            let decoded = image.decode(png,image.Caps.default()) ?? fail problem("live image")
+            assert decoded.pixels[(192*384+192)*4] == 0
+        }
+        let reply = job.join()
+        let other = game_result(concurrent.join()?)?
+        assert other.get("gpu_telemetry")?.len() == 60
+        assert edited.is_some()
+        game_result(reply?)?
+    }
+    std.sys.Fs.write_atomic(path,original)?
+    let samples = clip.get("gpu_telemetry")?
+    assert samples.len() == 60
+    for i in 0..60 { assert samples.at(i)?.get("triangles")?.as_u64() == .Some(1) }
+    let decode = std.sys.command("ffmpeg")
+    let file = clip.get("mp4_path")?
+    decode.args = ["-v","error","-i",file.as_str() ?? fail problem("clip path"),"-vf","crop=2:2:64:48","-pix_fmt","rgb24","-f","rawvideo","$root/center.rgb"]
+    let _ = std.sys.Process.run(decode)?
+    let pixels = std.sys.Fs.read("$root/center.rgb")?
+    assert pixels.len() == 60*12
+    for i in 0..60 { assert pixels[i*12] > 100 }
+}
+
+const CHECK_CAPTURE:str = r#"namespace mycelium.host
+
+test "clip frames reuse the headless device, target, counters and pixel staging" {
+    provide { sgl.host.Native,sgl.gpu.Driver } {
+        let c = Capture.new()
+        defer c.release()
+        let scene = mycelium.render.gpu.Presentation.new()
+        let assets = mycelium.render.AssetSource.new()
+        let camera = mycelium.render.gpu.Camera3d {}
+        let rgba = Vec.zeroed_u8(128*96*4)
+        let target = 0u64
+        let buffer = 0u64
+        let counts = 0u64
+        let heap = 0u64
+        for i in 0..10 {
+            c.submit(scene,assets,camera,[128,96],true)?
+            if c.slot is .Some(s) {
+                sgl.host.Native.gpu_poll(s.raw,1)
+                if i == 4 {
+                    target = s.target.texture
+                    buffer = s.stream.0
+                    counts = s.stats.staging.buffer
+                }
+                if i > 4 { assert s.target.texture == target && s.stream.0 == buffer && s.stats.staging.buffer == counts }
+            }
+            let .Some(frame) = c.collect(camera,mut rgba)? else { assert false; return }
+            assert frame.telemetry is .Some(g) && g.frame == i+1
+            if i == 4 { heap = std.perf.heap_allocs() }
+        }
+        assert std.perf.heap_allocs() == heap
+    }
+}
+
+test "a reused capture draws the replacement sprite and refuses a removed PNG" {
+    provide { sgl.host.Native,sgl.gpu.Driver } {
+        let c = Capture.new()
+        defer c.release()
+        let scene = mycelium.render.gpu.Presentation.new()
+        let assets = mycelium.render.AssetSource.new()
+        let camera = mycelium.render.gpu.Camera3d {}
+        let texture = mycelium.schema.AssetId {value:23}
+        scene.sprites.push(mycelium.render.gpu.Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {texture}})
+        let rgba = Vec.zeroed_u8(64*64*4)
+        let center = 4*(32*64+32)
+        for color in [[255u8,0,0,255],[0u8,255,0,255]] {
+            assets.put(texture,mycelium.render.gpu.encode_png(color,1,1)?)
+            c.submit(scene,assets,camera,[64,64],true)?
+            assert c.collect(camera,mut rgba)?.is_some()
+            assert rgba[center] == color[0] && rgba[center+1] == color[1]
+        }
+        assets.remove(texture)
+        assert (try c.submit(scene,assets,camera,[64,64],true)) is .Err(e) && e.path == "capture asset upload failed"
+    }
+}
+"#

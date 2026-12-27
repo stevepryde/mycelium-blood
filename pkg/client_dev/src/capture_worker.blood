@@ -28,18 +28,6 @@ pub fn DevSession.open_workers(mut s:DevSession) -> std.sync.Channel<Experiment>
     if move old is .Some(sink) { std.sync.Sink.release(move sink) }
     move jobs
 }
-pub trait ExperimentHost {
-    fn system(host:Self,i:u64,frame:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer)
-    fn probe(host:Self,mut sim:mycelium.sim.Simulation,i:u64,tick:u64) -> Option<mycelium.api.ProbeOutcome>
-    fn capture(host:Self,lane:u64,sim:mycelium.sim.Simulation,r:mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>
-}
-pub fn serve_pool<H:std.Shareable + ExperimentHost>(host:H,jobs:std.sync.Channel<Experiment>)
-    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
-    std.tasks.parallel_for(2,{ lane =>
-        serve_experiments(jobs,{ i,f,ids,mut v,mut q => host.system(i,f,ids,mut v,mut q) },
-            { mut sim,i,t => host.probe(mut sim,i,t) },{ sim,r => host.capture(lane,sim,r) })
-    })
-}
 fn DevSession.queue(mut s:DevSession,id:u64,tool:str,target:str,args:std.json.Value,part:u64) needs { std.sys.Clock } {
     let .Some(jobs) = s.jobs else { s.outgoing.push(.Response { id,outcome:.Error("experiment workers unavailable") }); return }
     let now = std.sys.Clock.now()/1000000000
@@ -71,7 +59,7 @@ pub fn DevSession.collect_workers(mut s:DevSession) needs { std.sys.Clock } {
         s.complete(id,part,move outcome)
     }
 }
-pub fn serve_experiments(jobs:std.sync.Channel<Experiment>,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe:(mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture:(mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+pub fn serve_experiments(jobs:std.sync.Channel<Experiment>,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe:(mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture:(mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
     while (try jobs.recv()) is .Ok(job) {
         let Experiment { id,part,target,tool,sim,generation,path,root,d,assets,args,replies,exclusive } = move job
@@ -87,9 +75,9 @@ pub fn serve_experiments(jobs:std.sync.Channel<Experiment>,run:(u64,mycelium.api
     }
 }
 priv fn execute(mut sim:mycelium.sim.Simulation,generation:u64,path:str,root:str,target:str,mut d:mycelium.director.Director,
-    assets:mycelium.render.AssetSource,q:mycelium.director.Request,mut faults:Vec<mycelium.protocol.GameMessage>,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe:(mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture:(mycelium.sim.Simulation,mycelium.director.ViewRequest) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    assets:mycelium.render.AssetSource,q:mycelium.director.Request,mut faults:Vec<mycelium.protocol.GameMessage>,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe:(mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture:(mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
-    let loader = mycelium.loader.LogicLoader.new(mycelium.api.LogicModuleHeader.current())
+    let loader = mycelium.loader.LogicLoader.new(sim.world.manifest().header)
     defer mycelium.loader.LogicLoader.release(move loader)
     if generation > 0 {
         let scratch = sim.world.fork_isolated()
@@ -160,6 +148,28 @@ pub fn DevSession.stop_workers(mut s:DevSession) {
 
 pub fn drain(move jobs:std.sync.Channel<Experiment>) {
     std.sync.Channel.close_drain(move jobs) { move item => Experiment.release(move item) }
+}
+
+pub trait ExperimentHost {
+    fn system(host:Self,i:u64,frame:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer)
+    fn probe(host:Self,mut sim:mycelium.sim.Simulation,i:u64,tick:u64) -> Option<mycelium.api.ProbeOutcome>
+}
+
+fn serve_pool<H:std.Shareable + ExperimentHost>(host:H,jobs:std.sync.Channel<Experiment>)
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
+    // Metal writes a shared pipeline archive when a device closes.
+    let shutdown = std.sync.Semaphore.new(1)
+    std.tasks.parallel_for(2,{ _ =>
+        let clip = ClipWorker {}
+        defer {
+            shutdown.acquire(1)
+            clip.release()
+            shutdown.release(1)
+        }
+        serve_experiments(jobs,{ i,f,ids,mut v,mut q => host.system(i,f,ids,mut v,mut q) },
+            { mut sim,i,t => host.probe(mut sim,i,t) },
+            { frame,r,assets,mut pixels => clip.render(frame,r,assets,mut pixels) })
+    })
 }
 
 /// Worker lifetimes cannot escape the owner of the live session.

@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.host
+
+pub linear struct Network {
+    priv socket:sgl.net.NativeWebSocketClient, priv started:u64, priv client:mycelium.sim.NetClient,
+}
+fn Network.release(move peer:Network) {
+    let Network {socket,client,..} = move peer
+    socket.release()
+    client.release()
+}
+
+fn drain_sockets(move handoff:std.sync.Channel<sgl.net.NativeWebSocketClient>) {
+    handoff.close_drain { move socket => socket.release() }
+}
+
+@inline
+pub fn with_server(o:Launch,settings:mycelium.client.Config,drive:(mut Network) -> Result<(),std.sys.IoError>)
+    needs { std.sys.Clock,std.sys.Net,std.sys.Random,std.sys.Dns,std.sys.Poll,std.tasks.Tasks } fails { std.sys.IoError } {
+    let url = if o.connect.starts_with("ws://") { o.connect.clone() } else { "ws://${o.connect}/game/ws" }
+    let config = sgl.net.NativeWebSocketClientConfig {url,origin:"http://localhost",
+        identity:sgl.net.WebSocketIdentity {magic:[77,89,67],subprotocol:"mycelium.v2"}}
+    // The reactor lives in connect's scope. Hand the socket to the window thread.
+    let handoff = std.sync.Channel.new<sgl.net.NativeWebSocketClient>(1)
+    defer drain_sockets(move handoff)
+    let result = scope {
+        let worker = fork {
+            let connection = try sgl.net.NativeWebSocketClient.connect(config) { move socket =>
+                if move handoff.try_send(move socket) is .Err(e) {
+                    match move e { .Full(c) | .Closed(c) => c.release() }
+                }
+            }
+            handoff.close()
+            connection
+        }
+        let outcome = if move (try handoff.recv()) is .Ok(socket) {
+            let peer = Network {socket:move socket,started:std.sys.Clock.now(),
+                client:mycelium.sim.NetClient.new(settings.seed,settings.tick_hz,settings.chunk_size,mycelium.sim.ClientHello {player_name:o.name.clone()})}
+            defer peer.release()
+            drive(mut peer)
+        } else { Result<(),std.sys.IoError>.Err(std.sys.io(.Invalid,"WebSocket ${o.connect}")) }
+        let connected = worker.join_ok()
+        if connected is .Err(.Timeout) { Result<(),std.sys.IoError>.Err(std.sys.io(.Invalid,"WebSocket handshake timeout")) }
+        else { outcome }
+    }
+    if result is .Err(e) { fail e }
+}
+
+// Keep the predicted world in the session between polls so presentation,
+// Director and the loader all see the latest replicated state.
+pub fn Network.poll(mut peer:Network,mut s:mycelium.client.Session,
+    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    -> bool needs { std.sys.Clock } fails { std.sys.IoError } {
+    let input = mycelium.sim.PlayerInputFrame {aim:s.input.aim}
+    for a in s.input.actions() {
+        if input.count == 8 { break }
+        if !a.held && !a.pressed && a.value == 0.0 { continue }
+        input.actions[input.count] = mycelium.ecs.Action {hash:a.hash,held:a.held || a.pressed,value:a.value}
+        input.count += 1
+    }
+    let before = peer.client.local_tick
+    std.mem.swap(mut peer.client.sim,mut s.sim)
+    peer.client.poll_and_step(mut peer.socket,std.sys.Clock.now()/1000000,input,run)
+    std.mem.swap(mut peer.client.sim,mut s.sim)
+    if peer.client.local_tick != before { s.input.consume_tick() }
+    if peer.client.rejected.is_some() { fail std.sys.io(.Invalid,"server rejected connection") }
+    if peer.client.disconnected { fail std.sys.io(.Invalid,"server disconnected") }
+    if peer.client.welcome.is_none() && std.sys.Clock.now()-peer.started >= 5000000000 {
+        fail std.sys.io(.Invalid,"server handshake timeout")
+    }
+    peer.client.local_tick != before
+}

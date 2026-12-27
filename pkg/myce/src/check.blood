@@ -53,29 +53,27 @@ fn validate_project(root: str) needs { std.sys.Fs } fails { Error } {
     let _ = validate_tree("$root/tapes", true)?
 }
 
-fn compiler_environment() -> Option<Vec<str>> needs { std.sys.Env } {
-    // --guard instruments this test process. Inheriting its runtime switch
-    // would guard every allocation in the compiler itself, not the game.
-    if std.sys.Env.var("BLOOD_RT_GUARD").is_some() {
-        let env = Vec.new<str>()
-        for (key, value) in std.sys.Env.vars() {
-            if key != "BLOOD_RT_GUARD" { env.push("$key=$value") }
-        }
-        return .Some(env)
+fn require_gpu_compiler(root:str) needs { std.sys.Env,std.sys.Fs } fails { Error } {
+    let cc = try { mycelium.dev.resolve_sgl_cc(root)? } catch { e => fail problem(e.message) }
+    if cc.is_none() {
+        fail problem("Native GPU build needs sgl-cc. Set BLOOD_CC to scripts/sgl-cc or SGL_BLOOD_DIR to the sgl-blood checkout.")
     }
-    .None
 }
 
-fn blood_command(root: str, move args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+fn compiler_environment(root:str) -> Option<Vec<str>> needs { std.sys.Env,std.sys.Fs } fails { Error } {
+    try { .Some(mycelium.dev.compiler_env(root)?) } catch { e => fail problem(e.message) }
+}
+
+fn blood_command(root: str, move args: Vec<str>) -> std.sys.Command needs { std.sys.Env,std.sys.Fs } fails { Error } {
     let cmd = std.sys.command("blood")
-    cmd.env = compiler_environment()
+    cmd.env = compiler_environment(root)?
     cmd.args = move args
     cmd.cwd = root.clone()
     cmd
 }
 
-fn blood(root: str, move args: Vec<str>, tape_match: bool = false) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
-    let cmd = blood_command(root, move args)
+fn blood(root: str, move args: Vec<str>, tape_match: bool = false) -> str needs { std.sys.Process, std.sys.Env,std.sys.Fs } fails { Error } {
+    let cmd = blood_command(root, move args)?
     let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io(e) }
     let log = "${out.stdout}${out.stderr}".trim()
     // Blood treats an unmatched -k as a refusal, even when a tape matched.
@@ -115,6 +113,7 @@ fn test_game(root: str, filter: str) -> str needs { std.sys.Fs, std.sys.Process,
     }
     let result = blood(root, move args, replay && !filter.is_empty())?
     if replay {
+        require_gpu_compiler(root)?
         let replayed = blood(root, ["run", "client_dev.main", "--", "--replay-tapes", filter.clone()])?
         return "$result\n$replayed"
     }

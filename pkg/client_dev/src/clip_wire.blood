@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+// Private pipe between two instances of this binary. Only the visual rows
+// cross the pipe. Simulation, history and audio stay on the experiment lane.
+struct Packet {
+    bytes:Vec<u8> = [],
+    sent:Map<mycelium.schema.AssetId,u64> = Map.new<mycelium.schema.AssetId,u64>(),
+}
+fn Packet.asset(mut p:Packet,a:mycelium.render.AssetSource,id:mycelium.schema.AssetId) {
+    if id == mycelium.schema.AssetId.NONE { return }
+    let revision = a.revision(id)
+    if p.sent.lookup(id) == .Some(revision) { return }
+    p.sent.insert(id,revision)
+    p.bytes.push_u64_le(id.value)
+    if a.resolve_bytes(id) is .Some(data) {
+        p.bytes.push_u64_le(data.len()+1)
+        p.bytes.push_bytes(data)
+    } else { p.bytes.push_u64_le(0) }
+}
+fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.director.ViewRequest,a:mycelium.render.AssetSource) {
+    p.bytes.clear()
+    p.bytes.push_u64_le(0)
+    p.bytes.push_u32_le(r.width)
+    p.bytes.push_u32_le(r.height)
+    for actor in f.actors { p.asset(a,actor.mesh.asset); p.asset(a,actor.mesh.shader) }
+    for lamp in f.lights { p.asset(a,lamp.light.cookie) }
+    for sprite in f.sprites { p.asset(a,sprite.sprite.texture) }
+    p.bytes.push_u64_le(mycelium.schema.AssetId.NONE.value)
+    p.bytes.push_u64_le(f.tick)
+    p.bytes.push_u32_le(f.size.to_bits())
+    let row = [0u8;256]
+    r.camera.pose.write_bytes(mut row[..mycelium.api.WorldTransform3d.ROW_SIZE])
+    p.bytes.push_bytes(row[..mycelium.api.WorldTransform3d.ROW_SIZE])
+    r.camera.lens.write_bytes(mut row[..mycelium.api.Camera3d.ROW_SIZE])
+    p.bytes.push_bytes(row[..mycelium.api.Camera3d.ROW_SIZE])
+    f.environment.write_bytes(mut row[..mycelium.api.Environment3d.ROW_SIZE])
+    p.bytes.push_bytes(row[..mycelium.api.Environment3d.ROW_SIZE])
+    p.bytes.push(if f.graphics.is_some() { 1 } else { 0 })
+    if f.graphics is .Some(g) {
+        g.write_bytes(mut row[..mycelium.api.GraphicsSettings3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.GraphicsSettings3d.ROW_SIZE])
+    }
+    p.bytes.push(if f.sun.is_some() { 1 } else { 0 })
+    if f.sun is .Some(s) {
+        let pose = mycelium.api.Transform3d {rotation:s.rotation}
+        pose.write_bytes(mut row[..mycelium.api.Transform3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.Transform3d.ROW_SIZE])
+        s.light.write_bytes(mut row[..mycelium.api.DirectionalLight3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.DirectionalLight3d.ROW_SIZE])
+    }
+    p.bytes.push_u64_le(f.actors.len())
+    for actor in f.actors {
+        p.bytes.push_u64_le(actor.id.raw())
+        p.bytes.push_u32_le(actor.lineage.value)
+        p.bytes.push(match actor.mobility { .Static => 0,.Moving => 1,.MovingStructure => 2 })
+        actor.pose.write_bytes(mut row[..mycelium.api.WorldTransform3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.WorldTransform3d.ROW_SIZE])
+        actor.mesh.write_bytes(mut row[..mycelium.api.Mesh3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.Mesh3d.ROW_SIZE])
+    }
+    p.bytes.push_u64_le(f.lights.len())
+    for lamp in f.lights {
+        p.bytes.push_u64_le(lamp.id.raw())
+        lamp.pose.write_bytes(mut row[..mycelium.api.WorldTransform3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.WorldTransform3d.ROW_SIZE])
+        lamp.light.write_bytes(mut row[..mycelium.api.PointSpotLight3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.PointSpotLight3d.ROW_SIZE])
+    }
+    p.bytes.push_u64_le(f.sprites.len())
+    for sprite in f.sprites {
+        sprite.pose.write_bytes(mut row[..mycelium.api.Transform2d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.Transform2d.ROW_SIZE])
+        sprite.sprite.write_bytes(mut row[..mycelium.api.Sprite2d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.Sprite2d.ROW_SIZE])
+    }
+    let size = p.bytes.len()-8
+    p.bytes.put_u64_le(0,size)
+}
+
+pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycelium.render.AssetSource) -> Option<[u32;2]> {
+    let b = std.bytes.Reader.new(data)
+    let size = [b.u32_le()?,b.u32_le()?]
+    loop {
+        let id = mycelium.schema.AssetId {value:b.u64_le()?}
+        if id == mycelium.schema.AssetId.NONE { break }
+        let n = b.u64_le()?
+        if n == 0 { a.remove(id) }
+        else { a.put(id,std.slice.to_vec(b.take(n-1)?)) }
+    }
+    f.tick = b.u64_le()?
+    f.size = std.f32.from_bits(b.u32_le()?)
+    f.primary.pose = mycelium.api.WorldTransform3d.read_bytes(b.take(mycelium.api.WorldTransform3d.ROW_SIZE)?)
+    f.primary.lens = mycelium.api.Camera3d.read_bytes(b.take(mycelium.api.Camera3d.ROW_SIZE)?)
+    f.environment = mycelium.api.Environment3d.read_bytes(b.take(mycelium.api.Environment3d.ROW_SIZE)?)
+    f.graphics = if b.u8()? == 1 { .Some(mycelium.api.GraphicsSettings3d.read_bytes(b.take(mycelium.api.GraphicsSettings3d.ROW_SIZE)?)) } else { .None }
+    f.sun = if b.u8()? == 1 {
+        let pose = mycelium.api.Transform3d.read_bytes(b.take(mycelium.api.Transform3d.ROW_SIZE)?)
+        .Some(mycelium.render.gpu.Sun {rotation:pose.rotation,light:mycelium.api.DirectionalLight3d.read_bytes(b.take(mycelium.api.DirectionalLight3d.ROW_SIZE)?)})
+    } else { .None }
+    f.actors.clear()
+    for _ in 0..b.u64_le()? {
+        let id = mycelium.schema.EntityId.from_raw(b.u64_le()?)?
+        let lineage = mycelium.schema.LineageId {value:b.u32_le()?}
+        let mobility:sgl.r3d.Mobility = match b.u8()? { 0 => .Static,1 => .Moving,2 => .MovingStructure,_ => return .None }
+        let pose = mycelium.api.WorldTransform3d.read_bytes(b.take(mycelium.api.WorldTransform3d.ROW_SIZE)?)
+        f.actors.push(mycelium.render.gpu.Actor {id,lineage,mobility,pose,mesh:mycelium.api.Mesh3d.read_bytes(b.take(mycelium.api.Mesh3d.ROW_SIZE)?)})
+    }
+    f.lights.clear()
+    for _ in 0..b.u64_le()? {
+        let id = mycelium.schema.EntityId.from_raw(b.u64_le()?)?
+        let pose = mycelium.api.WorldTransform3d.read_bytes(b.take(mycelium.api.WorldTransform3d.ROW_SIZE)?)
+        f.lights.push(mycelium.render.gpu.Lamp {id,pose,light:mycelium.api.PointSpotLight3d.read_bytes(b.take(mycelium.api.PointSpotLight3d.ROW_SIZE)?)})
+    }
+    f.sprites.clear()
+    for _ in 0..b.u64_le()? {
+        let pose = mycelium.api.Transform2d.read_bytes(b.take(mycelium.api.Transform2d.ROW_SIZE)?)
+        f.sprites.push(mycelium.render.gpu.Sprite {pose,sprite:mycelium.api.Sprite2d.read_bytes(b.take(mycelium.api.Sprite2d.ROW_SIZE)?)})
+    }
+    .Some(size)
+}
