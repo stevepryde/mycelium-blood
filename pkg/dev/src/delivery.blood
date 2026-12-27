@@ -1,105 +1,280 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.dev
 
-// The wire carries the launch ticket for a bound thread. Keep that opaque
-// routing key only in memory, never in annotation text or diagnostics.
-struct Delivery { ticket: str, id: str, process: u64, needs_input: bool = false }
+// The only source of work is an authenticated human submission. A cached
+// question is routing context for an explicit answer, never a source of jobs.
+struct Delivery {
+    thread: str,
+    process: str,
+    note: mycelium.protocol.DirectorAnnotation,
+    active: bool = false,
+    recovering: bool = false,
+    question: Option<Question> = .None,
+    progress: Option<mycelium.protocol.DirectorAnnotation> = .None,
+}
 
-fn queue_instruction(root: str, focus: Option<mycelium.protocol.DirectorFocusState>, id: str, revision: u64) needs { std.sys.Fs } fails { Error } {
-    try {
-        std.sys.Fs.with_lock("$root/.mycelium/annotations.lock", .Exclusive) {
-            let store = load_notes(root)?
-            let existing = try annotation(store, id)
-            let note = mycelium.protocol.DirectorAnnotation { id: id.clone(), text: "", author: "human" }
-            if existing is .Ok(saved) {
-                if saved.revision != revision || saved.status == .Resolved { fail problem("instruction changed or resolved") }
-                if saved.kind == .Instruction && saved.status == .Queued { return }
-                note = saved.clone()
-            } else {
-                let found = false
-                if focus is .Some(f) {
-                    for n in f.annotations {
-                        if n.id == id {
-                            if n.revision != revision { fail problem("instruction changed") }
-                            note = n.clone()
-                            found = true
-                            break
-                        }
-                    }
-                }
-                if !found { fail problem("unknown instruction $id") }
-                note.revision = if revision > 0 { revision - 1 } else { 0 }
-            }
-            note.kind = .Instruction
-            note.status = .Queued
-            note.author = "human"
-            if existing.is_ok() { let _ = store.replace_annotation(id, revision, move note)? }
-            else { let _ = store.insert_annotation(move note)? }
-            save_notes(root, store)?
-        }?
-    } catch {
-        std.sys.IoError { kind, path } => fail problem("$path: $kind"),
-        mycelium.protocol.Error { message } => fail problem(message),
-        _ => ?,
+fn State.submit(mut s: State, root: str, process: u64, id: str, revision: u64) needs { std.sys.Fs } {
+    if (try s.enqueue(root, process, id, revision)) is .Err(e) {
+        s.processes[process].queue.push(.DirectorDelivery { id: id.clone(), error: .Some(e.message.clone()) })
     }
+}
+
+fn State.enqueue(mut s: State, root: str, process: u64, id: str, revision: u64) needs { std.sys.Fs } fails { Error } {
+    let p = s.processes[process]
+    if p.info.state != "running" || !p.info.connected || p.thread.is_empty() {
+        fail problem("No agent connected. Instruction saved.")
+    }
+    let note = annotation(load_notes(root)?, id)?
+    if note.kind != .Instruction || note.author != "human" || note.status != .Queued || note.revision != revision {
+        fail problem("Only the current queued human instruction can be sent.")
+    }
+    let wrong_thread = "Instruction saved. Retry in the game launched from the original T3 thread."
+    let replace: Option<u64> = .None
+    for i in 0..s.deliveries.len() {
+        let item = s.deliveries[i]
+        if item.note.id != id { continue }
+        if item.thread != p.thread { fail problem(wrong_thread) }
+        if item.note.revision == revision { return }
+        if !item.active && human_followup(note,item.note) { replace = .Some(i) }
+    }
+    if replace.is_none() && s.deliveries.len() >= 256 { fail problem("Director queue full. Instruction saved.") }
+    let thread = p.thread.clone()
+    let process_id = p.info.id.clone()
+    let status = p.agent.clone()
+    // A reply retains its destination even if T3 is offline. An idle thread
+    // later on must never turn an answer into an independent instruction.
+    let question: Option<Question> = .None
+    let recovering = false
+    if question_for_note(root,id)? is .Some((owner,q,in_flight)) {
+        if owner != thread { fail problem(wrong_thread) }
+        recovering = in_flight && !s.deliveries.any({ item => item.note.id == id && item.active })
+        // A question posted only via MCP needs an ordinary turn on its
+        // original thread. A live CLI request requires an exact match.
+        if !q.request.is_empty() { question = .Some(q.clone()) }
+    }
+    let next = Delivery { thread: thread.clone(), process: process_id, note, question, recovering }
+    if replace is .Some(i) { s.deliveries[i] = next } else { s.deliveries.push(next) }
+    if s.probes.get_cloned(thread) != .Some(std.u64.MAX) { s.probes.insert(thread.clone(), 0) }
+    s.report(thread, status.connection, status.active)
 }
 
 fn State.waiting(s: State, id: str) -> bool {
-    for item in s.deliveries {
-        if item.id != id { continue }
-        for other in s.deliveries {
-            if other.ticket == item.ticket { return other.id != id }
-        }
-    }
+    for item in s.deliveries { if item.note.id == id && !item.active { return true } }
     false
 }
 
-fn State.enqueue(mut s: State, process: u64, id: str, ticket: str) {
-    for item in s.deliveries { if item.id == id { return } }
-    s.deliveries.push(Delivery { ticket: ticket.clone(), id: id.clone(), process })
-    s.report_queue(ticket, process)
-}
-
-fn State.progress(mut s: State, id: str, status: str) {
-    for i in 0..s.deliveries.len() {
-        if s.deliveries[i].id != id { continue }
-        let item = s.deliveries[i].clone()
-        if status == "ready" { let _ = s.deliveries.try_remove(i) }
-        else { s.deliveries[i].needs_input = status == "needs_input" }
-        s.report_queue(item.ticket, item.process)
-        break
+// Keep the exact new snapshot for progress posted through MCP. The CLI's
+// eventual completion may merge into that snapshot, but never into a user's
+// newer edit, deletion, resolution or a terminal result already posted by MCP.
+fn State.progress(mut s: State, root: str, id: str, revision: u64, updated: std.json.Value) needs { std.sys.Fs } fails { Error } {
+    let .Ok(n) = (try mycelium.protocol.DirectorAnnotation.from_json(updated.encode())) else { return }
+    // Progress may continue after --wait exited for an approval, or in a
+    // new supervisor. A subsequent question supersedes an earlier answer.
+    if n.status == .NeedsInput && question_for_note(root,id)? is .Some((owner,q,true)) && !q.request.is_empty() {
+        save_question(root,owner,Question {id:id.clone(),replies:n.replies.len()},true)?
+    }
+    for item in mut s.deliveries {
+        if item.note.id != id || !item.active { continue }
+        let current = if item.progress is .Some(p) { p.revision } else { item.note.revision }
+        if current == revision { item.progress = .Some(n.clone()) }
     }
 }
 
-fn State.sync_deliveries(mut s: State, store: mycelium.protocol.AnnotationStore) {
-    let removed = Vec.new<Delivery>()
-    let i = s.deliveries.len()
-    while i > 0 {
-        i -= 1
-        let active = match try annotation(store, s.deliveries[i].id) {
-            .Ok(note) => note.kind == .Instruction && note.status != .Ready && note.status != .Resolved,
-            .Err(_) => false,
-        }
-        if !active {
-            if s.deliveries.try_remove(i) is .Some(item) { removed.push(move item) }
-        }
-    }
-    for item in removed { s.report_queue(item.ticket, item.process) }
-}
-
-fn State.report_queue(mut s: State, ticket: str, process: u64) {
-    let status = mycelium.protocol.AgentStatus { connection: .Connected }
-    let targets = std.BTreeSet.new<u64>()
-    let _ = targets.insert(process)
-    for item in s.deliveries {
-        if item.ticket != ticket { continue }
-        let _ = targets.insert(item.process)
-        if status.active.is_none() {
-            status.active = .Some(item.id.clone())
-            status.connection = if item.needs_input { .NeedsInput } else { .Busy }
+fn State.report(mut s: State, thread: str, connection: mycelium.protocol.AgentConnection, active: Option<str>) {
+    let status = mycelium.protocol.AgentStatus { connection, active: active.clone() }
+    for job in s.deliveries {
+        if job.thread != thread { continue }
+        if job.active {
+            status.connection = .Busy
+            status.active = .Some(job.note.text.clone())
         } else { status.queued += 1 }
     }
-    for i in 0..s.processes.len() {
-        if targets.contains(i) && s.processes[i].info.connected { s.processes[i].queue.push(.AgentStatus(status.clone())) }
+    for p in mut s.processes {
+        if p.thread != thread || !p.info.connected || p.agent == status { continue }
+        p.agent = status.clone()
+        p.queue.push(.AgentStatus(status.clone()))
+    }
+}
+
+fn State.remove_job(mut s: State, index: u64, error: Option<str>) {
+    let .Some(job) = s.deliveries.try_remove(index) else { return }
+    for p in mut s.processes {
+        if p.info.connected && p.thread == job.thread && p.info.id == job.process {
+            p.queue.push(.DirectorDelivery { id: job.note.id.clone(), error: error.clone() })
+        }
+    }
+}
+
+// Replies can arrive while the CLI is waiting. Tie an early answer to the
+// confirmed question, or retire it with the uncertain send. An ordinary
+// follow-up remains queued when the preceding turn completed normally.
+fn State.finish_job(mut s: State, index: u64, job: Delivery, outcome: Result<Option<Question>,Error>) {
+    let error: Option<str> = if outcome is .Err(e) { .Some(e.message.clone()) } else { .None }
+    s.remove_job(index, error)
+    if outcome is .Ok(.None) { return }
+    let i = index
+    while i < s.deliveries.len() {
+        let queued = s.deliveries[i]
+        if queued.thread != job.thread || queued.note.id != job.note.id { i += 1; continue }
+        if outcome is .Ok(.Some(q)) {
+            if queued.note.replies.len() > q.replies {
+                s.deliveries[i].question = .Some(q.clone())
+                i += 1
+            } else { s.remove_job(i, .Some("Follow-up saved. Reply to the new question.")) }
+        } else { s.remove_job(i, .Some("Follow-up saved. Check T3 before retrying.")) }
+    }
+}
+
+// One probe/send owns a thread at a time across native and browser games.
+// There is no process lock or annotation lock held during a CLI operation.
+fn State.claim_thread(mut s: State, now: u64) -> Option<str> {
+    for job in s.deliveries {
+        if (s.probes.get_cloned(job.thread) ?? 0) <= now {
+            s.probes.insert(job.thread.clone(), std.u64.MAX)
+            return .Some(job.thread.clone())
+        }
+    }
+    for p in s.processes {
+        if !p.info.connected || p.thread.is_empty() || p.info.state != "running" { continue }
+        if (s.probes.get_cloned(p.thread) ?? 0) <= now {
+            s.probes.insert(p.thread.clone(), std.u64.MAX)
+            return .Some(p.thread.clone())
+        }
+    }
+    .None
+}
+
+fn State.select_job(mut s: State, root: str, thread: str, target: Option<Target>) -> Option<(Delivery,str)>
+    needs { std.sys.Fs } fails { Error } {
+    let connection = if target is .Some(t) { t.connection } else { mycelium.protocol.AgentConnection.Offline }
+    let answer: Option<Question> = .None
+    if target is .Some(t) && t.connection == .NeedsInput {
+        answer = active_question(root,thread,t)?
+    }
+    if answer.is_none() && !s.deliveries.any({ job => job.thread == thread }) {
+        s.report(thread, connection, .None)
+        return .None
+    }
+    let store = load_notes(root)?
+    let active: Option<str> = .None
+    if answer is .Some(q) {
+        if (try annotation(store, q.id)) is .Ok(n) { active = .Some(n.text.clone()) }
+    }
+    let i = 0u64
+    while i < s.deliveries.len() {
+        if s.deliveries[i].thread != thread { i += 1; continue }
+        let job = s.deliveries[i]
+        let latest = try annotation(store, job.note.id)
+        if !(latest is .Ok(note) && note == job.note) {
+            s.remove_job(i, .Some("Queued instruction changed."))
+            continue
+        }
+        if job.question.is_some() && target.is_some() && job.question != answer {
+            s.remove_job(i, .Some("This question is no longer pending in T3. Reply saved."))
+            continue
+        }
+        // A retry after a lost waiter must not sit behind the original
+        // turn and replay once it finishes or a question is answered in T3.
+        if job.recovering && job.question.is_none() && connection != .Connected {
+            s.remove_job(i, .Some("Instruction saved. Check the original T3 thread before retrying."))
+            continue
+        }
+        // A verified answer takes precedence over ordinary queued turns.
+        if connection == .Connected || (answer.is_some() && job.question == answer) {
+            // Mark the job active only after its final saved revision check.
+            // A preparation error never cancels newer submissions.
+            let prompt = try { prepare_instruction(root,job)? } catch {
+                e => { s.remove_job(i,.Some(e.message.clone())); continue },
+            }
+            s.deliveries[i].active = true
+            s.report(thread, .Busy, .None)
+            return .Some((s.deliveries[i].clone(),prompt))
+        }
+        i += 1
+    }
+    s.report(thread, connection, active)
+    .None
+}
+
+fn Host.delivery_step(h: Host, thread: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let target = try h.t3_target(thread)
+    let job: Result<Option<(Delivery,str)>, Error> = match target {
+        .Err(e) => .Err(e.clone()),
+        .Ok(t) => h.state.with { mut s => try s.select_job(h.root, thread, t) },
+    }
+    if job is .Err(e) {
+        h.state.with { mut s =>
+            for i in 0..s.deliveries.len() {
+                if s.deliveries[i].thread == thread { s.remove_job(i, .Some(e.message.clone())); break }
+            }
+            s.report(thread, .Offline, .None)
+        }
+        return false
+    }
+    let .Ok(.Some((item,prompt))) = job else { return false }
+    let answer = try h.send_instruction(item,prompt)
+    h.state.with { mut s =>
+        for i in 0..s.deliveries.len() {
+            if s.deliveries[i].thread != thread || !s.deliveries[i].active { continue }
+            match answer {
+                .Ok(.None) => {
+                    s.deliveries[i].active = false
+                    s.report(thread, .Offline, .None)
+                    return false
+                },
+                .Ok(.Some(result)) => {
+                    let outcome = try finish_instruction(h.root, s.deliveries[i], result)
+                    if result.status == .Ready && outcome.is_ok() && item.question.is_some() {
+                        // Replies submitted during a successful answer are
+                        // follow-ups. Only the active send consumed the question.
+                        for later in mut s.deliveries {
+                            if !later.active && later.thread == thread && later.question == item.question {
+                                later.question = .None
+                            }
+                        }
+                    }
+                    s.finish_job(i,item,outcome)
+                    if result.status == .NeedsInput {
+                        s.report(thread, .NeedsInput, .Some(item.note.text.clone()))
+                    } else { s.report(thread, .Connected, .None) }
+                },
+                .Err(e) => {
+                    // A failed send may already have posted progress. Leave
+                    // that progress visible and enable an explicit retry.
+                    let error = e.message.clone()
+                    if s.deliveries[i].progress is .Some(n) && n.status == .Working {
+                        let retry = TurnResult { status: .Queued, reply: "" }
+                        if (try finish_instruction(h.root, s.deliveries[i], retry)) is .Err(err) {
+                            error.push(" ${err.message}")
+                        }
+                    }
+                    s.finish_job(i,item,.Err(problem(error)))
+                    s.report(thread, .Offline, .None)
+                },
+            }
+            break
+        }
+        true
+    }
+}
+
+fn Host.delivery_worker(h: Host) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    while !h.stopped() {
+        let claim = h.state.with { mut s => s.claim_thread(now_ms()) }
+        let .Some(thread) = claim else { std.sys.Clock.sleep(std.time.millis(50)); continue }
+        let advanced = h.delivery_step(thread)
+        h.state.with { mut s =>
+            s.probes.insert(thread.clone(), if advanced { 0 } else { now_ms() + 2000 })
+        }
+    }
+}
+
+fn Host.serve_director(h: Host) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    // Bound simultaneous external processes. A waiting turn does not block
+    // other threads, the watchdog, MCP or the game's control socket.
+    scope {
+        let workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 { workers.push(fork { h.delivery_worker() }) }
+        for worker in move workers { std.tasks.Task.join_ok(move worker) }
     }
 }

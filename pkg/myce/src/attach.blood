@@ -39,24 +39,29 @@ fn processes(addr: str,timeout:u64 = 120000000000) -> std.json.Value needs { std
     data.get("processes") ?? fail bad
 }
 
-fn attach_game(addr: str, o: Options) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Process } fails { Error } {
+fn attach_game(addr: str, o: Options) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Error } {
     let list = processes(addr)?
     let .List(items) = list else { fail problem("invalid process list") }
     let want_role = if o.web { "web" } else { "standalone" }
-    let data = for p in items.view_of() {
-        if (p.get("state") ?? .Null) == .Str("running") && (p.get("role") ?? .Null) == .Str(want_role.clone()) { break p.clone() }
-    } else {
-        let args = std.json.object()
-        args.push("role", .Str(want_role))
-        if o.headless { args.push("headless",.Bool(true)) }
-        let reply = call_tool(addr, "start_process", args.finish())?
-        reply.get("structuredContent") ?? fail problem("missing process")
+    let selected: Option<str> = .None
+    for p in items.view_of() {
+        if (p.get("state") ?? .Null) == .Str("running") && (p.get("role") ?? .Null) == .Str(want_role.clone()) {
+            if selected.is_some() { fail problem("multiple $want_role games running, select a process with MCP") }
+            selected = .Some((p.get("id") ?? .Null).as_str() ?? fail problem("missing process id"))
+        }
     }
+    let args = std.json.object()
+    args.push("role", .Str(want_role))
+    if selected is .Some(id) { args.push("name", .Str(id.clone())) }
+    if std.sys.Env.var("T3CODE_THREAD_ID") is .Some(thread) { args.push("director_thread", .Str(thread.clone())) }
+    if o.headless { args.push("headless",.Bool(true)) }
+    let reply = call_tool(addr, "start_process", args.finish())?
+    let data = reply.get("structuredContent") ?? fail problem("missing process")
     if !o.web { return "" }
     let url = data.get("url") ?? .Null
     let .Str(value) = url else { fail problem("missing web URL") }
     if !value.starts_with("http://127.0.0.1:") { fail problem("invalid web URL") }
-    if !o.no_open {
+    if !o.no_open && (data.get("connected") ?? .Null) != .Bool(true) {
         let open = std.sys.command(if std.os.target() == .MacOs { "open" } else { "xdg-open" })
         open.args = [value.clone()]
         let output = std.sys.Process.run_status(open) ?? fail problem("cannot open browser")

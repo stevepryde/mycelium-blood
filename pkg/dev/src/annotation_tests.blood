@@ -70,7 +70,7 @@ test "entity inspection and Director bookmarks save spatial context and reject a
     }
 }
 
-test "Director submissions persist in thread order and status is restricted to open instructions" {
+test "Director delivery requires a supervised launch and status is restricted to open instructions" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
@@ -86,98 +86,31 @@ test "Director submissions persist in thread order and status is restricted to o
             defer std.sys.Net.close_quiet(move fd)
             let rx = std.bytes.Bytes.new()
             assert game_read(fd, mut rx)? is .Welcome
-            let focus = mycelium.protocol.DirectorFocusState {}
-            for id in ["a", "b", "c"] {
-                focus.annotations.push(mycelium.protocol.DirectorAnnotation { id: id.clone(), revision: 1, text: "Move $id" })
-            }
-            game_send(fd, .DirectorFocus(focus))?
-            for id in ["a", "b", "c"] {
-                let ticket = if id == "c" { "second" } else { "first" }
-                game_send(fd, .DirectorInstruction { id: id.clone(), revision: 1, ticket })?
-                assert game_read(fd, mut rx)? is .DirectorDelivery { error: .None, .. }
-                let .AgentStatus(status) = game_read(fd, mut rx)? else { fail problem("missing queue status") }
-                if id == "c" { assert status.active == .Some("c") && status.queued == 0 }
-                else { assert status.active == .Some("a") && status.queued == (if id == "a" { 0 } else { 1 }) }
-                let saved = annotation(load_notes(t.path())?, id)?
-                assert saved.kind == .Instruction && saved.status == .Queued && saved.text == "Move $id"
-            }
-            assert field(invoke(addr, "update_annotation", progress_args("b", 1, "working"))?, "isError") == .Bool(true)
+            save_instruction(t.path(), "a", "Move bridge")?
+            game_send(fd, .DirectorInstruction { id: "a", revision: 1, ticket: "forged" })?
+            assert game_read(fd, mut rx)? is .DirectorDelivery { error: .Some(_), .. }
             let revision = 1u64
             for status in ["working", "needs_input", "ready"] {
                 let updated = data(addr, "update_annotation", progress_args("a", revision, status))?
                 assert string(updated, "status") == status
-                let .AgentStatus(state) = game_read(fd, mut rx)? else { fail problem("missing update") }
-                if status == "ready" { assert state.active == .Some("b") && state.queued == 0 }
-                if status == "needs_input" { assert state.connection == .NeedsInput }
                 revision += 1
             }
-            let _ = data(addr, "update_annotation", progress_args("b", 1, "working"))?
-            assert game_read(fd, mut rx)? is .AgentStatus(_)
-            // Once "a" is ready and yielded its thread slot to "b", it cannot revert to working.
             assert field(invoke(addr, "update_annotation", progress_args("a", revision, "working"))?, "isError") == .Bool(true)
-            // Unknown instruction IDs absent from store and focus are refused, never persisted.
-            game_send(fd, .DirectorInstruction { id: "ghost", revision: 1, ticket: "first" })?
-            assert game_read(fd, mut rx)? is .DirectorDelivery { id: "ghost", error: .Some(_) }
-            assert (try annotation(load_notes(t.path())?, "ghost")) is .Err(_)
             for kind in ["note", "rule"] {
                 let added = data(addr, "add_annotation", obj([("text", .Str("item")), ("kind", .Str(kind.clone()))]))?
                 let reply = invoke(addr, "update_annotation", progress_args(string(added, "id"), 1, "working"))?
                 assert field(reply, "isError") == .Bool(true)
             }
             let undo: Option<Undo> = .None
-            let resolved = browser_notes(t.path(), mut undo, .Resolve { id: "a", revision })
+            let (resolved, _) = browser_notes(t.path(), mut undo, .Resolve { id: "a", revision })
             assert resolved is .BrowserAnnotations { result: .Ok(_), .. }
             assert field(invoke(addr, "update_annotation", progress_args("a", revision + 1, "working"))?, "isError") == .Bool(true)
-        }
-    }
-}
-
-test "browser deletion unblocks queued instructions and entity annotations respect build failures" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let t = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move t)?
-        let server = start_host(t.path(), mycelium.protocol.EngineConfig { mcp_port: 0, watchdog_ms: 5000 })?
-        defer RunningHost.close(move server)?
-        let web_info = server.host.register_external_process("browser","web")?
-        let proof_hex = server.host.state.with { mut s =>
-            match try s.index("browser") { .Ok(i) => s.processes[i].proof.clone(), .Err(_) => "" }
-        }
-        let _ = web_info
-        scope {
-            let task = fork { server.run() }
-            defer std.tasks.Task.join_ok(move task)
-            defer server.host.shutdown()
-            let fd = connect_game(server.session.control_addr, server.host.web_origin, .BrowserHello {
-                hello: mycelium.protocol.Hello { role: "web", process_id: .Some("browser"), title: "test" },
-                proof: proof_hex,
-            })?
-            defer std.sys.Net.close_quiet(move fd)
-            let rx = std.bytes.Bytes.new()
-            assert game_read(fd, mut rx)? is .Welcome
-            let _ = game_read(fd, mut rx)?
-            let focus = mycelium.protocol.DirectorFocusState {
-                annotations: [
-                    mycelium.protocol.DirectorAnnotation { id: "x", revision: 1, text: "First" },
-                    mycelium.protocol.DirectorAnnotation { id: "y", revision: 1, text: "Second" },
-                ],
-            }
-            game_send(fd, .DirectorFocus(focus))?
-            for id in ["x", "y"] {
-                game_send(fd, .DirectorInstruction { id: id.clone(), revision: 1, ticket: "t1" })?
-                assert game_read(fd, mut rx)? is .DirectorDelivery { error: .None, .. }
-                let _ = game_read(fd, mut rx)?
-            }
-            game_send(fd, .BrowserAnnotations(.Delete { id: "x", revision: 1 }))?
-            assert game_read(fd, mut rx)? is .BrowserAnnotations { result: .Ok(_), .. }
-            let .AgentStatus(status) = game_read(fd, mut rx)? else { fail problem("missing promotion after delete") }
-            assert status.active == .Some("y") && status.queued == 0
-            // Simulate a failed build and verify entity-backed add_annotation is refused while offline notes still succeed.
+            // Entity-backed notes depend on a healthy build. Offline notes do not.
             server.host.compiler.status.with { mut st =>
                 st.last_build_ok = false
                 st.diagnostics = [mycelium.protocol.WireDiagnostic { severity: .Error, message: "broken" }]
             }
-            let addr = server.session.mcp_addr
-            let entity_res = invoke(addr, "add_annotation", json(r#"{"text":"Pin","entity":1,"process":"browser"}"#)?)?
+            let entity_res = invoke(addr, "add_annotation", json(r#"{"text":"Pin","entity":1,"process":"demo"}"#)?)?
             assert field(entity_res, "isError") == .Bool(true)
             let note_res = invoke(addr, "add_annotation", json(r#"{"text":"Offline note"}"#)?)?
             assert field(note_res, "isError") == .Bool(false)

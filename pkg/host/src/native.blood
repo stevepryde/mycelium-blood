@@ -4,6 +4,7 @@ namespace mycelium.host
 pub fn translate_event(ev:sgl.host.Event) -> Option<mycelium.client.Event> {
     match ev {
         .Key {code,down,repeat,..} => .Some(.Key {token:mycelium.client.macos_key_token(code)?,down,repeat}),
+        .Text {codepoint} => .Some(.Text {codepoint}),
         .PointerMove {x,y,dx,dy,..} => .Some(.PointerMove {x,y,dx,dy}),
         .MouseButton {button,down,x,y,..} if button < 256 => .Some(.MouseButton {button:button.to_u8(),down,x,y}),
         .Scroll {dx,dy} => .Some(.Scroll {dx,dy}),
@@ -163,17 +164,38 @@ fn NativeGpu.restore(mut n:NativeGpu,move w:sgl.host.Window) needs { sgl.host.Na
     if move old is .Some(previous) { previous.release() }
 }
 
-pub fn NativeGpu.end(mut n:NativeGpu,move active:ActiveFrame,mut session:mycelium.client.Session,rendered:bool)
-    -> bool needs { sgl.host.Native } {
+pub fn NativeGpu.end(mut n:NativeGpu,move active:ActiveFrame,mut session:mycelium.client.Session,rendered:bool,loading:bool,
+    display:(mut mycelium.client.Session,u64,sgl.r3d.ViewTarget) -> bool)
+    -> bool needs { sgl.host.Native,sgl.gpu.Driver } {
     let ActiveFrame {frame,surface} = move active
     let submitted = false
     if move surface is .Some(pair) {
         let NativeWindow {window,surface:f} = move pair
         submitted = window.end_frame(move f,rendered).was_submitted()
+        if loading {
+            // The window owns the surface encoder. End the planning frame
+            // without submission before acquiring a clean display frame.
+            if move (try window.begin_frame()) is .Ok(next) {
+                if move next is .Some(hud) {
+                    let target = sgl.r3d.ViewTarget {view_id:hud.target_view,size:[hud.width,hud.height],format:hud.format}
+                    let ready = display(mut session,hud.encoder,target)
+                    submitted = window.end_frame(move hud,ready).was_submitted()
+                } else { submitted = true } // temporarily occluded
+            }
+        }
         n.restore(move window)
     } else if frame.encoder != 0 {
         if rendered && n.gpu is .Some(g) { submitted = g.encoder_submit(frame.encoder) }
-        else { sgl.host.Gpu.encoder_drop(frame.encoder) }
+        else {
+            sgl.host.Gpu.encoder_drop(frame.encoder)
+            if loading && n.gpu is .Some(g) {
+                let encoder = g.encoder_new()
+                if encoder != 0 {
+                    if display(mut session,encoder,frame.target) { submitted = g.encoder_submit(encoder) }
+                    else { sgl.host.Gpu.encoder_drop(encoder) }
+                }
+            }
+        }
     }
     if n.window is .Some(w) {
         let status = session.status()
@@ -184,7 +206,7 @@ pub fn NativeGpu.end(mut n:NativeGpu,move active:ActiveFrame,mut session:myceliu
     if n.slot.take() is .Some(slot) {
         let timing = session.bridge.take_timing(sgl.r3d.GpuTiming.new(0,0))
         let count = timing.query_count()
-        if submitted && count > 0 {
+        if rendered && submitted && count > 0 {
             session.request_timing = false
             n.pending += 1
             n.frames[slot.slot] = timing.frame

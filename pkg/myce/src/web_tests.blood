@@ -39,12 +39,12 @@ class GPURenderPassEncoder {
   setVertexBuffer(slot,buffer) { assert.ok(buffer instanceof GPUBuffer); }
   setIndexBuffer(buffer) { assert.ok(buffer instanceof GPUBuffer); }
   setScissorRect() {} setViewport() {} setStencilReference() {} setBlendConstant() {}
-  draw(count) {
+  draw(count,instances = 1) {
     assert.ok(this.pipeline instanceof GPURenderPipeline && count > 0);
-    if (count === 6) this.encoder.quads++;
-    this.encoder.draws++;
+    if (count === 6) this.encoder.quads += instances;
+    this.encoder.draws += instances;
   }
-  drawIndexed(count) { this.draw(count); }
+  drawIndexed(count,instances) { this.draw(count,instances); }
   drawIndirect() {} drawIndexedIndirect() {}
   dispatchWorkgroups() {} dispatchWorkgroupsIndirect() {}
   end() { assert.equal(this.encoder.pass,this); this.encoder.pass = null; }
@@ -88,6 +88,8 @@ class GPUDevice {
   createBuffer(d) { return new GPUBuffer(d); }
   createRenderPipeline(d) { return new GPURenderPipeline(d); }
   createComputePipeline(d) { return d; }
+  async createRenderPipelineAsync(d) { await delay(1); return this.createRenderPipeline(d); }
+  async createComputePipelineAsync(d) { await delay(1); return this.createComputePipeline(d); }
   createBindGroup(d) { return d; }
   createBindGroupLayout(d) { return d; }
   createPipelineLayout(d) { return d; }
@@ -138,9 +140,11 @@ async function boot(connect = "") {
   globalThis.location = new URL("https://example.org/?connect=" + encodeURIComponent(connect) + "&name=Jo%20%26%20Sam");
   return (await import("./mycelium-web.mjs?" + ++generation)).ready;
 }
-function draw(time) {
+async function draw(time) {
   presented = null;
-  schedule(time);
+  const callback = schedule;
+  schedule = undefined;
+  await callback(time);
   assert.ok(schedule,document.body.textContent);
   if (deviceUsed) return;
   assert.ok(presented, document.body.textContent);
@@ -170,29 +174,39 @@ for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["w
   const game = await boot(connect);
   const ws = opened.at(-1);
   assert.equal(ws.url, expected);
+  if (deviceUsed) {
+    // The only submission during planning should be the progress overlay.
+    const loading = draw(0);
+    assert.equal(schedule,undefined);
+    assert.equal(stats.submits,1);
+    assert.ok(stats.quads >= 2 && stats.draws === stats.quads);
+    await loading;
+    // The setup tick creates the starter scene for the first visible frame.
+    assert.equal(game.instance.exports.mycelium_step(0),1);
+  }
   ws.onopen();
-  draw(0);
+  await draw(0);
   const empty = presented;
-  draw(20);
+  await draw(20);
   assert.equal(game.instance.exports.mycelium_step(0), 1);
   if (!modeIndex++) {
     assert.ok(deviceUsed instanceof GPUDevice);
     assert.equal(canvas2dUsed,prev2d);
-    assert.equal(stats.encoders,2);
-    assert.equal(stats.submits,1);
+    assert.equal(stats.encoders,4);
+    assert.equal(stats.submits,3);
     handlers.get("keydown")({code:"KeyD",preventDefault(){}});
     canvas.clientWidth=400; canvas.clientHeight=200;
     navigator.getGamepads = () => [{index:0,id:"Test",mapping:"standard",connected:true,buttons:[],axes:[1,0,0,0]}];
-    draw(40);
+    await draw(40);
     assert.equal(canvas.width,400);
-    assert.equal(stats.submits,2);
+    assert.equal(stats.submits,4);
     assert.ok(stats.draws > stats.quads && stats.quads > 0 && stats.passes > 0);
 
     handlers.get("blur")();
     navigator.getGamepads = () => [];
     canvas.clientWidth=320; canvas.clientHeight=180;
-    draw(60);
-    assert.equal(stats.submits,3);
+    await draw(60);
+    assert.equal(stats.submits,5);
     const api = game.instance.exports;
     const ptr = api.mycelium_alloc(4096);
     const validate = text => {
@@ -249,7 +263,7 @@ for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["w
   const start = actor();
   assert.ok(start > 0);
   handlers.get("keydown")({code:"KeyD",preventDefault(){}});
-  draw(100);
+  await draw(100);
   assert.ok(actor() > start && actor() < start + 32);
   let capture;
   canvas.setPointerCapture = id => { capture = id; };
@@ -263,11 +277,18 @@ for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["w
   document.hidden = false;
   handlers.get("visibilitychange")();
   const moved = actor();
-  draw(130);
+  await draw(130);
   assert.equal(actor(), moved);
   handlers.get("pointermove")({movementX:60,movementY:0});
-  draw(150);
-  assert.ok(actor() > moved);
+  await draw(150);
+  assert.equal(actor(), moved, "uncaptured motion changed aim");
+  handlers.get("pointerdown")({button:0,pointerId:2});
+  assert.equal(capture,2);
+  await draw(151);
+  handlers.get("pointermove")({movementX:60,movementY:0});
+  await draw(170);
+  assert.ok(actor() > moved-10 && actor() < moved, "captured rightward motion should decrease yaw");
+  handlers.get("pointerup")({button:0,buttons:0,pointerId:2});
   assert.equal(deviceUsed,null);
   assert.ok(canvas2dUsed > prev2d);
   globalThis.devicePixelRatio = 2;
@@ -282,12 +303,13 @@ for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["w
     createBufferSource() { return { connect(){}, start(){ audioBlocks++; } }; }
   };
   handlers.get("keydown")({code:"KeyV",preventDefault(){}});
-  draw(230);
+  await draw(230);
   assert.equal(canvas.width,640);
   assert.equal(canvas.height,360);
+  const beforePad = actor();
   pad.axes[0] = 1;
-  draw(310);
-  assert.ok(actor()%640 > 2*(moved%320)+5,"gamepad did not move avatar");
+  await draw(310);
+  assert.ok(beforePad > 0 && actor()%640 > beforePad%640+5,"gamepad did not move avatar");
   assert.ok(audioBlocks > 0);
   navigator.getGamepads = () => [];
   globalThis.devicePixelRatio = 1;
@@ -299,6 +321,17 @@ for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["w
   assert.match(document.body.textContent,/rejected/);
   document.body.textContent = "";
 }
+// Open before the initial pipeline plan. The first frame after compilation
+// must still poll the socket and send the hello when a tick has elapsed.
+navigator.gpu = gpu;
+const joining = await boot("host:9000");
+const socket = opened.at(-1);
+socket.onopen();
+await draw(0);
+assert.equal(socket.sent,undefined);
+await draw(20);
+assert.ok(new TextDecoder().decode(socket.sent).includes("Jo & Sam"));
+checkStop(joining);
 const lost = new GPUDevice();
 lost.lose({message:"lost during startup"});
 navigator.gpu = { ...gpu, requestAdapter: async () => ({ requestDevice: async () => lost }) };
@@ -321,7 +354,7 @@ assert.equal(opened.length,beforeLoss);
 navigator.gpu = gpu;
 for (const fault of ["lost","uncapturederror","pass"]) {
   const game = await boot();
-  draw(0); draw(20);
+  await draw(0); await draw(20);
   const {encoders,submits} = stats;
   canvas.clientWidth = 0;
   schedule(40);
@@ -363,8 +396,8 @@ canvas.replaceWith = next => { replacement = next; };
 const recovered = await boot();
 assert.ok(replacement && deviceUsed.destroyed);
 deviceUsed = null;
-draw(0);
-draw(20);
+await draw(0);
+await draw(20);
 assert.equal(recovered.instance.exports.mycelium_step(0),1);
 recovered.stop();
 navigator.gpu = undefined;
@@ -395,7 +428,7 @@ try {
     let i = 0;
     for (; i < 150 && sent.length < 3; i++) {
       await delay(15);
-      draw(i*17);
+      await draw(i*17);
     }
     // Only a decoded welcome enables the continuous input stream.
     assert.ok(received.length > 0 && sent.length >= 3,document.body.textContent);
@@ -408,7 +441,7 @@ try {
     let moved = false;
     for (let j=0; j<5 && !moved; j++) {
       await delay(16);
-      draw(i++*17);
+      await draw(i++*17);
       assert.equal(api.mycelium_render_frame(ptr,320,180),0);
       moved = new Uint32Array(api.memory.buffer,ptr,size/4).indexOf(0xffffffff) > 90*320+160;
     }
@@ -417,7 +450,7 @@ try {
     withhold = false;
     for (const send of delayed.splice(0)) send();
     handlers.get("keyup")({code:"KeyD",preventDefault(){}});
-    for (let j=0;j<12;j++) { await delay(17); draw(i++*17); }
+    for (let j=0;j<12;j++) { await delay(17); await draw(i++*17); }
     if (mode === gpu) {
       assert.ok(stats.submits > before && stats.quads > beforeQuads);
       checkStop(session);

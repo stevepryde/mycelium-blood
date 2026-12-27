@@ -6,17 +6,26 @@ namespace mycelium.client_dev
 struct Packet {
     bytes:Vec<u8> = [],
     sent:Map<mycelium.schema.AssetId,u64> = Map.new<mycelium.schema.AssetId,u64>(),
+    materials:mycelium.render.gpu.MaterialDependencies = mycelium.render.gpu.MaterialDependencies.new(),
 }
-fn Packet.asset(mut p:Packet,a:mycelium.render.AssetSource,id:mycelium.schema.AssetId) {
-    if id == mycelium.schema.AssetId.NONE { return }
+fn Packet.asset(mut p:Packet,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId) {
+    if key.is_none() { return }
+    let id = a.source_key(key)
     let revision = a.revision(id)
     if p.sent.lookup(id) == .Some(revision) { return }
+    let .Some(data) = a.resolve_bytes(id) else { return }
     p.sent.insert(id,revision)
     p.bytes.push_u64_le(id.value)
-    if a.resolve_bytes(id) is .Some(data) {
-        p.bytes.push_u64_le(data.len()+1)
-        p.bytes.push_bytes(data)
-    } else { p.bytes.push_u64_le(0) }
+    p.bytes.push_u64_le(data.len()+1)
+    let path = a.asset_path(id) ?? ""
+    p.bytes.push_u64_le(path.len())
+    p.bytes.push_bytes(path)
+    p.bytes.push_bytes(data)
+}
+fn Packet.material(mut p:Packet,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId) {
+    if key.is_none() { return }
+    p.asset(a,key)
+    for map in p.materials.maps(a,key) { p.asset(a,map) }
 }
 fn write_placed<T:std.Copy>(mut bytes:Vec<u8>,item:mycelium.render.gpu.Placed<T>,write:(T,mut [u8]) -> ()) {
     bytes.push_u64_le(item.id.raw())
@@ -32,19 +41,39 @@ fn read_placed<T:std.Copy>(mut b:std.bytes.Reader,read:[u8] -> T) -> Option<myce
     .Some(mycelium.render.gpu.Placed {id,pose,value:read(b.take(std.mem.size_of<T>())?)})
 }
 @derive(Copy, Eq)
-pub struct DecodedFrame { pub size:[u32;2], pub frame_time_ms:f32 = 16.666666, pub reset:bool = false }
+pub struct DecodedFrame { pub size:[u32;2], pub frame_time_ms:f32 = 16.666666, pub elapsed_seconds:f64 = 0.0, pub reset:bool = false }
 
 fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.director.ViewRequest,a:mycelium.render.AssetSource,
-    frame_time_ms:f32 = 16.666666,reset:bool = false) {
+    frame_time_ms:f32 = 16.666666,reset:bool = false,elapsed_seconds:f64 = 0.0) {
     p.bytes.clear()
     p.bytes.push_u64_le(0)
     p.bytes.push_u32_le(r.width)
     p.bytes.push_u32_le(r.height)
     p.bytes.push_u32_le(frame_time_ms.to_bits())
+    p.bytes.push_u64_le(elapsed_seconds.to_bits())
     p.bytes.push(if reset { 1 } else { 0 })
+    // A deleted file can stop appearing in discovery or fall through to an
+    // alias. Remove its physical ID even when the request now resolves elsewhere.
+    let remaining = p.sent.len()
+    while remaining > 0 {
+        remaining -= 1
+        let id = p.sent.keys_view()[remaining]
+        if a.source_key(id) == id && a.resolve_bytes(id).is_some() { continue }
+        let _ = p.sent.remove(id)
+        p.bytes.push_u64_le(id.value)
+        p.bytes.push_u64_le(0)
+    }
+    for row in f.preloads {
+        match mycelium.api.PreloadAssetKind3d.from_u32(row.kind) {
+            .Audio => {}
+            .Material => p.material(a,row.asset)
+            .Model => { p.asset(a,row.asset); p.asset(a,row.shader) }
+            _ => p.asset(a,row.asset)
+        }
+    }
     for actor in f.actors { p.asset(a,actor.mesh.asset); p.asset(a,actor.mesh.shader) }
     for item in f.reflectors { p.asset(a,item.value.target_asset); p.asset(a,item.value.target_shader) }
-    if f.caustics is .Some(c) { p.asset(a,c.value.target_material) }
+    if f.caustics is .Some(c) { p.material(a,c.value.target_material) }
     if f.medium is .Some(m) { p.asset(a,m.value.surface_asset); p.asset(a,m.value.surface_shader) }
     if f.ocean is .Some(o) { p.asset(a,o.value.shader) }
     for d in f.decals {
@@ -52,6 +81,15 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
         p.asset(a,d.value.normal_map)
         p.asset(a,d.value.metallic_roughness_map)
     }
+    if f.sky_layer is .Some(sky) && sky.enabled { p.asset(a,sky.shader) }
+    for item in f.emissions {
+        if !item.value.active { continue }
+        if item.value.target_shader.is_none() { p.material(a,item.value.target_asset) }
+        else { p.asset(a,item.value.target_asset) }
+        p.asset(a,item.value.target_shader)
+        p.asset(a,item.value.shader)
+    }
+    for pool in f.particle_pools { p.asset(a,pool.value.image) }
     for lamp in f.lights { p.asset(a,lamp.light.cookie) }
     for sprite in f.sprites { p.asset(a,sprite.sprite.texture) }
     for text in f.texts { p.asset(a,text.style.font) }
@@ -60,12 +98,28 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
     p.bytes.push_u64_le(f.tick)
     p.bytes.push_u32_le(f.size.to_bits())
     let row = [0u8;256]
+    let count = p.bytes.len()
+    p.bytes.push_u64_le(0)
+    let visual = 0u64
+    for preload in f.preloads {
+        if preload.asset.is_none() || preload.kind == mycelium.api.PreloadAssetKind3d.Audio.tag() { continue }
+        preload.write_bytes(mut row[..mycelium.api.PreloadAsset3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.PreloadAsset3d.ROW_SIZE])
+        visual += 1
+    }
+    p.bytes.put_u64_le(count,visual)
     r.camera.pose.write_bytes(mut row[..mycelium.api.WorldTransform3d.ROW_SIZE])
     p.bytes.push_bytes(row[..mycelium.api.WorldTransform3d.ROW_SIZE])
     r.camera.lens.write_bytes(mut row[..mycelium.api.Camera3d.ROW_SIZE])
     p.bytes.push_bytes(row[..mycelium.api.Camera3d.ROW_SIZE])
-    f.environment.write_bytes(mut row[..mycelium.api.Environment3d.ROW_SIZE])
-    p.bytes.push_bytes(row[..mycelium.api.Environment3d.ROW_SIZE])
+    let env_start = p.bytes.len()
+    p.bytes.resize_u8(env_start+mycelium.api.Environment3d.ROW_SIZE,0)
+    f.environment.write_bytes(mut p.bytes[env_start..])
+    p.bytes.push(if f.sky_layer.is_some() { 1 } else { 0 })
+    if f.sky_layer is .Some(sky) {
+        sky.write_bytes(mut row[..mycelium.api.SkyLayer3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.SkyLayer3d.ROW_SIZE])
+    }
     p.bytes.push(if f.graphics.is_some() { 1 } else { 0 })
     if f.graphics is .Some(g) {
         g.write_bytes(mut row[..mycelium.api.GraphicsSettings3d.ROW_SIZE])
@@ -84,6 +138,8 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
         p.bytes.push_u64_le(actor.id.raw())
         p.bytes.push_u32_le(actor.lineage.value)
         p.bytes.push_u64_le(actor.motion ?? std.u64.MAX)
+        p.bytes.push_u64_le(actor.socket ?? std.u64.MAX)
+        p.bytes.push(if actor.entity_visible { 1 } else { 0 })
         p.bytes.push(match actor.mobility { .Static => 0,.Moving => 1,.MovingStructure => 2 })
         actor.pose.write_bytes(mut row[..mycelium.api.WorldTransform3d.ROW_SIZE])
         p.bytes.push_bytes(row[..mycelium.api.WorldTransform3d.ROW_SIZE])
@@ -133,6 +189,14 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
         p.bytes.resize_u8(start+mycelium.api.BonePose3d.ROW_SIZE,0)
         motion.bones.write_bytes(mut p.bytes[start..])
     }
+    p.bytes.push_u64_le(f.sockets.len())
+    for socket in f.sockets {
+        p.bytes.push_u64_le(socket.actor)
+        p.bytes.push_u64_le(socket.name[0])
+        p.bytes.push_u64_le(socket.name[1])
+        socket.value.write_bytes(mut row[..mycelium.api.BoneAttachment3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.BoneAttachment3d.ROW_SIZE])
+    }
     p.bytes.push(if f.water.is_some() { 1 } else { 0 })
     if f.water is .Some(item) { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
     p.bytes.push(if f.caustics.is_some() { 1 } else { 0 })
@@ -149,6 +213,14 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
     for item in f.decals { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
     p.bytes.push_u64_le(f.glows.len())
     for item in f.glows { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push_u64_le(f.particle_pools.len())
+    for item in f.particle_pools { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push_u64_le(f.fog_fields.len())
+    for item in f.fog_fields { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push_u64_le(f.live_probes.len())
+    for item in f.live_probes { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push_u64_le(f.emissions.len())
+    for item in f.emissions { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
     p.bytes.push_u64_le(f.bursts.len())
     for item in f.bursts { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
     let size = p.bytes.len()-8
@@ -159,19 +231,27 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
     let b = std.bytes.Reader.new(data)
     let size = [b.u32_le()?,b.u32_le()?]
     let frame_time_ms = std.f32.from_bits(b.u32_le()?)
+    let elapsed_seconds = std.f64.from_bits(b.u64_le()?)
     let reset = b.u8()? == 1
     loop {
         let id = mycelium.schema.AssetId {value:b.u64_le()?}
         if id == mycelium.schema.AssetId.NONE { break }
         let n = b.u64_le()?
-        if n == 0 { a.remove(id) }
-        else { a.put(id,std.slice.to_vec(b.take(n-1)?)) }
+        if n == 0 { a.remove(id); continue }
+        let length = b.u64_le()?
+        let path = std.bytes.to_str(b.take(length)?) ?? return .None
+        let bytes = std.slice.to_vec(b.take(n-1)?)
+        if path.is_empty() { a.put(id,move bytes) }
+        else { a.put_path(path,move bytes) }
     }
     f.tick = b.u64_le()?
     f.size = std.f32.from_bits(b.u32_le()?)
+    f.preloads.clear()
+    for _ in 0..b.u64_le()? { f.preloads.push(mycelium.api.PreloadAsset3d.read_bytes(b.take(mycelium.api.PreloadAsset3d.ROW_SIZE)?)) }
     f.primary.pose = mycelium.api.WorldTransform3d.read_bytes(b.take(mycelium.api.WorldTransform3d.ROW_SIZE)?)
     f.primary.lens = mycelium.api.Camera3d.read_bytes(b.take(mycelium.api.Camera3d.ROW_SIZE)?)
     f.environment = mycelium.api.Environment3d.read_bytes(b.take(mycelium.api.Environment3d.ROW_SIZE)?)
+    f.sky_layer = if b.u8()? == 1 { .Some(mycelium.api.SkyLayer3d.read_bytes(b.take(mycelium.api.SkyLayer3d.ROW_SIZE)?)) } else { .None }
     f.graphics = if b.u8()? == 1 { .Some(mycelium.api.GraphicsSettings3d.read_bytes(b.take(mycelium.api.GraphicsSettings3d.ROW_SIZE)?)) } else { .None }
     f.sun = if b.u8()? == 1 {
         let pose = mycelium.api.Transform3d.read_bytes(b.take(mycelium.api.Transform3d.ROW_SIZE)?)
@@ -183,9 +263,12 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
         let lineage = mycelium.schema.LineageId {value:b.u32_le()?}
         let index = b.u64_le()?
         let motion:Option<u64> = if index == std.u64.MAX { .None } else { .Some(index) }
+        let attached = b.u64_le()?
+        let socket:Option<u64> = if attached == std.u64.MAX { .None } else { .Some(attached) }
+        let entity_visible = b.u8()? == 1
         let mobility:sgl.r3d.Mobility = match b.u8()? { 0 => .Static,1 => .Moving,2 => .MovingStructure,_ => return .None }
         let pose = mycelium.api.WorldTransform3d.read_bytes(b.take(mycelium.api.WorldTransform3d.ROW_SIZE)?)
-        f.actors.push(mycelium.render.gpu.Actor {id,lineage,motion,mobility,pose,mesh:mycelium.api.Mesh3d.read_bytes(b.take(mycelium.api.Mesh3d.ROW_SIZE)?)})
+        f.actors.push(mycelium.render.gpu.Actor {id,lineage,motion,socket,entity_visible,mobility,pose,mesh:mycelium.api.Mesh3d.read_bytes(b.take(mycelium.api.Mesh3d.ROW_SIZE)?)})
     }
     f.lights.clear()
     for _ in 0..b.u64_le()? {
@@ -219,6 +302,14 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
         let bones = mycelium.api.BonePose3d.read_bytes(b.take(mycelium.api.BonePose3d.ROW_SIZE)?)
         f.motions.push(mycelium.render.gpu.Motion {state,clips,bones})
     }
+    f.sockets.clear()
+    for i in 0..b.u64_le()? {
+        let actor = b.u64_le()?
+        let name = [b.u64_le()?,b.u64_le()?]
+        if actor >= f.actors.len() || f.actors[actor].socket != .Some(i) || name[0] > name[1] || name[1] > names { return .None }
+        let value = mycelium.api.BoneAttachment3d.read_bytes(b.take(mycelium.api.BoneAttachment3d.ROW_SIZE)?)
+        f.sockets.push(mycelium.render.gpu.Socket {actor,value,name})
+    }
     f.water = if b.u8()? == 1 { .Some(read_placed<mycelium.api.WaterField3d>(mut b,{ src => mycelium.api.WaterField3d.read_bytes(src) })?) } else { .None }
     f.caustics = if b.u8()? == 1 { .Some(read_placed<mycelium.api.WaterCaustics3d>(mut b,{ src => mycelium.api.WaterCaustics3d.read_bytes(src) })?) } else { .None }
     f.medium = if b.u8()? == 1 { .Some(read_placed<mycelium.api.WaterMedium3d>(mut b,{ src => mycelium.api.WaterMedium3d.read_bytes(src) })?) } else { .None }
@@ -231,7 +322,15 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
     for _ in 0..b.u64_le()? { f.decals.push(read_placed<mycelium.api.Decal3d>(mut b,{ src => mycelium.api.Decal3d.read_bytes(src) })?) }
     f.glows.clear()
     for _ in 0..b.u64_le()? { f.glows.push(read_placed<mycelium.api.Glow3d>(mut b,{ src => mycelium.api.Glow3d.read_bytes(src) })?) }
+    f.particle_pools.clear()
+    for _ in 0..b.u64_le()? { f.particle_pools.push(read_placed<mycelium.api.ParticlePool3d>(mut b,{ src => mycelium.api.ParticlePool3d.read_bytes(src) })?) }
+    f.fog_fields.clear()
+    for _ in 0..b.u64_le()? { f.fog_fields.push(read_placed<mycelium.api.FogField3d>(mut b,{ src => mycelium.api.FogField3d.read_bytes(src) })?) }
+    f.live_probes.clear()
+    for _ in 0..b.u64_le()? { f.live_probes.push(read_placed<mycelium.api.LiveSpecularProbe3d>(mut b,{ src => mycelium.api.LiveSpecularProbe3d.read_bytes(src) })?) }
+    f.emissions.clear()
+    for _ in 0..b.u64_le()? { f.emissions.push(read_placed<mycelium.api.RayEmission3d>(mut b,{ src => mycelium.api.RayEmission3d.read_bytes(src) })?) }
     f.bursts.clear()
     for _ in 0..b.u64_le()? { f.bursts.push(read_placed<mycelium.api.ParticleBurst3d>(mut b,{ src => mycelium.api.ParticleBurst3d.read_bytes(src) })?) }
-    .Some(DecodedFrame {size,frame_time_ms,reset})
+    .Some(DecodedFrame {size,frame_time_ms,elapsed_seconds,reset})
 }

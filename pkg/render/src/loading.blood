@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+/// Extract the requesting tick's screen layer before touching the destination
+/// models, chunk uploads, pipeline compiler or live audio cursor.
+pub fn RenderBridge.prepare_loading_hud(mut b:RenderBridge,mut f:Presentation,mut world:mycelium.ecs.World,
+    assets:mycelium.render.AssetSource,size:[u32;2]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    b.begin_prepare(true,mycelium.render.AudioPreloads {})?
+    world.visit({ mut v,_ => f.read_2d(v,true) })
+    b.canvas.prepare(mut b.overlay,assets,f,Camera2d {},size,b.budget,mut b.status)?
+}
+
+/// Planning encodes real scene passes for pipeline discovery. The host drops
+/// that encoder and presents this independent, history-free pass instead.
+pub fn RenderBridge.draw_loading(mut b:RenderBridge,encoder:u64,target:sgl.r3d.ViewTarget,
+    total:u64,game_hud:bool = false) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording || !b.status.loading_gate || encoder == 0 || target.view_id == 0 { fail .InvalidFrame }
+    let width = target.size[0]
+    let height = target.size[1]
+    if width == 0 || height == 0 { fail .InvalidFrame }
+    let pass = sgl.gpu.Driver.begin_mrt(encoder,[target.view_id],[0,1],[0.017,0.025,0.046,1.0],0,0,0)
+    if pass == 0 { fail .GpuAllocation }
+    sgl.gpu.Driver.end(pass)
+    if !game_hud || b.canvas.draws.screen.is_empty() { b.progress(width,height,total)? }
+    if (try b.overlay.try_encode_overlay(b.renderer.gpu.queue,encoder,target.view_id,
+        width,height,mut b.canvas.draws)).is_err() { fail .GpuAllocation }
+}
+
+fn RenderBridge.progress(mut b:RenderBridge,width:u32,height:u32,total:u64)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let white = b.overlay.white_texture(mut b.canvas.assets) ?? fail .GpuAllocation
+    let center = math.Vec2.new(width.to_f32()*0.5,height.to_f32()*0.5)
+    let span = std.num.min(320.0,std.num.max(1.0,width.to_f32()-32.0))
+    let fraction = if total == 0 { 1.0f32 } else { total.saturating_sub(b.status.pending).to_f32()/total.to_f32() }
+    let filled = std.num.min(span,std.num.max(12.0,span*fraction))
+    b.canvas.draws.clear()
+    let track = sgl.r2d.SpriteInstance.new(white,center)
+    track.scale = math.Vec2.new(span,8.0)
+    track.color = [0.118,0.149,0.212,1.0]
+    track.shape = .Some(sgl.r2d.Shape {radius:4.0})
+    b.canvas.draws.push_screen(track)
+    let fill = sgl.r2d.SpriteInstance.new(white,math.Vec2.new(center.x-(span-filled)*0.5,center.y))
+    fill.scale = math.Vec2.new(filled,8.0)
+    fill.color = [0.298,0.788,0.941,1.0]
+    fill.z = 1.0
+    fill.shape = .Some(sgl.r2d.Shape {radius:4.0})
+    b.canvas.draws.push_screen(fill)
+}

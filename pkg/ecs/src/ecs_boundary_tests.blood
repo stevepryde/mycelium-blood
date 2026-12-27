@@ -1,6 +1,55 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.ecs
 
+@budget(max_heap_allocs: 0)
+priv fn request_during_gameplay(mut w: World) -> bool {
+    w.step_with({ _, frame, _, _, mut q =>
+        if frame.phase == .Gameplay { q.request_scene_load() }
+    })
+    w.scene_load_requested()
+}
+
+test "scene load survives later phases without changing the digest or replaying on restore" {
+    let w = World.new(91, 60, .Standalone)
+    defer World.release(move w)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { systems: [
+        mycelium.api.SystemDescriptor { slug: "travel" },
+        mycelium.api.SystemDescriptor { slug: "hud", phase: .PostSim, domain: .Presentation },
+    ] })?
+    w.step_with({ _, _, _, _, _ => {} })
+    let control = w.fork()
+    defer World.release(move control)
+    control.step_with({ _, _, _, _, _ => {} })
+    let before = std.perf.heap_allocs()
+    assert request_during_gameplay(mut w)
+    assert std.perf.heap_allocs() == before
+    assert w.state_digest() == control.state_digest()
+    let snap = w.snapshot()
+    defer WorldSnapshot.release(move snap)
+    w.step_with({ _, _, _, _, _ => {} })
+    assert !w.scene_load_requested()
+    w.restore(snap)
+    assert !w.scene_load_requested() && w.state_digest() == control.state_digest()
+}
+
+test "scene load stays pending until validation and is discarded on rollback or prediction replay" {
+    let w = World.new(91, 60, .Client)
+    defer World.release(move w)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems: [mycelium.api.SystemDescriptor { slug: "travel", domain: .Predicted }],
+    })?
+    w.step_with({ _, _, _, _, mut q => q.request_scene_load() })
+    assert w.scene_load_requested()
+    w.step_with_hooks({ _, _, _, _, mut q => q.request_scene_load() }, { _ => true }, { world =>
+        assert !world.scene_load_requested()
+        false
+    }, false)
+    assert w.tick() == 1 && !w.scene_load_requested()
+    w.configure(32.0, true)
+    w.step_with({ _, _, _, _, mut q => q.request_scene_load() })
+    assert w.tick() == 2 && !w.scene_load_requested()
+}
+
 test "presentation only writes local rows and never advances the simulation RNG" {
     let w = World.new(91, 60, .Client)
     defer World.release(move w)

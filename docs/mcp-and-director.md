@@ -8,8 +8,8 @@ The [host](../pkg/dev/src/mcp.blood) exposes **32 tools**. It adds seven host to
 
 | Tool | Arguments and effect |
 | --- | --- |
-| `list_processes` | `{}` → configured roles and supervised processes. Select the returned `id`. With multiple running instances, specify `process` for calls that select one. |
-| `start_process` | `role`, `name?` (process ID, 1–64 ASCII letters, digits, hyphens or underscores), `headless=false`. Unnamed clients get `client-1`, `client-2`, etc. |
+| `list_processes` | `{}` → roles and processes. Use `id` as `process` when selecting among running instances. `connected` reports the game socket. `director_bound` reports whether a T3 thread was selected. |
+| `start_process` | `role`, `name?` (process ID, 1–64 ASCII letters, digits, hyphens or underscores), `headless=false`, `director_thread?` (except server). Reuses a running instance by ID and role. Unnamed clients get `client-1`, `client-2`, etc. |
 | `stop_process` | `process?`. Stop one instance and keep its logs. |
 | `restart_process` | `process?`. Restart with the same instance ID and data directory. |
 | `build_status` | `{}` → build, diagnostics, reload and fault information. Fix failed builds before forwarding game tools. |
@@ -27,11 +27,27 @@ Read [project notes](../pkg/dev/src/annotations.blood) before editing. Offline, 
 | `update_annotation` | `id`, `revision` (current unsigned integer), optional `text` for agent notes/rules, nonempty `reply` or `status`. Only active instructions accept `working`, `needs_input` or `ready`. |
 | `delete_annotation` | `id` and current `revision`. Only agent-authored notes and rules can be deleted. |
 
-For an assigned queued instruction, set `working`. Reply with a specific question and `needs_input` when blocked, or evidence and `ready` when done. Leave `resolved` to the owner. Fetch the current revision before each update.
+Work only on the instruction assigned to you. Set `working` when starting. Reply with a specific question and `needs_input` when blocked, or evidence and `ready` when done. Leave `resolved` to the owner. Fetch the current revision before each update.
+
+### Connect Director to T3 Code
+
+Run `myce dev` or `myce dev --web` from the intended T3 thread in the game checkout. [myce](../pkg/myce/src/attach.blood) passes `T3CODE_THREAD_ID` on launch and reattach. For MCP, call `start_process` with `{"role":"standalone","director_thread":"<thread-id>"}`. Thread IDs accept 1–256 ASCII letters, digits, dots, underscores and hyphens, with no leading hyphen. Omit the thread to keep an existing binding or inherit the supervisor's launch thread for a new game. The server has no Director.
+
+The [supervisor](../pkg/dev/src/director_route.blood) uses `T3CODE_CLI_PATH` if set at startup. Otherwise it prefers `~/.t3/bin/t3` and falls back to `t3` on PATH. It checks the project and worktree before delivery. To switch threads on a running game, finish work and drain the old queue, then repeat the launch command from the new thread. Both threads must be reachable.
+
+| What you see | What to do |
+| --- | --- |
+| **Agent busy** or waiting count | Leave the supervisor running. It delivers one turn at a time per thread across games. Busy threads and temporary CLI outages hold pending work. |
+| **Needs input** | Open the instruction and **Reply** from a game bound to the asking thread. Replies made while offline travel together in order. An answer to a pending T3 question takes precedence over queued work. A question posted through MCP can outlive a completed turn. Replies return to the original thread. Check T3 directly if the question belongs to another turn or multiple requests are pending. |
+| **Ready** | Review the reply and change, then **Resolve** or **Reply** to follow up. |
+| **Queued** after an unbound launch, full queue or host restart | The record survives in `world.annotations.json`. Reattach to the intended thread, check T3 and use **Retry** if still needed. Reopening the inbox, undoing a change and restarting the supervisor never submit saved records. |
+| Delivery uncertain or disconnected during submission | Check the inbox and T3 before resending. An interrupted CLI may already have sent the message. The host never repeats an uncertain send automatically. |
+
+Only **Send**, **Reply** and **Retry** request delivery. The host accepts up to 256 outstanding submissions and a 1 MiB prompt including annotation context. A queued status alone does not confirm receipt. Undo and Delete cannot recall a turn that reached T3.
 
 ## Game routing and inspection
 
-All remaining tools accept optional `process` and `target`. Select a native development client for the [Director dispatcher](../pkg/director/src/dispatch.blood). The generated browser control loop handles heartbeat, shutdown and reload. Use the native session for full inspection. `target` defaults to `"live"`. **Fork before experiments**, pass the returned `fork_id` as `target` on the same process, then dispose of it. History preview redirects live inspection to the inspected tick and blocks live changes.
+All remaining tools accept optional `process` and `target`. Select a native development client for the [Director dispatcher](../pkg/director/src/dispatch.blood). The [browser inbox](#browser-director) uses host annotations and has no game tool dispatcher. `target` defaults to `"live"`. **Fork before experiments**, pass the returned `fork_id` as `target` on the same process, then dispose of it. History preview redirects live inspection to the inspected tick and blocks live changes.
 
 A vector is `[x,y,z]` with finite numbers. A chunk is three signed i32s. A point is `{"chunk":[0,0,0],"local":[1,2,3]}`. Omitting `chunk` or passing a bare vector uses chunk zero. Use the object form in `patch_world.fields`.
 
@@ -97,7 +113,7 @@ Every `params` takes a start point as `origin` (aliases `from`, `center`, `posit
 | Tool | Arguments |
 | --- | --- |
 | `pick_pixel` | In-bounds integers `x`, `y`, optional `width`, `height` and `view` (`agent` default or `director`). Agent picks reuse the last camera and dimensions when available. Returns hit pose, normal, depth, entity and lineage or null. |
-| `audit_region` | `center_chunk` (default zero), `radius_chunks=1` (0–1024), or `zone:"@zone_1"`. `bounds` accepts a zone name, `{"center":[0,0,0],"radius":10}` or `{"chunks":[[0,0,0],[1,0,1]]}`. Fork reports have no GPU telemetry. |
+| `audit_region` | `center_chunk` (default zero), `radius_chunks=1` (0–1024), or `zone:"@zone_1"`. `bounds` accepts a zone name, `{"center":[0,0,0],"radius":10}` or `{"chunks":[[0,0,0],[1,0,1]]}`. For a two-entity finding, `entity` and `other_entity` identify both participants. Fork reports have no GPU telemetry. |
 | `capture_clip` | `duration_ticks` (1–3600), `width=384` (64–1920), `height=216` (64–1080), `fps=30` (1–120), `include_audio=true`, `camera?` using pose fields. Optionally choose `probe` slug or `sequence` step array. Writes MP4 and PNG under `.mycelium/captures/`. |
 
 ## Isolated playtests and tapes
@@ -154,12 +170,40 @@ Step tick counts and timeouts range from 1 to 100000. Destinations accept a poin
 
 ## Native Director controls
 
-[Input routing](../pkg/client_dev/src/dev_session.blood) · [composer](../pkg/client_dev/src/interaction.blood) · [selection](../pkg/director/src/state.blood)
+[Input routing](../pkg/client_dev/src/dev_session.blood) · [Editor](../pkg/director/src/editor.blood) · [Selection](../pkg/director/src/state.blood) · [History and captures](../pkg/client_dev/src/interaction.blood)
 
-- **Tab** toggles Director, pausing standalone. **Right drag** looks, **WASD** flies, **Q/E** descends/ascends, **Shift** boosts and the wheel adjusts speed.
-- **Left click** a hit for `@1`. **Shift-click** adds pins. **Z** toggles area selection, then drag between hits for `@zone_1`. **F** faces the latest pin. **T** teleports its entity to a different hovered hit or the camera in Director mode.
-- Selection opens the composer. **Enter** queues an instruction, **Ctrl+S** saves a note, **Ctrl+Shift+S** saves a rule. **Escape** dismisses the composer, drawer, help or history preview in order before leaving Director.
-- Drag the lower timeline to inspect history. **F2** toggles tuners. Drag values, scroll the drawer and use its commit/revert controls. **F1** toggles help, **H** hides overlays and **P** toggles the inset.
+**Tab** enters Director and pauses standalone play. Multiplayer continues. **Esc** backs out one layer at a time. Finish or dismiss an open draft before using **Tab** to return to play with the previous pause state. While typing, use the on-screen buttons for camera and selection actions.
+
+| Action | Controls |
+| --- | --- |
+| Fly | Hold the right mouse button to look. Use **WASD** to fly, **Q/E** to descend or rise, **Shift** for 4× speed and the wheel to change speed. |
+| Select | Click a surface to open Compose. **Shift-click** toggles additional targets. **Inspect** shows the last pin's name, local coordinates and available entity ID. **Focus** glides toward the first pin. **Teleport** moves the local player or active camera to that surface in live standalone play. In Detail, use **F** or **T** for the same actions on a saved pin. |
+| Mark an area | Choose **Area** or press **Z**, choose **Box** or **Cylinder**, then drag between two hits. Adjust dimensions in the draft. Pins and zones become persistent on save or send. |
+| Display | **?** or **F1** opens help. **Tools** toggles markers, the game HUD and the last agent view (**P**). Open **Diagnostics** for ticks, input ownership and build errors. **H** hides or restores controls. |
+| Tune | **F2** or **Tools → Live tuning** opens the drawer. Scrub values, toggle switches or select options. **Commit to Source** writes dirty values and **Revert** restores source values. |
+
+### Compose, detail, edit and reply
+
+Use **Ctrl** or **Cmd** for shortcuts. **Shift+Enter** inserts a line break. Drag or use **Shift+arrows** to select text. **Ctrl+A/C/X/V** selects all, copies, cuts or pastes. **Ctrl+Z** undoes up to 32 draft edits. Native [clipboard access](../pkg/host_dev/src/clipboard.blood) uses `pbcopy`/`pbpaste`, `wl-copy`/`wl-paste`, `xclip` or PowerShell. Paste accepts up to 1 MiB of UTF-8.
+
+- **Compose** — **Enter** sends an instruction. **Ctrl+S** saves a note and **Ctrl+Shift+S** saves a rule. Both stay in the project for reference.
+- **Detail** — Open a pin badge or choose a record in **Notes** (**N**). **Refresh** reloads the shared inbox. **Copy** includes replies, ID and tick. **Delete** removes the entry. Use **Undo** in Notes or **Ctrl+Z** outside text entry to reverse a local annotation change if its revision still matches.
+- **Edit** — Change a note or rule. **Enter** keeps its kind, or choose **Save note** or **Save rule** to change it. Saved anchors stay attached.
+- **Reply** — Open an instruction and press **Enter** in the reply field to append and send a follow-up. If another writer changed the record, copy the draft, refresh and reopen before retrying.
+
+### Revisit a view or clip
+
+**View** restores the saved camera in the live world, falling back to the first pin when available. **Compare** alternates a saved PNG and the current scene at that viewpoint using **Show current** and **Show before**.
+
+Drag the timeline through up to 60 seconds of read-only history. Blue marks show events, gold marks show annotations and green bars show clips. **Left/Right** steps one tick, or one second with **Shift**. **Space** plays or pauses. Cycle replay speed from 0.25× to 2×. **Latest** returns to the live tick and leaves standalone paused.
+
+Choose **Select clip**, then drag a range. **Save clip** creates a session bookmark such as `@clip_1`. **Annotate** attaches the interval to a draft. Saving or sending attempts to archive the tape, view and pin thumbnails in `.mycelium/annotations/<id>/`. A capture failure leaves the annotation available. For a range crossing a world edit, choose a shorter interval on one side of the edit. **Replay** uses the archived tape when present. Without one, replay requires the original bookmark and retained history.
+
+## Browser Director
+
+Run `myce dev --web` or use `myce dev --web --no-open` and open the exact printed URL directly in a top-level tab. The host supplies the launch proof once in the page. The tab keeps it in session storage for reloads. Keep the URL private. Use **Reconnect** after a socket interruption. If the proof is missing or refused, return to the connected tab or rerun `myce dev --web` once it disconnects.
+
+Press **Tab** or choose **Director** to open the [shared inbox](../pkg/dev/src/browser_shell.blood). Local play pauses and gameplay input is released. New entries record the current tick. Use the same send, save and newline shortcuts as native. Select a record to edit or reply. **Undo** reverses the last saved change in the connected session. **Cancel** discards the draft, and **Close** or **Esc** returns to play. A pending build reload waits for the draft to be saved or cancelled. Use native Director for spatial selection, camera comparison, timeline playback and tuning.
 
 ## Playbooks
 

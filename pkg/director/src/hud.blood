@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.director.gpu
 
+struct Controls { ui:sgl.r2d.ui.Ui, font:sgl.r2d.TextRenderer }
 pub linear struct DirectorHud {
+    priv controls:Option<Controls>, priv assets:sgl.r2d.Assets<sgl.r2d.Texture>,
+    priv saved:Option<sgl.r2d.Handle<sgl.r2d.Texture>> = .None, priv dimensions:math.Vec2 = math.Vec2.ZERO,
+    pub over:bool = false, priv scratch:str = "", priv lines:Vec<(u64,u64)> = [],
+    priv events:Vec<u64> = [], priv trace_cursor:u64 = 0,
+    priv input:sgl.r2d.ui.Input = sgl.r2d.ui.Input {}, priv menu_offset:f32 = 0.0,
     priv renderer: sgl.r2d.Renderer, priv draws: sgl.r2d.DrawList = sgl.r2d.DrawList.new(),
     priv inset: sgl.r2d.Handle<sgl.r2d.Texture>, priv ready: bool = false,
-    priv white: sgl.r2d.Handle<sgl.r2d.Texture>, priv queue: u64,
+    priv white:sgl.r2d.Handle<sgl.r2d.Texture>, priv queue: u64,
 }
 pub fn DirectorHud.new(gpu: sgl.r3d.UploadContext, size: [u32;2], format: sgl.gpu.TextureFormat)
-    -> DirectorHud needs { sgl.gpu.Driver } fails { mycelium.director.Error } {
+    -> DirectorHud needs { sgl.gpu.Driver,std.sys.Fs } fails { mycelium.director.Error } {
     let .Ok(r) = try sgl.r2d.Renderer.try_new(gpu.device,gpu.queue,size[0],size[1],format)
         else { fail mycelium.director.invalid("HUD allocation") }
     errdefer sgl.r2d.Renderer.release(move r)
@@ -16,7 +22,13 @@ pub fn DirectorHud.new(gpu: sgl.r3d.UploadContext, size: [u32;2], format: sgl.gp
     let inset = assets.insert("agent",sgl.r2d.Texture { width:240,height:135,rgba:Vec.zeroed_u8(240*135*4) })
     let .Some(tex) = assets.get(inset) else { fail mycelium.director.invalid("PiP texture") }
     if (try r.upload_texture(inset,tex)).is_err() { fail mycelium.director.invalid("PiP upload") }
-    DirectorHud { renderer: move r, white, inset, queue: gpu.queue }
+    let ui = sgl.r2d.ui.Ui.new(mut assets)
+    ui.set_theme(sgl.r2d.ui.Theme.tools_dark())
+    let font = for path in ["/System/Library/Fonts/Supplemental/Arial.ttf","/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf","/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf","C:/Windows/Fonts/arial.ttf"] {
+        if (try sgl.r2d.TextRenderer.load(path)) is .Ok(face) { break move face }
+    } else { fail mycelium.director.invalid("No supported system font for Director") }
+    DirectorHud { white, renderer: move r, controls:.Some(Controls {ui:move ui,font:move font}), assets:move assets, inset, queue:gpu.queue }
 }
 pub fn DirectorHud.release(move h: DirectorHud) needs { sgl.gpu.Driver } {
     let DirectorHud { renderer, .. } = move h
@@ -27,92 +39,11 @@ pub fn DirectorHud.target(mut h: DirectorHud, size: [u32;2]) -> sgl.r3d.ViewTarg
     if (try h.renderer.try_set_target_size(size[0],size[1])).is_err() { fail mycelium.director.invalid("HUD resize") }
     sgl.r3d.ViewTarget { view_id: h.renderer.scene_view(), texture: h.renderer.scene_texture(), size, format: sgl.r2d.SCENE_FORMAT }
 }
-const PANEL: [f32;4] = [0.035,0.06,0.09,0.93]
-const ACCENT: [f32;4] = [0.32,0.94,0.79,1.0]
-priv fn DirectorHud.rect(mut h: DirectorHud, x: f32,y: f32,w: f32,height: f32,color: [f32;4]) {
-    let draw = sgl.r2d.SpriteInstance.new(h.white,math.Vec2.new(x+w*0.5,y+height*0.5))
-    draw.scale = math.Vec2.new(w,height)
-    draw.color = color
-    h.draws.push_screen(draw)
-}
-priv fn DirectorHud.border(mut h: DirectorHud,x:f32,y:f32,w:f32,height:f32) {
-    h.rect(x,y,w,2.0,ACCENT)
-    h.rect(x,y+height-2.0,w,2.0,ACCENT)
-    h.rect(x,y,2.0,height,ACCENT)
-    h.rect(x+w-2.0,y,2.0,height,ACCENT)
-}
-pub fn DirectorHud.draw(mut h: DirectorHud,d: mycelium.director.Director,drawer: mycelium.director.TunerDrawer,size: f32,draft:str,encoder: u64)
-    needs { sgl.gpu.Driver } {
-    let ui = h.renderer.ui_size()
-    h.draws.clear()
-    if d.pill() {
-        h.rect(ui.x*0.5-42.0,ui.y-28.0,84.0,18.0,PANEL)
-        let status = if !d.error.is_empty() { "ERROR" } else if d.mode == .HistoryPreview { "HISTORY" }
-            else if d.locked { "AGENT" } else { "PAUSED" }
-        h.text(ui.x*0.5-34.0,ui.y-23.0,status,10)
-    }
-    if d.mode != .Playing && !d.hidden {
-        if d.hover.is_some() { h.border(d.cursor.x-8.0,d.cursor.y-8.0,16.0,16.0) }
-        for pin in d.pins {
-            let p = mycelium.api.WorldPos3d { chunk: pin.chunk, local: pin.local_pos }
-            let v = d.camera.pose.local.rotation.conjugate().mul_vec3(p.relative_to(d.camera.pose.chunk,size).sub(d.camera.pose.local.position))
-            if -v.z < d.camera.lens.near { continue }
-            let scale = ui.y / (-2.0*v.z*std.f32.tan(d.camera.lens.fov_y_degrees*std.f32.PI/360.0))
-            h.border(ui.x*0.5+v.x*scale-5.0,ui.y*0.5-v.y*scale-5.0,10.0,10.0)
-        }
-        if d.help {
-            h.rect(12.0,12.0,200.0,140.0,PANEL)
-            h.text(24.0,24.0,"WASD QE   FLY",28)
-            h.text(24.0,44.0,"RMB   LOOK    F   FOCUS",28)
-            h.text(24.0,64.0,"SHIFT   BOOST / ADD",28)
-            h.text(24.0,84.0,"P   AGENT    F2   TUNE",28)
-            h.text(24.0,104.0,"H   HIDE    ESC   BACK",28)
-            h.text(24.0,124.0,"Z AREA   T TELEPORT   TAB PLAY",28)
-        }
-        if d.composer {
-            h.rect(ui.x*0.5-160.0,ui.y-108.0,320.0,56.0,PANEL)
-            h.text(ui.x*0.5-148.0,ui.y-96.0,draft,48)
-            h.text(ui.x*0.5-148.0,ui.y-72.0,"ENTER SUBMIT  CTRL S NOTE  CTRL SHIFT S RULE",48)
-        }
-        if drawer.open {
-            let count = drawer.visible(ui.y)
-            h.rect(ui.x-236.0,12.0,224.0,52.0+24.0*count.to_f32(),PANEL)
-            h.text(ui.x-220.0,28.0+24.0*count.to_f32(),"COMMIT TO SOURCE      REVERT",32)
-            for i in 0..count {
-                let y = 20.0+i.to_f32()*24.0
-                if y+10.0 > ui.y { break }
-                h.text(ui.x-220.0,y,drawer.fields[drawer.first+i],32)
-                h.rect(ui.x-220.0,y+10.0,192.0,3.0,ACCENT)
-            }
-        }
-        h.rect(12.0,ui.y-42.0,ui.x-24.0,4.0,if d.mode == .HistoryPreview { ACCENT } else { PANEL })
-        if d.pip_rect([ui.x.to_u32(),ui.y.to_u32()]) is .Some(r) {
-            if h.ready { h.draws.push_screen(sgl.r2d.SpriteInstance.new(h.inset,math.Vec2.new(r[0].to_f32()+120.0,75.5))) }
-            h.border(r[0].to_f32(),8.0,240.0,135.0)
-        }
-    }
-    h.renderer.encode_screen(h.queue,encoder,mut h.draws)
-}
 pub fn DirectorHud.present(h: DirectorHud,encoder:u64,target:sgl.r3d.ViewTarget) needs { sgl.gpu.Driver } {
     h.renderer.encode_blit_scene(encoder,target.view_id,target.size[0],target.size[1])
 }
 
 
-priv fn DirectorHud.text(mut h:DirectorHud,x:f32,y:f32,label:str,limit:u64) {
-    let i = 0u64
-    for c in label.chars() {
-        if i >= limit { break }
-        let columns = mycelium.render.gpu.glyph(c)
-        for col in 0..5 {
-            for row in 0..7 {
-                if columns[col] & (1u8 << row.to_u8()) != 0 {
-                    h.rect(x+(6*i+col).to_f32(),y+row.to_f32(),1.0,1.0,ACCENT)
-                }
-            }
-        }
-        i += 1
-    }
-}
 /// A clean observation changes infrequently. Upload once per capture and reuse on every HUD frame.
 pub fn DirectorHud.update_inset(mut h:DirectorHud,last:mycelium.director.Observation) needs { sgl.gpu.Driver } {
     let pixels = Vec.zeroed_u8(240*135*4)
@@ -126,4 +57,280 @@ pub fn DirectorHud.update_inset(mut h:DirectorHud,last:mycelium.director.Observa
         }
     }
     h.ready = h.renderer.replace_texture(h.inset,sgl.r2d.Texture { width:240,height:135,rgba:move pixels }) ?? false
+}
+
+pub fn DirectorHud.cancel(mut h:DirectorHud) {
+    if h.controls.take() is .Some(c) {
+        c.ui.cancel_interactions()
+        c.ui.clear_focus()
+        h.controls = .Some(move c)
+    }
+}
+pub fn DirectorHud.compare(mut h:DirectorHud,path:str) needs { std.sys.Fs,sgl.gpu.Driver } fails { mycelium.director.Error } {
+    let tex = sgl.r2d.Texture.load(path) ?? fail mycelium.director.invalid("Could not open saved view")
+    let size = math.Vec2.new(tex.width.to_f32(),tex.height.to_f32())
+    let handle = h.assets.insert("before",move tex)
+    let .Some(image) = h.assets.get(handle) else { fail mycelium.director.invalid("Missing view") }
+    if !(h.renderer.replace_texture(handle,image) ?? false) && (try h.renderer.upload_texture(handle,image)).is_err() {
+        fail mycelium.director.invalid("Could not display saved view")
+    }
+    h.saved = .Some(handle)
+    h.dimensions = size
+}
+
+@derive(Copy)
+pub struct Gesture {
+    pub pressed:bool = false, pub released:bool = false, pub held:bool = false, pub scroll:f32 = 0.0,
+    pub dt:f32 = 0.0, pub key:Option<mycelium.schema.KeyToken> = .None,
+}
+@derive(Copy)
+pub struct History {
+    pub first:u64, pub latest:u64, pub tick:u64, pub playing:bool, pub mark:Option<u64>,
+    pub archived:bool = false,
+}
+pub fn DirectorHud.record_markers(mut h:DirectorHud,trace:mycelium.ecs.CausalTraceRing,first:u64) {
+    trace.event_ticks_into(mut h.trace_cursor,first,mut h.events)
+}
+pub fn track_y(screen:math.Vec2) -> f32 { screen.y-if screen.x < 632.0 { 70.0 } else { 40.0 } }
+const TEXT:[f32;4] = [0.91,0.93,0.96,1.0]
+const MUTED:[f32;4] = [0.69,0.74,0.81,1.0]
+const BLUE:[f32;4] = [0.45,0.76,1.0,1.0]
+const GOLD:[f32;4] = [0.99,0.79,0.38,1.0]
+const GREEN:[f32;4] = [0.40,0.90,0.66,1.0]
+const PANEL:[f32;4] = [0.07,0.09,0.12,0.97]
+fn rect(x:f32,y:f32,w:f32,h:f32) -> sgl.r2d.Rect { sgl.r2d.Rect.new(x,y,std.num.max(0.0,w),std.num.max(0.0,h)) }
+fn inside(r:sgl.r2d.Rect,p:math.Vec2) -> bool {
+    p.x >= r.min.x && p.x < r.max.x && p.y >= r.min.y && p.y < r.max.y
+}
+fn label(mut f:sgl.r2d.ui.Frame,r:sgl.r2d.Rect,s:str,color:[f32;4],px:f32 = 14.0) {
+    let clip = f.clip()
+    let area = if clip is .Some(c) { c.intersection(r) ?? return } else { r }
+    f.set_clip(.Some(area))
+    f.label(r,s,sgl.r2d.TextStyle.new(px,color),.Left,.Center)
+    f.set_clip(clip)
+}
+fn slot(r:sgl.r2d.Rect,i:u64,n:u64) -> sgl.r2d.Rect {
+    let stride = (r.size().x+6.0)/n.to_f32()
+    rect(r.min.x+stride*i.to_f32(),r.min.y,stride-6.0,r.size().y)
+}
+fn button(mut f:sgl.r2d.ui.Frame,r:sgl.r2d.Rect,name:str,selected:bool = false) -> bool {
+    f.toggle_button(name,r,name,13.0,selected)
+}
+fn backdrop(mut f:sgl.r2d.ui.Frame,r:sgl.r2d.Rect) {
+    f.rounded_rect(r,7.0,PANEL,1.0,[0.27,0.31,0.36,1.0])
+}
+fn agent_state(agent:mycelium.protocol.AgentStatus) -> (view str,[f32;4]) {
+    match agent.connection {
+        .Offline => ("Agent offline",MUTED), .Connected => ("Agent online",GREEN),
+        .Busy => ("Agent busy",BLUE), .NeedsInput => ("Needs input",GOLD),
+    }
+}
+/// Run the same immediate widgets at each input edge and redraw. Processing
+/// edges in order also handles a click, typing and Enter in one event batch.
+pub fn DirectorHud.update(mut h:DirectorHud,mut d:mycelium.director.Director,mut drawer:mycelium.director.TunerDrawer,
+    history:History,agent:mycelium.protocol.AgentStatus,size:f32,g:Gesture,encoder:Option<u64>)
+    -> mycelium.director.Action needs { sgl.gpu.Driver } {
+    let .Some(c) = h.controls.take() else { return .Ignore }
+    let screen = h.renderer.ui_size()
+    h.draws.clear()
+    h.over = false
+    let input = std.mem.replace(mut h.input,sgl.r2d.ui.Input {})
+    input.mouse_pos = d.cursor
+    input.mouse_pressed = g.pressed
+    input.mouse_down = g.held
+    input.mouse_released = g.released
+    input.scroll.y = g.scroll
+    input.dt = g.dt
+    input.shift = d.flight.boost
+    input.keys.clear()
+    if g.key is .Some(k) {
+        input.shift = k == .ArrowUp
+        input.keys.push(match k {
+            .ArrowRight => .Right, .ArrowLeft => .Left, .Home => .Home, .End => .End,
+            .Enter => .Enter, .Space => .Space, _ => .Tab,
+        })
+    }
+    let f = sgl.r2d.ui.Ui.begin(move c.ui,move c.font,std.mem.replace(mut h.draws,sgl.r2d.DrawList.new()),input)
+    let result = mycelium.director.Action.Ignore
+    if d.mode != .Playing && !d.hidden {
+        result = h.controls_frame(mut f,mut d,mut drawer,history,agent,size,screen,g)
+    } else if d.pill() {
+        let pill = rect(screen.x*0.5-54.0,screen.y-34.0,108.0,26.0)
+        backdrop(mut f,pill)
+        let status = if !d.error.is_empty() { "Build error" } else if d.mode == .HistoryPreview { "History" }
+            else if d.locked { "Agent control" } else { "Paused" }
+        f.label(pill,status,sgl.r2d.TextStyle.new(13.0,GOLD),.Center,.Center)
+    }
+    let (ui,font,list) = sgl.r2d.ui.Frame.end(move f)
+    for page in font.end_frame(mut h.assets,mut list) {
+        if h.assets.get(page) is .Some(texture) && !(h.renderer.replace_texture(page,texture) ?? false) {
+            if (try h.renderer.upload_texture(page,texture)).is_err() { d.error = "Director text upload failed" }
+        }
+    }
+    if encoder is .Some(id) { h.renderer.encode_screen(h.queue,id,mut list) }
+    h.controls = .Some(Controls {ui:move ui,font:move font})
+    h.input = move input
+    h.draws = move list
+    result
+}
+fn DirectorHud.controls_frame(mut h:DirectorHud,mut f:sgl.r2d.ui.Frame,mut d:mycelium.director.Director,mut drawer:mycelium.director.TunerDrawer,
+    history:History,agent:mycelium.protocol.AgentStatus,size:f32,screen:math.Vec2,g:Gesture) -> mycelium.director.Action {
+    let short = screen.y < 300.0
+    let narrow = screen.x < 580.0
+    let show = d.editor.panel != .Closed || d.editor.inbox || drawer.open || d.editor.menu != .Closed
+    let action = mycelium.director.Action.Ignore
+    if !d.editor.compare {
+        let (picked,over) = spatial(mut f,d,size,screen,h.white,show,mut h.scratch)
+        action = picked
+        h.over = over
+        if !short || !show {
+            h.over = h.over || d.cursor.y < 46.0 || d.cursor.y >= track_y(screen)+8.0
+            let top = rect(6.0,5.0,screen.x-12.0,38.0)
+            backdrop(mut f,top)
+            let x = if narrow { 12.0f32 } else { 114.0f32 }
+            if !narrow { label(mut f,rect(20.0,11.0,90.0,26.0),"DIRECTOR",BLUE) }
+            let bar = rect(x,11.0,std.num.min(382.0,screen.x-x-12.0),26.0)
+            if button(mut f,slot(bar,0,5),"Select",!d.area) { d.area = false; d.cancel(); d.editor.menu = .Closed; drawer.open = false }
+            if button(mut f,slot(bar,1,5),"Area",d.area) { d.area = true; d.cancel(); d.editor.menu = .Closed; drawer.open = false }
+            h.scratch.clear()
+            h.scratch.push("Notes")
+            if !narrow && !d.annotations.is_empty() { h.scratch.push("  "); std.text.push_u64(mut h.scratch,d.annotations.len()) }
+            if f.toggle_button("Notes",slot(bar,2,5),h.scratch,13.0,d.editor.inbox) { action = .Inbox }
+            if button(mut f,slot(bar,3,5),if d.error.is_empty() { "Tools" } else { "Tools !" },d.editor.menu == .Tools) {
+                d.editor.menu = if d.editor.menu == .Tools { .Closed } else { .Tools }
+                drawer.open = false
+                h.menu_offset = 0.0
+            }
+            if button(mut f,slot(bar,4,5),"?",d.editor.menu == .Help) {
+                d.editor.menu = if d.editor.menu == .Help { .Closed } else { .Help }
+                drawer.open = false
+                h.menu_offset = 0.0
+            }
+            if screen.x > 690.0 {
+                let agent_rect = rect(screen.x-176.0,11.0,164.0,26.0)
+                let (state,color) = agent_state(agent)
+                if f.button("Agent",agent_rect,"",13.0) { action = .Inbox }
+                h.scratch.clear()
+                h.scratch.push(state)
+                if agent.queued > 0 { h.scratch.push("   +"); std.text.push_u64(mut h.scratch,agent.queued) }
+                f.label(agent_rect,h.scratch,sgl.r2d.TextStyle.new(14.0,color),.Center,.Center)
+            }
+            let bounds = rect(0.0,0.0,screen.x,screen.y)
+            for i in 0..5 {
+                let control = slot(bar,i,5)
+                if !inside(control,d.cursor) { continue }
+                let tip = match i {
+                    0 => "Click to annotate. Shift-click to add a target.",
+                    1 => "Drag to annotate a region.",
+                    2 => "Notes, rules and instructions (N)",
+                    3 => "Tuning, display and diagnostics",
+                    _ => "Controls and shortcuts (F1)",
+                }
+                f.tooltip(control,bounds,tip,13.0)
+            }
+            if d.area && !show {
+                let shape = if screen.x > 800.0 { rect(506.0,11.0,92.0,26.0) } else { rect(12.0,49.0,92.0,26.0) }
+                h.over = h.over || inside(shape,d.cursor)
+                if button(mut f,shape,if d.cylinder { "Cylinder" } else { "Box" }) { d.cylinder = !d.cylinder }
+            } else if d.speed_seconds > 0.0 && !show {
+                h.scratch.clear()
+                h.scratch.push_f32_ties_even(d.speed,1)
+                h.scratch.push(" m/s")
+                backdrop(mut f,rect(8.0,49.0,90.0,26.0))
+                label(mut f,rect(18.0,49.0,78.0,26.0),h.scratch,BLUE)
+            }
+            d.speed_seconds = std.num.max(0.0,d.speed_seconds-g.dt)
+            let transport = timeline(mut f,mut d,history,screen,h.events,mut h.scratch)
+            if transport != .Ignore { action = transport }
+            if d.pip_rect([screen.x.to_u32(),screen.y.to_u32()]) is .Some(r) {
+                let inset = rect(r[0].to_f32(),r[1].to_f32(),240.0,135.0)
+                h.over = h.over || inside(inset,d.cursor)
+                f.rect(inset,PANEL)
+                if h.ready { f.sprite(sgl.r2d.SpriteInstance.new(h.inset,inset.min.add(inset.size().scale(0.5)))) }
+                else { label(mut f,rect(inset.min.x+15.0,96.0,215.0,32.0),"Waiting for agent view",MUTED) }
+                f.border(inset,1.0,BLUE)
+            }
+        }
+    }
+    if show || d.editor.compare {
+        let selected = h.panel(mut f,mut d,mut drawer,history,agent,screen,g)
+        if selected != .Ignore { action = selected }
+    }
+    if !d.editor.error.is_empty() {
+        let r = rect(6.0,if short { 0.0 } else { 48.0 },screen.x-12.0,26.0)
+        backdrop(mut f,r)
+        label(mut f,rect(14.0,r.min.y,screen.x-28.0,26.0),d.editor.error,GOLD,13.0)
+    }
+    action
+}
+
+priv fn marker(h:History,width:f32,tick:u64) -> f32 {
+    if h.latest == h.first { return width+12.0 }
+    12.0+width*std.u64.saturating_sub(std.num.min(h.latest,tick),h.first).to_f32()/(h.latest-h.first).to_f32()
+}
+priv fn timeline(mut f:sgl.r2d.ui.Frame,mut d:mycelium.director.Director,h:History,screen:math.Vec2,events:[u64],mut text:str)
+    -> mycelium.director.Action {
+    let action = mycelium.director.Action.Ignore
+    let y = track_y(screen)
+    let w = screen.x-24.0
+    let x = marker(h,w,h.tick)
+    f.rect(rect(12.0,y-3.0,w,6.0),PANEL)
+    f.rect(rect(12.0,y-1.0,x-12.0,2.0),BLUE)
+    let saved = false
+    if !h.archived {
+        for clip in d.clips {
+            if clip.start_tick > h.latest || clip.end_tick < h.first { continue }
+            let a = marker(h,w,clip.start_tick)
+            let b = marker(h,w,clip.end_tick)
+            f.rect(rect(a,y+3.0,b-a,3.0),GREEN)
+            if h.mark is .Some(t) && clip.start_tick == std.num.min(t,h.tick) && clip.end_tick == std.num.max(t,h.tick) { saved = true }
+        }
+        let prev = 0.0f32
+        for t in events {
+            let at = marker(h,w,t)
+            if at-prev < 3.0 { continue }
+            f.rect(rect(at-1.0,y-4.0,2.0,8.0),BLUE)
+            prev = at
+        }
+        for n in d.annotations {
+            if n.tick >= h.first && n.tick <= h.latest { f.rect(rect(marker(h,w,n.tick)-1.0,y-6.0,3.0,10.0),GOLD) }
+        }
+        if h.mark is .Some(t) {
+            let a = marker(h,w,t)
+            f.rect(rect(std.num.min(x,a),y-5.0,(a-x).abs(),10.0),[0.24,0.64,0.95,0.6])
+        }
+    }
+    f.rect(rect(x-4.0,y-7.0,8.0,14.0),TEXT)
+    let narrow = screen.x < 632.0
+    let row = rect(8.0,y+10.0,std.num.min(304.0,screen.x-16.0),24.0)
+    let preview = d.mode == .HistoryPreview
+    let state = if preview { if h.playing { "Pause" } else { "Replay" } } else if d.paused { "Play" } else { "Pause" }
+    if button(mut f,slot(row,0,5),"Back") { action = .Step {forward:false} }
+    if button(mut f,slot(row,1,5),state) { action = .Pause }
+    if button(mut f,slot(row,2,5),"Next") { action = .Step {forward:true} }
+    if button(mut f,slot(row,3,5),"Latest") { action = .Latest }
+    let rate = if d.playback_rate == 0.25 { "0.25x" } else if d.playback_rate == 0.5 { "0.5x" }
+        else if d.playback_rate == 1.0 { "1x" } else { "2x" }
+    if button(mut f,slot(row,4,5),rate) {
+        d.playback_rate = if d.playback_rate >= 2.0 { 0.25 } else { d.playback_rate*2.0 }
+    }
+    let clips = rect(if narrow { 8.0 } else { screen.x-296.0 },if narrow { y+40.0 } else { y+10.0 },std.num.min(288.0,screen.x-16.0),24.0)
+    if !h.archived {
+        if button(mut f,slot(clips,0,3),if h.mark.is_some() { "Cancel" } else { "Select clip" }) { action = .SelectClip }
+        if h.mark is .Some(t) && t != h.tick {
+            if !saved && button(mut f,slot(clips,1,3),"Save clip") { action = .Bookmark }
+            if saved { label(mut f,slot(clips,1,3),"Saved",GREEN) }
+            if button(mut f,slot(clips,2,3),"Annotate") { action = .Annotate }
+        } else if h.mark.is_some() {
+            label(mut f,rect(clips.min.x+102.0,clips.min.y,182.0,24.0),"Drag to select a range",TEXT,13.0)
+        }
+    }
+    text.clear()
+    text.push(if h.archived { "Clip   " } else if preview { "History   " } else if d.paused { "Paused   " } else { "Live   " })
+    std.text.push_u64(mut text,h.tick)
+    let title = if screen.x >= 770.0 { rect(320.0,row.min.y,screen.x-624.0,24.0) }
+        else { rect(10.0,y-35.0,128.0,22.0) }
+    backdrop(mut f,title)
+    label(mut f,rect(title.min.x+6.0,title.min.y,title.size().x-12.0,title.size().y),text,if preview { GOLD } else { TEXT },13.0)
+    action
 }

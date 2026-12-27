@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+@derive(Copy,Eq)
+enum Fallback { Checkerboard, FlatPbr, None }
+
+@derive(Copy,Eq)
+struct Overrides {
+    uv:math.Vec2, base:math.Vec4, roughness:f32, metallic:f32, emission:math.Vec3, cutoff:f32,
+    masked:bool, two:bool, gi:bool,
+}
+fn Overrides.of(m:mycelium.api.ChunkVisualMesh) -> Overrides {
+    Overrides {uv:m.uv_scale,base:m.base_color,roughness:m.roughness,metallic:m.metallic,emission:m.emissive,cutoff:m.alpha_cutoff,
+        masked:m.alpha_masked,two:m.double_sided,gi:m.emits_into_gi}
+}
+
+@derive(Copy,Eq)
+struct Dependency { key:mycelium.schema.AssetId = mycelium.schema.AssetId.NONE, revision:u64 = 0 }
+@derive(Eq)
+struct KitRevision { kit:u64, stem:Dependency = Dependency {}, maps:[Dependency;5] = [Dependency {};5] }
+fn KitRevision.current(r:KitRevision,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId) -> bool {
+    if r.kit != a.revision(key) { return false }
+    if !r.stem.key.is_none() && r.stem.revision != a.stem_revision(r.stem.key) { return false }
+    // Missing and corrupt maps matter too. A repaired map replaces its fallback.
+    for d in r.maps {
+        if !d.key.is_none() && a.revision(d.key) != d.revision { return false }
+    }
+    true
+}
+
+/// Capture workers need the same requested map paths as the renderer, including
+/// missing maps and discovered siblings. Reparse only when a dependency changes.
+pub struct MaterialDependencies {
+    priv kits:Map<mycelium.schema.AssetId,KitRevision> = Map.new<mycelium.schema.AssetId,KitRevision>(),
+}
+pub fn MaterialDependencies.new() -> MaterialDependencies { MaterialDependencies {} }
+pub fn MaterialDependencies.maps(mut d:MaterialDependencies,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId)
+    -> [mycelium.schema.AssetId;5] {
+    if !(d.kits.get_view(key) is .Some(r) && r.current(a,key)) {
+        let kit = a.revision(key)
+        let rev = match try parse_kit(a,mycelium.api.ChunkVisualMesh {material_key:key},kit) {
+            .Ok(p) => move p.revision,
+            .Err(_) => KitRevision {kit},
+        }
+        d.kits.insert(key,move rev)
+    }
+    let ids = [mycelium.schema.AssetId.NONE;5]
+    if d.kits.get_view(key) is .Some(r) {
+        for i in 0..ids.len() { ids[i] = r.maps[i].key }
+    }
+    ids
+}
+
+struct PreparedKit {
+    key:mycelium.schema.AssetId, revision:KitRevision, overrides:Overrides,
+    authored:sgl.r3d.AssetMaterial, ray_cutoff:Option<f32> = .None,
+    transform:sgl.r3d.TextureTransform = sgl.r3d.TextureTransform.default(),
+    maps:[Option<MapKey>;5] = [.None;5], fallback:Fallback = .Checkerboard,
+}
+
+fn vector(n:mycelium.ron.Node,key:str,count:u64,default_value:f32) -> [f32;4] fails { sgl.r3d.SceneError } {
+    let result = [default_value;4]
+    let .Some(field) = n.field(key) else { return result }
+    let values = field.as_tuple() ?? fail .MissingMaterial
+    if values.len() != count { fail .MissingMaterial }
+    for i in 0..count { result[i] = number(values[i])? }
+    result
+}
+fn scalar(n:mycelium.ron.Node,key:str,fallback:f32) -> f32 fails { sgl.r3d.SceneError } {
+    if n.field(key) is .Some(value) { return number(value)? }
+    fallback
+}
+fn kit_flag(n:mycelium.ron.Node,key:str,fallback:bool) -> bool fails { sgl.r3d.SceneError } {
+    if n.field(key) is .Some(value) { return value.as_bool() ?? fail .MissingMaterial }
+    fallback
+}
+fn kit_option(n:mycelium.ron.Node,key:str) -> Option<view mycelium.ron.Node> from { n } fails { sgl.r3d.SceneError } {
+    let .Some(field) = n.field(key) else { return .None }
+    field.as_option() ?? fail .MissingMaterial
+}
+fn kit_enum(n:mycelium.ron.Node,key:str,fallback:str) -> view str from { n,fallback } fails { sgl.r3d.SceneError } {
+    let .Some(field) = n.field(key) else { return fallback }
+    let .Ident(name) = field.value else { fail .MissingMaterial }
+    name
+}
+fn kit_scale(x:f32,fallback:f32) -> f32 {
+    if x.is_finite() && x.abs() > 0.000001 { x } else { fallback }
+}
+fn kit_unit(x:f32) -> f32 { std.num.clamp(x,0.0,1.0) }
+fn micro_detail(d:mycelium.ron.Node) -> sgl.r3d.MicroDetail fails { sgl.r3d.SceneError } {
+    let projection:sgl.r3d.DetailProjection = match kit_enum(d,"projection","uv")? {
+        "triplanar" => .Triplanar, "uv" => .Uv, _ => fail .MissingMaterial,
+    }
+    let scale = kit_scale(number(d.field("scale") ?? fail .MissingMaterial)?,4.0).abs()
+    let strength = std.num.max(number(d.field("strength") ?? fail .MissingMaterial)?,0.0)
+    let fade_start = std.num.max(number(d.field("fade_start") ?? fail .MissingMaterial)?,0.0)
+    let fade_end = std.num.max(number(d.field("fade_end") ?? fail .MissingMaterial)?,fade_start+0.001)
+    sgl.r3d.MicroDetail {projection,scale,strength,fade_start,fade_end}
+}
+
+fn scalar_kit(m:mycelium.api.ChunkVisualMesh,revision:u64) -> PreparedKit {
+    let v = sgl.r3d.AssetMaterial.default()
+    v.base = rgba(m.base_color)
+    v.emissive = rgb(m.emissive)
+    v.roughness = m.roughness
+    v.metallic = m.metallic
+    v.double_sided = m.double_sided
+    v.emits_into_gi = m.emits_into_gi
+    if m.alpha_masked { v.alpha = .Mask {cutoff:m.alpha_cutoff} }
+    let p = PreparedKit {key:m.material_key,revision:KitRevision {kit:revision},overrides:Overrides.of(m),authored:move v}
+    p.transform.scale = [m.uv_scale.x,m.uv_scale.y]
+    move p
+}
+
+fn PreparedKit.bind_map(mut p:PreparedKit,a:mycelium.render.AssetSource,i:u64,path:str,flip:bool)
+    fails { sgl.r3d.SceneError } {
+    let id = mycelium.schema.AssetId.from_path(path)
+    if id.is_none() { fail .MissingMaterial }
+    // Watch the requested path so adding a real file can supersede its alias.
+    // Share uploads by the actual image, even across different authored names.
+    let revision = a.revision(id)
+    p.revision.maps[i] = Dependency {key:id,revision}
+    let source = Dependency {key:a.source_key(id),revision}
+    let kind = if i == 1 || i == 4 { normal_kind(path,a.resolve_bytes(id),flip) } else { MapKind.Raw }
+    p.maps[i] = .Some(MapKey {source,kind})
+}
+
+fn PreparedKit.discover(mut p:PreparedKit,a:mycelium.render.AssetSource) -> bool fails { sgl.r3d.SceneError } {
+    let key = a.source_key(p.key)
+    let stem = key
+    if a.revisions.contains(key) {
+        let .Some(image) = a.images.get_view(key) else { return false }
+        // A direct image key also depends on siblings that may arrive later.
+        stem = image.stem
+        p.revision.stem = Dependency {key:stem,revision:a.stem_revision(stem)}
+        if p.revision.stem.revision == 0 {
+            p.bind_map(a,0,a.asset_path(key) ?? fail .MissingMaterial,false)?
+            return true
+        }
+    }
+    let .Some(set) = a.stems.get_view(stem) else { return false }
+    if set.revision == 0 { return false }
+    for i in 0..set.maps.len() {
+        if set.maps[i].is_none() { continue }
+        p.bind_map(a,i,a.asset_path(set.maps[i]) ?? fail .MissingMaterial,false)?
+    }
+    true
+}
+
+fn parse_kit(a:mycelium.render.AssetSource,m:mycelium.api.ChunkVisualMesh,revision:u64) -> PreparedKit fails { sgl.r3d.SceneError } {
+    let key = m.material_key
+    let p = PreparedKit {key,revision:KitRevision {kit:revision},overrides:Overrides.of(m),authored:sgl.r3d.AssetMaterial.default()}
+    let n = if p.discover(a)? {
+        // No descriptor. Use the same defaults and mesh overrides as an empty kit.
+        mycelium.ron.Node {value:.Unit,span:mycelium.ron.Span {start:0,end:0,line:1,col:1}}
+    } else {
+        let bytes = a.resolve_bytes(key) ?? fail .MissingMaterial
+        let doc = mycelium.ron.parse(std.bytes.to_str(bytes) ?? fail .MissingMaterial) ?? fail .MissingMaterial
+        move doc.root
+    }
+    if n.as_struct_fields().is_none() && !(n.value is .Unit) { fail .MissingMaterial }
+    p.fallback = match kit_enum(n,"procedural_fallback","checkerboard")? {
+        "checkerboard" => .Checkerboard, "flat_pbr" => .FlatPbr, "none" => .None, _ => fail .MissingMaterial,
+    }
+    let flip = kit_flag(n,"flip_normal_green",false)?
+    let fields = ["albedo_texture","normal_texture","orm_texture","emissive_texture","detail_normal_texture"]
+    for i in 0..fields.len() {
+        let .Some(node) = kit_option(n,fields[i])? else { continue }
+        let path = node.as_str() ?? fail .MissingMaterial
+        p.bind_map(a,i,path,flip)?
+    }
+    if kit_option(n,"ray_alpha_cutoff")? is .Some(x) { p.ray_cutoff = .Some(kit_unit(number(x)?)) }
+    let scale = vector(n,"uv_scale",2,1.0)?
+    let offset = vector(n,"uv_offset",2,0.0)?
+    p.transform = sgl.r3d.TextureTransform {offset:[offset[0],offset[1]],rotation:scalar(n,"uv_rotation",0.0)?,
+        scale:[kit_scale(scale[0]*m.uv_scale.x,1.0),kit_scale(scale[1]*m.uv_scale.y,1.0)]}
+
+    let v = sgl.r3d.AssetMaterial.default()
+    if n.field("name") is .Some(name) { v.name = (name.as_str() ?? fail .MissingMaterial).to_owned() }
+    v.base = vector(n,"base_color",4,1.0)?
+    v.base[3] = kit_unit(v.base[3])
+    let e = vector(n,"emissive_color",3,0.0)?
+    let strength = std.num.max(scalar(n,"emissive_strength",1.0)?,0.0)
+    let extra = rgb(m.emissive)
+    for i in 0..3 {
+        v.base[i] = std.num.max(v.base[i],0.0)
+        v.emissive[i] = std.num.max(e[i],0.0)*strength + std.num.max(extra[i],0.0)
+    }
+    // The mesh defaults inherit the authored kit. With a packed ORM map,
+    // omitted factors must pass both the roughness and metal channels through.
+    let orm = p.maps[2].is_some()
+    v.roughness = kit_unit(scalar(n,"roughness_factor",if orm { 1.0 } else { 0.8 })?)
+    v.metallic = kit_unit(scalar(n,"metallic_factor",if orm { 1.0 } else { 0.0 })?)
+    if (m.roughness-0.85).abs() > 0.00001 { v.roughness = kit_unit(m.roughness) }
+    if m.metallic.abs() > 0.00001 { v.metallic = kit_unit(m.metallic) }
+    v.normal_scale = scalar(n,"normal_scale",1.0)?
+    v.occlusion_strength = kit_unit(scalar(n,"occlusion_strength",1.0)?)
+    v.double_sided = kit_flag(n,"double_sided",false)? || m.double_sided
+    v.emits_into_gi = kit_flag(n,"emits_into_gi",true)? && m.emits_into_gi
+    let mask = kit_flag(n,"alpha_masked",false)?
+    let cutoff = scalar(n,"alpha_cutoff",0.5)?
+    if m.alpha_masked && (!mask || (m.alpha_cutoff-0.5).abs() > 0.00001) { cutoff = m.alpha_cutoff }
+    if mask || m.alpha_masked { v.alpha = .Mask {cutoff:std.num.clamp(cutoff,0.001,1.0)} }
+    if kit_option(n,"wetness")? is .Some(w) {
+        v.wetness = .Some(sgl.r3d.Wetness {level:kit_unit(number(w.field("level") ?? fail .MissingMaterial)?),
+            porosity:kit_unit(number(w.field("porosity") ?? fail .MissingMaterial)?)})
+    }
+    if kit_option(n,"micro_detail")? is .Some(d) { v.micro_detail = .Some(micro_detail(d)?) }
+    if !sgl.r3d.SurfaceMaterial.authored(v).valid() { fail .MissingMaterial }
+    p.authored = move v
+    move p
+}

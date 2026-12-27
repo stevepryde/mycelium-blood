@@ -3,6 +3,8 @@ namespace mycelium.client_dev
 
 fn DevSession.publish_focus(mut s:DevSession) {
     let tick = s.tick()
+    if s.preview is .Some(p) { s.director.bind_anchors(p.simulation()) }
+    else { s.director.bind_anchors(s.session.sim) }
     let inner = if s.preview is .Some(p) { s.director.focus_state(p.world(),tick) }
         else { s.director.focus_state(s.session.sim.world,tick) }
     s.outgoing.push(.DirectorFocus { inner })
@@ -10,105 +12,423 @@ fn DevSession.publish_focus(mut s:DevSession) {
     s.focus_dirty = false
     s.camera_changed = false
 }
-pub fn DevSession.text(mut s:DevSession,text:str) {
-    if s.director.composer { s.draft.push(text) }
-}
-fn DevSession.compose(mut s:DevSession,token:mycelium.schema.KeyToken,repeat:bool) -> bool needs { std.sys.Fs } fails { mycelium.director.Error } {
-    if token == .KeyS && s.control_down {
-        if repeat { return true }
-        let tick = s.tick()
-        let id = "director-$tick-${s.director.annotations.len()+1}"
-        if s.director.flight.boost { s.director.save_rule(s.tools.root,id,0,s.draft,tick)? }
-        else { s.director.save_note(s.tools.root,id,0,s.draft,tick)? }
-        s.draft.clear()
-        s.focus_dirty = true
-        return true
-    }
-    if token == .Backspace {
-        let n = s.draft.len()
-        if n > 0 {
-            n -= 1
-            let bytes:[u8] = s.draft
-            while n > 0 && bytes[n] & 192 == 128 { n -= 1 }
-            s.draft = s.draft[..n].clone()
+priv fn local_avatar(w:mycelium.ecs.World) -> Option<mycelium.schema.EntityId> {
+    let wt = w.resolve_id("world_transform3d") ?? return .None
+    let mover = w.resolve_id("mover3d") ?? return .None
+    let camera = w.resolve_id("camera3d") ?? return .None
+    let symbols = w.symbols()
+    let best:Option<mycelium.schema.EntityId> = .None
+    let rank = 0u64
+    let priority = std.i32.MIN
+    let pose = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    let m = Vec.zeroed_u8(mycelium.api.Mover3d.ROW_SIZE)
+    let c = Vec.zeroed_u8(mycelium.api.Camera3d.ROW_SIZE)
+    for id in w.entities() {
+        if !w.read_raw(id,wt,mut pose) { continue }
+        let score = 0u64
+        let order = std.i32.MIN
+        if w.read_raw(id,mover,mut m) {
+            score = 2
+            if w.header(id) is .Some(h) && symbols.resolve_symbol(h.name) is .Some(name) &&
+                std.text.ascii_lower_str(name.to_owned()).contains("player") { score = 3 }
         }
-        return true
+        if w.read_raw(id,camera,mut c) {
+            let cam = mycelium.api.Camera3d.read_bytes(c)
+            if score > 0 { score = if cam.active { 5 } else { 4 } }
+            else if cam.active { score = 1 }
+            order = cam.priority
+        }
+        if score > rank || (score == rank && score > 0 && order > priority) {
+            rank = score
+            priority = order
+            best = .Some(id)
+        }
     }
-    let symbol = match token {
-        .KeyA => if s.director.flight.boost { "A" } else { "a" },
-        .KeyB => if s.director.flight.boost { "B" } else { "b" },
-        .KeyC => if s.director.flight.boost { "C" } else { "c" },
-        .KeyD => if s.director.flight.boost { "D" } else { "d" },
-        .KeyE => if s.director.flight.boost { "E" } else { "e" },
-        .KeyF => if s.director.flight.boost { "F" } else { "f" },
-        .KeyG => if s.director.flight.boost { "G" } else { "g" },
-        .KeyH => if s.director.flight.boost { "H" } else { "h" },
-        .KeyI => if s.director.flight.boost { "I" } else { "i" },
-        .KeyJ => if s.director.flight.boost { "J" } else { "j" },
-        .KeyK => if s.director.flight.boost { "K" } else { "k" },
-        .KeyL => if s.director.flight.boost { "L" } else { "l" },
-        .KeyM => if s.director.flight.boost { "M" } else { "m" },
-        .KeyN => if s.director.flight.boost { "N" } else { "n" },
-        .KeyO => if s.director.flight.boost { "O" } else { "o" },
-        .KeyP => if s.director.flight.boost { "P" } else { "p" },
-        .KeyQ => if s.director.flight.boost { "Q" } else { "q" },
-        .KeyR => if s.director.flight.boost { "R" } else { "r" },
-        .KeyS => if s.director.flight.boost { "S" } else { "s" },
-        .KeyT => if s.director.flight.boost { "T" } else { "t" },
-        .KeyU => if s.director.flight.boost { "U" } else { "u" },
-        .KeyV => if s.director.flight.boost { "V" } else { "v" },
-        .KeyW => if s.director.flight.boost { "W" } else { "w" },
-        .KeyX => if s.director.flight.boost { "X" } else { "x" },
-        .KeyY => if s.director.flight.boost { "Y" } else { "y" },
-        .KeyZ => if s.director.flight.boost { "Z" } else { "z" },
-        .Digit0 => "0",
-        .Digit1 => "1",
-        .Digit2 => "2",
-        .Digit3 => "3",
-        .Digit4 => "4",
-        .Digit5 => "5",
-        .Digit6 => "6",
-        .Digit7 => "7",
-        .Digit8 => "8",
-        .Digit9 => "9",
-        .Space => " ", .Comma => ",", .Period => ".", .Minus => "-", .Slash => "/", .Semicolon => ";", .Equal => "=",
-        _ => return false,
-    }
-    s.text(symbol)
-    true
+    best
 }
 fn DevSession.teleport_selected(mut s:DevSession) fails { mycelium.director.Error } {
-    if s.director.pins.is_empty() { return }
-    let pin = s.director.pins[s.director.pins.len()-1]
-    let .Some(raw) = pin.entity else { return }
-    let .Some(id) = mycelium.schema.EntityId.from_raw(raw) else { return }
-    let target = mycelium.api.WorldPos3d { chunk:s.director.camera.pose.chunk,local:s.director.camera.pose.local.position }
-    let dest = if s.director.hover is .Some(h) && h.entity != .Some(id) { h.world_pos } else { target }
+    if s.director.mode != .Director || s.session.sim.world.role() != .Standalone {
+        fail error("Teleport is only available in the live standalone world")
+    }
+    let .Some((pos,normal)) = s.director.target() else { fail error("Select a surface first") }
+    let id = local_avatar(s.session.sim.world) ?? fail error("No local player or active camera")
+    let dest = pos.add_offset(normal.normalize_or_zero().scale(0.1),s.session.sim.world.chunk_size())
     mycelium.director.teleport(mut s.session.sim.world,s.director.mode,id,dest)?
+    let row = Vec.zeroed_u8(mycelium.api.Mover3d.ROW_SIZE)
+    if s.session.sim.world.resolve_id("mover3d") is .Some(cid) && s.session.sim.world.read_raw(id,cid,mut row) {
+        let mover = mycelium.api.Mover3d.read_bytes(row)
+        mover.velocity = math.Vec3.ZERO
+        mover.write_bytes(mut row)
+        if !s.session.sim.world.insert_raw(id,cid,row) { fail error("Could not stop the player") }
+    }
+    s.director.editor.close()
+    s.director.clear_selection()
     s.session.sim.prewarm(0,0,0)
     s.session.sim.checkpoint()
+    s.focus_dirty = true
 }
-fn DevSession.timeline(mut s:DevSession,x:f32,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
-    needs { mycelium.loader.Native } fails { mycelium.director.Error } {
-    if !x.is_finite() || s.session.size[0] <= 24 { return }
-    let .Some(r) = s.session.sim.recording else { return }
-    let last = s.session.sim.world.tick()
-    let first = std.num.max(r.oldest_tick() ?? last,std.u64.saturating_sub(last,r.window_ticks))
-    let frac = std.num.clamp((x-12.0)/(s.session.size[0].to_f32()-24.0),0.0,1.0)
-    let tick = first+((last-first).to_f32()*frac).round().to_u64()
-    let loader = std.mem.replace(mut s.loader,mycelium.loader.LogicLoader.new(mycelium.api.LogicModuleHeader.current()))
+fn ray(sim:mycelium.sim.Simulation,c:mycelium.render.gpu.Camera3d,size:[u32;2],x:f32,y:f32) -> Option<mycelium.render.gpu.PickHit> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= size[0].to_f32() || y >= size[1].to_f32() { return .None }
+    let eye = mycelium.api.WorldPos3d { chunk:c.pose.chunk,local:c.pose.local.position }
+    let height = if c.lens.orthographic { c.lens.ortho_height } else { 2.0*std.f32.tan(c.lens.fov_y_degrees*std.f32.PI/360.0) }
+    let offset = math.Vec3.new(x-0.5*size[0].to_f32(),0.5*size[1].to_f32()-y,0.0).scale(height/size[1].to_f32())
+    let dir = if c.lens.orthographic {
+        eye = eye.add_offset(c.pose.local.rotation.mul_vec3(offset),sim.world.chunk_size())
+        c.pose.local.rotation.mul_vec3(math.Vec3.NEG_Z)
+    } else { c.pose.local.rotation.mul_vec3(offset.sub(math.Vec3.Z)).normalize_or_zero() }
+    let .Ok(.Some(h)) = try sim.physics.pick_ray(eye,dir,c.lens.far,std.u32.MAX) else { return .None }
+    .Some(mycelium.render.gpu.PickHit { entity:h.entity,lineage:h.lineage,world_pos:h.point,normal:h.normal,depth:h.t })
+}
+
+pub fn DevSession.text(mut s:DevSession,text:str) {
+    if text.contains("\r") { s.director.editor.insert(text.replace("\r\n","\n").replace("\r","\n")) }
+    else { s.director.editor.insert(text) }
+}
+pub fn DevSession.take_paste_request(mut s:DevSession) -> bool { s.director.editor.take_paste_request() }
+pub fn DevSession.take_clipboard_text(mut s:DevSession) -> Option<str> { s.director.editor.take_clipboard_text() }
+pub fn DevSession.has_control_down(s:DevSession) -> bool { s.control_down }
+pub fn DevSession.prime_paste(mut s:DevSession,text:str) { s.paste = .Some(text.clone()) }
+
+fn DevSession.history(s:DevSession) -> mycelium.director.gpu.History {
+    if s.review is .Some(player) {
+        let first = player.tape.start_tick
+        return mycelium.director.gpu.History {first,latest:first+player.tape.total_ticks,tick:s.tick(),playing:s.playing_back,mark:.None,archived:true}
+    }
+    let latest = s.session.sim.world.tick()
+    let first = if s.session.sim.recording is .Some(r) { std.num.max(r.oldest_tick() ?? latest,std.u64.saturating_sub(latest,r.window_ticks)) }
+        else { latest }
+    mycelium.director.gpu.History {first,latest,tick:s.tick(),playing:s.playing_back,mark:s.mark}
+}
+priv fn DevSession.install_preview(mut s:DevSession,move preview:mycelium.director.HistoryPreview) {
+    let old = std.mem.replace(mut s.preview,.Some(move preview))
+    if move old is .Some(prev) { prev.release() }
+}
+fn DevSession.seek(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
+    let loader = std.mem.replace(mut s.loader,mycelium.loader.LogicLoader.new(s.header))
     defer mycelium.loader.LogicLoader.release(std.mem.replace(mut s.loader,move loader))
+    if s.review.take() is .Some(player) {
+        defer { s.review = .Some(move player) }
+        if tick < s.tick() {
+            let fresh = player.restart(s.session.sim,s.tools.root)?
+            s.install_preview(move fresh)
+        }
+        let .Some(p) = s.preview.take() else { fail error("Missing review world") }
+        defer { s.install_preview(move p) }
+        player.advance(mut p.snapshot,tick,{ i,f,ids,mut v,mut q =>
+            if loader.is_loaded() {
+                if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
+            } else { run(i,f,ids,mut v,mut q) }
+        })?
+        s.focus_dirty = !s.playing_back || tick == s.play_until
+        if !s.playing_back { s.picking = .None }
+        s.playing_back = false
+        s.tools.previous = .None
+        return
+    }
+    if s.playing_back && s.session.sim.recording is .Some(ring) && s.preview.take() is .Some(p) {
+        while p.snapshot.world.tick() < tick && ring.apply_next_input(mut p.snapshot.world) {
+            p.snapshot.step_tick({ i,f,ids,mut v,mut q =>
+                if loader.is_loaded() {
+                    if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
+                } else { run(i,f,ids,mut v,mut q) }
+            })
+            if p.snapshot.faulted { break }
+        }
+        let reached = p.snapshot.world.tick() == tick
+        s.install_preview(move p)
+        if reached {
+            s.focus_dirty = tick == s.play_until
+            s.tools.previous = .None
+            return
+        }
+    }
     s.scrub_history(tick,{ i,f,ids,mut v,mut q =>
         if loader.is_loaded() {
             if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
         } else { run(i,f,ids,mut v,mut q) }
     })?
 }
-fn ray(sim:mycelium.sim.Simulation,c:mycelium.render.gpu.Camera3d,size:[u32;2],x:f32,y:f32) -> Option<mycelium.render.gpu.PickHit> {
-    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= size[0].to_f32() || y >= size[1].to_f32() { return .None }
-    let eye = mycelium.api.WorldPos3d { chunk:c.pose.chunk,local:c.pose.local.position }
-    let scale = std.f32.tan(c.lens.fov_y_degrees*std.f32.PI/360.0)/size[1].to_f32()
-    let dir = c.pose.local.rotation.mul_vec3(math.Vec3.new((2.0*x-size[0].to_f32())*scale,(size[1].to_f32()-2.0*y)*scale,-1.0)).normalize_or_zero()
-    let .Ok(.Some(h)) = try sim.physics.pick_ray(eye,dir,c.lens.far,std.u32.MAX) else { return .None }
-    .Some(mycelium.render.gpu.PickHit { entity:h.entity,lineage:h.lineage,world_pos:h.point,normal:h.normal,depth:h.t })
+fn DevSession.timeline(mut s:DevSession,x:f32,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
+    if !x.is_finite() || s.session.size[0] <= 24 { return }
+    let h = s.history()
+    let frac = std.num.clamp((x-12.0)/(s.session.size[0].to_f32()-24.0),0.0,1.0)
+    let tick = h.first+((h.latest-h.first).to_f32()*frac).round().to_u64()
+    if !s.scrubbing && s.mark.is_some() { s.mark = .Some(tick) }
+    s.seek_paused(tick,run)?
+}
+fn DevSession.seek_paused(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
+    s.playing_back = false
+    s.play_time = 0.0
+    s.play_until = 0
+    if s.session.sim.world.role() == .Standalone { s.director.paused = true }
+    if s.review.is_none() && tick == s.session.sim.world.tick() { s.leave_preview() }
+    else if tick != s.tick() { s.seek(tick,run)? }
+    s.focus_dirty = true
+}
+fn DevSession.play_history(mut s:DevSession,dt:f64,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
+    if !dt.is_finite() || dt <= 0.0 { return }
+    s.play_time += dt*s.session.sim.world.tick_hz().to_f64()*s.director.playback_rate
+    let steps = s.play_time.floor().to_u64()
+    if steps == 0 { return }
+    s.play_time -= steps.to_f64()
+    let end = s.play_until
+    let next = std.num.min(end,std.u64.saturating_add(s.tick(),steps))
+    if s.review.is_none() && next == s.session.sim.world.tick() {
+        s.leave_preview()
+        if s.session.sim.world.role() == .Standalone { s.director.paused = true }
+        return
+    }
+    s.seek(next,run)?
+    s.playing_back = next < end
+    s.play_until = end
+}
+
+priv fn DevSession.capture_annotation(s:DevSession,request:mycelium.director.ViewRequest,
+    capture:(mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    -> Result<mycelium.director.Readback,mycelium.director.Error> {
+    if s.preview is .Some(p) {
+        let empty = Vec.new<u8>()
+        return capture(mycelium.render.CaptureFrame {sim:p.simulation()},request,s.session.assets,mut empty)
+    }
+    let empty = Vec.new<u8>()
+    capture(mycelium.render.CaptureFrame {sim:s.session.sim},request,s.session.assets,mut empty)
+}
+priv fn DevSession.picture(s:DevSession,request:mycelium.director.ViewRequest,rel:str,
+    capture:(mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    -> str needs { std.sys.Fs } fails { mycelium.director.Error } {
+    let path = mycelium.director.project_path(s.tools.root,rel,true)?
+    if std.sys.Fs.exists(path) ?? true { fail error("View already saved") }
+    let .Ok(frame) = s.capture_annotation(request,capture) else { fail error("Could not capture this view") }
+    let png = mycelium.render.gpu.encode_png(frame.rgba,request.width,request.height) ?? fail error("Could not encode this view")
+    std.sys.Fs.write_atomic(path,png) ?? fail error("Could not write this view")
+    rel.clone()
+}
+priv fn DevSession.close_up(s:DevSession,i:u64) -> mycelium.director.ViewRequest {
+    let c = s.director.camera.clone()
+    let eye = mycelium.api.WorldPos3d {chunk:c.pose.chunk,local:c.pose.local.position}
+    let pin = s.director.pins[i]
+    let target = mycelium.api.WorldPos3d {chunk:pin.chunk,local:pin.local_pos}
+    let size = s.session.sim.world.chunk_size()
+    let delta = target.delta_to(eye,size)
+    let dir = delta.try_normalize() ?? c.pose.local.rotation.mul_vec3(math.Vec3.Z)
+    let origin = target.add_offset(dir.scale(std.num.min(delta.length(),3.0)),size)
+    c.pose.chunk = origin.chunk
+    c.pose.local.position = origin.local
+    c.pose.local.rotation = math.Quat.from_rotation_arc(math.Vec3.Z,dir)
+    c.lens.orthographic = false
+    c.lens.fov_y_degrees = 50.0
+    mycelium.director.ViewRequest {camera:c,width:384,height:384,director:true}
+}
+priv fn DevSession.archive_clip(mut s:DevSession,id:str,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    -> str needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
+    let loader = std.mem.replace(mut s.loader,mycelium.loader.LogicLoader.new(s.header))
+    defer mycelium.loader.LogicLoader.release(std.mem.replace(mut s.loader,move loader))
+    mycelium.director.save_clip(s.session.sim,s.tools.root,id,s.tools.actions,s.director,{ i,f,ids,mut v,mut q =>
+        if loader.is_loaded() {
+            if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
+        } else { run(i,f,ids,mut v,mut q) }
+    })?
+}
+priv fn DevSession.persist(mut s:DevSession,action:mycelium.director.Action,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),capture:(mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    needs { std.sys.Fs,std.sys.Clock,mycelium.loader.Native } fails { mycelium.director.Error } {
+    if action is .Save {..} && s.director.editor.paste_pending() { fail error("Finish pasting before saving") }
+    let tick = s.tick()
+    let id = ""
+    let screenshot:Option<str> = .None
+    let tape:Option<str> = .None
+    let warning = ""
+    if action is .Save {..} {
+        if s.director.editor.draft.trim().is_empty() { fail error("Enter a message") }
+        if s.director.editor.panel == .Compose {
+            id = "director-${std.sys.Clock.now()}-$tick"
+            if s.director.attach_clip {
+                match try s.archive_clip(id,run) {
+                    .Ok(file) => tape = .Some(file.clone()),
+                    .Err(e) => warning.push("Clip unavailable. ${e.message} "),
+                }
+            }
+            if s.capture_enabled {
+                let scale = std.num.min(1.0f32,1280.0/std.num.max(1u32,std.num.max(s.session.size[0],s.session.size[1])).to_f32())
+                let request = mycelium.director.ViewRequest {camera:s.director.camera.clone(),director:true,
+                    width:std.num.max(1u32,(s.session.size[0].to_f32()*scale).round().to_u32()),
+                    height:std.num.max(1u32,(s.session.size[1].to_f32()*scale).round().to_u32())}
+                let dir = ".mycelium/annotations/$id"
+                match try s.picture(request,"$dir/view.png",capture) {
+                    .Ok(path) => screenshot = .Some(path.clone()),
+                    .Err(e) => warning.push("${e.message}. "),
+                }
+                for i in s.director.saved_pins..s.director.pins.len() {
+                    let close = s.close_up(i)
+                    let index = i-s.director.saved_pins
+                    s.director.pins[i].thumbnail_path = .None
+                    match try s.picture(close,"$dir/pin_$index.png",capture) {
+                        .Ok(path) => s.director.pins[i].thumbnail_path = .Some(path.clone()),
+                        .Err(_) => { warning.push("Thumbnail unavailable. "); break },
+                    }
+                }
+            }
+        }
+    }
+    if s.director.apply_annotation(s.tools.root,action,id,tick,s.ticket,screenshot,tape)? is .Some(msg) {
+        if s.ticket.is_empty() { warning.push("Agent offline. Saved for retry.") }
+        s.outgoing.push(move msg)
+    }
+    s.director.editor.error = move warning
+    s.focus_dirty = true
+}
+fn DevSession.perform(mut s:DevSession,action:mycelium.director.Action,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),capture:(mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
+    needs { std.sys.Fs,std.sys.Clock,mycelium.loader.Native,sgl.gpu.Driver } fails { mycelium.director.Error } {
+    if action == .Ignore { return }
+    s.director.cancel()
+    if action != .Dismiss { s.director.editor.error.clear() }
+    match action {
+        .Ignore => (),
+        .Dismiss => {
+            if s.drawer.open { s.drawer.open = false }
+            else if !s.director.editor.dismiss() {
+                if s.preview.is_some() { s.leave_preview() }
+                else { s.toggle() }
+            }
+            if s.director.editor.panel != .Compose { s.director.clear_selection(); s.focus_dirty = true }
+        },
+        .Tune => {
+            if s.director.mode == .HistoryPreview { return }
+            if s.director.mode == .Playing { s.toggle() }
+            s.director.hidden = false
+            s.director.editor.menu = .Closed
+            if s.drawer.open { s.drawer.open = false }
+            else {
+                if s.drawer.root != s.tools.root { s.drawer.discover(s.tools.root,mut s.session.sim.world)? }
+                s.drawer.present_tuners(s.session.sim.world,[])?
+            }
+        },
+        .Adjust {..} | .Commit | .Revert => {
+            match action {
+                .Adjust {index,fraction,channel} => s.drawer.adjust(mut s.session.sim.world,s.director.mode,index,fraction,channel)?,
+                .Commit => s.drawer.commit_tuners(mut s.session.sim.world,s.director.mode)?,
+                _ => s.drawer.revert_tuners(mut s.session.sim.world,s.director.mode)?,
+            }
+            s.drawer.sync_values(s.session.sim.world)
+            s.session.sim.checkpoint()
+            s.focus_dirty = true
+        },
+        .Focus => s.director.focus(s.session.sim.world.chunk_size()),
+        .Inspect => s.director.editor.inspect = !s.director.editor.inspect,
+        .Teleport => s.teleport_selected()?,
+        .Pause => {
+            if s.preview.is_some() {
+                s.playing_back = !s.playing_back
+                s.play_time = 0.0
+                if s.play_until <= s.tick() { s.play_until = s.history().latest }
+            } else if s.session.sim.world.role() == .Standalone { s.director.paused = !s.director.paused }
+            s.focus_dirty = true
+        },
+        .Latest => {
+            s.leave_preview()
+            s.mark = .None
+            if s.session.sim.world.role() == .Standalone { s.director.paused = true }
+        },
+        .Step {forward} => {
+            let h = s.history()
+            let step = if s.director.flight.boost { s.session.sim.world.tick_hz().to_u64() } else { 1u64 }
+            let tick = if forward { std.num.min(h.latest,std.u64.saturating_add(h.tick,step)) }
+                else { std.num.max(h.first,std.u64.saturating_sub(h.tick,step)) }
+            s.seek_paused(tick,run)?
+        },
+        .SelectClip => {
+            if s.review.is_some() { fail error("Return to Latest to mark a new clip") }
+            if s.mark.is_some() { s.mark = .None }
+            else { s.mark = .Some(s.tick()) }
+            s.playing_back = false
+            if s.session.sim.world.role() == .Standalone { s.director.paused = true }
+        },
+        .Bookmark | .Annotate => {
+            let tick = s.tick()
+            if s.mark is .Some(a) {
+                s.director.bookmark_clip(std.num.min(a,tick),std.num.max(a,tick))?
+                if action == .Annotate {
+                    s.director.editor.compose(s.director.cursor,true)
+                    s.mark = .None
+                    s.playing_back = false
+                } else { s.director.attach_clip = false }
+                s.focus_dirty = true
+            }
+        },
+        .Replay => {
+            let .Some(n) = s.director.opened() else { fail error("Annotation removed") }
+            let .Some(clip) = n.clip else { fail error("No clip") }
+            let start = clip.start_tick
+            let end = clip.end_tick
+            if n.tape_path is .Some(path) {
+                let (player,p) = mycelium.director.open_tape(s.session.sim,s.tools.root,mycelium.director.project_path(s.tools.root,path)?)?
+                if player.tape.start_tick != start || player.tape.start_tick+player.tape.total_ticks != end {
+                    p.release()
+                    fail error("Saved clip does not match the recording")
+                }
+                s.leave_preview()
+                s.install_preview(move p)
+                s.review = .Some(move player)
+                s.director.mode = .HistoryPreview
+                s.tools.previous = .None
+                s.picking = .None
+                s.focus_dirty = true
+            } else {
+                if start >= end || end > s.session.sim.world.tick() || !s.director.clips.contains(clip) {
+                    fail error("Clip is outside recorded history")
+                }
+                s.review = .None
+                s.seek(start,run)?
+            }
+            if s.director.opened() is .Some(saved) && (saved.camera_forward != math.Vec3.ZERO || !saved.pins.is_empty()) { s.director.jump()? }
+            s.director.editor.close()
+            s.play_time = 0.0
+            s.play_until = end
+            s.playing_back = true
+        },
+        .Jump => {
+            s.director.jump()?
+            s.leave_preview()
+            if s.session.sim.world.role() == .Standalone { s.director.paused = true }
+            s.focus_dirty = true
+            s.director.editor.close()
+            s.picking = .None
+        },
+        .Compare => {
+            let .Some(n) = s.director.opened() else { fail error("Annotation removed") }
+            let .Some(path) = n.screenshot_path else { fail error("No saved view") }
+            s.hud.compare(mycelium.director.project_path(s.tools.root,path)?)?
+            s.director.jump()?
+            s.leave_preview()
+            if s.session.sim.world.role() == .Standalone { s.director.paused = true }
+            s.focus_dirty = true
+            s.director.editor.compare = true
+            s.director.editor.current = false
+            s.picking = .None
+        },
+        .Inbox | .Refresh => {
+            if action == .Inbox {
+                s.drawer.open = false
+                s.director.hidden = false
+                s.director.editor.menu = .Closed
+                s.director.editor.inbox = !s.director.editor.inbox
+                s.director.editor.compare = false
+            }
+            s.director.refresh_annotations(s.tools.root)?
+            s.focus_dirty = true
+        },
+        .Open {index} => {
+            if index >= s.director.annotations.len() { return }
+            s.director.clear_selection()
+            s.director.editor.open(s.director.annotations[index])
+        },
+        .Copy => s.director.copy_annotation()?,
+        .Edit | .Reply => {
+            let .Some(n) = s.director.opened() else { fail error("Annotation removed") }
+            let note = n.to_owned()
+            s.director.editor.edit(note)
+        },
+        .Delete | .Undo | .Save {..} | .Retry | .Resolve => s.persist(action,run,capture)?,
+    }
 }

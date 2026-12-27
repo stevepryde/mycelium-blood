@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+/// Explicit host-owned probes share the scene's array and refresh budget with ECS probes.
+@derive(Copy)
+pub struct LiveSpecularProbe3d {
+    pub position:mycelium.api.WorldPos3d, pub half_extent:math.Vec3, pub blend:math.Vec3 = math.Vec3.ZERO,
+    pub face_size:u32 = 128, pub hidden_groups:u32 = 0,
+}
+struct ProbeSlot {
+    id:sgl.r3d.LiveSpecularProbeId, owner:mycelium.schema.PodEntityId,
+    pose:mycelium.api.WorldTransform3d, value:mycelium.api.LiveSpecularProbe3d,
+    origin:mycelium.schema.ChunkCoord,
+    warmup:u32, age:u32 = 0, dormant:bool,
+}
+@derive(Copy)
+enum ProbeStep { Idle, InFlight(u64), Published(u64) }
+@derive(Copy)
+struct ProbeSchedule {
+    in_flight:Option<sgl.r3d.LiveSpecularProbeId> = .None,
+    last:u64 = 0, published:u64 = 0, pending:Option<ProbeStep> = .None,
+}
+pub fn RenderBridge.active_live_probe_count(b:RenderBridge) -> u64 { b.probes.len() }
+pub fn RenderBridge.published_probe_count(b:RenderBridge) -> u64 { b.refresh.published }
+pub fn RenderBridge.invalidate_probes(mut b:RenderBridge) {
+    b.scene.invalidate_live_probes()
+    for p in mut b.probes { p.dormant = false }
+}
+
+priv fn probe_desc(pose:mycelium.api.WorldTransform3d,v:mycelium.api.LiveSpecularProbe3d,
+    origin:mycelium.schema.ChunkCoord,size:f32) -> sgl.r3d.LiveSpecularProbe {
+    let position = relative(pose,origin,size)
+    let rot = pose.local.rotation.normalize_or_identity()
+    let inv = rot.conjugate()
+    let world_to_local = math.Mat4.from_scale_rotation_translation(math.Vec3.ONE,inv,inv.mul_vec3(position.scale(-1.0)))
+    let offset = v.capture_offset
+    let proxy:Option<sgl.r3d.SpecularProbeBox> = .None
+    if v.use_box_proxy {
+        let hi = v.proxy_max.max(v.proxy_min.add(math.Vec3.splat(0.05)))
+        let inset = math.Vec3.splat(0.001).min(hi.sub(v.proxy_min).scale(0.25))
+        offset = offset.max(v.proxy_min.add(inset)).min(hi.sub(inset))
+        proxy = .Some(sgl.r3d.SpecularProbeBox {min:v.proxy_min,max:hi})
+    }
+    sgl.r3d.LiveSpecularProbe {
+        center:position.add(rot.mul_vec3(offset)), world_to_local,
+        influence:sgl.r3d.SpecularProbeBox {min:v.influence_min,max:v.influence_max},blend:v.blend,
+        proxy:move proxy,face_size:v.face_size,hidden_groups:v.hidden_groups,
+    }
+}
+priv fn RenderBridge.admit_probe(mut b:RenderBridge,owner:mycelium.schema.PodEntityId,
+    pose:mycelium.api.WorldTransform3d,v:mycelium.api.LiveSpecularProbe3d,size:f32)
+    -> sgl.r3d.LiveSpecularProbeId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let id = try { b.scene.add_live_specular_probe(probe_desc(pose,v,b.render_origin_chunk,size))? } catch {
+        sgl.r3d.SceneError.Probe(.TooManyProbes) => fail .DeviceLimit,
+        _ => ?,
+    }
+    // SGL marks new slots dirty even when the author requested no spawn capture.
+    b.probes.push(ProbeSlot {id,owner,pose,value:v,origin:b.render_origin_chunk,
+        warmup:v.warmup_refreshes,dormant:v.warmup_refreshes == 0})
+    id
+}
+pub fn RenderBridge.add_probe(mut b:RenderBridge,p:LiveSpecularProbe3d,size:f32)
+    -> sgl.r3d.LiveSpecularProbeId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    let pose = mycelium.api.WorldTransform3d {chunk:p.position.chunk}
+    pose.local.position = p.position.local
+    let value = mycelium.api.LiveSpecularProbe3d {
+        influence_min:p.half_extent.scale(-1.0),influence_max:p.half_extent,blend:p.blend,
+        use_box_proxy:false,face_size:p.face_size,hidden_groups:p.hidden_groups,warmup_refreshes:1,
+    }
+    b.admit_probe(mycelium.schema.PodEntityId.NONE,pose,value,size)?
+}
+pub fn RenderBridge.remove_probe(mut b:RenderBridge,id:sgl.r3d.LiveSpecularProbeId)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording { fail .InvalidFrame }
+    b.scene.remove_live_specular_probe(id)?
+    if b.refresh.in_flight == .Some(id) { b.refresh.in_flight = .None }
+    b.probes.retain({ probe => probe.id != id })
+    if b.probes.is_empty() { b.refresh.last = 0 }
+}
+priv fn probe_side(desired:u32) -> u32 {
+    let side = 64u32
+    while side < desired && side < 1024 { side *= 2 }
+    side
+}
+fn RenderBridge.sync_live_probes(mut b:RenderBridge,f:Presentation)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if f.history_preview { return }
+    // Reserve explicit handles. Keep only the lowest active entity IDs, independent
+    // of archetype order, without allocating a list proportional to the world.
+    let selected = [0u64;16]
+    let limit = selected.len()
+    for p in b.probes { if p.owner.is_none() { limit -= 1 } }
+    let count = 0u64
+    for i in 0..f.live_probes.len() {
+        let r = f.live_probes[i]
+        if !r.value.active { continue }
+        let j = count
+        while j > 0 && r.id.raw() < f.live_probes[selected[j-1]].id.raw() {
+            if j < limit { selected[j] = selected[j-1] }
+            j -= 1
+        }
+        if j < limit {
+            selected[j] = i
+            count = std.num.min(limit,count+1)
+        }
+    }
+    // Retire first so a departure frees its slot and, if last, its face size this frame.
+    let n = b.probes.len()
+    while n > 0 {
+        n -= 1
+        let p = b.probes[n]
+        if p.owner.is_none() {
+            if p.origin != b.render_origin_chunk {
+                b.scene.set_live_specular_probe(p.id,probe_desc(p.pose,p.value,b.render_origin_chunk,f.size))?
+                b.probes[n].origin = b.render_origin_chunk
+            }
+            continue
+        }
+        let kept = for j in 0..count {
+            if f.live_probes[selected[j]].id.raw() == p.owner.value { break true }
+        } else { false }
+        if !kept { b.remove_probe(p.id)? }
+    }
+    for j in 0..count {
+        let row = f.live_probes[selected[j]]
+        let owner = mycelium.schema.PodEntityId.some(row.id)
+        let v = row.value
+        v.face_size = if b.probes.is_empty() { probe_side(v.face_size) } else { b.probes[0].value.face_size }
+        v.influence_max = v.influence_max.max(v.influence_min.add(math.Vec3.splat(0.05)))
+        v.blend = v.blend.max(math.Vec3.ZERO)
+        let i = for k in 0..b.probes.len() { if b.probes[k].owner == owner { break k } } else { b.probes.len() }
+        if i == b.probes.len() {
+            let _ = b.admit_probe(owner,row.pose,v,f.size)?
+        } else {
+            let p = b.probes[i]
+            let edited = p.pose != row.pose || p.value != v
+            if edited || p.origin != b.render_origin_chunk {
+                // Restore local offsets lost to f32 rounding when first added far away.
+                // Updating the SGL epoch also preserves edits made after the first face.
+                b.scene.set_live_specular_probe(p.id,probe_desc(row.pose,v,b.render_origin_chunk,f.size))?
+                b.probes[i].origin = b.render_origin_chunk
+                b.probes[i].pose = row.pose
+                b.probes[i].value = v
+                if edited { b.probes[i].dormant = false }
+            }
+        }
+    }
+}
+
+// Entity IDs always have a nonzero generation. Lower keys are reserved for host slots.
+priv fn ProbeSlot.order(p:ProbeSlot,i:u64) -> u64 {
+    if p.owner.is_none() { i+1 } else { p.owner.value }
+}
+priv fn RenderBridge.next_probe(b:RenderBridge) -> Option<u64> fails { sgl.r3d.SceneError } {
+    let first:Option<u64> = .None
+    let next:Option<u64> = .None
+    for i in 0..b.probes.len() {
+        let p = b.probes[i]
+        if b.refresh.in_flight == .Some(p.id) { return .Some(i) }
+        let interval = p.value.refresh_interval_frames
+        let periodic = interval > 0 && p.age >= interval-1
+        if p.warmup == 0 && !periodic && (p.dormant || !b.scene.probe_needs_refresh(p.id)?) { continue }
+        let key = p.order(i)
+        if !(first is .Some(j) && b.probes[j].order(j) <= key) { first = .Some(i) }
+        if key > b.refresh.last && !(next is .Some(j) && b.probes[j].order(j) <= key) { next = .Some(i) }
+    }
+    if next.is_some() { next } else { first }
+}
+fn RenderBridge.refresh_live_probe(mut b:RenderBridge,frame:Frame,input:sgl.r3d.FrameInput,settings:sgl.r3d.Settings)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.probes.is_empty() {
+        // Let SGL retire the last capture's targets when its owner has gone away.
+        let _ = b.renderer.refresh_next_dirty_probe(b.scene,frame.encoder,input,settings,.FacePerCall)?
+        return
+    }
+    let .Some(i) = b.next_probe()? else { b.refresh.pending = .Some(.Idle); return }
+    let p = b.probes[i]
+    let pace:sgl.r3d.ProbeRefreshPace = match mycelium.api.ProbeRefreshPace3d.from_u32(p.value.refresh_pace) {
+        .FacePerCall => .FacePerCall, .FacesThenFilter => .FacesThenFilter, .Whole => .Whole,
+    }
+    let result = b.renderer.refresh_specular_probe(b.scene,frame.encoder,input,settings,p.id,pace)?
+    b.refresh.pending = .Some(match result {
+        .InFlight => ProbeStep.InFlight(i), .Published => ProbeStep.Published(i), .Waiting => ProbeStep.Idle,
+    })
+}
+fn RenderBridge.finish_live_probe(mut b:RenderBridge) {
+    let .Some(step) = b.refresh.pending.take() else { return }
+    for p in mut b.probes { p.age = p.age.saturating_add(1) }
+    match step {
+        .Idle => {}
+        .InFlight(i) => b.refresh.in_flight = .Some(b.probes[i].id)
+        .Published(i) => {
+            b.refresh.in_flight = .None
+            b.refresh.last = b.probes[i].order(i)
+            b.refresh.published += 1
+            b.probes[i].age = 0
+            b.probes[i].dormant = false
+            b.probes[i].warmup = b.probes[i].warmup.saturating_sub(1)
+        }
+    }
+}

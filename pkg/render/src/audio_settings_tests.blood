@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render
+
+// Sample a constant loop after SGL's gain ramps have settled.
+priv fn loop_level(mut audio:AudioBridge) -> f32 {
+    let pcm = [0.0f32;1024]
+    audio.mix(mut pcm)
+    pcm[1023]
+}
+
+test "audio settings update a running ambience loop without overriding host controls" {
+    let clip = mycelium.schema.AssetId {value:11}
+    let audio = AudioBridge.offline()
+    audio.load_pcm(clip,[0.5],.Mono,48000)?
+    let e = Emitter {id:mycelium.schema.EntityId.new(12,1).get()?,position:mycelium.api.WorldPos3d {},
+        sound:mycelium.api.AudioEmitter3d {clip,bus:.Ambience,range:0.0}}
+    audio.sync(AssetSource.new(),Listener3d {},32.0,[e],[],0.016)
+    assert loop_level(mut audio) == 0.5
+    audio.set_master_volume(0.5)
+    let prefs = mycelium.api.AudioSettings {master_volume:0.5,ambience_volume:0.25,sfx_muted:true}
+    audio.apply_settings(.Some(prefs))
+    assert loop_level(mut audio) == 0.03125
+    prefs.muted = true
+    audio.apply_settings(.Some(prefs))
+    audio.set_muted(false)
+    assert loop_level(mut audio) == 0.0
+    audio.set_muted(true)
+    prefs.muted = false
+    prefs.ambience_volume = 0.5
+    audio.apply_settings(.Some(prefs))
+    assert loop_level(mut audio) == 0.0
+    audio.set_muted(false)
+    assert loop_level(mut audio) == 0.0625
+    audio.apply_settings(.None)
+    assert loop_level(mut audio) == 0.25
+}
+
+test "audio settings bounce holds paused cues, consumes muted ones and reports audible gains" {
+    let clip = mycelium.schema.AssetId {value:12}
+    let assets = AssetSource.new()
+    let audio = AudioBridge.offline()
+    audio.load_pcm(clip,[0.5f32;600],.Mono,48000)?
+    let bounce = AudioBounce.new(60)
+    let prefs = mycelium.api.AudioSettings {sfx_muted:true,music_paused:true,ui_volume:0.5}
+    let cues = [mycelium.api.PlaySoundEvent {clip},mycelium.api.PlaySoundEvent {clip,bus:.Music},
+        mycelium.api.PlaySoundEvent {clip,bus:.Ui}]
+    audio.apply_settings(.Some(prefs))
+    bounce.advance(mut audio,assets,1,Listener3d {},32.0,[],cues)
+    assert bounce.stereo[1000] == 0.25
+    assert bounce.events[0].left_gain == 0.0 && bounce.events[1].right_gain == 0.0
+    assert bounce.events[2].right_gain == 0.5
+    audio.apply_settings(.Some(mycelium.api.AudioSettings {paused:true}))
+    bounce.advance(mut audio,assets,2,Listener3d {},32.0,[],[])
+    for v in bounce.stereo[1600..] { assert v == 0.0 }
+    audio.apply_settings(.None)
+    bounce.advance(mut audio,assets,3,Listener3d {},32.0,[],[])
+    // Only the paused music cue can resume. Sfx expired while muted.
+    assert bounce.stereo[4200] == 0.5
+}
+
+test "audio settings capture follows the lowest enabled entity and falls back to the live tuner" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?,"audio-mix")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sim = mycelium.sim.Simulation.new(7,60,.Standalone,32.0)
+        defer mycelium.sim.Simulation.release(move sim)
+        let _ = sim.apply_module_manifest(mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"sound"}]})?
+        let cid = sim.world.resolve_id("audio_settings").get()?
+        let row = Vec.zeroed_u8(mycelium.api.AudioSettings.ROW_SIZE)
+        mycelium.api.AudioSettings {music_volume:0.25}.write_bytes(mut row)
+        assert sim.world.write_tuner_raw(mycelium.schema.fnv1a_64("audio_settings_tuner"),row)
+        let first = sim.world.spawn(mycelium.schema.EntityFlags.ENABLED)
+        let second = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let disabled = sim.world.spawn(mycelium.schema.EntityFlags.NONE)
+        mycelium.api.AudioSettings {muted:true}.write_bytes(mut row)
+        assert sim.world.insert_raw(first,cid,row) && sim.world.insert_raw(disabled,cid,row)
+        mycelium.api.AudioSettings {music_volume:0.5}.write_bytes(mut row)
+        assert sim.world.insert_raw(second,cid,row)
+        let clip = mycelium.schema.AssetId {value:16}
+        let audio = AudioBridge.offline()
+        audio.load_pcm(clip,[0.5f32;600],.Mono,48000)?
+        let config = ClipConfig {width:64,height:32,fps:30,tick_hz:60,total_ticks:18,output_mp4:tmp.join("mix.mp4")?}
+        let capture = capture_clip(mut sim,mut audio,AssetSource.new(),config,{ _,frame,_,_,mut q =>
+            if frame.tick == 7 { q.despawn(first) }
+            if frame.tick == 13 { q.despawn(second) }
+            let bytes = [0u8;48]
+            mycelium.api.PlaySoundEvent {clip,bus:.Music}.write_bytes(mut bytes)
+            q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
+        },{ _,_,_ => .None })?
+        let t = capture.audio
+        assert t.silent_stretches.len() == 1 && t.silent_stretches[0].start_ms == 0.0
+        assert (t.silent_stretches[0].end_ms-100.0).abs() < 0.1
+        assert (t.peak_dbfs+12.0412).abs() < 0.001
+        assert t.voice_events[6].left_gain == 0.5 && t.voice_events[12].left_gain == 0.25
+    }
+}
+
+test "audio settings room produces a delayed tail and master mute silences it" {
+    let clip = mycelium.schema.AssetId {value:13}
+    let audio = AudioBridge.offline()
+    audio.load_pcm(clip,[0.5f32;480],.Mono,48000)?
+    audio.apply_settings(.Some(mycelium.api.AudioSettings {reverb_wet:0.5,reverb_predelay:0.05}))
+    audio.sync(AssetSource.new(),Listener3d {},32.0,[],[mycelium.api.PlaySoundEvent {clip}],0.016)
+    let pcm = Vec.filled(9600,0.0f32)
+    audio.mix(mut pcm.view_of_mut())
+    assert pcm[700] > 0.0
+    for v in pcm[960..4800] { assert v == 0.0 }
+    assert pcm[4800..].any({ v => v.abs() > 0.00001 })
+    audio.set_muted(true)
+    audio.mix(mut pcm.view_of_mut())
+    for v in pcm[1024..] { assert v == 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_audio(mut audio:AudioBridge, assets:AssetSource, prefs:mycelium.api.AudioSettings,
+    emitters:[Emitter], cues:[mycelium.api.PlaySoundEvent], mut pcm:[f32]) {
+    for _ in 0..4 {
+        audio.apply_settings(.Some(prefs))
+        audio.sync(assets,Listener3d {},32.0,emitters,cues,0.016)
+        audio.mix(mut pcm)
+    }
+}
+
+test "audio settings warm binaural emitters reach the far ear without steady allocations" {
+    let clip = mycelium.schema.AssetId {value:14}
+    let assets = AssetSource.new()
+    let audio = AudioBridge.offline()
+    audio.load_pcm(clip,[0.5f32;128],.Mono,48000)?
+    let e = Emitter {id:mycelium.schema.EntityId.new(14,1).get()?,position:mycelium.api.WorldPos3d {local:math.Vec3.X},
+        sound:mycelium.api.AudioEmitter3d {clip}}
+    let pcm = [0.0f32;1024]
+    audio.sync(assets,Listener3d {},32.0,[e],[],0.016)
+    audio.mix(mut pcm)
+    assert pcm[1022].abs() < 0.00001 && pcm[1023] > 0.1
+    let prefs = mycelium.api.AudioSettings {spatialization:.Binaural}
+    audio.apply_settings(.Some(prefs))
+    let shots = [mycelium.api.PlaySoundEvent {clip,spatial:true,local_position:math.Vec3.NEG_Z}]
+    audio.sync(assets,Listener3d {},32.0,[e],shots,0.016)
+    audio.mix(mut pcm)
+    audio.sync(assets,Listener3d {},32.0,[e],[],0.016)
+    let before = std.perf.heap_allocs()
+    warm_audio(mut audio,assets,prefs,[e],shots,mut pcm)
+    assert std.perf.heap_allocs() == before
+    assert pcm[1022].abs() > 0.00001
+}
+
+test "audio settings preload rejects invalid revisions, recovers playback and reuses decoded clips" {
+    let clip = mycelium.schema.AssetId {value:15}
+    let assets = AssetSource.new()
+    let audio = AudioBridge.offline()
+    assert !audio.preload(assets,clip)
+    assets.put(clip,encode_wav_pcm16([0.5f32;1024],48000))
+    assert audio.preload(assets,clip)
+    let cues = [mycelium.api.PlaySoundEvent {clip}]
+    let pcm = [0.0f32;1024]
+    audio.sync(assets,Listener3d {},32.0,[],cues,0.016)
+    audio.mix(mut pcm)
+    let before = std.perf.heap_allocs()
+    warm_audio(mut audio,assets,mycelium.api.AudioSettings {},[],cues,mut pcm)
+    assert std.perf.heap_allocs() == before && pcm[1023] == 0.5
+    assets.put(clip,[1,2,3])
+    assert !audio.preload(assets,clip)
+    let rejected = std.perf.heap_allocs()
+    assert !audio.preload(assets,clip)
+    audio.sync(assets,Listener3d {},32.0,[],cues,0.016)
+    audio.mix(mut pcm)
+    assert std.perf.heap_allocs() == rejected
+    for v in pcm { assert v == 0.0 }
+    assets.put(clip,encode_wav_pcm16([-0.25f32;1024],48000))
+    assert audio.preload(assets,clip)
+    audio.sync(assets,Listener3d {},32.0,[],cues,0.016)
+    audio.mix(mut pcm)
+    assert pcm[1023] == -0.25
+}

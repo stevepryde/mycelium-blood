@@ -74,7 +74,7 @@ test "timeline, real picks, focus, composer, tuning and teleport use client even
         s.tools.root = tmp.path().clone()
         assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
         for _ in 0..4 { cycle(mut s,[])? }
-        cycle(mut s,[press(.Tab),click(true,140.0),click(false,140.0)])?
+        cycle(mut s,[press(.Tab),click(true,110.0),click(false,110.0)])?
         assert s.director.mode == .HistoryPreview && s.tick() == 2 && s.session.sim.world.tick() == 4
         let late = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
         host_message(mut s,.Request { id:41,tool:"inspect_entity",args:std.json.Value.parse("{\"entity\":${late.raw()}}")? })
@@ -93,23 +93,48 @@ test "timeline, real picks, focus, composer, tuning and teleport use client even
         mycelium.api.Collider3d {}.write_bytes(mut bytes)
         assert s.session.sim.world.insert_raw(id,cid,bytes)
         s.session.sim.prewarm(1,0,1)
+        cycle(mut s,[click(true,90.0),.PointerMove {x:165.0,y:90.0,dx:5.0,dy:0.0},click(false,90.0)])?
+        assert !s.director.editor.typing() && s.director.pins.is_empty()
         s.outgoing.clear()
-        cycle(mut s,[click(true,90.0),click(false,90.0),press(.KeyH),press(.KeyI)])?
-        assert s.director.composer && s.draft == "hi"
+        cycle(mut s,[click(true,90.0),click(false,90.0),.Text {codepoint:104},.Text {codepoint:105}])?
+        assert s.director.editor.typing() && s.director.editor.draft == "hi"
         assert s.outgoing[0] is .DirectorFocus { inner } && inner.pins[0].entity == .Some(id.raw())
-        cycle(mut s,[press(.ControlLeft),press(.KeyS),up(.ControlLeft)])?
-        cycle(mut s,[click(true,90.0),click(false,90.0),press(.KeyR),press(.ShiftLeft),press(.ControlLeft),press(.KeyS),up(.ControlLeft),up(.ShiftLeft)])?
-        cycle(mut s,[click(true,90.0),click(false,90.0),press(.KeyG),press(.KeyO),press(.Enter)])?
-        assert s.outgoing.any({ m => m is .DirectorInstruction {..} })
+        let saved = s.step_with_capture([press(.ControlLeft),press(.KeyS),up(.ControlLeft)],.None,[],frame(),{ _,_,_,_,_ => },false,
+            { _,r,_,_ =>
+                if r.width != r.height { return .Err(error("View unavailable")) }
+                .Ok(mycelium.director.Readback {rgba:Vec.filled(r.width.to_u64()*r.height.to_u64()*4,255u8)})
+            })?
+        assert saved == .Rendered && s.settle_frame(true) && !s.director.editor.error.is_empty()
+        cycle(mut s,[click(true,90.0),click(false,90.0),.Text {codepoint:114},press(.ShiftLeft),press(.ControlLeft),press(.KeyS),up(.ControlLeft),up(.ShiftLeft)])?
+        s.ticket = "attached-run"
+        cycle(mut s,[click(true,90.0),click(false,90.0),.Text {codepoint:103},.Text {codepoint:111},press(.Enter)])?
         let records = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(tmp.join("world.annotations.json")?)?)?
         assert records.len() == 3 && records[0].kind == .Note && records[1].kind == .Rule && records[2].text == "go"
-        cycle(mut s,[press(.KeyT)])?
-        assert s.session.sim.hierarchy.world_pos(id) == .Some(eye)
+        let thumb = records[0].pins[0].thumbnail_path ?? fail error("No close-up")
+        assert records[0].screenshot_path.is_none() && std.sys.Fs.exists(tmp.join(thumb)?)?
+        assert records[0].pins[0].world_aabb.is_some() && records[1].pins.len() == 1
+        assert records[2].author == "human" && records[2].status == .Queued
+        assert s.outgoing.any({ m => m is .DirectorInstruction {ticket:"attached-run",id:sent,revision}
+            && sent == records[2].id && revision == records[2].revision })
+        s.director.refresh_annotations(s.tools.root)?
+        assert s.director.pins.len() == 3 && s.director.pins[0].name != s.director.pins[2].name
+        let player = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.director.teleport(mut s.session.sim.world,.Director,player,eye.add_offset(math.Vec3.X.scale(5.0),32.0))?
+        let mover = Vec.zeroed_u8(mycelium.api.Mover3d.ROW_SIZE)
+        mycelium.api.Mover3d {velocity:math.Vec3.X}.write_bytes(mut mover)
+        let move_id = s.session.sim.world.resolve_id("mover3d") ?? fail error("No mover schema")
+        assert s.session.sim.world.insert_raw(player,move_id,mover)
+        s.session.sim.prewarm(2,0,2)
+        cycle(mut s,[click(true,90.0),click(false,90.0),at(240.0,27.0,true),at(240.0,27.0,false)])?
+        let .Some(destination) = s.session.sim.hierarchy.world_pos(player) else { assert false; return }
+        assert s.session.sim.hierarchy.world_pos(id) == .Some(center)
+        assert (center.delta_to(destination,32.0).length()-0.6).abs() < 0.001
+        assert s.session.sim.world.read_raw(player,move_id,mut mover) && mycelium.api.Mover3d.read_bytes(mover).velocity == math.Vec3.ZERO
         cycle(mut s,[press(.F2)])?
         assert s.drawer.open
         let index = s.drawer.fields.index_of("environment3d_tuner.exposure_stops")?
-        for _ in 0..index { cycle(mut s,[.Scroll { dx:0.0,dy:-1.0 }])? }
-        let y = 20.0+(index-s.drawer.first).to_f32()*24.0
+        cycle(mut s,[.PointerMove {x:160.0,y:90.0,dx:-80.0,dy:63.0},.Scroll { dx:0.0,dy:-index.to_f32()*0.8 }])?
+        let y = 60.0+index.to_f32()*32.0-s.drawer.offset
         cycle(mut s,[click(true,y),.PointerMove { x:260.0,y,dx:100.0,dy:0.0 },click(false,y)])?
         assert s.session.sim.world.tuners().is_dirty(mycelium.schema.fnv1a_64("environment3d_tuner"))
     }
@@ -125,18 +150,22 @@ test "stationary RMB look and keyboard focus publish the changed camera directio
         cycle(mut s,[press(.Tab)])?
         let pose = s.director.camera.pose
         let forward = pose.local.rotation.mul_vec3(math.Vec3.new(0.0,0.0,-1.0))
-        s.director.pins.push(mycelium.protocol.DirectorPin { chunk:pose.chunk,local_pos:pose.local.position.add(math.Vec3.X) })
+        s.director.pins.push(mycelium.protocol.DirectorPin { chunk:pose.chunk,local_pos:pose.local.position.add(math.Vec3.X.scale(10.0)) })
         s.outgoing.clear()
-        cycle(mut s,[.MouseButton { button:1,down:true,x:80.0,y:40.0 },
-            .PointerMove { x:120.0,y:60.0,dx:40.0,dy:20.0 },.MouseButton { button:1,down:false,x:120.0,y:60.0 }])?
-        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })?
+        cycle(mut s,[.MouseButton { button:1,down:true,x:80.0,y:74.0 },
+            .PointerMove { x:120.0,y:94.0,dx:40.0,dy:20.0 },.MouseButton { button:1,down:false,x:120.0,y:94.0 }])?
+        s.publish_focus()
         let turned = s.director.camera.pose.local.rotation.mul_vec3(math.Vec3.new(0.0,0.0,-1.0))
         assert turned != forward && s.director.camera.pose.local.position == pose.local.position
         assert s.outgoing.any({ m => m is .DirectorFocus { inner } && inner.camera_local == pose.local.position && inner.camera_forward == turned })
         s.outgoing.clear()
         cycle(mut s,[press(.KeyF)])?
-        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => .Err(error("no capture")) })?
+        for _ in 0..22 { cycle(mut s,[])? }
+        s.publish_focus()
         assert s.outgoing.any({ m => m is .DirectorFocus { inner } && inner.camera_forward.sub(math.Vec3.X).length() < 0.0001 })
+        let pos = mycelium.api.WorldPos3d {chunk:s.director.camera.pose.chunk,local:s.director.camera.pose.local.position}
+        let target = mycelium.api.WorldPos3d {chunk:pose.chunk,local:pose.local.position.add(math.Vec3.X.scale(10.0))}
+        assert (target.delta_to(pos,32.0).length()-3.5).abs() < 0.001
     }
 }
 
@@ -157,6 +186,19 @@ priv fn prop_glb(width:f32) -> Vec<u8> {
     for x in [0.0f32,0.0,0.0,width,0.0,0.0,0.0,1.0,0.0] { data.push_u32_le(x.to_bits()) }
     data.put_u32_le(8,data.len().to_u32())
     move data
+}
+
+priv fn publish_prop(root:str,path:str,width:f32) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.read("$root/$path")?
+    let input = std.enc.hex_str(std.hash.blake3(source))
+    let model = prop_glb(width)
+    let hash = std.enc.hex_str(std.hash.blake3(model))
+    let file = "$ASSET_CACHE/$hash.glb"
+    std.sys.Fs.write_atomic("$root/$file",model)?
+    let row = CachedAsset {rel_path:path.clone(),source_hash:input,cache_path:"$ASSET_CACHE/collision.mmodel",
+        artifact_hash:"",runtime_path:file.clone(),runtime_hash:hash}
+    std.sys.Fs.write_atomic("$root/$ASSET_CACHE/index.json",std.json.encode(CachedAssets {assets:[move row]}))?
+    file
 }
 
 test "FilesChanged replaces a live prop using loadable model bytes and retains it on bad edits" {
@@ -180,16 +222,13 @@ test "FilesChanged replaces a live prop using loadable model bytes and retains i
         assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
         cycle(mut s,[])?
         let previous = s.session.bridge.instance(id) ?? fail error("missing prop")
-        let dir = ".mycelium/cache/assets"
-        std.sys.Fs.make_dir_all("$root/$dir")?
-        for (width,artifact,expected) in [(2.0f32,std.slice.to_vec<u8>(b"MMD1"),2.0f32),(3.0f32,prop_glb(4.0),4.0f32)] {
-            let source = prop_glb(width)
-            let input = std.enc.hex_str(std.hash.blake3(source))
-            let hash = std.enc.hex_str(std.hash.blake3(artifact))
-            let file = "$dir/$hash.mmodel"
-            std.sys.Fs.write_atomic("$root/$path",source)?
-            std.sys.Fs.write_atomic("$root/$file",artifact)?
-            std.sys.Fs.write_atomic("$root/$dir/index.json","{\"assets\":[{\"rel_path\":\"$path\",\"kind\":\"Model\",\"input_hash\":\"$input\",\"cache_path\":\"$file\",\"artifact_hash\":\"$hash\"}]}")?
+        std.sys.Fs.make_dir_all("$root/$ASSET_CACHE")?
+        let file = ""
+        for (width,expected) in [(2.0f32,2.0f32),(3.0f32,4.0f32)] {
+            std.sys.Fs.write_atomic("$root/$path",prop_glb(width))?
+            file = publish_prop(root,path,expected)?
+            // The second editor save races the queued FilesChanged.
+            if width == 3.0 { std.sys.Fs.write_atomic("$root/$path","broken")? }
             host_message(mut s,.FilesChanged([path.clone()]))
             cycle(mut s,[])?
             let next = s.session.bridge.instance(id) ?? fail error("lost prop")
@@ -200,11 +239,12 @@ test "FilesChanged replaces a live prop using loadable model bytes and retains i
             let model = sgl.r3d.load_slice(bytes)?
             assert model.meshes[0].vertices.any({ v => v.position[0] == expected })
         }
-        std.sys.Fs.write_atomic("$root/$path","broken")?
+        let revision = s.session.assets.revision(asset)
+        std.sys.Fs.write_atomic("$root/$file",prop_glb(9.0))?
         host_message(mut s,.FilesChanged([path.clone()]))
         cycle(mut s,[])?
         assert s.outgoing.any({ m => m is .Diagnostic(_) }) && s.session.bridge.instance(id) == .Some(previous)
-        assert s.session.bridge.render_status().failed_uploads == 0
+        assert s.session.assets.revision(asset) == revision && s.session.bridge.render_status().failed_uploads == 0
         DevSession.release(move s)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -229,6 +269,11 @@ test "focus and key releases survive hidden gameplay and director frames" {
             cycle(mut s,[.Occluded {occluded:false},.Focus {focused:true}])?
             assert !s.session.sim.world.input().action(0,hash).held
         }
+        cycle(mut s,[press(.Tab)])?
+        assert s.step_frame([.Occluded {occluded:true}],.None,[],frame(),{ _,_,_,_,_ => })? == .SkippedOccluded
+        cycle(mut s,[.Occluded {occluded:false},.Resize {width:640,height:360},press(.KeyW),press(.Tab)])?
+        assert !s.session.status().occluded && s.session.size == [640,360] && !s.director.flight.forward
+        cycle(mut s,[])?
     }
 }
 
@@ -245,5 +290,264 @@ test "Director snapshots preserve simulation pause state when resuming live play
         s.director.paused = false
         cycle(mut s,[])?
         assert s.tick() > tick && !s.session.presentation.paused
+    }
+}
+
+priv fn at(x:f32,y:f32,down:bool) -> mycelium.client.Event { .MouseButton {button:0,x,y,down} }
+test "Orthographic clicks and saved marker buttons follow the same lens" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut s,[press(.Tab)])?
+        s.director.camera = mycelium.render.gpu.Camera3d {}
+        s.director.camera.pose.local.position = math.Vec3.new(4.0,5.0,25.0)
+        s.director.camera.lens.orthographic = true
+        s.director.camera.lens.ortho_height = 10.0
+        let center = mycelium.api.WorldPos3d {local:math.Vec3.new(7.0,5.0,5.0)}
+        s.session.sim.physics.admit_chunk(center.chunk,mycelium.world.ChunkPhysicsData.new(center.chunk))
+        let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        mycelium.director.teleport(mut s.session.sim.world,.Director,id,center)?
+        let bytes = Vec.zeroed_u8(mycelium.api.Collider3d.ROW_SIZE)
+        mycelium.api.Collider3d {}.write_bytes(mut bytes)
+        let cid = s.session.sim.world.resolve_id("collider3d") ?? fail error("No collider")
+        assert s.session.sim.world.insert_raw(id,cid,bytes)
+        s.session.sim.prewarm(1,0,1)
+        // A 10 m vertical span over 180 pixels puts this object at x=214.
+        cycle(mut s,[at(214.0,90.0,true),at(214.0,90.0,false)])?
+        assert s.director.pins.len() == 1 && s.director.pins[0].entity == .Some(id.raw())
+        s.text("This one")
+        cycle(mut s,[press(.ControlLeft),press(.KeyS),up(.ControlLeft)])?
+        cycle(mut s,[at(246.0,90.0,true),at(246.0,90.0,false)])?
+        assert s.director.editor.panel == .Detail && s.director.opened() is .Some(n) && n.text == "This one"
+    }
+}
+test "Director inbox protects a pending answer, undo and the saved anchors" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        let path = tmp.join("world.annotations.json")?
+        let note = mycelium.protocol.DirectorAnnotation {id:"arch",text:"Rebuild",author:"human",revision:5,kind:.Instruction,
+            status:.NeedsInput,replies:[mycelium.protocol.AnnotationReply {author:"agent",text:"How tall?"}],
+            pins:[mycelium.protocol.DirectorPin {name:"@arch",entity:.Some(73),local_pos:math.Vec3.X}],
+            camera_local:math.Vec3.Y,camera_forward:math.Vec3.Z,tick:18}
+        std.sys.Fs.write_atomic(path,mycelium.protocol.encode_annotations_json([note.clone()])?)?
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut s,[press(.Tab),click(true,22.0),click(false,22.0),click(true,92.0),click(false,92.0)])?
+        assert s.director.editor.panel == .Detail
+        cycle(mut s,[at(236.0,118.0,true),at(236.0,118.0,false)])?
+        assert s.take_clipboard_text() == .Some("Rebuild\nagent: How tall?\n\nMycelium annotation arch (tick 18)")
+        cycle(mut s,[at(258.0,150.0,true),at(258.0,150.0,false),press(.KeyW),.Text {codepoint:233},press(.ShiftLeft),
+            press(.Enter),up(.ShiftLeft),.Text {codepoint:0x1f44d},press(.Backspace),press(.SuperLeft),press(.KeyZ),
+            press(.KeyA),press(.KeyC),up(.SuperLeft)])?
+        assert s.take_clipboard_text() == .Some("é\n👍") && !s.director.flight.forward
+        cycle(mut s,[press(.SuperLeft),press(.KeyV),up(.SuperLeft),press(.Enter)])?
+        assert s.take_paste_request() && s.director.editor.typing() && !s.outgoing.any({ m => m is .DirectorInstruction {..} })
+        s.text("Five metres")
+        note.revision = 6
+        note.replies.push(mycelium.protocol.AnnotationReply {author:"agent",text:"Or keep the shape?"})
+        std.sys.Fs.write_atomic(path,mycelium.protocol.encode_annotations_json([note])?)?
+        s.director.refresh_annotations(s.tools.root)?
+        cycle(mut s,[press(.Enter)])?
+        assert !s.director.editor.error.is_empty() && s.director.editor.draft == "Five metres"
+        assert !s.outgoing.any({ m => m is .DirectorInstruction {..} })
+        s.prime_paste("Keep it")
+        cycle(mut s,[press(.Escape),at(258.0,150.0,true),at(258.0,150.0,false),press(.Tab),press(.SuperLeft),
+            press(.KeyV),press(.KeyA),press(.KeyX),press(.KeyV),up(.SuperLeft)])?
+        assert s.take_clipboard_text() == .Some("Keep it")
+        s.prime_paste("Previous clipboard contents")
+        cycle(mut s,[press(.SuperLeft),press(.KeyA),press(.KeyX),press(.KeyV),up(.SuperLeft),press(.Enter)])?
+        assert s.outgoing.any({ m => m is .DirectorInstruction {id:"arch",revision:7,..} })
+        let saved = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?
+        assert saved[0].status == .Queued && saved[0].replies.len() == 3 && saved[0].replies[2].author == "human"
+        assert saved[0].replies[2].text == "Keep it"
+        assert saved[0].pins[0].entity == .Some(73) && saved[0].tick == 18 && saved[0].camera_local == math.Vec3.Y
+        s.outgoing.clear()
+        cycle(mut s,[click(true,151.0),click(false,151.0)])?
+        assert s.outgoing.any({ m => m is .DirectorInstruction {id:"arch",revision:7,..} })
+        s.outgoing.clear()
+        cycle(mut s,[press(.Delete)])?
+        assert mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?.is_empty()
+        cycle(mut s,[press(.ControlLeft),press(.KeyZ),up(.ControlLeft)])?
+        let restored = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?
+        assert restored[0].revision == 8 && restored[0].replies[2].text == "Keep it"
+        assert !s.outgoing.any({ m => m is .DirectorInstruction {..} })
+    }
+}
+test "Director seeks on release, changes rate and stops at the live boundary" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        for _ in 0..12 { cycle(mut s,[])? }
+        cycle(mut s,[press(.Tab),at(12.0,110.0,true),at(86.0,110.0,false),at(276.0,133.0,true),at(276.0,133.0,false),press(.Space)])?
+        cycle(mut s,[])?
+        assert s.tick() == 5
+        cycle(mut s,[at(140.0,110.0,true),at(210.0,110.0,false)])?
+        cycle(mut s,[])?
+        assert s.tick() == 8
+        cycle(mut s,[press(.Space)])?
+        for _ in 0..3 { cycle(mut s,[])? }
+        assert s.tick() == 12 && s.director.mode == .Director && s.director.paused
+        cycle(mut s,[press(.Space)])?
+        assert s.tick() > 12 && !s.director.paused
+    }
+}
+test "Director widgets recycle warmed composer, tools, inbox and tuner frames" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut s,[press(.Tab)])?
+        s.director.editor.compose(math.Vec2.ZERO,false)
+        s.text("A longer instruction that wraps across the input and a second line.")
+        for gesture in [mycelium.schema.KeyToken.End,.F2,.KeyN,.F1] {
+            if gesture == .KeyN { cycle(mut s,[press(.F2),press(.Enter)])? }
+            cycle(mut s,[press(gesture)])?
+            for _ in 0..5 { cycle(mut s,[])? }
+            let gpu = sgl.gpu_mock.Record.resources()
+            let heap = std.perf.heap_allocs()
+            for _ in 0..5 { cycle(mut s,[])? }
+            assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        }
+    }
+}
+
+test "Director reopens an archived camera, before image and clip without stepping the new live world" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        let floor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+        mycelium.director.teleport(mut s.session.sim.world,.Director,floor,mycelium.api.WorldPos3d {local:math.Vec3.new(4.0,1.0,4.0)})?
+        let bytes = Vec.zeroed_u8(mycelium.api.Collider3d.ROW_SIZE)
+        mycelium.api.Collider3d {}.write_bytes(mut bytes)
+        let collider = s.session.sim.world.resolve_id("collider3d") ?? fail error("No collider")
+        assert s.session.sim.world.insert_raw(floor,collider,bytes)
+        for _ in 0..4 { cycle(mut s,[])? }
+        cycle(mut s,[press(.KeyW)])?
+        cycle(mut s,[])?
+        let middle = s.session.sim.world.state_digest()
+        cycle(mut s,[up(.KeyW)])?
+        cycle(mut s,[])?
+        let expected = s.session.sim.world.state_digest()
+        for _ in 0..4 { cycle(mut s,[])? }
+        cycle(mut s,[press(.Tab),at(48.0,163.0,true),at(48.0,163.0,false),at(86.0,110.0,true)])?
+        assert s.tick() == 3
+        cycle(mut s,[at(210.0,110.0,false),at(120.0,163.0,true),at(120.0,163.0,false)])?
+        assert s.tick() == 8 && !s.director.editor.typing() && s.director.clips.len() == 1
+        cycle(mut s,[at(249.0,163.0,true),at(249.0,163.0,false)])?
+        assert s.director.editor.typing()
+        s.director.camera.pose.local.position = math.Vec3.new(5.0,6.0,10.0)
+        s.text("Review these ticks")
+        let result = s.step_with_capture([press(.ControlLeft),press(.KeyS),up(.ControlLeft)],.None,[],frame(),{ _,_,_,_,_ => },false,
+            { shot,r,_,_ =>
+                if shot.sim.world.state_digest() != expected { return .Err(error("Captured live world")) }
+                .Ok(mycelium.director.Readback {rgba:Vec.filled(r.width.to_u64()*r.height.to_u64()*4,255u8)})
+            })?
+        assert result == .Rendered && s.settle_frame(true)
+        assert !s.director.editor.typing() && s.director.editor.error.is_empty()
+        let t = session(.Standalone)?
+        defer t.release()
+        t.tools.root = tmp.path().clone()
+        assert t.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut t,[press(.Tab),press(.KeyN),click(true,92.0),click(false,92.0)])?
+        let live = t.session.sim.world.state_digest()
+        cycle(mut t,[at(197.0,118.0,true),at(197.0,118.0,false)])?
+        assert t.director.editor.compare && t.director.camera.pose.local.position == math.Vec3.new(5.0,6.0,10.0)
+        cycle(mut t,[click(true,27.0),click(false,27.0)])?
+        assert t.director.editor.current
+        cycle(mut t,[press(.Escape),at(270.0,118.0,true),at(270.0,118.0,false)])?
+        assert t.tick() == 3 && t.director.mode == .HistoryPreview
+        assert (t.material_seconds()-0.05).abs() < 0.000001
+        let origin = mycelium.api.WorldPos3d {local:math.Vec3.new(4.0,5.0,4.0)}
+        if t.preview is .Some(p) {
+            assert p.simulation().physics.raycast_3d(origin,math.Vec3.NEG_Y,10.0,mycelium.api.LAYER_WORLD_SOLID,.None)?.is_some()
+        }
+        for _ in 0..3 { cycle(mut t,[])? }
+        assert (t.material_seconds()-0.1).abs() < 0.000001
+        host_message(mut t,.Request {id:42,tool:"save_tape",args:std.json.Value.parse(r#"{"from":"director","path":"prefix.tape.ron"}"#)?})
+        assert t.outgoing.any({m => m is .Response {id:42,outcome:.Ok(_)}})
+        let (prefix,copy) = mycelium.director.open_tape(t.session.sim,t.tools.root,tmp.join("prefix.tape.ron")?)?
+        defer copy.release()
+        assert copy.world().tick() == 3
+        prefix.advance(mut copy.snapshot,6,{ _,_,_,_,_ => })?
+        assert copy.world().state_digest() == middle && (try prefix.advance(mut copy.snapshot,7,{ _,_,_,_,_ => })).is_err()
+        for _ in 0..3 { cycle(mut t,[])? }
+        assert t.preview is .Some(p) && p.world().state_digest() == expected
+        assert t.tick() == 8 && t.session.sim.world.state_digest() == live
+        cycle(mut t,[at(220.0,134.0,true),at(220.0,134.0,false)])?
+        assert t.director.mode == .Director && t.tick() == 0 && t.session.sim.world.state_digest() == live
+    }
+}
+
+test "Director playback crosses an external edit and preserves the live tick" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = tmp.path().clone()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        for _ in 0..5 { cycle(mut s,[])? }
+        let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        s.session.sim.checkpoint()
+        cycle(mut s,[press(.KeyW)])?
+        for _ in 0..3 { cycle(mut s,[])? }
+        let then = s.session.sim.world.state_digest()
+        cycle(mut s,[up(.KeyW)])?
+        let _ = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        s.session.sim.checkpoint()
+        for _ in 0..2 { cycle(mut s,[])? }
+        cycle(mut s,[press(.Tab),at(86.0,110.0,true),at(86.0,110.0,false),press(.Space)])?
+        let live = s.session.sim.world.state_digest()
+        assert s.tick() == 3 && s.preview is .Some(before) && before.world().header(actor).is_none()
+        s.director.paused = false
+        for _ in 0..6 { cycle(mut s,[])? }
+        assert s.tick() == 9 && s.preview is .Some(after) && after.world().state_digest() == then
+        assert s.session.sim.world.state_digest() == live && s.session.sim.world.tick() == 12
+        // The clip crosses the edit at tick 5. A later edit at tick 10 must
+        // not mask it and leave us with an unreplayable input-only archive.
+        cycle(mut s,[at(48.0,163.0,true),at(48.0,163.0,false),at(86.0,110.0,true),at(210.0,110.0,false),
+            at(249.0,163.0,true),at(249.0,163.0,false)])?
+        s.text("Actor enters here")
+        cycle(mut s,[press(.ControlLeft),press(.KeyS),up(.ControlLeft)])?
+        let saved = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(tmp.join("world.annotations.json")?)?)?
+        assert saved[0].clip is .Some(clip) && clip.start_tick == 3 && clip.end_tick == 8
+        assert saved[0].tape_path.is_none() && !s.director.editor.error.is_empty()
+    }
+}
+test "Director playback reuses warmed history and UI buffers while stepping" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        for _ in 0..40 { cycle(mut s,[])? }
+        cycle(mut s,[press(.Tab),at(12.0,110.0,true),at(12.0,110.0,false),press(.Space)])?
+        for _ in 0..18 { cycle(mut s,[])? }
+        let gpu = sgl.gpu_mock.Record.resources()
+        let heap = std.perf.heap_allocs()
+        for _ in 0..12 { cycle(mut s,[])? }
+        assert s.tick() == 30 && s.session.sim.world.tick() == 40
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
     }
 }

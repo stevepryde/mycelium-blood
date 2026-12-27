@@ -26,6 +26,105 @@ test "each browser connection sends a fresh hello before receiving a welcome" {
     }
 }
 
+test "Canvas 2D applies captured motion and a short tap to only the first standalone tick" {
+    provide { sgl.gpu.Driver,sgl.audio.Driver } {
+        let bundle = mycelium.schema.pack_bundle([])?
+        let config = mycelium.schema.InputConfig {mouse_sensitivity:0.125,invert_y:true}
+        let .Some(s) = move Session.new(bundle,1,50,32.0,config,mycelium.schema.default_action_bindings()) else { assert false; return }
+        defer s.release()
+        let _ = s.local.apply_module_manifest(mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"move"}]})?
+        let jump = mycelium.schema.fnv1a_64("jump")
+        assert s.pointer(0.0,0.0,2.0,2.0) == 0
+        assert s.focus(1,0,1) == 0
+        assert s.pointer(0.0,0.0,4.0,4.0) == 0
+        s.advance(5.0,{ _,_,_,_,_ => assert false })
+        assert s.pointer(0.0,0.0,2.0,1.0) == 0
+        assert s.input(256+49,1,0.0,0.0) == 0 && s.input(256+49,0,0.0,0.0) == 0
+        s.advance(5.0,{ _,_,_,_,_ => assert false })
+        s.advance(50.0,{ _,frame,_,v,_ =>
+            let aim = v.player_aim(1)
+            assert aim.yaw == -0.25 && aim.pitch == 0.125
+            if frame.tick == 1 {
+                assert aim.delta_yaw == -0.25 && aim.delta_pitch == 0.125
+                assert v.action_held(1,jump) && v.action_value(1,jump) == 1.0
+            } else {
+                assert aim.delta_yaw == 0.0 && aim.delta_pitch == 0.0
+                assert !v.action_held(1,jump)
+            }
+        })
+        assert s.tick() == 3
+    }
+}
+
+test "browser scene loading keeps bounded online catch-up and the next partial tick" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let bundle = mycelium.schema.pack_bundle([])?
+        let config = mycelium.schema.InputConfig {mouse_sensitivity:0.125}
+        let .Some(s) = move Session.new(bundle,1,50,32.0,config,mycelium.schema.default_action_bindings()) else { assert false; return }
+        defer s.release()
+        assert s.init_gpu(1,2,64,64,3) == 0
+        let game = mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"travel",domain:.Predicted}]}
+        assert s.connect("Player",game) == 0
+        assert s.focus(1,0,1) == 0
+        assert s.render_gpu(1,51,64,64,20.0,0.02,{ _,_ => },{ _,_,_,_,_ => }) == 1 && !s.is_loading()
+
+        // Forward the browser hello and the server's welcome and avatar over a memory link.
+        let (client,endpoint) = sgl.net.memory_duplex()
+        defer client.release()
+        defer endpoint.release()
+        let server = mycelium.net.NetServer.new(1,50,32.0,mycelium.net.NetConfig {})
+        defer server.release()
+        let _ = server.sim.apply_module_manifest(game)?
+        let out = [0u8;512]
+        let n = s.poll(mut out)
+        assert n > 0
+        let hello = sgl.net.decode_envelope([77,89,67],out[..n.to_u64()])?
+        client.send(hello.delivery,hello.payload,20)?
+        client.flush(20)
+        server.poll_and_step(mut endpoint,20,{ _,_,_,_,_ => })
+        for event in move client.poll(20) {
+            if move event is .Message {delivery,payload} {
+                let wire = sgl.net.encode_envelope([77,89,67],sgl.net.Envelope {delivery,payload})?
+                assert s.receive(wire) == 0
+            }
+        }
+        s.advance(20.0,{ _,_,_,_,_ => })
+        assert s.client.avatar().is_some()
+        let before = s.client.local_tick
+        let player = s.client.welcome.get()?.player_id
+        let jump = mycelium.schema.fnv1a_64("jump")
+        let interact = mycelium.schema.fnv1a_64("interact")
+        let forward = mycelium.schema.fnv1a_64("move_forward")
+        // A full Space tap and mouse movement arrive before a tick is due.
+        assert s.input(256+49,1,0.0,0.0) == 0 && s.input(256+49,0,0.0,0.0) == 0
+        assert s.pointer(0.0,0.0,2.0,-1.0) == 0
+        assert s.render_gpu(1,51,64,64,10.0,0.05,{ _,_ => },{ _,_,_,_,_ => assert false }) == 0
+        assert s.settle_gpu(1) == 0
+        // Tap E and hold W. At 50 Hz, 190 ms owes nine ticks and a half, capped at eight.
+        assert s.input(256+14,1,0.0,0.0) == 0 && s.input(256+14,0,0.0,0.0) == 0
+        assert s.input(256+13,1,0.0,0.0) == 0
+        let result = s.render_gpu(1,51,64,64,180.0,0.23,{ _,_ => },{ _,frame,_,v,mut q =>
+            let aim = v.player_aim(player)
+            assert v.action_held(player,forward) && v.action_value(player,forward) == 1.0
+            assert aim.yaw == -0.25 && aim.pitch == 0.125
+            if frame.tick == before+1 {
+                assert v.action_held(player,jump) && v.action_value(player,jump) == 1.0
+                assert v.action_held(player,interact) && v.action_value(player,interact) == 1.0
+                assert aim.delta_yaw == -0.25 && aim.delta_pitch == 0.125
+                q.request_scene_load()
+            } else {
+                assert !v.action_held(player,jump) && !v.action_held(player,interact)
+                assert aim.delta_yaw == 0.0 && aim.delta_pitch == 0.0
+            }
+        })
+        assert result == 1 && s.is_loading()
+        assert s.client.sim.world.tick() == before+8
+        assert s.render_gpu(1,51,64,64,10.0,0.24,{ _,_ => },{ _,_,_,_,_ => }) == 1
+        assert !s.is_loading() && s.client.sim.world.tick() == before+9
+    }
+}
+
 // Drive the real browser presenter and offline mixer on a memory session.
 // Client prediction advances independently of the server's rig samples.
 test "browser plays replicated audio once and blends remote overrides without changing simulation rows" {

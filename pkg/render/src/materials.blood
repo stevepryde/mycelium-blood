@@ -22,6 +22,7 @@ fn metadata(source:str) -> Metadata fails { sgl.r3d.SceneError } {
         if text.is_empty() { continue }
         if !text.starts_with(prefix) { break }
         let doc = mycelium.ron.parse(text[prefix.len()..].clone()) ?? fail .InvalidFrame
+        if doc.root.value is .Unit { break }
         for f in doc.root.as_struct_fields() ?? fail .InvalidFrame {
             match f.name {
                 "displacement_bound" => { result.displacement = number(f.value)? }
@@ -67,51 +68,38 @@ fn Inputs.resolve(r:Inputs,m:Metadata) -> Vec<sgl.r3d.ShaderResourceId> fails { 
     move ids
 }
 
-@derive(Copy)
-struct BadKit {
-    revision:u64, dependency:mycelium.schema.AssetId = mycelium.schema.AssetId.NONE, version:u64 = 0,
-}
-fn BadKit.current(b:BadKit,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId) -> bool {
-    b.revision == a.revision(key) && (b.dependency.is_none() || a.revision(b.dependency) == b.version)
-}
 struct Kit {
-    failed:Option<BadKit> = .None, mesh_uv:math.Vec2,
-    key:mycelium.schema.AssetId, revision:u64, id:sgl.r3d.MaterialId,
-    masked:bool, two:bool, gi:bool, shared:bool, users:u64 = 1, uv:math.Vec2,
+    key:mycelium.schema.AssetId, revision:KitRevision, id:sgl.r3d.MaterialId,
+    overrides:Overrides, shared:bool, users:u64 = 1, uv:math.Vec2,
     authored:sgl.r3d.AssetMaterial, images:Vec<sgl.r3d.TextureId>,
 }
-@derive(Copy)
-struct MapImage {
-    key:mycelium.schema.AssetId, revision:u64, id:sgl.r3d.TextureId, users:u64 = 1,
+fn Kit.vertex_scale(item:Kit) -> math.Vec2 {
+    // Textured materials already transform UVs in SGL's map bindings.
+    if item.images.is_empty() { item.uv } else { math.Vec2.ONE }
 }
-struct DecodedMap { key:mycelium.schema.AssetId, pixels:Option<image.Image> }
+@derive(Copy)
+struct MapImage { key:MapKey, id:sgl.r3d.TextureId, users:u64 = 1 }
 struct Kits {
-    rejected:Map<mycelium.schema.AssetId,BadKit> = Map.new<mycelium.schema.AssetId,BadKit>(),
-    staged:Vec<DecodedMap> = [],
-    items:Vec<Kit> = [], maps:Vec<MapImage> = [] }
+    rejected:Map<mycelium.schema.AssetId,KitRevision> = Map.new<mycelium.schema.AssetId,KitRevision>(),
+    staged:StagedMaps = StagedMaps {},
+    items:Vec<Kit> = [], maps:Vec<MapImage> = [],
+}
 fn Kits.current(k:Kits,id:sgl.r3d.MaterialId,a:mycelium.render.AssetSource) -> bool {
     for item in k.items {
-        if item.id != id { continue }
-        if item.failed is .Some(bad) { return bad.current(a,item.key) }
-        if !item.key.is_none() && a.revision(item.key) != item.revision { return false }
-        for image in item.images {
-            for tex in k.maps { if tex.id == image && a.revision(tex.key) != tex.revision { return false } }
-        }
-        break
+        if item.id == id { return item.key.is_none() || item.revision.current(a,item.key) }
     }
     true
 }
-fn Kits.image(mut k:Kits,mut scene:sgl.r3d.Scene,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId)
+fn Kits.image(mut k:Kits,mut scene:sgl.r3d.Scene,key:MapKey)
     -> sgl.r3d.TextureId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let revision = a.revision(key)
     for t in mut k.maps {
-        if t.key == key && t.revision == revision { t.users += 1; return t.id }
+        if t.key == key { t.users += 1; return t.id }
     }
-    let pixels = for entry in mut k.staged {
+    let pixels = for entry in mut k.staged.images {
         if entry.key == key && entry.pixels.take() is .Some(p) { break move p }
     } else { fail .MissingDecodedImage }
     let id = scene.add_texture(.Rgba8(move pixels))?
-    k.maps.push(MapImage {id,key,revision})
+    k.maps.push(MapImage {id,key})
     id
 }
 fn Kits.release_images(mut k:Kits,mut scene:sgl.r3d.Scene,images:[sgl.r3d.TextureId])
@@ -146,153 +134,52 @@ fn Kits.release_material(mut k:Kits,mut s:sgl.r3d.Scene,id:sgl.r3d.MaterialId)
     detach_surface(mut s,id)?
     s.remove_material(id)?
 }
-fn vector(n:mycelium.ron.Node,key:str,count:u64,default_value:f32) -> [f32;4] fails { sgl.r3d.SceneError } {
-    let result = [default_value;4]
-    let .Some(field) = n.field(key) else { return result }
-    let values = field.as_tuple() ?? fail .MissingMaterial
-    if values.len() != count { fail .MissingMaterial }
-    for i in 0..count { result[i] = number(values[i])? }
-    result
-}
-fn scalar(n:mycelium.ron.Node,key:str,fallback:f32) -> f32 fails { sgl.r3d.SceneError } {
-    if n.field(key) is .Some(value) { return number(value)? }
-    fallback
-}
-fn kit_values(a:mycelium.render.AssetSource,key:mycelium.schema.AssetId,mut v:sgl.r3d.SurfaceMaterial,
-    mut uv:math.Vec2,mut mask:bool,mut cutoff:f32) -> [mycelium.schema.AssetId;3] fails { sgl.r3d.SceneError } {
-    let maps = [mycelium.schema.AssetId.NONE;3]
-    let bytes = a.resolve_bytes(key) ?? fail .MissingMaterial
-    let doc = mycelium.ron.parse(std.bytes.to_str(bytes) ?? fail .MissingMaterial) ?? fail .MissingMaterial
-    let n = doc.root
-    if n.as_struct_fields().is_none() { fail .MissingMaterial }
-    v.base = vector(n,"base_color",4,1.0)?
-    let e = vector(n,"emissive_color",3,0.0)?
-    let strength = scalar(n,"emissive_strength",1.0)?
-    v.emission = [e[0]*strength,e[1]*strength,e[2]*strength]
-    v.roughness = scalar(n,"roughness_factor",0.8)?
-    v.metallic = scalar(n,"metallic_factor",0.0)?
-    cutoff = scalar(n,"alpha_cutoff",0.5)?
-    if n.field("alpha_masked") is .Some(x) { mask = mask || (x.as_bool() ?? fail .MissingMaterial) }
-    if n.field("double_sided") is .Some(x) { v.double_sided = v.double_sided || (x.as_bool() ?? fail .MissingMaterial) }
-    if n.field("emits_into_gi") is .Some(x) { v.emits_into_gi = x.as_bool() ?? fail .MissingMaterial }
-    if n.field("uv_scale").is_some() {
-        let scale = vector(n,"uv_scale",2,1.0)?
-        uv = math.Vec2.new(scale[0],scale[1])
-    }
-    if mask { v.alpha = .Mask {cutoff} }
-    if !v.valid() { fail .MissingMaterial }
-    let index = 0u64
-    for name in ["albedo_texture","normal_texture","orm_texture"] {
-        index += 1
-        let .Some(node) = n.field(name) else { continue }
-        let .Some(path) = node.as_option() ?? fail .MissingMaterial else { continue }
-        let map = mycelium.schema.AssetId.from_path(path.as_str() ?? fail .MissingMaterial)
-        maps[index-1] = map
-    }
-    maps
-}
-// Decode each uncached texture once per admission. SGL writes both the
-// linear and sRGB RGBA8 mip chains. Shared maps are charged just once.
-fn Kits.stage_map(mut k:Kits,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId) -> bool {
-    if key.is_none() || k.staged.any({ p => p.key == key }) { return true }
-    for t in k.maps { if t.key == key && t.revision == a.revision(key) { return true } }
-    let .Some(bytes) = a.resolve_bytes(key) else { return false }
-    let .Ok(pixels) = try image.decode(bytes,image.Caps.default()) else { return false }
-    k.staged.push(DecodedMap {key,pixels:.Some(move pixels)})
-    true
-}
-fn Kits.stage_maps(mut k:Kits,a:mycelium.render.AssetSource,parts:[mycelium.api.ChunkVisualMesh],mut status:RenderStatus) -> u64 {
-    k.staged.clear()
-    for m in parts {
-        let key = m.material_key
-        if key.is_none() { continue }
-        if k.rejected.lookup(key) is .Some(bad) {
-            if bad.current(a,key) { continue }
-            let _ = k.rejected.remove(key)
-        }
-        let revision = a.revision(key)
-        if revision == 0 { continue }
-        let v = sgl.r3d.SurfaceMaterial.default()
-        let uv = m.uv_scale
-        let mask = m.alpha_masked
-        let cutoff = m.alpha_cutoff
-        let .Ok(maps) = try kit_values(a,key,mut v,mut uv,mut mask,mut cutoff) else {
-            k.rejected.insert(key,BadKit {revision})
-            status.material_fallbacks += 1
-            continue
-        }
-        let start = k.staged.len()
-        for map in maps {
-            if !k.stage_map(a,map) {
-                k.staged.truncate(start)
-                k.rejected.insert(key,BadKit {revision,dependency:map,version:a.revision(map)})
-                status.material_fallbacks += 1
-                break
-            }
+fn Kits.retain_shared(mut k:Kits,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId,overrides:Overrides)
+    -> Option<(sgl.r3d.MaterialId,math.Vec2)> {
+    for item in mut k.items {
+        if item.shared && item.key == key && item.overrides == overrides && item.revision.current(a,key) {
+            item.users += 1
+            return .Some((item.id,item.vertex_scale()))
         }
     }
-    let cost = 0u64
-    for entry in k.staged {
-        if entry.pixels is .Some(p) {
-            let w = p.w.to_u64()
-            let h = p.h.to_u64()
-            loop {
-                cost += w*h*8
-                if w == 1 && h == 1 { break }
-                w = std.num.max(1u64,w/2)
-                h = std.num.max(1u64,h/2)
-            }
-        }
-    }
-    cost
+    .None
 }
 fn Kits.acquire(mut k:Kits,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,m:mycelium.api.ChunkVisualMesh,
     program:Option<sgl.r3d.ShaderId>,meta:Metadata,unique:bool)
     -> (sgl.r3d.MaterialId,math.Vec2) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let key = m.material_key
-    let revision = if key.is_none() { 0u64 } else { a.revision(key) }
-    let shared = revision != 0 && k.rejected.lookup(key).is_none() && program.is_none() && !unique
-    if shared {
-        for i in 0..k.items.len() {
-            let item = k.items[i]
-            if item.shared && item.key == key && item.masked == m.alpha_masked && item.two == m.double_sided &&
-                item.gi == m.emits_into_gi && item.mesh_uv == m.uv_scale && k.current(item.id,a) {
-                let pair = (item.id,item.uv)
-                k.items[i].users += 1
-                return pair
-            }
-        }
-    }
-    let v = sgl.r3d.SurfaceMaterial.default()
-    v.base = rgba(m.base_color)
-    v.emission = rgb(m.emissive)
-    v.roughness = m.roughness
-    v.metallic = m.metallic
-    v.double_sided = m.double_sided
-    v.emits_into_gi = m.emits_into_gi
-    let uv = m.uv_scale
-    let mask = m.alpha_masked
-    let cutoff = m.alpha_cutoff
-    let authored = sgl.r3d.AssetMaterial.default()
+    let overrides = Overrides.of(m)
+    let index:Option<u64> = for i in 0..k.staged.parts.len() {
+        if k.staged.parts[i].key == key && k.staged.parts[i].overrides == overrides { break .Some(i) }
+    } else { .None }
+    let shared = index.is_some() && program.is_none() && !unique
+    if shared && k.retain_shared(a,key,overrides) is .Some(pair) { return pair }
+    let p = if index is .Some(i) {
+        let .Ok(prepared) = try k.staged.parts.swap_remove(i) else { fail .InvalidFrame }
+        move prepared
+    } else { scalar_kit(m,a.revision(key)) }
+    let uv = math.Vec2.new(p.transform.scale[0],p.transform.scale[1])
     let images = Vec.new<sgl.r3d.TextureId>()
     errdefer { let _ = try k.release_images(mut s,images) }
-    let failed = k.rejected.lookup(key)
-    if revision != 0 && failed.is_none() {
-        let maps = kit_values(a,key,mut v,mut uv,mut mask,mut cutoff)?
-        for i in 0..3 {
-            let map = maps[i]
-            if map.is_none() { continue }
-            let texture = sgl.r3d.MaterialTexture.new(images.len())
-            images.push(k.image(mut s,a,map)?)
-            if i == 0 { authored.base_texture = .Some(texture) }
-            else if i == 1 { authored.normal_texture = .Some(texture) }
-            else { authored.mr_texture = .Some(texture); authored.occlusion_texture = .Some(texture) }
+    for i in 0..p.maps.len() {
+        let .Some(map) = p.maps[i] else { continue }
+        let texture = sgl.r3d.MaterialTexture.new(images.len())
+        texture.transform = p.transform
+        images.push(k.image(mut s,map)?)
+        match i {
+            0 => p.authored.base_texture = .Some(texture),
+            1 => p.authored.normal_texture = .Some(texture),
+            2 => { p.authored.mr_texture = .Some(texture); p.authored.occlusion_texture = .Some(texture) }
+            3 => p.authored.emissive_texture = .Some(texture),
+            _ => p.authored.detail_image = .Some(texture.image),
         }
     }
-    if mask { v.alpha = .Mask {cutoff} }
+    let v = sgl.r3d.SurfaceMaterial.authored(p.authored)
+    v.ray_alpha_cutoff = p.ray_cutoff
     meta.apply(mut v,program)
-    let id = s.add_material(authored,v,images)?
-    k.items.push(Kit {key,revision,id,failed,mesh_uv:m.uv_scale,masked:m.alpha_masked,two:m.double_sided,gi:m.emits_into_gi,shared,uv,
-        authored:move authored,images:move images})
-    (id,uv)
+    let id = s.add_material(p.authored,v,images)?
+    let item = Kit {key,revision:move p.revision,id,overrides,shared,uv,authored:move p.authored,images:move images}
+    let vertex_scale = item.vertex_scale()
+    k.items.push(move item)
+    (id,vertex_scale)
 }

@@ -12,7 +12,38 @@ fn media_type(path: str) -> str {
     "application/octet-stream"
 }
 
-fn Host.web_file(h: Host, fd: std.os.Fd, path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+// Navigation metadata is supplied by the browser. A subresource, frame,
+// speculative load or ambiguous request must leave the launch unclaimed.
+fn Host.launch_document(h: Host, rx: [u8], head: http.RequestHead) -> bool {
+    let host = false
+    let document = false
+    let navigate = false
+    let site = false
+    for line in span(rx, head.headers).lines() {
+        let colon = line.find(":") ?? return false
+        let name = line[..colon]
+        let value = line[colon + 1..].trim()
+        if name.eq_ignore_ascii_case("Host") {
+            if host || "http://$value" != h.web_origin { return false }
+            host = true
+        } else if name.eq_ignore_ascii_case("Sec-Fetch-Dest") {
+            if document || value != "document" { return false }
+            document = true
+        } else if name.eq_ignore_ascii_case("Sec-Fetch-Mode") {
+            if navigate || value != "navigate" { return false }
+            navigate = true
+        } else if name.eq_ignore_ascii_case("Sec-Fetch-Site") {
+            if site || (value != "none" && value != "same-origin") { return false }
+            site = true
+        } else if name.eq_ignore_ascii_case("Sec-Purpose") || name.eq_ignore_ascii_case("Purpose") {
+            return false
+        }
+    }
+    host && document && navigate
+}
+
+fn Host.web_file(h: Host, fd: std.os.Fd, path: str, rx: [u8], head: http.RequestHead)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     if !path.starts_with("/") || path.contains("..") || path.contains("%") || path.contains("\\") {
         reply(fd, "404 Not Found", "")?
         return
@@ -54,10 +85,26 @@ fn Host.web_file(h: Host, fd: std.os.Fd, path: str) needs { std.sys.Net, std.sys
         if (try std.sys.Fs.lstat(current)) is .Ok(meta) {
             if current == file && meta.kind == .File {
                 let bytes = std.sys.Fs.read(file)?
-                tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: ${media_type(file)}\r\nContent-Length: ${bytes.len()}\r\n")
+                let launch = ""
+                if index && h.launch_document(rx, head) && (std.text.from_utf8(bytes) ?? "").starts_with(WEB_DEV_HEAD) {
+                    let url = "${h.web_origin}${http.target(rx, head)}"
+                    if h.issue_browser_proof(role, url) is .Some(proof) {
+                        launch = "<meta id=\"mycelium-browser-launch\" content=\"$proof\">"
+                    }
+                }
+                tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: ${media_type(file)}\r\nContent-Length: ${bytes.len() + launch.len()}\r\n")
                 tx.push_str("Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n")
+                tx.push_str("Cross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n")
+                if file.ends_with(".html") {
+                    tx.push_str("Content-Security-Policy: frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; base-uri 'none'; object-src 'none'; form-action 'none'\r\nX-Frame-Options: DENY\r\n")
+                }
                 tx.push_str("Cache-Control: no-store\r\nConnection: close\r\n\r\n")
-                tx.push_bytes(bytes)
+                if launch.is_empty() { tx.push_bytes(bytes) }
+                else {
+                    tx.push_str(WEB_DEV_HEAD)
+                    tx.push_str(launch)
+                    tx.push_bytes(bytes[WEB_DEV_HEAD.len()..])
+                }
                 send_bytes(fd, tx)?
                 return
             }

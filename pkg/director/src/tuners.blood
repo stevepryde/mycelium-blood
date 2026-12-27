@@ -6,7 +6,7 @@ pub struct TunerSource {
 }
 pub struct TunerDrawer {
     pub root:str = ".",
-    pub first: u64 = 0, pub dragging: Option<u64> = .None,
+    pub offset:f32 = 0.0, pub rows:Vec<TunerRow> = [],
     pub open: bool = false, pub fields: Vec<str> = [], pub sources: Vec<TunerSource> = [],
 }
 fn descriptors(w: mycelium.ecs.World) -> Vec<mycelium.schema.Descriptor> {
@@ -37,8 +37,8 @@ pub fn TunerDrawer.present_tuners(mut drawer: TunerDrawer, w: mycelium.ecs.World
     for key in fields { if !available.contains(key) { fail invalid("unknown tuner $key") } }
     drawer.fields.clear()
     if fields.is_empty() { drawer.fields = move available } else { for key in fields { drawer.fields.push(key.clone()) } }
-    drawer.first = 0
-    drawer.dragging = .None
+    drawer.offset = 0.0
+    drawer.sync_values(w)
     drawer.open = true
 }
 pub fn scrub(mut w: mycelium.ecs.World, mode: Mode, key: str, value: std.json.Value) fails { Error } {
@@ -157,12 +157,60 @@ pub fn TunerDrawer.commit_tuners(mut drawer: TunerDrawer, mut w: mycelium.ecs.Wo
     for t in descriptors(w) { if reg.is_dirty(t.slug_hash) { w.commit_tuner(t.slug_hash) } }
 }
 
-/// Hit-testing and drawing share a scroll window. Scrubs decode through the
-/// registered schema, including integer sliders, toggles and color channels.
-pub fn TunerDrawer.visible(drawer:TunerDrawer,height:f32) -> u64 {
-    std.num.min(drawer.fields.len(),(std.num.max(0.0,height-70.0)/24.0).floor().to_u64())
+pub struct TunerRow {
+    pub label:str, pub options:Vec<str> = [], pub selected:u64 = 0, pub toggle:bool = false,
+    pub channels:Vec<str> = [], pub values:[f32;4] = [0.0;4], pub dirty:bool = false,
+    pub min:f32 = 0.0, pub max:f32 = 1.0, pub step:f32 = 0.0, pub slider:bool = false,
 }
-pub fn TunerDrawer.adjust(drawer:TunerDrawer,mut w:mycelium.ecs.World,mode:Mode,index:u64,fraction:f32) fails { Error } {
+/// The registry is a snapshot. Rebuild presentation data on writes and when
+/// opening the drawer, so steady frames never clone descriptors or decode JSON.
+pub fn TunerDrawer.sync_values(mut drawer:TunerDrawer,w:mycelium.ecs.World) {
+    let reg = w.tuners()
+    let syms = w.symbols()
+    let schemas = descriptors(w)
+    drawer.rows.clear()
+    for key in drawer.fields {
+        let control = TunerRow {label:key.clone()}
+        for schema in schemas {
+            let .Some(live) = reg.read(schema.slug_hash) else { continue }
+            let .Some(base) = reg.baseline(schema.slug_hash) else { continue }
+            for f in schema.fields {
+                if "${schema.slug}.${f.name}" != key { continue }
+                control.label = f.name.replace("_"," ")
+                let row = live[f.offset..f.offset+f.size]
+                control.dirty = !std.bytes.eq(row,base[f.offset..f.offset+f.size])
+                match f.kind {
+                    .Bool => { control.toggle = true; control.values[0] = row[0].to_f32() },
+                    .Enum {variants,..} => {
+                        for v in variants {
+                            if v.discriminant == std.bytes.load_u32_le(row,0) { control.selected = control.options.len() }
+                            control.options.push(v.name.clone())
+                        }
+                    },
+                    .Vec2 | .Vec3 | .Vec4 => {
+                        for j in 0..f.size/4 {
+                            control.channels.push("$key.$j")
+                            control.values[j] = std.f32.from_bits(std.bytes.load_u32_le(row,j*4))
+                        }
+                    },
+                    _ => {
+                        if f.tune is .Some(range) && range.max > range.min &&
+                            (try mycelium.schema.encode_field_json(f.kind,row,syms)) is .Ok(v) && v.as_f64() is .Some(n) {
+                            control.slider = true
+                            control.values[0] = n.to_f32()
+                            control.min = range.min.to_f32()
+                            control.max = range.max.to_f32()
+                            control.step = range.step.to_f32()
+                            if !range.unit.is_empty() { control.label.push(" (${range.unit})") }
+                        }
+                    },
+                }
+            }
+        }
+        drawer.rows.push(move control)
+    }
+}
+pub fn TunerDrawer.adjust(drawer:TunerDrawer,mut w:mycelium.ecs.World,mode:Mode,index:u64,fraction:f32,channel:u64 = 0) fails { Error } {
     if index >= drawer.fields.len() || !fraction.is_finite() { fail invalid("invalid tuner control") }
     let key = drawer.fields[index]
     let t = std.num.clamp(fraction,0.0,1.0)
@@ -170,15 +218,20 @@ pub fn TunerDrawer.adjust(drawer:TunerDrawer,mut w:mycelium.ecs.World,mode:Mode,
         for f in schema.fields {
             if "${schema.slug}.${f.name}" != key { continue }
             if f.kind is .Bool { scrub(mut w,mode,key,.Bool(t >= 0.5))?; return }
-            if f.kind is .Vec3 | .Vec4 {
-                let n = if f.kind is .Vec3 { 3u64 } else { 4u64 }
-                let band = std.num.min(n-1,(t*n.to_f32()).to_u64())
+            if f.kind is .Enum {variants,..} && !variants.is_empty() {
+                let idx = (t*(variants.len()-1).to_f32()).round().to_u64()
+                scrub(mut w,mode,key,.Str(variants[idx].name.clone()))?
+                return
+            }
+            if f.kind is .Vec2 | .Vec3 | .Vec4 {
+                let n = f.size/4
+                if channel >= n { fail invalid("invalid channel") }
                 let reg = w.tuners()
                 let .Some(current) = reg.read(schema.slug_hash) else { fail invalid("missing color") }
                 let row = current[f.offset..f.offset+f.size]
                 let channels = std.buf.new<std.json.Value>()
                 for j in 0..n {
-                    let x = if j == band { t*n.to_f32()-band.to_f32() } else { std.f32.from_bits(std.bytes.load_u32_le(row,4*j)) }
+                    let x = if j == channel { t } else { std.f32.from_bits(std.bytes.load_u32_le(row,4*j)) }
                     channels.push(number(x))
                 }
                 scrub(mut w,mode,key,.List(channels))?

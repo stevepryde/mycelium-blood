@@ -171,6 +171,7 @@ pub trait CommandQueue {
     fn alloc_blob(mut q: Self, bytes: [u8]) -> mycelium.schema.BlobId
     fn set_bot_action(mut q: Self, player: u32, action: u64, held: bool, value: f32)
     fn set_bot_aim(mut q: Self, player: u32, aim: PlayerAim)
+    fn request_scene_load(mut q: Self)
 }
 ```
 
@@ -191,6 +192,7 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `NavLink3d` | `nav_link3d` | `start_chunk` / `start_local` to `end_chunk` / `end_local`, `bidirectional` and `cost_multiplier`. |
 | `Camera3d` | `camera3d` | Pose plus `active`, `priority`, `fov_y_degrees`, `near`, `far` or `orthographic` and `ortho_height`. Mark discontinuities with `camera_cut`. |
 | `Mesh3d` | `mesh3d` | `asset` and `shader` are `AssetId` values. Update `shader_data` (Vec4) for per-instance shader values. `primitive_kind` is a u32 defaulting to 0. The [renderer](../pkg/render/src/instances.blood) selects registered or loaded geometry by `asset` and has no numeric primitive dispatch. |
+| `PreloadAsset3d` | `preload_asset3d` | Keep one [asset declaration](#scene-loading) per entity. Set `kind`, `asset` and optionally a model `shader`. |
 | `WaterField3d` | `water_field3d` | Center the square field on the entity. Set positive `extent`, `depth`, `displacement_bound` and a grid `resolution` of at least 2. Toggle `foam` independently. Increment `reset_revision` to reset waves. |
 | `WaterObstacle3d` | `water_obstacle3d` | World-axis `half_extents` around the entity. Only active boxes intersecting the basin block cells. |
 | `PlanarReflector3d` | `planar_reflector3d` | Local `normal` defaults to +Y. Set `clip_margin`, `target_asset` and/or `target_shader`. Empty targets select reflective shaders. |
@@ -199,13 +201,20 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `Ocean3d` | `ocean3d` | Set `shader` for the centered patch. Drive `seconds` in simulation time. Height, wind, extent, foam, IOR and transmission describe the sea. Disable via `active` or `GraphicsSettings3d.ocean = .Off`. |
 | `Decal3d` | `decal3d` | Set `base_color_map`, optional `normal_map` and `metallic_roughness_map`, projection size, tint, mix and fades. |
 | `Glow3d` | `glow3d` | Use `GlowShape3d.Billboard.tag()`, `.TaperedPlume` or `.Line`. The first two use width and height in `extent_or_tail.xy`. Lines use a local tail vector. |
-| `ParticleBurst3d` | `particle_burst3d` | Change `serial` for each burst of `count` particles. Use a positive count and nonnegative spread. Set velocity, size, color, gravity and lifetime. |
+| `ParticlePool3d` | `particle_pool3d` | Set `pool_tag`, `capacity` and world-axis `half_extents`. Increment `reset_revision` to clear the pool. |
+| `ParticleBurst3d` | `particle_burst3d` | Set `pool_tag`, positive `count`, `velocity` and nonnegative `spread`. Change `serial` for each burst. |
+| `FogField3d` | `fog_field3d` | Local box with full `size`, `density`, `albedo`, linear `emission`, `edge_fade`, `pattern`, `seed` and `phase`. |
 | `AnimationState3d` | `animation_state3d` | Two ordered `AnimationLayer3d` values per rigged mesh. Use `play_clip_name(mut commands,"idle",true)` or `play_clip(symbol,true)`, then `state.step(dt)` each tick. |
 | `BonePose3d` | `bone_pose3d` | Bit i in `mask` selects local GLB node i in `rotations` (0–31). `weight` blends the override after the clips. |
+| `BoneAttachment3d` | `bone_attachment3d` | Place on a child mesh. Set `parent_entity` with `mycelium.schema.PodEntityId.some(parent)`, plus an interned `bone_name` or zero-based `bone_index`. |
 | `DirectionalLight3d` | `directional_light3d` | Orient via pose. Set `color`, `illuminance`, `shadow_distance` and `shadow_cascades`. |
 | `PointSpotLight3d` | `light3d` | `shape` 0 point, 1 spot, 2 rectangle. Use `intensity`, `range`, `inner_angle_deg` / `outer_angle_deg` or `rect_size`. |
-| `HdrEffect3d` | `hdr_effect3d` | One visible effect. Set `shader` and `enabled`. The first 16 parameter bytes receive `params` (Vec4). |
-| `AudioEmitter3d` | `audio_emitter3d` | Persistent `clip` asset with `volume`, `range`, `looping` and `playing`. |
+| `LiveSpecularProbe3d` | `live_specular_probe3d` | Local reflection capture. Set `capture_offset`, `influence_min`, `influence_max`, `blend` and optional `proxy_min` / `proxy_max`. |
+| `SkyLayer3d` | `sky_layer3d` | One procedural sky overlay. Set `shader`, `enabled` and `params` (six Vec4s). |
+| `RayEmission3d` | `ray_emission3d` | Drive emission for GI and reflection hits by `target_asset` or `target_shader`. Set a pattern or a custom `shader`. |
+| `HdrEffect3d` | `hdr_effect3d` | One primary-view effect. Set `shader` and `enabled`. Blocks of at least 16 bytes receive `params` (Vec4) at offset zero. |
+| `AudioEmitter3d` | `audio_emitter3d` | Persistent spatial `clip` with `bus`, `volume`, `range`, `looping` and `playing`. |
+| `AudioSettings` | `audio_settings` | Local mixer override. Global tuner uses `audio_settings_tuner`. |
 | `GameplayPause` | `gameplay_pause` | `active` flag. |
 | `Sprite2d` | `sprite2d` | `texture` asset, `size`, `color` and `screen_space` (default false). |
 | `Text2d` | `text2d` | Pair with `Transform2d`. Set a TrueType `font`, interned `text`, `font_size`, `color` and `align` (0 left, 1 center, 2 right). Text wraps at the viewport edge and honors newlines. `screen_space` defaults to true. A missing font ID uses `RenderBridge.set_default_font` when configured. |
@@ -216,9 +225,56 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | --- | --- | --- |
 | `CollisionEvent3d` | `collision3d` | `entity_a`, `entity_b`, `normal`, `is_sensor` |
 | `CrushEvent3d` | `crush3d` | `victim`, `crusher`, `support_entity`, `press_translation`, `from_carrier` |
-| `PlaySoundEvent` | `play_sound` | One-shot `clip`, `chunk`, `local_position`, `volume`, `range`, `spatial` and `replicated` |
+| `PlaySoundEvent` | `play_sound` | One-shot `clip`, `bus`, `chunk`, `local_position`, `volume`, `range`, `spatial` and `replicated` |
 
 Field definitions live in [spatial components](../pkg/api/src/builtins.blood), [rendering](../pkg/api/src/builtins_render.blood), [media and events](../pkg/api/src/builtins_media.blood), [environment](../pkg/api/src/environment.blood) and [graphics](../pkg/api/src/graphics.blood).
+
+## Scene loading
+
+The standalone native and WebGPU shells run tick 1 before preparing the scene when the game has systems. Create the initial camera, preloads and any first sound there. The first live frame plays the queued sound once. A failed setup tick rolls back and retries with the pending input.
+
+Set the destination camera, scene rows and [preloads](../pkg/api/src/preload.blood) in the same tick as `q.request_scene_load()`. The committed tick ends standalone catch-up. The client shows the requesting tick's 2D HUD before admitting chunks. It uses a progress bar if there is no loading HUD. Ticks resume after uploads, audio preloads and pipeline preparation finish. Network prediction and simulation-only runs continue on their own clocks.
+
+If a supervised game holds at the loading screen, check `build_status.asset_diagnostics` and `build_status.runtime_diagnostics` for the blocking file or asset ID. Repair it in place. The game processes content changes while paused. Runtime diagnostics keep recent history, so check `list_processes` for a moving tick after the repair.
+
+Keep declarations alive while the asset can spawn. Even disabled or hidden owners preload. Remove the row to release the declaration. Use [project-relative asset paths](world-and-content.md#ingest-media-and-shaders) and the exact shader variant you will spawn.
+
+| RON `kind` | `PreloadAsset3d` constructor | What loads |
+| --- | --- | --- |
+| 0 | `model(asset)` or `model_with_shader(asset, shader)` | One model variant. Declare any water or ocean resources its shader needs. |
+| 1, 2, 3 | `decal_color(asset)`, `decal_data(asset)`, `decal_color_and_data(asset)` | Color, linear data or both atlas channels. |
+| 4 | `audio(clip)` | Imported clip. Clients attempt up to 24 new audio preloads per native frame or 8 on web. |
+| 5 | `material(key)` | A kit and its maps. An invalid explicit preload blocks completion even if a live mesh could use a fallback. |
+
+## Presentation controls
+
+For each of `environment3d`, `graphics_settings3d`, `sky_layer3d` and `hdr_effect3d`, the enabled, visible entity with the lowest raw ID supplies the whole row. A winning layer or effect with `enabled:false` switches it off and still permits shader warm-up during loading. Audio settings require only an enabled entity. Without an eligible component, the three settings with tuners use a live tuner override, then the host graphics configuration or the API defaults.
+
+Use `GraphicsSettings3d.low()`, `.medium()`, `.high()` or `.ultra()` to initialize a full quality profile in Blood. RON `preset` accepts `Low`, `Medium` or `High`. Omitted fields retain inherited or high defaults. The ultra constructor combines High with individual overrides. See [graphics settings](../pkg/api/src/graphics.blood) and [quality values](../pkg/api/src/quality.blood) for resolution, upscaling, AA, filtering, lighting, reflections, water and post-processing options. Actual ray tracing and upscaling support depends on SGL and the device.
+
+This prefab `components` map preloads a wind clip and selects a binaural mix.
+
+```ron
+{
+    "preload_asset3d": (kind: 4, asset: "assets/wind.ogg"),
+    "audio_settings": (ambience_volume: 0.6, spatialization: Binaural),
+    "environment3d": (atmosphere: true, auto_exposure: true),
+    "graphics_settings3d": (tone_mapping: Agx, water_caustics: High, fog_fields: true),
+}
+```
+
+Use `Environment3d` for exposure, grading, sky, hemisphere light, fog and mist. `dynamic_gi:false` disables voxel GI regardless of graphics quality. With `sky_requires_gi:true`, unavailable GI zeros the diffuse and reflection environment intensities while preserving the backdrop.
+
+### Audio
+
+Route emitters and one-shots to `Sfx` (default), `Ambience`, `Music` or `Ui`. The [mixer](../pkg/api/src/audio_settings.blood) uses linear `master_volume` and per-bus gains. Muting advances voices silently. Pausing holds their positions. Use `muted` / `paused` globally or fields such as `music_muted` and `music_paused`. Host mute and pause still apply, and host gain multiplies master gain. Choose `Stereo` or `Binaural`, set `reverb_wet` and `reverb_damping` from 0 to 1, and give `reverb_decay` and `reverb_predelay` in seconds. Offline clips follow the same mix.
+
+## Attachments, particles, fog and reflections
+
+- **Attachments.** The renderer composes the parent mesh pose, sampled rig node and attachment `local_position`, `local_rotation`, `local_scale`. This leaves simulation transforms unchanged. A nonempty name takes precedence over the index. An unresolved node falls back to the parent origin. Missing parents and attachment cycles suppress the child mesh.
+- **Particles.** Enabled pools and bursts can be hidden. Use a unique `pool_tag` per active pool. The lowest eligible owner ID wins a duplicate tag. Place bursts inside that pool and keep each count within capacity. The pool supplies lifetime, gravity, drag, seed, color, size, fades, jitter, optional sprite `image` and `blend` (0 additive, 1 blended). Moving or reconfiguring the pool resets its particles. With no tag-zero pool declared, tag-zero bursts use their own size, color, gravity and lifetime. Unmatched nonzero tags emit nothing.
+- **Fog.** Enable atmosphere in the environment and allow atmosphere and fog fields in graphics. The lowest five valid visible field IDs win. Rotation and absolute scale apply. Set `pattern` to 0 plume, 1 fireball, 2 drifting mist or 3 threshold haze. Advance `phase` in seconds for 30 Hz updates.
+- **Live probes.** Up to 16 share one face size. Host probes reserve slots first, then the lowest active visible entity IDs win. The first ECS probe in an empty array rounds `face_size` up to a power of two within 64–1024. Boxes follow translation and rotation, ignoring scale. Disable the box proxy with `use_box_proxy:false`. Set `refresh_pace` to 0 for one face per call, 1 for faces then filtering, or 2 for a whole capture. `warmup_refreshes` defaults to 2. Increment `refresh_revision` after room edits or set `refresh_interval_frames` for periodic captures (0 disables them).
 
 ## Water, shaders and procedural models
 
@@ -230,11 +286,13 @@ A material WGSL file may start with a single RON comment. Resource order is shad
 // mycelium: (displacement_bound: 0.45, reflective_blend: true, transmission: 0.92, ior: 1.333, resources: ["water_field", "water_shore"])
 ```
 
-Use `bridge.register_model(key, parts)?` for multiple `ChunkVisualMesh` parts in one local coordinate space, or `register_mesh(key, mesh)?` for one. Use `unregister_mesh(key)?` before reusing the key. Each part and each streamed chunk can point its `material_key` at a bundled `.mat.ron` file via `AssetId.from_path`. A missing or malformed kit, or a missing or corrupt texture, falls back to the mesh’s scalar material. Check `RenderStatus.material_fallbacks` for newly rejected revisions. Authored `emits_into_gi` and `uv_scale` override the mesh values only when present. Texture paths are bundle-relative.
+With `procedural_sky:true`, a [sky layer](../pkg/api/src/sky_emission.blood) uses `fn sky_layer(base: vec3f, ctx: SkyLayerContext, p: SkyLayerParams) -> vec3f`. Declare `SkyLayerParams` in WGSL to read up to 96 bytes of `params`.
 
-```ron
-(base_color: (1, 1, 1, 1), emissive_color: (0, 0, 0), emissive_strength: 1,
- roughness_factor: 0.8, metallic_factor: 0, alpha_cutoff: 0.5,
- alpha_masked: false, double_sided: false, uv_scale: (2, 2),
- albedo_texture: Some("assets/stone.png"), normal_texture: None, orm_texture: None)
-```
+For ray emission select a model asset, a surface shader or both to narrow the match. To target a material kit use its path as `target_asset` alone. The lowest active visible entity ID with a usable program wins per material.
+
+- Built-in patterns use `color_a`, `color_b`, `intensity` and `phase` in seconds at 30 Hz. Set `pattern` to 0 solid pulse, 1 scanline projection, 2 portal slit or 3 alert board.
+- A custom `shader` uses `fn ray_emission(uv: vec2f, ctx: RayEmissionContext, p: RayEmissionParams) -> vec3f`. Declare `RayEmissionParams` to read up to 64 bytes of `shader_params` (four Vec4s). `shader_width` and `shader_height` clamp to 1–512. Sky and emission shaders take no resource inputs.
+
+Check MCP `build_status.asset_diagnostics` for import failures, including WGSL source locations. Native dev sessions report rejected shader revisions in `build_status.runtime_diagnostics` with the asset path and any supplied source location. Custom hosts can inspect `bridge.shader_diagnostics()` after preparation for the asset ID and SGL error on a failed activation.
+
+In a custom host use `bridge.register_model(key, parts)?` for multiple `ChunkVisualMesh` parts in one local coordinate space, or `register_mesh(key, mesh)?` for one. Use `unregister_mesh(key)?` before reusing the key. Each part or streamed chunk can point `material_key` at a bundled [material kit](world-and-content.md#material-kits) via `AssetId.from_path`. UV scales multiply and both mesh and kit must permit GI emission. A broken kit uses mesh factors and a checker pattern. Bad texture slots fall back independently. Check `RenderStatus.material_fallbacks` for newly rejected revisions.

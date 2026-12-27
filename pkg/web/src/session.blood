@@ -23,7 +23,7 @@ pub fn Session.new(bundle:[u8],seed:u64,hz:u32,size:f32,input:mycelium.schema.In
     let io = open_socket() ?? return .None
     let client = mycelium.net.NetClient.new(seed,hz,size,mycelium.net.ClientHello {})
     let local = mycelium.sim.Simulation.new(seed,hz,.Standalone,size)
-    let config = mycelium.client.Config {seed,tick_hz:hz,chunk_size:size,actions:actions.clone(),input,player_id:1,headless:true}
+    let config = mycelium.client.Config {seed,tick_hz:hz,chunk_size:size,actions:actions.clone(),input,player_id:1,headless:true,setup_tick:true}
     .Some(Session { local,client,io,assets,config,controls,pads:sgl.input.Gamepads.with_backend(sgl.input.BrowserGamepadBackend.new()) })
 }
 
@@ -43,6 +43,7 @@ pub fn Session.init_gpu(mut s:Session,device:u64,queue:u64,w:u32,h:u32,format:u3
         1 => .Rgba8Unorm, 2 => .Rgba8UnormSrgb, 3 => .Bgra8Unorm, 4 => .Bgra8UnormSrgb, _ => return -1,
     }
     let session = mycelium.client.Session.new(sgl.r3d.UploadContext {device,queue},s.config) ?? return -2
+    session.audio_preloads_per_frame = 8
     std.mem.swap(mut session.sim,mut s.local)
     std.mem.swap(mut session.assets,mut s.assets)
     s.gpu.push(move session)
@@ -57,12 +58,7 @@ pub fn Session.tick(s:Session) -> u32 {
 
 fn network_input(controls:mycelium.render.InputBridge) -> mycelium.net.PlayerInputFrame {
     let input = mycelium.net.PlayerInputFrame {aim:controls.aim}
-    for a in controls.actions() {
-        if input.count == 8 { break }
-        if !a.held && !a.pressed && a.value == 0.0 { continue }
-        input.actions[input.count] = mycelium.ecs.Action {hash:a.hash,held:a.held || a.pressed,value:a.value}
-        input.count += 1
-    }
+    input.count = controls.tick_actions(mut input.actions)
     input
 }
 
@@ -94,30 +90,39 @@ pub fn Session.render_gpu(mut s:Session,encoder:u64,target:u64,w:u32,h:u32,dt_ms
     s.gpu[0].apply_events(s.events,pad,dt/1000.0)
     s.events.clear()
     if s.connected {
-        s.input = network_input(s.gpu[0].input)
-        let before = s.client.local_tick
         s.advance(dt,run)
-        if s.client.local_tick != before { s.gpu[0].input.consume_tick() }
         if s.failed() { return -2 }
     }
     let online = s.client.welcome.is_some()
-    let frame = mycelium.client.Frame {encoder,elapsed_seconds:elapsed,dt_seconds:if online { 0.0 } else { dt/1000.0 },
+    let frame = mycelium.client.Frame {encoder,elapsed_seconds:elapsed,dt_seconds:dt/1000.0,
         target:sgl.r3d.ViewTarget {view_id:target,size:[w,h],format:s.config.format}}
     let avatar = s.client.avatar()
     if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
-    let result = try s.gpu[0].encode_after_input([],frame,{ mut world =>
+    // Network prediction owns online ticks. Presentation still needs real dt
+    // for emission, particle integration, camera motion and the audio mixer.
+    if !s.connected && (try s.gpu[0].advance_frame(frame.dt_seconds,run)).is_err() { return -4 }
+    let result = try s.gpu[0].present_frame([],frame,{ mut world =>
         let point = actor_position(mut world,avatar,local_actor) ?? return .None
         let position = math.Vec2.new(w.to_f32()*(0.5+point.0*0.04),h.to_f32()*(0.5+point.1*0.07))
         .Some(mycelium.render.gpu.Sprite {
             pose:mycelium.api.Transform2d {position},
             sprite:mycelium.api.Sprite2d {screen_space:true,color:math.Vec4.new(0.25,0.85,0.73,1.0)}
         })
-    },run)
+    })
     if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
     if s.gpu[0].bridge.render_status().failed_uploads != 0 { return -3 }
     match result {
         .Ok(.Rendered) => 0, .Ok(.LoadingGate) => 1, .Ok(.SkippedOccluded) => 2, _ => -4,
     }
+}
+
+pub fn Session.is_loading(s:Session) -> bool {
+    !s.gpu.is_empty() && s.gpu[0].is_loading()
+}
+
+pub fn Session.draw_loading(mut s:Session,encoder:u64,target:u64,w:u32,h:u32) -> i32 needs { sgl.gpu.Driver } {
+    let view = sgl.r3d.ViewTarget {view_id:target,size:[w,h],format:s.config.format}
+    if !s.gpu.is_empty() && s.gpu[0].draw_loading(encoder,view) { 0 } else { -1 }
 }
 
 pub fn Session.settle_gpu(mut s:Session,submitted:u32) -> i32 needs { sgl.gpu.Driver } {

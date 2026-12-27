@@ -37,8 +37,15 @@ test "Tab detaches input, drags and cancelled clicks never select, flight and zo
         assert s.director.hover.is_some()
         s.director.begin()
         s.director.select(s.session.sim)
-        assert s.director.composer && s.director.pins.len() == 2
+        assert s.director.pins.is_empty() && !s.director.editor.typing()
+        s.director.begin()
+        s.director.select(s.session.sim)
+        s.director.hover = .Some(hover(2.0))
+        s.director.begin()
+        s.director.select(s.session.sim)
+        assert s.director.editor.typing() && s.director.pins.len() == 2
         s.director.area = true
+        s.director.hover = .Some(hover(1.0))
         s.director.begin()
         s.director.hover = .Some(hover(7.0))
         s.director.select(s.session.sim)
@@ -50,6 +57,36 @@ test "Tab detaches input, drags and cancelled clicks never select, flight and zo
         s.toggle()
         s.toggle()
         assert s.director.paused
+    }
+}
+test "Director preserves draft labels across refresh and reviews a concurrent claim before sending" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let d = mycelium.director.Director.new()
+        d.toggle(.Standalone,mycelium.render.gpu.Camera3d {})
+        for x in [1.0f32,2.0,1.0] {
+            d.hover = .Some(hover(x))
+            d.begin()
+            d.select(sim)
+            d.flight.boost = true
+        }
+        d.editor.insert("Move @2, keep @20")
+        d.refresh_annotations(tmp.path())?
+        assert d.pins.len() == 1 && d.pins[0].name == "@2" && d.pins[0].local_pos.x == 2.0
+        let path = tmp.join("world.annotations.json")?
+        let other = mycelium.protocol.DirectorAnnotation {id:"other",text:"Already here",
+            pins:[mycelium.protocol.DirectorPin {name:"2",local_pos:math.Vec3.Z}]}
+        std.sys.Fs.write_atomic(path,mycelium.protocol.encode_annotations_json([other])?)?
+        let send = mycelium.director.Action.Save {kind:.Instruction}
+        assert (try d.apply_annotation(tmp.path(),send,"mine",0,"ticket",.None)).is_err()
+        assert d.editor.typing() && d.editor.draft == "Move @1, keep @20"
+        assert mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?.len() == 1
+        assert d.apply_annotation(tmp.path(),send,"mine",0,"ticket",.None)? is .Some(.DirectorInstruction {id:"mine",..})
+        let saved = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?
+        assert saved[1].text == "Move @1, keep @20" && saved[1].pins[0].name == "@1" && saved[1].pins[0].local_pos.x == 2.0
     }
 }
 test "client keeps ticking while the director is detached" {
@@ -237,4 +274,56 @@ priv fn blocked_capture(jobs:std.sync.Channel<Experiment>,
         .Ok(mycelium.director.Readback { rgba:[] })
     })
     assert frames == 3
+}
+
+test "shader feedback identifies the rejected source location and waits for an edit" {
+    provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        let path = "shaders/tones.wgsl"
+        let shader = mycelium.schema.AssetId.from_path(path)
+        let row = Vec.zeroed_u8(mycelium.api.HdrEffect3d.ROW_SIZE)
+        mycelium.api.HdrEffect3d {shader,enabled:true}.write_bytes(mut row)
+        let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert s.session.sim.world.resolve_id("hdr_effect3d") is .Some(cid) && s.session.sim.world.insert_raw(id,cid,row)
+        for line in [4u32,9] {
+            // Inject a parser rejection at the driver boundary. The live
+            // session must still present and route the fault to the host.
+            let reply = Vec.new<u8>()
+            reply.push_u32_le(3)
+            reply.push_u32_le(5)
+            reply.push_bytes(b"token")
+            reply.push_u32_le(line)
+            reply.push_u32_le(11)
+            sgl.gpu_mock.Record.validation(reply)
+            s.session.assets.put_path(path,if line == 4 { b"fn hdr_effect(" } else { b"fn hdr_effect( {" })
+            s.outgoing.clear()
+            if line == 4 { cycle(mut s,[])? }
+            else {
+                // An edit followed by the game's HUD-only frame must not
+                // publish the previous error against the replacement source.
+                s.session.request_scene_load(true)
+                assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+                assert !s.outgoing.any({ m => m is .Diagnostic(_) })
+                let audio = Vec.zeroed_u8(mycelium.api.PreloadAsset3d.ROW_SIZE)
+                mycelium.api.PreloadAsset3d.audio(mycelium.schema.AssetId.from_path("late.wav")).write_bytes(mut audio)
+                assert s.session.sim.world.resolve_id("preload_asset3d") is .Some(preload) &&
+                    s.session.sim.world.insert_raw(id,preload,audio)
+                s.session.assets.put_path("assets/late.wav",[1,2,3])
+                assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+                assert s.outgoing.any({ m => m is .Diagnostic(d) && d.file is .Some(file) && file == "assets/late.wav" &&
+                    d.message.contains(file) })
+            }
+            assert s.outgoing.any({ m => m is .Diagnostic(d) && d.file is .Some(file) && file == path &&
+                d.line == .Some(line) && d.column == .Some(11) && d.message.contains("token") })
+        }
+        s.outgoing.clear()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        assert !s.outgoing.any({ m => m is .Diagnostic(_) })
+        s.session.assets.put_path("assets/late.wav",mycelium.render.encode_wav_pcm16([0.5f32;128],48000))
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        assert s.session.bridge.render_status().failed_asset == shader && !s.outgoing.any({ m => m is .Diagnostic(_) })
+    }
 }

@@ -117,7 +117,8 @@ fn list_notes(store: mycelium.protocol.AnnotationStore, args: std.json.Value, si
 }
 
 fn Host.entity_pin(h: Host, process: str, id: u64) -> mycelium.protocol.DirectorPin needs { std.sys.Clock } fails { Error } {
-    if !h.compiler.build_status().last_build_ok { fail problem("game logic build failed") }
+    let build = h.compiler.build_status()
+    if !build.last_build_ok { fail problem(build.failure()) }
     let result = h.forward_tool(process, "inspect_entity", obj([("entity", num(id))]))?
     let data = match result {
         .Ok(items) => {
@@ -226,20 +227,36 @@ fn edit_notes(mut store: mycelium.protocol.AnnotationStore, tool: str, args: std
     note_value(updated)?
 }
 
+// Annotation changes do not trigger content builds. Native Director clients
+// still need progress while a T3 send holds the thread in the busy state.
+fn State.notes_changed(mut s: State) {
+    for p in mut s.processes {
+        if !p.browser && p.info.connected && !p.proof.is_empty() {
+            p.queue.push(.FilesChanged(["world.annotations.json"]))
+        }
+    }
+}
+
 fn Host.notes_tool(h: Host, tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
-    if tool == "update_annotation" && args.get_view("status").is_some() {
+    if tool == "update_annotation" {
         return h.state.with { mut s =>
             let id = string(args, "id")
             if s.waiting(id) { fail problem("another instruction is active on this thread") }
             let result = h.write_notes(tool, args, .None)?
-            s.progress(id, string(args, "status"))
+            s.progress(h.root,id, field(args,"revision").as_u64() ?? 0, result)?
+            s.notes_changed()
+            // A user can also answer directly in T3. A terminal agent update
+            // releases that binding for future explicit follow-ups.
+            if string(args,"status") == "ready" { retire_question(h.root,id)? }
             result
         }
     }
     // Waiting for inspect_entity under the file lock could block the control
     // channel that must deliver the response.
     let pending: Option<mycelium.protocol.DirectorAnnotation> = if tool == "add_annotation" { .Some(h.new_note(args)?) } else { .None }
-    h.write_notes(tool, args, pending)?
+    let result = h.write_notes(tool, args, pending)?
+    if tool != "list_annotations" { h.state.with { mut s => s.notes_changed() } }
+    result
 }
 
 fn Host.write_notes(h: Host, tool: str, args: std.json.Value, pending: Option<mycelium.protocol.DirectorAnnotation>) -> std.json.Value needs { std.sys.Fs } fails { Error } {

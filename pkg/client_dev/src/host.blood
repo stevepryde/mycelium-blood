@@ -8,47 +8,24 @@ pub fn DevSession.connect(mut s: DevSession, title: str)
     let previous = std.mem.replace(mut s.control,move client)
     if move previous is .Some(old) { mycelium.director.ControlClient.close(move old) }
     s.tools.process_id = std.sys.Env.var(mycelium.protocol.ENV_PROCESS_ID) ?? ""
+    s.ticket = std.sys.Env.var(mycelium.protocol.ENV_DIRECTOR_TICKET) ?? ""
 }
-@derive(std.Json)
-struct CachedAsset { rel_path:str, input_hash:str, cache_path:str, artifact_hash:str }
-@derive(std.Json)
-struct CachedAssets { assets:Vec<CachedAsset> }
-
-priv fn cached_asset(root:str,path:str,source:[u8],glb:bool) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let dir = ".mycelium/cache/assets"
-    let index = mycelium.director.project_path(root,"$dir/index.json") ?? return .None
-    let text = std.sys.Fs.read_text(index) ?? return .None
-    let entries = std.json.decode<CachedAssets>(text) ?? return .None
-    for e in entries.assets {
-        if e.rel_path != path { continue }
-        if !e.cache_path.starts_with("$dir/") || e.input_hash != std.enc.hex_str(std.hash.blake3(source)) { return .None }
-        // Unconverted media are byte-identical. MMD1, MTEX and PMREM are
-        // build products, not formats accepted by the live source loaders.
-        if !glb && e.input_hash != e.artifact_hash { return .None }
-        let file = mycelium.director.project_path(root,e.cache_path) ?? return .None
-        let data = std.sys.Fs.read(file) ?? return .None
-        if std.enc.hex_str(std.hash.blake3(data)) != e.artifact_hash { return .None }
-        if glb && (try sgl.r3d.load_slice(data)).is_err() { return .None }
-        return .Some(move data)
-    }
-    .None
-}
-
-priv fn DevSession.reload(mut s: DevSession,path: str) needs { std.sys.Fs,sgl.gpu.Driver } fails { mycelium.director.Error } {
+priv fn DevSession.reload(mut s: DevSession,cache:LiveAssetCache,path: str) needs { std.sys.Fs } fails { mycelium.director.Error } {
     if path.starts_with("/") || path.contains("..") { fail error("invalid content path") }
-    let id = mycelium.schema.AssetId.from_path(path)
+    if !runtime_extension(path).is_empty() {
+        if cache.install(s.tools.root,path,mut s.session.assets) is .Some(message) { fail error(message.clone()) }
+        return
+    }
     let file = mycelium.director.project_path(s.tools.root,path)?
     let bytes = match try std.sys.Fs.read(file) {
         .Ok(data) => move data,
         .Err(e) => {
-            if e.kind == .NotFound && path.starts_with("assets/") { s.session.assets.remove(id) }
+            if e.kind == .NotFound && path.starts_with("assets/") {
+                s.session.assets.remove(mycelium.schema.AssetId.from_path(path))
+                return
+            }
             fail error("cannot read $path")
         },
-    }
-    if path.starts_with("assets/") {
-        let glb = std.text.ascii_lower_str(path).ends_with(".glb")
-        if cached_asset(s.tools.root,path,bytes,glb) is .Some(cached) { bytes = move cached }
-        else if glb && (try sgl.r3d.load_slice(bytes)).is_err() { fail error("invalid GLB in $path") }
     }
     if path.ends_with(".ron") {
         let text = std.text.from_utf8_slice(bytes) ?? fail error("invalid UTF-8 in $path")
@@ -63,19 +40,73 @@ priv fn DevSession.reload(mut s: DevSession,path: str) needs { std.sys.Fs,sgl.gp
                 mut syms) ?? fail error("prefab reload failed for $path")
         }
     }
-    if path.ends_with(".wgsl") {
-        let candidate = mycelium.render.AssetSource.new()
-        candidate.put(id,bytes.clone())
-        if path.ends_with(".sky.wgsl") {
-            if (try s.session.bridge.load_sky(candidate,id)).is_err() { fail error("sky reload failed for $path") }
-        } else if (try s.session.bridge.load_effect(candidate,id)).is_err() { fail error("shader reload failed for $path") }
-    }
-    s.session.assets.put(id,move bytes)
+    // The asset daemon validates the shader contract. Each active scene
+    // binding recompiles only its own variant from the new asset revision.
+    s.session.assets.put_path(path,move bytes)
 }
+priv fn DevSession.refresh_notes(mut s:DevSession) needs { std.sys.Fs } {
+    if (try s.director.refresh_annotations(s.tools.root)) is .Err(e) { s.diagnostic(e.message,.Some("world.annotations.json")) }
+}
+
 priv fn DevSession.diagnostic(mut s: DevSession,message: str,file: Option<str>) {
     s.director.error = message.clone()
     s.outgoing.push(.Diagnostic(mycelium.protocol.WireDiagnostic { severity:.Error,message:message.clone(),file:file.clone() }))
 }
+// The first blocker may change while loading stays paused. A cached shader
+// failure already has a detailed diagnostic, possibly from an earlier frame.
+fn DevSession.report_loading(mut s:DevSession) {
+    let status = s.session.bridge.render_status()
+    if !status.loading_gate || status.failed_uploads == 0 { s.load_blocker = .None; return }
+    let key = status.failed_asset
+    let rev = s.session.assets.revision(key)
+    let current = (key,status.failed_kind,rev)
+    if s.load_blocker == .Some(current) { return }
+    s.load_blocker = .Some(current)
+    if status.failed_kind == .Shader && s.reported_shaders.lookup(key.value) == .Some(rev) { return }
+    let kind = match status.failed_kind {
+        .Audio => "audio clip", .Model => "model", .Material => "material", .Image => "image",
+        .Font => "font", .Shader => "shader", .Asset => "asset",
+    }
+    let diagnostic = mycelium.protocol.WireDiagnostic {severity:.Error,
+        message:"Scene loading paused. Correct the failed upload to resume."}
+    if s.session.assets.asset_path(key) is .Some(path) {
+        diagnostic.file = .Some(path.to_owned())
+        diagnostic.message = "Scene loading paused. Could not load $kind $path."
+    } else if !key.is_none() { diagnostic.message = "Scene loading paused. Could not load $kind with asset ID ${key.value}." }
+    s.outgoing.push(.Diagnostic(move diagnostic))
+}
+
+// A rejected revision may be referenced by many meshes and retried on
+// later frames. Only an edit can produce a new compiler diagnostic.
+fn DevSession.report_shaders(mut s:DevSession) {
+    for issue in s.session.bridge.shader_diagnostics() {
+        let key = issue.asset
+        let rev = s.session.assets.revision(key)
+        if s.reported_shaders.lookup(key.value) == .Some(rev) { continue }
+        s.reported_shaders.insert(key.value,rev)
+        let diagnostic = mycelium.protocol.WireDiagnostic {severity:.Error,message:""}
+        if s.session.assets.asset_path(key) is .Some(path) { diagnostic.file = .Some(path.to_owned()) }
+        match issue.error {
+            .Shader(.Parse {message,line,column}) => {
+                diagnostic.message = message.clone()
+                diagnostic.line = .Some(line)
+                diagnostic.column = .Some(column)
+            },
+            .Shader(.Validate {message}) => diagnostic.message = message.clone(),
+            .Shader(.Input {slot,reason}) => diagnostic.message = "Shader input $slot failed. $reason",
+            .Shader(.Limit {resource,required,limit}) => diagnostic.message = "$resource requires $required, limit $limit",
+            .Shader(.Signature {name,expected}) => diagnostic.message = "Expected $expected for $name",
+            .Shader(.MissingFunction {name}) => diagnostic.message = "Missing shader function $name",
+            .Shader(.ParamsTooLarge {size,max}) => diagnostic.message = "Shader parameters require $size bytes, limit $max",
+            .InvalidRayDisplacement => diagnostic.message = "Invalid shader displacement for ray tracing",
+            .UnknownShader => diagnostic.message = "Missing shader ${key.value}",
+            _ => diagnostic.message = "Failed to activate shader ${key.value}",
+        }
+        s.director.error = diagnostic.message.clone()
+        s.outgoing.push(.Diagnostic(move diagnostic))
+    }
+}
+
 pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessage,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,capture: (mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     needs { std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native } {
@@ -92,6 +123,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
             }
             let request = mycelium.director.Request { tool:tool.clone(),args:args.clone(),now_seconds:std.sys.Clock.now()/1000000000,
                 inspected:.Some(s.tick()),status:s.session.bridge.render_status().to_owned() }
+            if !forked && s.review is .Some(player) { request.bind_archive(player) }
             let outcome = if request.inspection() && (target == "live" || target == s.tools.process_id) && s.preview.take() is .Some(p) {
                 request.preview_bound = true
                 let response = dispatch(mut s.tools,mut p.snapshot,s.session.assets,mut s.pool,mut s.director,mut s.drawer,mut s.loader,mut s.outgoing,request,run,probe,capture)
@@ -102,7 +134,10 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
                 dispatch(mut s.tools,mut s.session.sim,s.session.assets,mut s.pool,mut s.director,mut s.drawer,mut s.loader,mut s.outgoing,request,run,probe,capture)
             }
             if s.session.sim.faulted { s.session.sim.faulted = false }
-            if outcome is .Ok(_) && (tool == "patch_world" || tool == "commit_tuners") { s.publish_focus() }
+            if outcome is .Ok(_) && (tool == "patch_world" || tool == "commit_tuners") {
+                if s.drawer.open { s.drawer.sync_values(s.session.sim.world) }
+                s.publish_focus()
+            }
             if tool == "present_tuners" && outcome is .Ok(_) && s.director.mode == .Playing {
                 s.toggle()
                 s.drawer.open = true
@@ -120,6 +155,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
                     s.director.error.clear()
                     s.session.sim.refresh_bindings()
                     if (try s.drawer.discover(s.tools.root,mut s.session.sim.world)) is .Err(e) { s.diagnostic(e.message,.None) }
+                    if s.drawer.open { s.drawer.sync_values(s.session.sim.world) }
                     mycelium.director.record_history(mut s.session.sim)
                     let slugs = Vec.new<str>()
                     for c in s.session.sim.world.manifest().components { slugs.push(c.slug.clone()) }
@@ -130,19 +166,37 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
         },
         .FilesChanged(paths) => {
             s.session.request_timing = true
+            let cache = if paths.any({ path => path.starts_with("assets/") }) { LiveAssetCache.load(s.tools.root) } else { LiveAssetCache {} }
             for path in paths {
+                if path == "world.annotations.json" {
+                    s.refresh_notes()
+                    continue
+                }
                 if path.starts_with("world/tuning/") || s.drawer.sources.any({ src => src.path == path || src.path == "${s.tools.root}/$path" }) {
                     s.discover_tuners()
                     continue
                 }
-                if (try s.reload(path)) is .Err(e) { s.diagnostic(e.message,.Some(path.clone())) }
+                if (try s.reload(cache,path)) is .Err(e) { s.diagnostic(e.message,.Some(path.clone())) }
             }
+            if s.drawer.open { s.drawer.sync_values(s.session.sim.world) }
         },
         .BuildDiagnostics(n) => s.director.error = if n == 0 { "" } else { "$n build errors" },
-        .AgentStatus(status) => s.agent = status.clone(),
+        .AgentStatus(status) => {
+            s.agent = status.clone()
+            s.refresh_notes()
+        },
         .HeartbeatPing(seq) => s.outgoing.push(.HeartbeatPong { seq,tick:s.session.sim.world.tick() }),
         .Restart | .Shutdown => { s.shutdown = true; if s.jobs is .Some(jobs) { jobs.close() } },
-        .Refused(reason) | .DirectorDelivery { error:.Some(reason),.. } => s.director.error = reason.clone(),
+        .Refused(reason) => s.director.error = reason.clone(),
+        .DirectorDelivery { id,error } => {
+            if error is .Some(reason) {
+                s.delivery_error = .Some((id.clone(),reason.clone()))
+                s.director.editor.error = reason.clone()
+            } else if s.delivery_error is .Some((failed,reason)) && failed == id {
+                if s.director.editor.error == reason { s.director.editor.error.clear() }
+                s.delivery_error = .None
+            }
+        },
         _ => (),
     }
 }
@@ -171,16 +225,21 @@ pub fn DevSession.pump(mut s: DevSession,run: (u64,mycelium.api.SystemFrame,[myc
     needs { std.sys.Net,std.sys.Random,std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native }
     fails { std.sys.IoError } {
     s.collect_workers()
-    if s.camera_changed || s.focus_dirty || s.focus_clips != s.director.clips.len() { s.publish_focus() }
+    // Frames keep running without a supervisor. Do not accumulate focus
+    // snapshots or replay a previous connection's messages after reconnect.
+    defer s.outgoing.clear()
     let .Some(c) = s.control.take() else { return }
     errdefer mycelium.director.ControlClient.close(move c)
+    if s.camera_changed || s.focus_dirty || s.focus_clips != s.director.clips.len() { s.publish_focus() }
     for _ in 0..32 {
         let .Some(msg) = c.poll_host_message()? else { break }
         s.handle_host(msg,run,probe,capture)
         if s.shutdown { break }
     }
     for m in s.outgoing { c.send_game_message(m)? }
-    s.outgoing.clear()
+    // Closing the socket acknowledges Shutdown to the supervisor. Worker
+    // teardown can serialize large GPU pipeline caches before release().
+    if s.shutdown { mycelium.director.ControlClient.close(move c); return }
     let previous = std.mem.replace(mut s.control,.Some(move c))
     if move previous is .Some(old) { mycelium.director.ControlClient.close(move old) }
 }

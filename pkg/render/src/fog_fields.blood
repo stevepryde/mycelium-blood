@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+priv const FOG_SIDE:u64 = 32
+priv const FOG_BYTES:u64 = FOG_SIDE*FOG_SIDE*FOG_SIDE*4
+@derive(Copy, Eq)
+struct FogKey { pattern:u32, seed:u32, tick:f32 }
+@derive(Copy)
+struct FogSlot { id:sgl.r3d.ShaderResourceId, key:FogKey, owner:mycelium.schema.EntityId }
+struct FogFields {
+    // Scene owns at most MAX_FIELDS volume textures. Reuse them across visibility changes.
+    slots:Vec<FogSlot> = [], bytes:Vec<u8> = [],
+    wanted:Vec<Placed<mycelium.api.FogField3d>> = [], bound:Vec<sgl.r3d.FogVolumeId> = [],
+}
+
+priv fn smooth(x:f32) -> f32 {
+    let v = std.num.clamp(x,0.0,1.0)
+    v*v*(3.0-2.0*v)
+}
+@overflow(wrap)
+priv fn phase_offset(seed:u32) -> f32 {
+    (seed*0x9e3779b9u32).to_f32()*(6.2831853f32/std.u32.MAX.to_f32())
+}
+priv fn fog_texel(pattern:u32,x:f32,y:f32,z:f32,t:f32,offset:f32) -> [f32;4] {
+    let wave = std.f32.sin(6.0*x+3.0*z+t+offset)*std.f32.cos(5.0*z-4.0*y+t)
+    let eddy = std.f32.sin(9.0*y-5.0*t+offset+2.0*wave)
+    if pattern == mycelium.api.FogFieldPattern3d.Fireball.tag() {
+        let r = std.f32.sqrt(x*x+y*y+z*z)+0.1*wave+0.08*eddy
+        let core = smooth((0.8-r)*2.0)
+        let glow = core*core
+        return [core,glow,glow*glow,smooth((1.0-r)*6.0)*(1.0-0.7*core)]
+    }
+    if pattern == mycelium.api.FogFieldPattern3d.DriftingMist.tag() {
+        let layer = std.f32.cos(17.0*y+2.0*wave+std.f32.sin(x*4.0-t))
+        let w = smooth(1.0-y.abs())*smooth(0.45+0.5*layer+0.3*wave)
+        return [w;4]
+    }
+    if pattern == mycelium.api.FogFieldPattern3d.ThresholdHaze.tag() {
+        let w = smooth(1.0-(x+0.04*eddy).abs()*5.0)*smooth(1.0-z.abs())*(0.8+0.2*wave)
+        return [w*w,w*w,w*w,w]
+    }
+    let h = (y+1.0)*0.5
+    let u = x+0.16*h*wave
+    let v = z+0.12*h*eddy
+    let r = std.f32.sqrt(u*u+v*v)
+    let w = smooth(1.0-r/(0.22+0.6*h+0.1*eddy))*smooth((1.0-h)*3.0)*(0.8+0.2*wave)
+    [w;4]
+}
+priv fn fog_coord(i:u64) -> f32 { (i.to_f32()+0.5)*(2.0/FOG_SIDE.to_f32())-1.0 }
+fn FogFields.synthesize(mut fog:FogFields,key:FogKey) {
+    if fog.bytes.is_empty() { fog.bytes = Vec.zeroed_u8(FOG_BYTES) }
+    let t = key.tick/30.0
+    let offset = phase_offset(key.seed)
+    for i in 0..FOG_BYTES/4 {
+        let rgba = fog_texel(key.pattern,fog_coord(i%FOG_SIDE),fog_coord(i/FOG_SIDE%FOG_SIDE),
+            fog_coord(i/(FOG_SIDE*FOG_SIDE)),t,offset)
+        for c in 0..4 { fog.bytes[i*4+c] = (rgba[c]*255.0).to_u8() }
+    }
+}
+priv fn fog_size(row:Placed<mycelium.api.FogField3d>) -> math.Vec3 {
+    let scale = row.pose.local.scale
+    row.value.size.mul(math.Vec3.new(scale.x.abs(),scale.y.abs(),scale.z.abs()))
+}
+priv fn fog_fits(center:math.Vec3,size:math.Vec3,rotation:math.Quat) -> bool {
+    centered_box(center,size.scale(0.5)) && rotation.normalize_or_identity().conjugate().mul_vec3(center).is_finite()
+}
+fn FogFields.before_shift(mut fog:FogFields,mut s:sgl.r3d.Scene,by:math.Vec3)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for i in 0..fog.bound.len() {
+        let v = s.resources.fog_fields()[i].volume
+        if !fog_fits(v.center.sub(by),v.size,v.rotation) {
+            fog.trim(mut s,i)?
+            return
+        }
+    }
+}
+fn FogFields.select(mut fog:FogFields,f:Presentation,origin:mycelium.schema.ChunkCoord) {
+    fog.wanted.clear()
+    for row in f.fog_fields {
+        let v = row.value
+        if !v.visible { continue }
+        if !fog_fits(relative(row.pose,origin,f.size),fog_size(row),row.pose.local.rotation) ||
+            !v.density.is_finite() || v.density < 0.0 || !v.edge_fade.is_finite() || v.edge_fade < 0.0 ||
+            !v.albedo.is_finite() || v.albedo.max(math.Vec3.ZERO) != v.albedo ||
+            !v.emission.is_finite() || v.emission.max(math.Vec3.ZERO) != v.emission || !v.phase.is_finite() { continue }
+        // Entity order is independent of archetype traversal and streaming order.
+        let i = fog.wanted.len()
+        while i > 0 && fog.wanted[i-1].id.raw() > row.id.raw() { i -= 1 }
+        if i >= sgl.r3d.MAX_FIELDS.to_u64() { continue }
+        if fog.wanted.len() < sgl.r3d.MAX_FIELDS.to_u64() { fog.wanted.push(row) }
+        let j = fog.wanted.len()-1
+        while j > i { fog.wanted[j] = fog.wanted[j-1]; j -= 1 }
+        fog.wanted[i] = row
+    }
+}
+fn FogFields.trim(mut fog:FogFields,mut s:sgl.r3d.Scene,length:u64)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    while fog.bound.len() > length {
+        let .Ok(id) = try fog.bound.pop() else { fail .InvalidFrame }
+        s.remove_fog_field(id)?
+    }
+}
+priv fn fog_matches(a:sgl.r3d.FogField,b:sgl.r3d.FogField) -> bool {
+    a.texture == b.texture && a.emission == b.emission && a.volume.center == b.volume.center &&
+        a.volume.rotation == b.volume.rotation && a.volume.size == b.volume.size && a.volume.density == b.volume.density &&
+        a.volume.albedo == b.volume.albedo && a.volume.edge_fade == b.volume.edge_fade
+}
+fn FogFields.sync(mut fog:FogFields,mut s:sgl.r3d.Scene,f:Presentation,origin:mycelium.schema.ChunkCoord,
+    budget:UploadBudget,mut status:RenderStatus) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    fog.select(f,origin)
+    let count = 0u64
+    for i in 0..fog.wanted.len() {
+        let row = fog.wanted[i]
+        let v = row.value
+        let tick = std.num.clamp(std.f32.floor(v.phase*30.0),std.i32.MIN.to_f32(),std.i32.MAX.to_f32())
+        let key = FogKey {pattern:v.pattern,seed:v.seed,tick}
+        if i >= fog.slots.len() || fog.slots[i].key != key {
+            if !budget.admits(status.upload_bytes,FOG_BYTES) {
+                status.pending += 1
+                if i >= fog.slots.len() || fog.slots[i].owner != row.id { continue }
+            } else {
+                fog.synthesize(key)
+                if i == fog.slots.len() {
+                    let id = s.add_shader_volume([FOG_SIDE.to_u32();3],fog.bytes)?.id
+                    fog.slots.push(FogSlot {id,key,owner:row.id})
+                } else {
+                    s.write_shader_resource(fog.slots[i].id,fog.bytes)?
+                    fog.slots[i].key = key
+                }
+                status.upload_bytes += FOG_BYTES
+            }
+        }
+        fog.slots[i].owner = row.id
+        let volume = sgl.r3d.FogVolume {center:relative(row.pose,origin,f.size),size:fog_size(row),
+            rotation:row.pose.local.rotation.normalize_or_identity(),density:v.density,albedo:rgb(v.albedo),edge_fade:v.edge_fade}
+        let field = sgl.r3d.FogField {volume,texture:fog.slots[i].id,emission:rgb(v.emission)}
+        // SGL's bulk replacement allocates a fresh slot table. Preserve its dense
+        // order by replacing only the changed suffix, retaining the slot capacity.
+        if count >= fog.bound.len() || !fog_matches(s.resources.fog_fields()[count],field) {
+            fog.trim(mut s,count)?
+            fog.bound.push(s.add_fog_field(move field)?)
+        }
+        count += 1
+    }
+    fog.trim(mut s,count)?
+}

@@ -44,7 +44,7 @@ fn project_tool(name: str) -> bool {
 pub fn tools() -> std.json.Value {
     let list = std.buf.new<std.json.Value>()
     list.push(host_tool("list_processes", "List roles and supervised games.", [], []))
-    list.push(host_tool("start_process", "Launch a configured role.", ["role", "name", "headless"], ["role"]))
+    list.push(host_tool("start_process", "Launch or reuse a game. director_thread selects the T3 Code thread for explicit Director submissions.", ["role", "name", "headless", "director_thread"], ["role"]))
     list.push(host_tool("stop_process", "Stop a game and keep its logs.", ["process"], []))
     list.push(host_tool("restart_process", "Restart a game using its save slot.", ["process"], []))
     list.push(host_tool("build_status", "Report compiler diagnostics, reloads and runtime traps.", [], []))
@@ -104,7 +104,14 @@ fn Host.dispatch(h: Host, name: str, args: std.json.Value) -> std.json.Value nee
             for p in h.list_processes() { items.push(p.value()) }
             obj([("roles", strings(h.config.roles.keys_cloned())), ("processes", .List(items))])
         },
-        "start_process" => h.start_process(string(args, "role"), string(args, "name"),field(args,"headless").as_bool() ?? false)?.value(),
+        "start_process" => {
+            let route: Option<str> = match field(args, "director_thread") {
+                .Null => Option<str>.None,
+                .Str(t) => .Some(t.clone()),
+                _ => fail problem("director_thread must be a T3 thread id"),
+            }
+            h.start_process(string(args, "role"), string(args, "name"), field(args,"headless").as_bool() ?? false, route)?.value()
+        },
         "stop_process" => h.stop_process(process)?.value(),
         "restart_process" => h.restart_process(process)?.value(),
         "read_logs" => {
@@ -125,7 +132,7 @@ fn Host.dispatch(h: Host, name: str, args: std.json.Value) -> std.json.Value nee
         },
         "list_annotations" | "add_annotation" | "update_annotation" | "delete_annotation" => {
             if name == "add_annotation" && args.get_view("entity").is_some() && !status.last_build_ok {
-                return response(obj([("error", .Str("game logic build failed")), ("diagnostics", diagnostics_json(status.diagnostics))]), true)
+                return response(obj([("error", .Str(status.failure())), ("diagnostics", diagnostics_json(status.diagnostics))]), true)
             }
             let result = h.notes_tool(name, args)?
             if name == "list_annotations" { obj([("annotations", result)]) } else { result }
@@ -134,7 +141,7 @@ fn Host.dispatch(h: Host, name: str, args: std.json.Value) -> std.json.Value nee
             for tool in mycelium.protocol.game_tools() {
                 if name != tool.name || project_tool(name) { continue }
                 if !status.last_build_ok {
-                    return response(obj([("error", .Str("game logic build failed")), ("diagnostics", diagnostics_json(status.diagnostics))]), true)
+                    return response(obj([("error", .Str(status.failure())), ("diagnostics", diagnostics_json(status.diagnostics))]), true)
                 }
                 return outcome(h.forward_tool(process, tool.name, properties(args, false))?)
             }

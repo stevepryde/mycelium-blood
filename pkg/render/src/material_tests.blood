@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+fn kit_word(buffer:u64,i:u32) -> f32 needs { sgl.gpu_mock.Record } {
+    std.f32.from_bits(sgl.gpu_mock.Record.word(buffer,i))
+}
+// Read the uploaded mesh's UV rectangle and the map bindings used by the
+// raster shader. Applying both catches a scale baked twice into geometry.
+fn kit_sample(b:RenderBridge,slot:u32) -> [f32;2] needs { sgl.gpu_mock.Record } fails { sgl.r3d.SceneError } {
+    let ids = b.stream.residents[0].ids
+    let mesh = b.scene.models.get_view(ids.model)?.meshes[0]
+    let bytes = b.scene.models.geometry.source.mirror.bytes
+    let rect = mesh.address.to_u64()*4+16
+    let corner = [std.f32.from_bits(std.bytes.load_u32_le(bytes,rect)),std.f32.from_bits(std.bytes.load_u32_le(bytes,rect+4))]
+    let bindings = b.scene.material(ids.materials[0])?.bindings
+    let i = 4+slot*8
+    let t = sgl.r3d.MapUv {u:[kit_word(bindings,i),kit_word(bindings,i+1),kit_word(bindings,i+2)],
+        v:[kit_word(bindings,i+4),kit_word(bindings,i+5),kit_word(bindings,i+6)]}
+    t.apply(corner)
+}
+@budget(max_heap_allocs: 0)
+fn warm_kits(mut b:RenderBridge,f:Presentation,a:mycelium.render.AssetSource,chunks:[mycelium.api.ChunkVisualMesh])
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for _ in 0..8 {
+        b.render_frame(f,a,chunks,test_frame(),[])?
+        assert b.finish_frame()
+    }
+}
+
+test "PBR kit binds corrected detail normals, wetness, emission and one UV transform across warm frames" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let kit = mycelium.schema.AssetId.from_path("kit.mat.ron")
+        let doc = r#"(albedo_texture:Some("tile.png"),orm_texture:Some("tile.png"),emissive_texture:Some("tile.png"),
+            normal_texture:Some("tile.png"),detail_normal_texture:Some("tile.png"),flip_normal_green:true,
+            micro_detail:Some((projection:triplanar,scale:3,strength:0.7,fade_start:4,fade_end:22)),
+            wetness:Some((level:0.8,porosity:0.3)),normal_scale:0.75,occlusion_strength:0.4,
+            uv_scale:(2,3),uv_offset:(0.125,-0.25),uv_rotation:1.57079632679,
+            emissive_color:(0.5,1,0),emissive_strength:4,ray_alpha_cutoff:Some(0.23),alpha_masked:true)"#
+        a.put(kit,std.slice.to_vec<u8>(doc))
+        a.put(mycelium.schema.AssetId.from_path("tile.png"),image.png_encode(image.Image {w:1,h:1,pixels:[128,64,0,200]})?)
+        let chunks = [triangle(0)]
+        chunks[0].material_key = kit
+        chunks[0].uvs = [math.Vec2.new(0.25,0.5),math.Vec2.ONE,math.Vec2.splat(2.0)]
+        chunks[0].uv_scale = math.Vec2.new(4.0,2.0)
+        chunks[0].emissive = math.Vec3.X
+        let uploaded = sgl.gpu_mock.Record.upload_bytes()
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.status.material_fallbacks == 0 && b.status.failed_uploads == 0
+        let mat = b.scene.material(b.stream.residents[0].ids.materials[0])?
+        assert mat.values.emission == [3.0,4.0,0.0] && mat.values.ray_alpha_cutoff == .Some(0.23)
+        assert mat.values.normal_scale == 0.75 && mat.values.occlusion_strength == 0.4
+        assert mat.values.roughness == 1.0 && mat.values.metallic == 1.0 && !mat.extra_maps
+        let mods = sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_MODIFIERS)
+        assert mods != 0 && kit_word(mods,0) == 3.0 && kit_word(mods,1) == 0.7
+        assert kit_word(mods,2) == 4.0 && kit_word(mods,3) == 22.0 && sgl.gpu_mock.Record.word(mods,4) == 1
+        assert kit_word(mods,5) == 0.8 && kit_word(mods,6) == 0.3
+        let detail = sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_DETAIL_MAP)
+        let light = sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_EMISSION_MAP)
+        assert detail != 0 && detail == sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_RELIEF_MAP)
+        assert light == sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_BASE_MAP)
+        assert detail != sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_MR_MAP)
+        // Two distinct 1x1 images, each uploaded as linear and sRGB.
+        assert sgl.gpu_mock.Record.upload_bytes()-uploaded == 16
+        let last = sgl.gpu_mock.Upload {}
+        sgl.gpu_mock.Record.last_upload(mut last)
+        assert last.pixel == [128,191,238,200]
+        for i in 0..4u32 {
+            let uv = kit_sample(b,i)?
+            assert (uv[0]-3.125).abs() < 0.00001 && (uv[1]+2.25).abs() < 0.00001
+        }
+        for _ in 0..6 { b.render_frame(f,a,chunks,test_frame(),[])?; assert b.finish_frame() }
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        warm_kits(mut b,f,a,chunks)?
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "PBR kit variants retain working maps during fallback and retire after both repairs" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let kit = mycelium.schema.AssetId.from_path("layer.mat.ron")
+        let glow = mycelium.schema.AssetId.from_path("glow.png")
+        let grain = mycelium.schema.AssetId.from_path("grain.png")
+        let doc = r#"(emissive_texture:Some("glow.png"),detail_normal_texture:Some("grain.png"),
+            micro_detail:Some((scale:2,strength:1,fade_start:0,fade_end:3)),roughness_factor:0.6,
+            emits_into_gi:true,alpha_masked:true,alpha_cutoff:0.15)"#
+        a.put(kit,std.slice.to_vec<u8>(doc))
+        let chunks = [triangle(0),triangle(1)]
+        for m in mut chunks { m.material_key = kit }
+        chunks[1].roughness = 0.2
+        chunks[1].alpha_masked = true
+        chunks[1].alpha_cutoff = 0.6
+        chunks[1].emits_into_gi = false
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.status.material_fallbacks == 1 && b.status.failed_uploads == 0
+        let first = b.stream.residents[0].ids.materials[0]
+        let second = b.stream.residents[1].ids.materials[0]
+        assert b.scene.material(first)?.values.roughness == 0.6 && b.scene.material(second)?.values.roughness == 0.2
+        assert b.scene.material(second)?.values.alpha is .Mask {cutoff} && cutoff == 0.6
+        assert !b.scene.material(second)?.values.emits_into_gi && b.scene.material(first)?.values.active_detail().is_none()
+        a.put(grain,png()?)
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.status.material_fallbacks == 1 && (try b.scene.material(first)).is_err() && (try b.scene.material(second)).is_err()
+        let grain_id = b.objects.kits.maps[0].id
+        let partial = b.stream.residents[0].ids.materials[0]
+        assert b.scene.material(partial)?.values.active_detail() is .Some(d) && d.projection == .Uv
+        a.put(glow,png()?)
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.status.material_fallbacks == 0 && (try b.scene.material(partial)).is_err()
+        let detail = b.scene.sources.textures.get_view(grain_id)?.linear
+        let group = b.scene.material(b.stream.residents[0].ids.materials[0])?.group
+        assert sgl.gpu_mock.Record.bound(group,sgl.r3d.GROUP2_DETAIL_MAP) == detail
+        assert sgl.gpu_mock.Record.bound(group,sgl.r3d.GROUP2_EMISSION_MAP) != b.scene.sources.textures.white
+        a.remove(grain)
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.status.material_fallbacks == 1 && (try b.scene.sources.textures.get_view(grain_id)).is_err()
+        let reduced = b.scene.material(b.stream.residents[0].ids.materials[0])?.group
+        assert sgl.gpu_mock.Record.bound(reduced,sgl.r3d.GROUP2_DETAIL_MAP) == 0
+        assert sgl.gpu_mock.Record.bound(reduced,sgl.r3d.GROUP2_EMISSION_MAP) != b.scene.sources.textures.white
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.objects.kits.maps.is_empty() && b.objects.kits.items.is_empty()
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "PBR kit fallback maps preserve scalar factors, share uploads and accept a late descriptor" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let key = mycelium.schema.AssetId.from_path("late.mat.ron")
+        let parts = [triangle(0),triangle(1)]
+        for m in mut parts {
+            m.material_key = key
+            m.base_color = math.Vec4.new(0.3,0.4,0.1,1.0)
+            m.roughness = 0.6
+            m.metallic = 0.75
+        }
+        let uploads = sgl.gpu_mock.Record.upload_bytes()
+        b.prepare(f,a,parts,test_frame(),[])?
+        assert b.status.material_fallbacks == 1 && b.status.pending == 0
+        let id = b.stream.residents[0].ids.materials[0]
+        let mat = b.scene.material(id)?
+        assert mat.values.roughness == 0.6 && mat.values.metallic == 0.75 && mat.values.base[1] == 0.4
+        assert id == b.stream.residents[1].ids.materials[0] && b.objects.kits.maps.len() == 3
+        assert sgl.gpu_mock.Record.upload_bytes()-uploads == 32760
+        for _ in 0..6 { b.render_frame(f,a,parts,test_frame(),[])?; assert b.finish_frame() }
+        warm_kits(mut b,f,a,parts)?
+        assert b.status.material_fallbacks == 0 && b.status.upload_bytes == 0
+        let doc = r#"(albedo_texture:Some("missing.png"),normal_texture:Some("missing_n.png"),
+            orm_texture:Some("missing_orm.png"),procedural_fallback:none,base_color:(0.1,1,0.1,1))"#
+        a.put(key,std.slice.to_vec<u8>(doc))
+        b.prepare(f,a,parts,test_frame(),[])?
+        assert (try b.scene.material(id)).is_err() && b.objects.kits.maps.is_empty()
+        assert b.scene.material(b.stream.residents[0].ids.materials[0])?.values.base[1] == 1.0
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "PBR kit substitutes deterministic checker or flat texels and encodes the effective ORM factors once" {
+    let a = mycelium.render.AssetSource.new()
+    let key = mycelium.schema.AssetId.from_path("pattern.mat.ron")
+    let kits = Kits {}
+    let status = RenderStatus {}
+    let parts = [mycelium.api.ChunkVisualMesh {material_key:key,metallic:0.4}]
+    let check = r#"(albedo_texture:Some("missing.png"))"#
+    a.put(key,std.slice.to_vec<u8>(check))
+    let _ = kits.stage_maps(a,parts,mut status,false)
+    let .Some(tile) = kits.staged.images[0].pixels else { assert false; return }
+    assert tile.pixels[0]-tile.pixels[16] == 48 && tile.pixels[0] == tile.pixels[32]
+    assert tile.pixels[0] == tile.pixels[528] && tile.pixels[0] != tile.pixels[512]
+    let flat = r#"(albedo_texture:Some("missing.png"),base_color:(0.2,0.6,1,1),procedural_fallback:flat_pbr,
+        normal_texture:Some("bad.png"),orm_texture:Some("bad.png"),roughness_factor:0.8)"#
+    a.put(key,std.slice.to_vec<u8>(flat))
+    a.put(mycelium.schema.AssetId.from_path("bad.png"),b"not an image")
+    let _ = kits.stage_maps(a,parts,mut status,false)
+    let .Some(base) = kits.staged.images[0].pixels else { assert false; return }
+    assert std.bytes.cmp(base.pixels[16..20],[51u8,153,255,255]) == .Equal
+    let .Some(normal) = kits.staged.images[1].pixels else { assert false; return }
+    assert std.bytes.cmp(normal.pixels[..4],[128u8,128,255,255]) == .Equal
+    let .Some(orm) = kits.staged.images[2].pixels else { assert false; return }
+    let factors = kits.staged.parts[0].authored
+    assert orm.pixels[0] == 255 && orm.pixels[1].to_f32()*factors.roughness == 204.0
+    assert orm.pixels[2].to_f32()*factors.metallic == 102.0
+}
+
+// One-texel RGBA8 KTX2 as emitted by the asset compiler.
+fn kit_ktx2(srgb:bool = false,green:u8 = 191) -> Vec<u8> {
+    [
+        171,75,84,88,32,50,48,187,13,10,26,10,if srgb { 43 } else { 37 },0,0,0,
+        1,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,
+        0,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,
+        104,0,0,0,92,0,0,0,0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        196,0,0,0,0,0,0,0,4,0,0,0,0,0,0,0,
+        4,0,0,0,0,0,0,0,92,0,0,0,0,0,0,0,
+        2,0,88,0,1,1,if srgb { 2 } else { 1 },0,0,0,0,0,4,0,0,0,
+        0,0,0,0,0,0,7,0,0,0,0,0,0,0,0,0,
+        255,0,0,0,8,0,7,1,0,0,0,0,0,0,0,0,
+        255,0,0,0,16,0,7,2,0,0,0,0,0,0,0,0,
+        255,0,0,0,24,0,7,if srgb { 31 } else { 15 },0,0,0,0,0,0,0,0,
+        255,0,0,0,128,green,238,255,
+    ]
+}
+
+test "PBR kit corrects a loose DirectX normal once across cache replacement and honors authored KTX2 inversion" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let key = mycelium.schema.AssetId.from_path("wall.mat.ron")
+        let raster = mycelium.schema.AssetId.from_path("wall_normal_DX.png")
+        a.put(key,std.slice.to_vec<u8>(r#"(normal_texture:Some("wall_normal_DX.png"))"#))
+        a.put(raster,image.png_encode(image.Image {w:1,h:1,pixels:[128,64,238,255]})?)
+        let chunks = [triangle(0)]
+        chunks[0].material_key = key
+        let upload = sgl.gpu_mock.Upload {}
+        for i in 0..2 {
+            if i == 1 { a.put(raster,kit_ktx2()) }
+            b.prepare(f,a,chunks,test_frame(),[])?
+            assert b.status.material_fallbacks == 0 && b.status.admitted == 1
+            sgl.gpu_mock.Record.last_upload(mut upload)
+            assert upload.pixel == [128,191,238,255]
+        }
+        a.put(key,std.slice.to_vec<u8>(r#"(normal_texture:Some("wall.ktx2"),flip_normal_green:true)"#))
+        a.put(mycelium.schema.AssetId.from_path("wall.ktx2"),kit_ktx2())
+        b.prepare(f,a,chunks,test_frame(),[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert b.status.material_fallbacks == 0 && upload.pixel == [128,64,238,255]
+    }
+}
+
+// Inspect the packed ray image that the material actually references.
+fn kit_ray_pixel(b:RenderBridge,id:sgl.r3d.TextureId) -> [u8;4] fails { sgl.r3d.SceneError } {
+    let span = b.scene.sources.textures.get_view(id)?.ray
+    let bytes = b.scene.models.geometry.source.mirror.bytes
+    let at = (span.start+sgl.r3d.SCENE_IMAGE_TEXELS.to_u64())*4
+    [bytes[at],bytes[at+1],bytes[at+2],bytes[at+3]]
+}
+
+test "PBR kit preserves shared sRGB cache pixels and corrects DirectX only in normal slots" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let key = mycelium.schema.AssetId.from_path("assets/wall.mat.ron")
+        let doc = r#"(albedo_texture:Some("assets/wall_normal_dx.png"),normal_texture:Some("assets/wall_normal_dx.png"))"#
+        a.put(key,std.slice.to_vec<u8>(doc))
+        // The compiler selects sRGB when the image is also a colour map.
+        a.put(mycelium.schema.AssetId.from_path("assets/wall_normal_dx.png"),kit_ktx2(true,40))
+        let parts = [triangle(0)]
+        parts[0].material_key = key
+        b.prepare(Presentation {},a,parts,test_frame(),[])?
+        assert b.status.failed_uploads == 0 && b.status.material_fallbacks == 0
+        let maps = b.objects.kits.items[0].images
+        assert kit_ray_pixel(b,maps[0])? == [128,40,238,255]
+        assert kit_ray_pixel(b,maps[1])? == [128,215,238,255]
+        let uploaded = sgl.gpu_mock.Upload {}
+        sgl.gpu_mock.Record.last_upload(mut uploaded)
+        assert uploaded.pixel == [128,215,238,255]
+    }
+}
+
+test "PBR kit on baseline storage filters colour and data separately and retains masked coverage" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(268435456)
+        sgl.gpu_mock.Record.limit(2,134217728)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let key = mycelium.schema.AssetId.from_path("tile.mat.ron")
+        a.put(key,std.slice.to_vec<u8>(r#"(albedo_texture:Some("tile.png"),normal_texture:Some("tile.png"))"#))
+        let pixels = Vec.with_capacity<u8>(4096)
+        for _ in 0..512 { pixels.push_bytes([0u8,0,255,0,255,255,255,255]) }
+        a.put(mycelium.schema.AssetId.from_path("tile.png"),image.png_encode(image.Image {w:1024,h:1,pixels:move pixels})?)
+        let parts = [triangle(0),triangle(1)]
+        for m in mut parts { m.material_key = key }
+        parts[1].alpha_masked = true
+        let upload = sgl.gpu_mock.Upload {}
+        b.prepare(Presentation {},a,parts[..1],test_frame(),[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert b.status.admitted == 1 && upload.width == 512 && upload.height == 1
+        let maps = b.objects.kits.items[0].images
+        assert kit_ray_pixel(b,maps[0])? == [188,188,255,128]
+        assert kit_ray_pixel(b,maps[1])? == [128,128,255,128]
+        b.prepare(Presentation {},a,parts,test_frame(),[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert b.status.admitted == 1 && upload.width == 1024
+        let masked = b.objects.kits.items[1].images
+        assert kit_ray_pixel(b,masked[0])? == [0,0,255,0]
+        assert masked[1] == b.objects.kits.items[0].images[1]
+    }
+}
+
+test "baseline storage fits opaque GLB uploads before accounting and protects masked replacements" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(268435456)
+        sgl.gpu_mock.Record.limit(2,134217728)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = asset_actor(mut a)?
+        let upload = sgl.gpu_mock.Upload {}
+        for masked in [false,true] {
+            a.put(f.actors[0].mesh.asset,textured_triangle(1024,masked)?)
+            b.prepare(f,a,[],test_frame(),[])?
+            sgl.gpu_mock.Record.last_upload(mut upload)
+            assert b.status.failed_uploads == 0 && b.instance(f.actors[0].id).is_some()
+            if masked { assert upload.width == 1024 && b.status.upload_bytes > 8388608 }
+            else { assert upload.width == 512 && b.status.upload_bytes < 3145728 }
+        }
+    }
+}

@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+test "live probes count complete warmups and intervals only on submitted primary frames" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let value = mycelium.api.LiveSpecularProbe3d {face_size:64,warmup_refreshes:2,refresh_interval_frames:3,
+            refresh_pace:mycelium.api.ProbeRefreshPace3d.FacesThenFilter.tag()}
+        f.live_probes.push(Placed {id,pose:mycelium.api.WorldTransform3d {},value})
+        let frame = test_frame()
+        frame.loading_gate = true
+        b.prepare(f,a,[],frame,[])?
+        let probe = b.probes[0].id
+        submit_frames(mut b,f,a,1)?
+        assert b.published_probe_count() == 0 && b.scene.probe_needs_refresh(probe)?
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.discard_frame() && b.published_probe_count() == 0 && b.scene.probe_needs_refresh(probe)?
+        submit_frames(mut b,f,a,1)?
+        assert b.published_probe_count() == 1 && !b.scene.probe_needs_refresh(probe)?
+        submit_frames(mut b,f,a,2)?
+        assert b.published_probe_count() == 2
+        f.history_preview = true
+        submit_frames(mut b,f,a,4)?
+        f.history_preview = false
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.discard_frame()
+        // Two idle submissions and six faces. Neither scrubbing nor a discard ages the interval.
+        submit_frames(mut b,f,a,3)?
+        assert b.published_probe_count() == 2
+        submit_frames(mut b,f,a,1)?
+        assert b.published_probe_count() == 3
+    }
+}
+
+test "live probes defer zero warmup, coalesce mid-capture edits and recapture a changed sky" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        f.live_probes.push(Placed {id,pose:mycelium.api.WorldTransform3d {},
+            value:mycelium.api.LiveSpecularProbe3d {face_size:64,warmup_refreshes:0}})
+        submit_frames(mut b,f,a,8)?
+        let probe = b.probes[0].id
+        assert b.published_probe_count() == 0 && b.scene.probe_needs_refresh(probe)?
+        f.live_probes[0].value.refresh_revision += 1
+        submit_frames(mut b,f,a,2)?
+        f.live_probes[0].value.refresh_revision += 1
+        submit_frames(mut b,f,a,1)?
+        f.live_probes[0].value.refresh_revision += 1
+        submit_frames(mut b,f,a,4)?
+        assert b.published_probe_count() == 1 && b.scene.probe_needs_refresh(probe)?
+        submit_frames(mut b,f,a,7)?
+        assert b.published_probe_count() == 2 && !b.scene.probe_needs_refresh(probe)?
+        submit_frames(mut b,f,a,7)?
+        assert b.published_probe_count() == 2
+        f.environment.sky_color.y += 0.25
+        submit_frames(mut b,f,a,7)?
+        assert b.published_probe_count() == 3 && !b.scene.probe_needs_refresh(probe)?
+        f.live_probes[0].pose.local.position = math.Vec3.X
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.probe_needs_refresh(probe)? && b.scene.live_specular_probe(probe)?.center == math.Vec3.X
+    }
+}
+
+test "live probes share array capacity and replace a removed capture without starving a room" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let manual = LiveSpecularProbe3d {position:mycelium.api.WorldPos3d {},half_extent:math.Vec3.ONE,face_size:64}
+        let host = b.add_probe(manual,f.size)?
+        let value = mycelium.api.LiveSpecularProbe3d {face_size:256,warmup_refreshes:1,refresh_interval_frames:1,
+            refresh_pace:mycelium.api.ProbeRefreshPace3d.Whole.tag()}
+        for i in 0..16 {
+            let id = mycelium.schema.EntityId.new(16-i.to_u32(),1).get()?
+            let pose = mycelium.api.WorldTransform3d {}
+            pose.local.position.x = id.slot().to_f32()
+            f.live_probes.push(Placed {id,pose,value})
+        }
+        submit_frames(mut b,f,a,3)?
+        assert b.active_live_probe_count() == 16 && (try b.add_probe(manual,f.size)) is .Err(.DeviceLimit)
+        assert b.published_probe_count() == 0
+        for slot in b.probes {
+            let probe = b.scene.live_specular_probe(slot.id)?
+            assert probe.face_size == 64 && probe.center.x < 16.0
+        }
+        // The retired host flight must release the renderer for the sixteenth room immediately.
+        b.remove_probe(host)?
+        submit_frames(mut b,f,a,16)?
+        assert b.active_live_probe_count() == 16 && b.published_probe_count() == 16
+        for slot in b.probes { assert !b.scene.probe_needs_refresh(slot.id)? }
+        let old = b.probes[0].id
+        f.live_probes.clear()
+        let id = mycelium.schema.EntityId.new(1,2).get()?
+        value.face_size = 71
+        f.live_probes.push(Placed {id,pose:mycelium.api.WorldTransform3d {},value})
+        b.prepare(f,a,[],test_frame(),[])?
+        assert (try b.scene.live_specular_probe(old)) is .Err(.UnknownLiveSpecularProbe)
+        let fresh = b.probes[0].id
+        assert b.scene.live_specular_probe(fresh)?.face_size == 128
+        f.live_probes[0].value.active = false
+        b.prepare(f,a,[],test_frame(),[])?
+        assert (try b.scene.live_specular_probe(fresh)) is .Err(.UnknownLiveSpecularProbe)
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn moving_probes(mut b:RenderBridge,mut f:Presentation,a:mycelium.render.AssetSource)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for _ in 0..10 {
+        f.live_probes[0].pose.local.position.z += 0.25
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame()
+    }
+}
+test "live probes publish moving rooms without warmed heap or GPU allocations" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let f = Presentation {}
+        let a = mycelium.render.AssetSource.new()
+        let value = mycelium.api.LiveSpecularProbe3d {face_size:64,refresh_pace:mycelium.api.ProbeRefreshPace3d.Whole.tag()}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        f.live_probes.push(Placed {id,pose:mycelium.api.WorldTransform3d {},value})
+        submit_frames(mut b,f,a,8)?
+        let before = b.published_probe_count()
+        let resources = sgl.gpu_mock.Record.resources()
+        let heap = std.perf.heap_allocs()
+        moving_probes(mut b,mut f,a)?
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == resources
+        assert b.published_probe_count() == before+10 && !b.scene.probe_needs_refresh(b.probes[0].id)?
+    }
+}
+
+test "live probes from RON rotate local boxes, restore offsets across rebases and retire hidden entities" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let owner = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+        let chunk = mycelium.schema.ChunkCoord.new(9000000,0,0)
+        let pose = mycelium.api.WorldTransform3d {chunk,local:mycelium.api.Transform3d {
+            position:math.Vec3.new(3.0,4.0,-5.0),scale:math.Vec3.new(-2.0,3.0,1.0),
+            rotation:math.Quat.from_rotation_y(1.5707963)}}
+        let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+        pose.write_bytes(mut row)
+        insert(mut sim.world,owner,"world_transform3d",row)
+        insert_fx(mut sim.world,owner,mycelium.api.LiveSpecularProbe3d.schema(),r#"(
+            capture_offset:(9,1,-1),influence_min:(-2,-3,-4),influence_max:(-5,7,9),
+            blend:(-1,0.25,2),proxy_min:(-2,-3,-4),proxy_max:(2,4,5),
+            hidden_groups:8,face_size:33,refresh_pace:2,warmup_refreshes:1)"#)?
+        f.extract(mut sim,true)
+        f.primary.pose.chunk = chunk
+        submit_frames(mut b,f,a,1)?
+        let probe = b.probes[0].id
+        assert !b.scene.probe_needs_refresh(probe)?
+        let p = b.scene.live_specular_probe(probe)?
+        assert p.center.sub(math.Vec3.new(2.0,5.0,-6.999)).length() < 0.0001
+        assert p.world_to_local.transform_point3(pose.local.position).length() < 0.0001
+        assert p.world_to_local.transform_point3(p.center).sub(math.Vec3.new(1.999,1.0,-1.0)).length() < 0.0001
+        assert p.influence.max == math.Vec3.new(-1.95,7.0,9.0) && p.blend == math.Vec3.new(0.0,0.25,2.0)
+        assert p.proxy is .Some(box) && box.max == math.Vec3.new(2.0,4.0,5.0)
+        assert p.face_size == 64 && p.hidden_groups == 8
+        f.primary.pose.chunk.x += 3
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.live_specular_probe(probe)?.center.sub(math.Vec3.new(-94.0,5.0,-6.999)).length() < 0.0001
+        assert sim.world.set_flags(owner,mycelium.schema.EntityFlags.ENABLED)
+        f.extract(mut sim,true)
+        f.primary.pose.chunk = chunk
+        b.prepare(f,a,[],test_frame(),[])?
+        assert (try b.scene.live_specular_probe(probe)) is .Err(.UnknownLiveSpecularProbe)
+    }
+}

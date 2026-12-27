@@ -13,6 +13,18 @@ pub struct SystemView {
 /// A direct visit has no tick transaction. Restore a snapshot or repair the
 /// column before continuing if a callback left a unique page invalid.
 pub fn SystemView.write_faulted(w: SystemView) -> bool { w.write_faulted }
+/// Borrow a presentation override without cloning the registry. A pristine
+/// built-in row must not override the quality preset supplied by the host.
+pub fn SystemView.tuner_override(w: SystemView, slug: str) -> Option<[u8]> from { w } {
+    let hash = mycelium.schema.fnv1a_64(slug)
+    for t in w.pools.tuners.entries[w.state.tuners].data.rows {
+        if t.schema.slug_hash != hash { continue }
+        if !t.dirty && std.bytes.eq(t.live,t.schema.default_bytes) { return .None }
+        return .Some(t.live.view_of())
+    }
+    .None
+}
+
 impl mycelium.api.WorldView for SystemView {
     fn is_alive(w: SystemView, entity: mycelium.schema.EntityId) -> bool { w.state.directory.lookup(w.pools.slots, entity).is_some() }
     fn entity_flags(w: SystemView, entity: mycelium.schema.EntityId) -> Option<mycelium.schema.EntityFlags> {
@@ -258,6 +270,8 @@ pub fn World.step_with_hooks(mut w: World,
     run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> (),
     physics: (mut World) -> bool, post_validate: (mut World) -> bool, clear_aim: bool) {
     w.committed.clear()
+    w.load_requested = false
+    let load_requested = false
     let fault: Option<u64> = .None
     {
         let p = checkout(w.host)
@@ -273,6 +287,7 @@ pub fn World.step_with_hooks(mut w: World,
         for phase in PHASES {
             let failed = w.state.dispatch(mut p, mut w.trace, phase, paused, true, clear_aim, { index, frame, ids, mut v, mut q =>
                 run(index, frame, ids, mut v, mut q)
+                if q.load_requested { load_requested = true }
             })
             if phase == .Physics && !paused && failed.is_none() {
                 // Return the pool while the hook uses ordinary World operations.
@@ -308,6 +323,7 @@ pub fn World.step_with_hooks(mut w: World,
             }
         }
         if fault.is_none() {
+            w.load_requested = load_requested && !w.state.prediction && w.state.role.has_presentation()
             if p.intents.entries[w.state.intents].data.streams.any({ stream => !stream.players.is_empty() }) {
                 w.state.intents = detach_intents(mut p.intents, w.state.intents)
                 p.intents.entries[w.state.intents].data.clear()

@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+@derive(Copy, Eq)
+pub enum Panel { Closed, Compose, Detail, Edit, Reply }
+@derive(Copy, Eq)
+pub enum Menu { Closed, Tools, Help, Diagnostics }
+@derive(Copy, Eq)
+pub enum Action {
+    Ignore, Dismiss, Tune, Commit, Revert, Adjust { index:u64, fraction:f32, channel:u64 },
+    Focus, Teleport, Pause, Latest, SelectClip, Bookmark, Annotate, Replay, Jump, Compare, Inspect, Step { forward:bool },
+    Inbox, Refresh, Open { index:u64 }, Edit, Reply, Save { kind:mycelium.protocol.AnnotationKind },
+    Delete, Undo, Resolve, Retry, Copy,
+}
+
+struct TextEdit { text:str, caret:u64 }
+pub struct Editor {
+    pub panel:Panel = .Closed, pub inbox:bool = false, pub menu:Menu = .Closed,
+    pub opened:str = "", pub revision:u64 = 0, pub kind:mycelium.protocol.AnnotationKind = .Instruction,
+    pub draft:str = "", pub caret:u64 = 0, pub anchor:u64 = 0, priv edits:Vec<TextEdit> = [],
+    pub inspect:bool = false, pub compare:bool = false, pub current:bool = false,
+    pub markers:bool = true, pub game_hud:bool = true, pub error:str = "",
+    pub list_offset:f32 = 0.0, pub detail_offset:f32 = 0.0, pub position:math.Vec2 = math.Vec2.ZERO,
+    pub blink:f32 = 0.0, pub lines:Vec<(u64,u64)> = [], pub selecting:bool = false,
+    pub offset:f32 = 0.0, pub reveal:bool = true,
+    priv paste:bool = false, priv clipboard:Option<str> = .None,
+}
+pub fn Editor.typing(e:Editor) -> bool { !e.inbox && e.menu == .Closed && e.panel is .Compose | .Edit | .Reply }
+pub fn Editor.take_clipboard_text(mut e:Editor) -> Option<str> { e.clipboard.take() }
+pub fn Director.copy_annotation(mut d:Director) fails { Error } {
+    let .Some(n) = d.opened() else { fail invalid("Annotation removed") }
+    let text = n.text.clone()
+    for r in n.replies { text.push("\n${r.author}: ${r.text}") }
+    text.push("\n\nMycelium annotation ${n.id} (tick ${n.tick})")
+    d.editor.clipboard = .Some(move text)
+}
+pub fn Editor.take_paste_request(mut e:Editor) -> bool { std.mem.replace(mut e.paste,false) }
+pub fn Editor.paste_pending(e:Editor) -> bool { e.paste }
+// Update whole labels only. In particular, @2 is not a prefix match for @20.
+priv fn rename_label(text:str,caret:u64,old:str,next:str) -> TextEdit {
+    let out = ""
+    let offset = 0u64
+    let index = caret
+    loop {
+        let found = text[offset..].find(old) ?? break
+        let start = offset+found
+        let end = start+old.len()
+        out.push(text[offset..start])
+        if end < text.len() && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) == '_') {
+            out.push(old)
+        } else {
+            out.push(next)
+            if caret >= end { index = index-old.len()+next.len() }
+            else if caret > start { index = out.len() }
+        }
+        offset = end
+    }
+    out.push(text[offset..])
+    TextEdit {text:move out,caret:index}
+}
+fn Editor.relabel(mut e:Editor,old:str,next:str) {
+    if old.is_empty() { return }
+    let edit = rename_label(e.draft,e.caret,old,next)
+    e.point(edit.caret,false)
+    e.draft = move edit.text
+    e.lines.clear()
+    for past in mut e.edits { past = rename_label(past.text,past.caret,old,next) }
+    e.error = "$old is in use. Check $next before sending."
+}
+pub fn Editor.point(mut e:Editor,at:u64,select:bool) {
+    if !select { e.anchor = at }
+    e.caret = at
+    e.blink = 0.0
+    e.reveal = true
+}
+fn Editor.reset(mut e:Editor) {
+    e.error.clear()
+    e.draft.clear()
+    e.edits.clear()
+    e.lines.clear()
+    e.offset = 0.0
+    e.point(0,false)
+    e.selecting = false
+    e.paste = false
+    e.inspect = false
+    e.menu = .Closed
+    e.compare = false
+    e.current = false
+    e.inbox = false
+}
+pub fn Editor.close(mut e:Editor) {
+    e.reset()
+    e.opened.clear()
+    e.panel = .Closed
+}
+pub fn Editor.compose(mut e:Editor,pos:math.Vec2,additive:bool) {
+    if !additive || e.panel != .Compose { e.close() }
+    e.inbox = false
+    e.panel = .Compose
+    e.position = pos
+}
+pub fn Editor.open(mut e:Editor,n:mycelium.protocol.DirectorAnnotation) {
+    e.reset()
+    e.panel = .Detail
+    e.opened = n.id.clone()
+    e.revision = n.revision
+    e.kind = n.kind
+    e.detail_offset = 0.0
+}
+pub fn Editor.edit(mut e:Editor,n:mycelium.protocol.DirectorAnnotation) {
+    e.open(n)
+    if n.kind == .Instruction { e.panel = .Reply; return }
+    e.panel = .Edit
+    e.draft = n.text.clone()
+    e.point(e.draft.len(),false)
+}
+pub fn Editor.dismiss(mut e:Editor) -> bool {
+    if e.menu != .Closed { e.menu = .Closed }
+    else if e.compare { e.compare = false; e.current = false }
+    else if e.inbox { e.inbox = false }
+    else if e.panel is .Edit | .Reply { e.reset(); e.panel = .Detail }
+    else if e.panel != .Closed || !e.error.is_empty() { e.close() }
+    else { return false }
+    true
+}
+priv fn previous(s:str,at:u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at-1
+    while i > 0 && s.byte(i) & 192 == 128 { i -= 1 }
+    i
+}
+priv fn following(s:str,at:u64) -> u64 {
+    if at == s.len() { at } else { at+std.text.decode_char(s,at).len }
+}
+pub fn Editor.row(e:Editor) -> u64 {
+    for i in 1..e.lines.len() { if e.lines[i].0 > e.caret { return i-1 } }
+    std.u64.saturating_sub(e.lines.len(),1)
+}
+/// Byte offsets always fall at Unicode scalar boundaries. Keep the displaced
+/// buffer for undo only on mutations, never on navigation or redraw.
+pub fn Editor.insert(mut e:Editor,text:str) {
+    if !e.typing() { return }
+    let a = std.num.min(e.anchor,e.caret)
+    let b = std.num.max(e.anchor,e.caret)
+    if a == b && text.is_empty() { return }
+    let next = e.draft[..a].clone()
+    next.push(text)
+    next.push(e.draft[b..])
+    if e.edits.len() == 32 { let _ = e.edits.try_remove(0) }
+    e.edits.push(TextEdit { text:std.mem.replace(mut e.draft,move next),caret:e.caret })
+    e.lines.clear()
+    e.point(a+text.len(),false)
+}
+@derive(Copy)
+pub struct Modifiers { pub shift:bool, pub ctrl:bool, pub repeat:bool }
+pub fn Editor.key(mut e:Editor,k:mycelium.schema.KeyToken,modifiers:Modifiers) -> Action {
+    let Modifiers { shift,ctrl,repeat } = modifiers
+    if ctrl {
+        if repeat { return .Ignore }
+        match k {
+            .KeyS if e.panel != .Reply => return .Save {kind:if shift { .Rule } else { .Note }},
+            .KeyA => { e.anchor = 0; e.point(e.draft.len(),true) },
+            .KeyV => {
+                // The host writes the clipboard after this input batch.
+                // A preceding Copy or Cut has a newer value than its OS read.
+                if e.clipboard is .Some(value) {
+                    let text = value.clone()
+                    e.insert(text)
+                } else { e.paste = true }
+            },
+            .KeyC | .KeyX if e.anchor != e.caret => {
+                e.clipboard = .Some(e.draft[std.num.min(e.anchor,e.caret)..std.num.max(e.anchor,e.caret)].clone())
+                if k == .KeyX { e.insert("") }
+            },
+            .KeyZ => {
+                if e.edits.try_pop() is .Some(change) {
+                    e.draft = move change.text
+                    e.lines.clear()
+                    e.point(change.caret,false)
+                }
+            },
+            .ArrowLeft | .Home => e.point(0,shift),
+            .ArrowRight | .End => e.point(e.draft.len(),shift),
+            _ => (),
+        }
+        return .Ignore
+    }
+    let i = e.row()
+    match k {
+        .Enter if !repeat => {
+            if shift { e.insert("\n") }
+            else { return .Save {kind:if e.panel == .Edit { e.kind } else { .Instruction }} }
+        },
+        .Backspace | .Delete => {
+            if e.anchor == e.caret {
+                e.anchor = if k == .Backspace { previous(e.draft,e.caret) } else { following(e.draft,e.caret) }
+            }
+            e.insert("")
+        },
+        .ArrowLeft => e.point(if !shift && e.anchor != e.caret { std.num.min(e.anchor,e.caret) } else { previous(e.draft,e.caret) },shift),
+        .ArrowRight => e.point(if !shift && e.anchor != e.caret { std.num.max(e.anchor,e.caret) } else { following(e.draft,e.caret) },shift),
+        .Home => e.point(if e.lines.is_empty() { 0 } else { e.lines[i].0 },shift),
+        .End => e.point(if e.lines.is_empty() { e.draft.len() } else { e.lines[i].1 },shift),
+        .ArrowUp | .ArrowDown if !e.lines.is_empty() => {
+            let j = if k == .ArrowUp { std.u64.saturating_sub(i,1) } else { std.num.min(i+1,e.lines.len()-1) }
+            let at = e.lines[j].0
+            for _ in 0..e.draft[e.lines[i].0..e.caret].char_count() {
+                if at == e.lines[j].1 { break }
+                at = following(e.draft,at)
+            }
+            e.point(at,shift)
+        },
+        _ => (),
+    }
+    .Ignore
+}

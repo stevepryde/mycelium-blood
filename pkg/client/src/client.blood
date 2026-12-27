@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.client
 
+@derive(Copy, Eq)
+enum LoadingHud { Progress, Requested, Game }
+
 /// The shell owns the device, surface, encoder and submission. The simulation's
 /// clock is the single source of interpolation time for presentation extraction.
 pub linear struct Session {
@@ -10,13 +13,16 @@ pub linear struct Session {
     pub assets: mycelium.render.AssetSource = mycelium.render.AssetSource.new(),
     pub input: mycelium.render.InputBridge,
     pub audio: mycelium.render.AudioBridge = mycelium.render.AudioBridge.offline(),
+    pub audio_preloads_per_frame: u64 = 24,
     pub size: [u32; 2], pub request_timing:bool = true,
     priv player_id: u32, priv headless: bool, priv retry_seconds: f64,
     priv audio_output: Option<sgl.audio.Output> = .None,
     priv retry_in: f64 = 0.0, priv audio_drain_rem: f64 = 0.0, priv audio_scratch: [f32; 1600] = [0.0; 1600],
     priv pointer: mycelium.schema.PresentationInput = mycelium.schema.PresentationInput {},
     priv focused: bool = true, priv occluded: bool = false, priv closed: bool = false,
+    priv peak_pending:u64 = 0,
     priv loading_gate: bool = true, priv pending_frame: bool = false,
+    priv setup_tick: bool, priv loading_hud: LoadingHud = .Progress,
     priv paused: bool = false, priv alpha: f32 = 1.0,
     priv reset_clock: sgl.core.FixedClock, priv fraction_ns: f64 = 0.0,
 }
@@ -34,7 +40,7 @@ pub fn Session.new(gpu: sgl.r3d.UploadContext, config: Config) -> Session
     Session {
         sim: move sim, reset_clock: clock, input: move input, bridge: move bridge,
         size: config.size, player_id: config.player_id, headless: config.headless,
-        retry_seconds: config.audio_retry_seconds,
+        retry_seconds: config.audio_retry_seconds, setup_tick: config.setup_tick,
     }
 }
 
@@ -45,8 +51,15 @@ pub fn Session.release(move s: Session) needs { sgl.gpu.Driver, sgl.audio.Driver
     mycelium.sim.Simulation.release(move sim)
 }
 
-pub fn Session.request_scene_load(mut s: Session) {
+/// A game request presents the HUD for one frame before any 3D work.
+pub fn Session.request_scene_load(mut s: Session, game_hud: bool = false) {
     s.loading_gate = true
+    s.loading_hud = if game_hud { .Requested } else { .Progress }
+    s.peak_pending = 0
+    if s.sim.world.role() == .Standalone {
+        s.sim.clock = s.reset_clock
+        s.fraction_ns = 0.0
+    }
     s.request_timing = true
     s.presentation.reset_history()
 }
@@ -73,7 +86,7 @@ pub fn Session.handle_event(mut s: Session, event: Event) -> bool {
             }
             return s.input.button(.MouseButton { token }, down)
         }
-        .Scroll { .. } => return false
+        .Scroll { .. } | .Text { .. } => return false
         .Resize { width, height } => {
             if width == 0 || height == 0 { return false }
             s.size = [width, height]
@@ -131,7 +144,13 @@ pub fn Session.advance_frame(mut s: Session, dt_seconds: f64,
     if s.pending_frame { fail .InvalidState }
     if s.closed { return }
     let dt = safe_dt(dt_seconds)
-    if !s.loading_gate {
+    let steps = if s.loading_gate {
+        if s.sim.world.role() == .Standalone { s.sim.clock = s.reset_clock }
+        // The setup tick is part of the simulation, even on a zero-dt frame.
+        // Keep the request and pending taps on rollback so it can be retried.
+        if s.setup_tick && s.sim.world.tick() == 0 && s.sim.world.role() == .Standalone &&
+            !s.sim.world.manifest().systems.is_empty() { 1u32 } else { 0u32 }
+    } else {
         // Scale nominal ticks to SGL's rounded nanosecond period. Carry the
         // rounding error so two half frames consume exactly one whole tick.
         let ns = dt * s.sim.world.tick_hz().to_f64() * s.sim.clock.fixed_step().ns.to_f64() + s.fraction_ns
@@ -140,22 +159,24 @@ pub fn Session.advance_frame(mut s: Session, dt_seconds: f64,
         s.sim.clock.begin_frame(std.time.nanos(rounded))
         // Count bounded steps first so only the final pair of poses is sampled.
         while s.sim.clock.step() {}
-        let steps = s.sim.clock.steps_this_frame
-        for i in 0..steps {
-            if i > 0 && i + 1 == steps { s.presentation.capture_previous(mut s.sim) }
-            if i == 0 { s.input.apply_taps(mut s.sim.world, s.player_id) }
-            s.sim.step_tick(step_fn)
-            if s.sim.faulted { fail .InvalidState }
-            if i == 0 {
-                s.input.consume_tick()
-                if steps > 1 { s.input.apply(mut s.sim.world, s.player_id) }
-            }
-        }
-        s.sim.clock.finish()
-    } else {
-        s.sim.clock = s.reset_clock
-        s.fraction_ns = 0.0
+        s.sim.clock.steps_this_frame
     }
+    for i in 0..steps {
+        if i > 0 && i + 1 == steps { s.presentation.capture_previous(mut s.sim) }
+        if i == 0 { s.input.apply_taps(mut s.sim.world, s.player_id) }
+        s.sim.step_tick(step_fn)
+        if s.sim.faulted { fail .InvalidState }
+        if i == 0 {
+            s.input.consume_tick()
+            if steps > 1 { s.input.apply(mut s.sim.world, s.player_id) }
+        }
+        if s.sim.world.scene_load_requested() {
+            s.request_scene_load(true)
+            break
+        }
+    }
+    s.setup_tick = false
+    if !s.loading_gate { s.sim.clock.finish() }
     s.paused = gameplay_paused(mut s.sim.world)
     s.alpha = if s.paused || s.loading_gate { 1.0 } else { s.sim.clock.alpha }
 }
@@ -182,24 +203,42 @@ pub fn Session.encode_after_input(mut s: Session, chunks: [mycelium.api.ChunkVis
     s.present_frame(chunks,frame,fallback)?
 }
 
+/// Called exactly once per live extraction, including interactive Director
+/// frames. Historical previews have a separate presentation and sound cursor.
+pub fn Session.sync_audio(mut s:Session,dt:f64) -> mycelium.render.AudioPreloads {
+    let f = s.presentation
+    let listener = mycelium.render.Listener3d { pose:f.primary.pose }
+    s.audio.apply_settings(f.audio)
+    let admission = s.audio.preload_scene(s.assets,f.preloads,s.audio_preloads_per_frame,f.emitters.len())
+    if !s.loading_gate { s.audio.sync(s.assets,listener,f.size,f.emitters,f.sounds,safe_dt(dt).to_f32()) }
+    admission
+}
+
 pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
     fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>) -> FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
     if s.pending_frame { fail .InvalidState }
     if s.closed { return .Closed }
     let dt = safe_dt(frame.dt_seconds)
-    s.presentation.extract(mut s.sim, s.paused || s.loading_gate)
-    if !s.presentation.has_camera && s.presentation.actors.is_empty() && s.presentation.sprites.is_empty() && s.presentation.texts.is_empty()
+    if s.loading_hud == .Requested {
+        if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
+        try { s.bridge.prepare_loading_hud(mut s.presentation,mut s.sim.world,s.assets,frame.target.size)? }
+            catch { e => fail .Scene(e) }
+        s.loading_hud = .Game
+        return .LoadingGate
+    }
+    s.presentation.extract(mut s.sim, s.paused || s.loading_gate, .Clock, s.loading_gate)
+    if (!s.loading_gate || s.loading_hud == .Progress) && !s.presentation.has_camera &&
+        s.presentation.actors.is_empty() && s.presentation.sprites.is_empty() && s.presentation.texts.is_empty()
         && fallback(mut s.sim.world) is .Some(sprite) {
         s.presentation.sprites.push(sprite)
     }
+    let audio = s.sync_audio(dt)
     let f = s.presentation
-    let listener = mycelium.render.Listener3d { pose: f.primary.pose }
-    s.audio.sync(s.assets, listener, f.size, f.emitters, f.sounds, if s.loading_gate { 0.0 } else { dt.to_f32() })
 
     if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
     let render = mycelium.render.gpu.Frame {
-        encoder: frame.encoder, target: frame.target, loading_gate: s.loading_gate,
+        encoder: frame.encoder, target: frame.target, loading_gate: s.loading_gate, audio,
         camera2d: frame.camera2d, frame_time_ms: dt.to_f32() * 1000.0,
         elapsed_seconds: if frame.elapsed_seconds.to_f32().is_finite() && frame.elapsed_seconds >= 0.0 {
             frame.elapsed_seconds
@@ -210,6 +249,7 @@ pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMe
         // On .LoadingGate it presents the loading HUD in a separate pass.
         try { s.bridge.prepare(f, s.assets, chunks, render, [])? } catch { e => fail .Scene(e) }
         let status = s.bridge.render_status()
+        s.peak_pending = std.num.max(s.peak_pending,status.pending)
         s.loading_gate = status.pending != 0 || status.failed_uploads != 0
         return .LoadingGate
     }
@@ -217,6 +257,11 @@ pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMe
     try { s.bridge.render_frame(f, s.assets, chunks, render, [])? } catch { e => fail .Scene(e) }
     s.pending_frame = true
     .Rendered
+}
+
+/// Uses a fresh encoder. A loading overlay never commits scene or probe state.
+pub fn Session.draw_loading(mut s:Session,encoder:u64,target:sgl.r3d.ViewTarget) -> bool needs { sgl.gpu.Driver } {
+    (try s.bridge.draw_loading(encoder,target,s.peak_pending,s.loading_hud == .Game)).is_ok()
 }
 
 pub fn Session.settle_frame(mut s: Session, submitted: bool) -> bool needs { sgl.gpu.Driver } {

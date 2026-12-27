@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+@derive(std.Json)
+struct CachedAsset {
+    rel_path:str, source_hash:str, cache_path:str, artifact_hash:str,
+    runtime_path:str = "", runtime_hash:str = "",
+}
+@derive(std.Json)
+struct CachedAssets { assets:Vec<CachedAsset> }
+@derive(Copy,Eq)
+enum IndexState { Absent, Invalid, Published }
+
+/// The daemon publishes the index atomically and leaves a failed edit's
+/// previous entry intact. Read it once per startup or FilesChanged batch.
+pub struct LiveAssetCache {
+    priv entries:std.BTreeMap<str,CachedAsset> = std.BTreeMap.new<str,CachedAsset>(),
+    priv state:IndexState = .Invalid,
+}
+const ASSET_CACHE:str = ".mycelium/cache/assets"
+
+fn cache_file(root:str,path:str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = std.sys.Fs.resolve(root)?
+    let file = mycelium.director.project_path(base,path) ?? fail std.sys.io(.Invalid,path)
+    if file != "$base/$path" { fail std.sys.io(.Invalid,path) }
+    std.sys.Fs.read_regular_bounded_nofollow(file,1073741824)?
+}
+
+pub fn LiveAssetCache.load(root:str) -> LiveAssetCache needs { std.sys.Fs } {
+    let cache = LiveAssetCache {}
+    let index = match try cache_file(root,"$ASSET_CACHE/index.json") {
+        .Ok(data) => move data,
+        .Err(e) => {
+            if e.kind == .NotFound { cache.state = .Absent }
+            return cache
+        },
+    }
+    let rows = std.json.decode_bytes<CachedAssets>(index) ?? return cache
+    cache.state = .Published
+    for e in move rows.assets {
+        let path = e.rel_path.clone()
+        cache.entries.insert(move path,move e)
+    }
+    move cache
+}
+
+fn runtime_extension(path:str) -> str {
+    if !path.starts_with("assets/") { return "" }
+    let name = std.text.ascii_lower_str(path)
+    if name.ends_with(".glb") { return "glb" }
+    if name.ends_with(".gltf") { return "gltf" }
+    if name.ends_with(".mp3") || name.ends_with(".ogg") || name.ends_with(".wav") { return "wav" }
+    if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".ktx2") { return "ktx2" }
+    if name.ends_with(".ttf") { return "ttf" }
+    if name.ends_with(".otf") { return "otf" }
+    if name.ends_with(".hdr") { return "mpmrem" }
+    if name.ends_with(".mat.ron") { return "ron" }
+    ""
+}
+
+fn is_digest(hash:str) -> bool { hash.len() == 64 && std.enc.is_lower_hex(hash) }
+
+/// Runtime models are sealed GLB/glTF payloads. Their .mmodel siblings
+/// contain collision data and never need opening on the presentation path.
+fn CachedAsset.read(entry:CachedAsset,root:str,ext:str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let model = ext == "glb" || ext == "gltf"
+    let file = if model { entry.runtime_path } else { entry.cache_path }
+    let hash = if model { entry.runtime_hash } else { entry.artifact_hash }
+    let bad = std.sys.io(.Invalid,"invalid cached artifact for ${entry.rel_path}")
+    if !is_digest(hash) || !is_digest(entry.source_hash) { fail bad }
+    let key = if model || entry.source_hash == hash { hash.clone() }
+        else { std.enc.hex_str(std.hash.blake3("${entry.source_hash}$hash")) }
+    if file != "$ASSET_CACHE/$key.$ext" { fail bad }
+    let bytes = cache_file(root,file) ?? fail std.sys.io(.Invalid,"cannot read cached artifact for ${entry.rel_path}")
+    if std.enc.hex_str(std.hash.blake3(bytes)) != hash { fail bad }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+fn LiveAssetCache.runtime_bytes(cache:LiveAssetCache,root:str,path:str) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ext = runtime_extension(path)
+    if !ext.is_empty() && cache.entries.get_view(path) is .Some(entry) {
+        return entry.read(root,ext)?
+    }
+    let file = mycelium.director.project_path(root,path) ?? fail std.sys.io(.Invalid,path)
+    if ext.is_empty() { return std.sys.Fs.read(file)? }
+    // An unsupervised session can still open a self-contained prop. Never
+    // substitute source bytes for a failed import in an indexed project.
+    if cache.state == .Invalid { fail std.sys.io(.Invalid,"cannot read $ASSET_CACHE/index.json") }
+    if cache.state == .Absent && (ext == "glb" || ext == "gltf") {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,1073741824)?
+        if (try sgl.r3d.load_slice(bytes)).is_err() { fail std.sys.io(.Invalid,"invalid model $path") }
+        return std.bytes.Bytes.into_vec(move bytes)
+    }
+    // Only a missing source with no published entry means a deletion.
+    // A missing or damaged artifact must leave the live revision untouched.
+    if !std.sys.Fs.exists(file)? { fail std.sys.io(.NotFound,path) }
+    fail std.sys.io(.Invalid,"no successful import for $path")
+}
+
+/// Startup and hot reload share the same admission rule. A diagnostic is
+/// local to this asset and leaves any previous revision resident.
+pub fn LiveAssetCache.install(cache:LiveAssetCache,root:str,path:str,mut assets:mycelium.render.AssetSource) -> Option<str>
+    needs { std.sys.Fs } {
+    let id = mycelium.schema.AssetId.from_path(path)
+    let bytes = match try cache.runtime_bytes(root,path) {
+        .Ok(data) => move data,
+        .Err(e) => {
+            if e.kind == .NotFound { assets.remove(id); return .None }
+            return .Some("cannot load $path (${e.path})")
+        },
+    }
+    if assets.asset_path(id) is .Some(name) && name == path &&
+        assets.resolve_bytes(id) is .Some(old) && std.bytes.eq(old,bytes) { return .None }
+    assets.put_path(path,move bytes)
+    .None
+}

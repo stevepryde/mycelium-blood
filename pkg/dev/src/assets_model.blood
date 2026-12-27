@@ -4,7 +4,8 @@ namespace mycelium.dev
 fn warn_dx(mut e: Entry) {
     e.warnings.push(Warning { code:"model.normal_dx",message:"DirectX normal map hint: invert green for OpenGL (+Y)" })
 }
-fn model_resource(root: str, path: str, uri: str, mut e: Entry, mut remaining: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+fn model_resource(root: str, path: str, uri: str, mut e: Entry, mut remaining: u64,
+    mut uris: std.BTreeMap<str,str>, is_image: bool = false) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let decoded = gltf.decode_data_uri(uri,remaining) ?? fail problem("invalid model data URI")
     if decoded is .Some(data) { remaining -= data.len(); return data.clone() }
     let name = ""
@@ -24,6 +25,18 @@ fn model_resource(root: str, path: str, uri: str, mut e: Entry, mut remaining: u
     if bytes.len() > remaining { fail problem("model source budget exceeded") }
     remaining -= bytes.len()
     let hash = asset_hash(bytes)
+    // Embed the exact bytes used by this compilation, even if the file is
+    // replaced before the cache entry is published.
+    if !uris.contains(uri) || is_image {
+        let mime = if is_image {
+            let header = image.probe(bytes,image.Caps { max_pixels:67108864 }) ?? fail problem("invalid material image")
+            if header.format != .Png && header.format != .Jpeg { fail problem("expected PNG or JPEG material image") }
+            header.format.mime()
+        } else { "application/octet-stream" }
+        let data_uri = "data:$mime;base64,"
+        std.enc.push_base64(mut data_uri,bytes,bytes.len(),.Standard)
+        uris.insert(uri.clone(),move data_uri)
+    }
     for dep in e.dependencies {
         if dep.path == rel {
             if dep.hash != hash { fail problem("model resource changed during compilation: $rel") }
@@ -198,41 +211,42 @@ fn compile_model(root: str, path: str, bytes: [u8], mut e: Entry, mut out: Vec<u
     let doc = parsed.document
     if doc.meshes.is_empty() || doc.meshes.len() > 4096 { fail problem("invalid model mesh count") }
     let remaining = SOURCE_LIMIT-bytes.len
+    let uris = std.BTreeMap.new<str,str>()
     let buffers = Vec.new<Vec<u8>>()
     for buf in doc.buffers {
-        let data = if buf.uri is .Some(uri) { model_resource(root,path,uri,mut e,mut remaining)? }
+        let data = if buf.uri is .Some(uri) { model_resource(root,path,uri,mut e,mut remaining,mut uris)? }
             else { parsed.blob.clone() ?? fail problem("missing GLB buffer") }
         if data.len() < buf.byte_length { fail problem("truncated glTF buffer") }
+        if buf.uri.is_some() && data.len() != buf.byte_length { fail problem("glTF buffer length mismatch") }
         buffers.push(move data)
     }
-    let dx = std.text.ascii_lower_str(path).contains("_dx")
-    if doc.extras is .Some(extra) && (field(extra,"invertNormalY") == .Bool(true)
-        || std.text.ascii_lower_str(string(extra,"normalMapConvention")) == "directx") { dx = true }
+    let normals = normal_maps(doc)
     for mat in doc.materials {
         for x in mat.base_color_factor { if !x.is_finite() || x < 0.0 || x > 1.0 { fail problem("invalid material base color") } }
         for x in [mat.metallic_factor,mat.roughness_factor] {
             if !x.is_finite() || x < 0.0 || x > 1.0 { fail problem("invalid PBR material factor") }
         }
-        if mat.name is .Some(name) && std.text.ascii_lower_str(name).contains("_dx") { dx = true }
     }
     out.push_str("MMD1")
     out.push_u32_le(doc.images.len().to_u32())
-    for img in doc.images {
+    for i in 0..doc.images.len() {
+        let img = doc.images[i]
         let data = if img.uri is .Some(uri) {
-            if std.text.ascii_lower_str(uri).contains("_dx") { dx = true }
-            model_resource(root,path,uri,mut e,mut remaining)?
+            model_resource(root,path,uri,mut e,mut remaining,mut uris,true)?
         } else {
             let k = img.buffer_view ?? fail problem("missing material image")
             let v = doc.buffer_views[k]
             buffers[v.buffer].slice(v.byte_offset,v.byte_offset+v.byte_length)
         }
         let decoded = image.decode(data,image.Caps { max_pixels:67108864 }) ?? fail problem("invalid material image")
+        normals.convert(i,mut decoded)?
         out.push_u32_le(decoded.w)
         out.push_u32_le(decoded.h)
         out.push_bytes(decoded.pixels)
-        if img.name is .Some(name) && std.text.ascii_lower_str(name).contains("_dx") { dx = true }
     }
-    if dx { warn_dx(mut e) }
+    for label in normals.labels {
+        e.warnings.push(Warning { code:"model.normal_dx",message:"Flipped DirectX normal map $label green channel for OpenGL (+Y)" })
+    }
     let limits = Vec.filled<u64>(doc.meshes.len(),257)
     let total = 0u64
     for skin in doc.skins {
@@ -273,9 +287,12 @@ fn compile_model(root: str, path: str, bytes: [u8], mut e: Entry, mut out: Vec<u
         }
         collision.emit(i,mut summary,mut out)
     }
+    cache_model(root,bytes,binary,uris,normals,mut e)?
+    let flipped = !normals.labels.is_empty()
+    let labels = std.json.encode(normals.labels)
     let tris = summary.indices/3
     let lod1 = summary.lods[1].to_f64()/tris.to_f64()
     let lod2 = summary.lods[2].to_f64()/tris.to_f64()
     let collision = std.text.join(summary.collision,",")
-    "{\"draws\":${summary.draws},\"materials\":${doc.materials.len()},\"vertices\":${summary.vertices},\"indices\":${summary.indices},\"generated_tangents\":${summary.generated},\"chunk_size\":${e.chunk_size},\"collision\":[$collision],\"lods\":[{\"ratio\":1,\"triangles\":$tris},{\"ratio\":$lod1,\"triangles\":${summary.lods[1]}},{\"ratio\":$lod2,\"triangles\":${summary.lods[2]}}]}"
+    "{\"draws\":${summary.draws},\"flipped_green_channel\":$flipped,\"flipped_normal_textures\":$labels,\"materials\":${doc.materials.len()},\"vertices\":${summary.vertices},\"indices\":${summary.indices},\"generated_tangents\":${summary.generated},\"chunk_size\":${e.chunk_size},\"collision\":[$collision],\"lods\":[{\"ratio\":1,\"triangles\":$tris},{\"ratio\":$lod1,\"triangles\":${summary.lods[1]}},{\"ratio\":$lod2,\"triangles\":${summary.lods[2]}}]}"
 }

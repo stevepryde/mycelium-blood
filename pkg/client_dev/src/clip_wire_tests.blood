@@ -55,3 +55,85 @@ test "clip worker reconstructs effects, animated actors and changing asset depen
     assert dst.paused && dst.water.is_none() && dst.bursts.is_empty()
     assert remote.resolve_bytes(image).is_none() && remote.resolve_bytes(shader).is_some()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn warm_clip(mut packet:Packet,f:mycelium.render.gpu.Presentation,request:mycelium.director.ViewRequest,
+    a:mycelium.render.AssetSource,mut dst:mycelium.render.gpu.Presentation,mut remote:mycelium.render.AssetSource) -> bool {
+    packet.encode(f,request,a)
+    decode_frame(packet.bytes[8..],mut dst,mut remote).is_some()
+}
+
+test "clip worker admits only referenced visual preloads and follows kit edits, repairs and discovery" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let bridge = mycelium.render.gpu.RenderBridge.new(sgl.r3d.UploadContext {device:1,queue:2},.Rgba8Unorm,[64;2],
+            mycelium.api.GraphicsSettings3d {preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:.Off})?
+        defer bridge.release()
+        let frame = mycelium.render.gpu.Frame {encoder:1,target:sgl.r3d.ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm}}
+        let request = mycelium.director.ViewRequest {camera:mycelium.render.gpu.Camera3d {},width:64,height:64}
+        let packet = Packet {}
+        let a = mycelium.render.AssetSource.new()
+        let remote = mycelium.render.AssetSource.new()
+        let f = mycelium.render.gpu.Presentation.new()
+        let dst = mycelium.render.gpu.Presentation.new()
+        let kit = mycelium.schema.AssetId.from_path("tile")
+        let path = "assets/materials/tile.mat.ron"
+        let map = "assets/textures/tile.png"
+        let audio = mycelium.schema.AssetId.from_path("music.wav")
+        f.preloads.push(mycelium.api.PreloadAsset3d.audio(audio))
+        f.preloads.push(mycelium.api.PreloadAsset3d.material(kit))
+        a.put(audio,b"audio")
+        a.put_path(path,std.slice.to_vec<u8>(r#"(normal_texture:Some("textures/tile.png"),flip_normal_green:true)"#))
+        a.put_path(map,mycelium.render.gpu.encode_png([128,42,207,255],1,1)?)
+        let sibling = "assets/tile_albedo.png"
+        a.put_path(sibling,mycelium.render.gpu.encode_png([51,22,7,255],1,1)?)
+        let upload = sgl.gpu_mock.Upload {}
+        packet.encode(f,request,a)
+        let _ = decode_frame(packet.bytes[8..],mut dst,mut remote).get()?
+        bridge.prepare(dst,remote,[],frame,[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert bridge.render_status().failed_uploads == 0 && upload.pixel == [128,213,207,255]
+        assert remote.resolve_bytes(audio).is_none() && remote.resolve_bytes(mycelium.schema.AssetId.from_path(sibling)).is_none()
+        let initial = remote.revision(kit)
+        let heap = std.perf.heap_allocs()
+        assert warm_clip(mut packet,f,request,a,mut dst,mut remote)
+        assert std.perf.heap_allocs() == heap
+        bridge.prepare(dst,remote,[],frame,[])?
+        assert bridge.render_status().upload_bytes == 0
+
+        a.put_path(map,b"invalid image")
+        packet.encode(f,request,a)
+        let _ = decode_frame(packet.bytes[8..],mut dst,mut remote).get()?
+        bridge.prepare(dst,remote,[],frame,[])?
+        assert bridge.render_status().failed_uploads == 1 && remote.revision(kit) == initial
+        a.put_path(map,mycelium.render.gpu.encode_png([128,64,220,255],1,1)?)
+        packet.encode(f,request,a)
+        let _ = decode_frame(packet.bytes[8..],mut dst,mut remote).get()?
+        bridge.prepare(dst,remote,[],frame,[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert bridge.render_status().failed_uploads == 0 && upload.pixel == [128,191,220,255]
+
+        a.put_path(path,b"(")
+        packet.encode(f,request,a)
+        let _ = decode_frame(packet.bytes[8..],mut dst,mut remote).get()?
+        bridge.prepare(dst,remote,[],frame,[])?
+        assert bridge.render_status().failed_uploads == 1
+        // Removing the descriptor exposes a stem with no payload of its own.
+        a.remove(mycelium.schema.AssetId.from_path(path))
+        packet.encode(f,request,a)
+        let _ = decode_frame(packet.bytes[8..],mut dst,mut remote).get()?
+        bridge.prepare(dst,remote,[],frame,[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert bridge.render_status().failed_uploads == 0 && upload.pixel == [51,22,7,255]
+        a.remove(mycelium.schema.AssetId.from_path(sibling))
+        packet.encode(f,request,a)
+        let _ = decode_frame(packet.bytes[8..],mut dst,mut remote).get()?
+        bridge.prepare(dst,remote,[],frame,[])?
+        assert bridge.render_status().failed_uploads == 1
+        f.preloads.clear()
+        packet.encode(f,request,a)
+        let _ = decode_frame(packet.bytes[8..],mut dst,mut remote).get()?
+        bridge.prepare(dst,remote,[],frame,[])?
+        assert bridge.render_status().failed_uploads == 0
+    }
+}

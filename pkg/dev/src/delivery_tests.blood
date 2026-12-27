@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn Host.test_ticket(h: Host, id: str) -> str {
+    h.state.with { mut s =>
+        if (try s.index(id)) is .Ok(i) { s.processes[i].proof.clone() } else { "" }
+    }
+}
+
+fn save_instruction(root: str, id: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let note = mycelium.protocol.DirectorAnnotation {
+        author: "human", id: id.clone(), kind: .Instruction, status: .Queued, text: text.clone(),
+    }
+    try {
+        std.sys.Fs.with_lock("$root/.mycelium/annotations.lock", .Exclusive) {
+            let store = load_notes(root)?
+            let _ = store.insert_annotation(note.clone())?
+            save_notes(root, store)?
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail problem("$path: $kind"),
+        mycelium.protocol.Error { message } => fail problem(message),
+        _ => ?,
+    }
+}
+
+fn fixture_executable(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, body)?
+    let fd = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+// Each host gets an isolated executable. The script itself observes cwd,
+// argv, stdin, process concurrency and ordering across game sockets.
+fn t3_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    fixture_executable("$root/fixture t3",r#"#!/bin/sh
+set -eu
+case "$*" in
+"thread list --json")
+    if [ -f offline ]; then touch unavailable; exit 1; fi
+    if [ -f child ]; then
+        echo '[{"threadId":"paint","projectId":"game"},{"parentThreadId":"paint","status":"running"}]'
+    elif [ -f fork ]; then
+        echo '[{"threadId":"paint","projectId":"game","settled":false},{"parentThreadId":"paint","relationshipToParent":"fork","status":"running"}]'
+    else
+        echo '[{"threadId":"paint","projectId":"game"},{"threadId":"other","projectId":"game"}]'
+    fi ;;
+"thread show paint --messages 0 --json"|"thread show other --messages 0 --json")
+    if [ -f child ]; then touch child-seen; fi
+    if [ -f mismatch ]; then
+        echo '{"thread":{"threadId":"paint","worktreePath":null,"projectId":"wrong","pendingRequestCount":0,"status":"completed"}}'
+    elif [ -f wrong-tree ] || { [ "$3" = other ] && [ -f other-tree ]; }; then
+        printf '{"thread":{"threadId":"%s","worktreePath":"/not-the-game","projectId":"game","pendingRequestCount":0,"status":"completed"}}\n' "$3"
+    elif [ -f question ] && [ "$3" = paint ]; then
+        run=turn-a
+        ids='["request-a"]'
+        if [ -f another-run ]; then run=turn-b; fi
+        if [ -f replacement ]; then ids='["request-b"]'; fi
+        if [ -f approval ]; then ids='[]'; fi
+        printf '{"thread":{"threadId":"paint","projectId":"game","worktreePath":null,"pendingRequestCount":1,"pendingQuestionRequestIds":%s,"status":"waiting","activeRunId":"%s"}}\n' "$ids" "$run"
+    elif [ -f failed ]; then
+        printf '{"thread":{"threadId":"%s","projectId":"game","worktreePath":"%s","pendingRequestCount":0,"activeRunId":null,"status":"failed","settled":false},"error":"previous turn failed"}\n' "$3" "$PWD"
+    elif [ -f preparing ]; then
+        printf '{"thread":{"threadId":"%s","projectId":"game","worktreePath":"%s","pendingRequestCount":0,"status":"preparing"}}\n' "$3" "$PWD"
+    else
+        printf '{"thread":{"threadId":"%s","projectId":"game","worktreePath":"%s","pendingRequestCount":0,"status":"completed"}}\n' "$3" "$PWD"
+    fi ;;
+"thread send paint - --wait --json"|"thread send other - --wait --json")
+    mkdir "$3-active" || { touch overlap; exit 1; }
+    trap 'rmdir "$3-active"' EXIT
+    cat > "$3.prompt"
+    cat "$3.prompt" >> "$3.sent"
+    echo >> "$3.sent"
+    if [ -f hold ] && [ "$3" = paint ]; then
+        touch started
+        attempts=0
+        while [ -f hold ]; do
+            attempts=$((attempts+1))
+            [ "$attempts" -lt 500 ] || exit 1
+            sleep 0.02
+        done
+    fi
+    if [ -f uncertain ]; then exit 1; fi
+    if [ -f ask ]; then
+        mv ask question
+        run=turn-a
+        if [ -f queued ]; then run=turn-b; fi
+        if [ -f another-run ]; then run=turn-b; fi
+        printf '{"threadId":"paint","status":"waiting","runId":"%s","reply":null,"error":null}\n' "$run"
+        exit 2
+    fi
+    if [ -f question ]; then
+        answer=Blue
+        if [ -f another-run ]; then answer=Satin; fi
+        if [ -f combined ]; then answer='Blue
+Include the handle'; fi
+        [ "$(cat "$3.prompt")" = "$answer" ] || { touch wrong-answer; exit 1; }
+        rm question
+    fi
+    printf '{"threadId":"%s","status":"completed","reply":"Painted."}\n' "$3" ;;
+*) exit 1 ;;
+esac
+"#)?
+    std.sys.Fs.make_dir_all("$root/.mycelium/cache/bin")?
+    fixture_executable("$root/.mycelium/cache/bin/demo",r#"#!/bin/sh
+set -eu
+test -n "$MYCELIUM_DIRECTOR_TICKET"
+touch ticket-present
+exec sleep 60
+"#)?
+}
+
+fn delivery_message(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> mycelium.protocol.HostMessage
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    loop {
+        let msg = game_read(fd, mut rx)?
+        if !(msg is .AgentStatus(_)) { return msg }
+    }
+}
+
+fn Host.attach_test_browser(h: Host, thread: str = "paint") -> u64 needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Error } {
+    let web = h.launch("web", "web", .External, false, thread)?
+    let proof = h.issue_browser_proof("web", web.url ?? "") ?? fail problem("no launch")
+    let hello = mycelium.protocol.Hello {role:"web",process_id:.Some("web"),title:"Preview"}
+    h.attach(hello, true, proof)?.1
+}
+
+test "Director delivery only treats a reply during send as an answer after the question is visible" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for scenario in ["late","visible","interrupted"] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let root = t.path()
+            t3_fixture(root)?
+            let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+            defer Host.release(move h)
+            h.t3_cli = "$root/fixture t3"
+            let epoch = h.attach_test_browser()?
+            defer h.detach("web",epoch)
+            h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Repaint the door"})))?
+            let id = load_notes(root)?.records()[0].id.clone()
+            let visible = scenario != "late"
+            if scenario == "interrupted" { std.sys.Fs.write_atomic("$root/uncertain","")? }
+            std.sys.Fs.write_atomic("$root/ask","")?
+            std.sys.Fs.write_atomic("$root/hold","")?
+            scope {
+                let task = fork { let _ = h.delivery_step("paint") }
+                defer std.tasks.Task.join_ok(move task)
+                defer std.sys.Fs.remove("$root/hold")?
+                wait_file("$root/started")?
+                if visible {
+                    let args = obj([("id",.Str(id.clone())),("revision",num(1)),("status",.Str("needs_input")),("reply",.Str("Which colour?"))])
+                    let _ = h.notes_tool("update_annotation",args)?
+                }
+                let revision = annotation(load_notes(root)?,id)?.revision
+                let text = if visible { "Blue" } else { "Include the handle" }
+                h.receive("web",epoch,.BrowserAnnotations(.Reply {id:id.clone(),revision,text}))?
+            }
+            let first = read_text("$root/paint.sent")?
+            if scenario == "interrupted" {
+                std.sys.Fs.remove("$root/uncertain")?
+                let _ = h.delivery_step("paint")
+                assert read_text("$root/paint.sent")? == first
+                let messages = h.take_outgoing("web",epoch)?
+                assert messages.any({ m => m is .DirectorDelivery {error:.Some(_),..} })
+                assert annotation(load_notes(root)?,id)?.replies[1].text == "Blue"
+                continue
+            }
+            if !visible {
+                let _ = h.delivery_step("paint")
+                assert read_text("$root/paint.sent")? == first
+                let waiting = annotation(load_notes(root)?,id)?
+                assert waiting.status == .NeedsInput && waiting.replies.len() == 2
+                assert waiting.replies[0].text == "Include the handle" && waiting.replies[1].text.contains("T3")
+                h.receive("web",epoch,.BrowserAnnotations(.Reply {id:id.clone(),revision:waiting.revision,text:"Blue"}))?
+            }
+            let _ = h.delivery_step("paint")
+            assert read_text("$root/paint.sent")? == "${first}Blue\n"
+            let done = annotation(load_notes(root)?,id)?
+            assert done.status == .Ready && done.replies.len() == (if visible { 3 } else { 4 })
+            if visible { assert done.replies[0].text == "Which colour?" }
+        }
+    }
+}
+
+test "Director delivery routes a follow-up submitted while a previous answer is in flight" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for second in [false,true] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let root = t.path()
+            t3_fixture(root)?
+            let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+            defer Host.release(move h)
+            h.t3_cli = "$root/fixture t3"
+            let epoch = h.attach_test_browser()?
+            defer h.detach("web",epoch)
+            std.sys.Fs.write_atomic("$root/ask","")?
+            h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Repaint the door"})))?
+            let _ = h.delivery_step("paint")
+            let question = load_notes(root)?.records()[0].clone()
+            let id = question.id.clone()
+            h.receive("web",epoch,.BrowserAnnotations(.Reply {id:id.clone(),revision:question.revision,text:"Blue"}))?
+            std.sys.Fs.write_atomic("$root/hold","")?
+            scope {
+                let task = fork { let _ = h.delivery_step("paint") }
+                defer std.tasks.Task.join_ok(move task)
+                defer std.sys.Fs.remove("$root/hold")?
+                wait_file("$root/started")?
+                assert read_text("$root/paint.prompt")? == "Blue"
+                if second {
+                    std.sys.Fs.write_atomic("$root/ask","")?
+                    std.sys.Fs.write_atomic("$root/another-run","")?
+                    let version = annotation(load_notes(root)?,id)?.revision
+                    let args = obj([("id",.Str(id.clone())),("revision",num(version)),("status",.Str("needs_input")),("reply",.Str("Which finish?"))])
+                    let _ = h.notes_tool("update_annotation",args)?
+                }
+                let revision = annotation(load_notes(root)?,id)?.revision
+                let text = if second { "Satin" } else { "Include the handle" }
+                h.receive("web",epoch,.BrowserAnnotations(.Reply {id:id.clone(),revision,text}))?
+            }
+            let _ = h.delivery_step("paint")
+            let prompt = read_text("$root/paint.prompt")?
+            if second { assert prompt == "Satin" }
+            else { assert prompt.contains("Repaint the door") && prompt.contains("Include the handle") }
+            assert annotation(load_notes(root)?,id)?.status == .Ready
+        }
+    }
+}
+
+test "Director delivery keeps a shared inbox reply on the asking thread across restarts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        std.sys.Fs.write_atomic("$root/ask","")?
+        for step in ["ask","other","retry"] {
+            let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+            defer Host.release(move h)
+            h.t3_cli = "$root/fixture t3"
+            let thread = if step == "other" { "other" } else { "paint" }
+            let epoch = h.attach_test_browser(thread)?
+            defer h.detach("web",epoch)
+            if step == "ask" {
+                h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Repaint the door"})))?
+                let _ = h.delivery_step(thread)
+                continue
+            }
+            let note = load_notes(root)?.records()[0].clone()
+            if step == "other" {
+                h.receive("web",epoch,.BrowserAnnotations(.Reply {id:note.id.clone(),revision:note.revision,text:"Blue"}))?
+                let _ = h.delivery_step(thread)
+                assert !std.sys.Fs.exists("$root/other.sent")?
+                let messages = h.take_outgoing("web",epoch)?
+                assert messages.any({ m => m is .DirectorDelivery {id,error:.Some(_)} && id == note.id })
+            } else {
+                h.receive("web",epoch,.BrowserAnnotations(.Retry {id:note.id.clone(),revision:note.revision}))?
+                let _ = h.delivery_step(thread)
+                assert read_text("$root/paint.prompt")? == "Blue"
+                assert annotation(load_notes(root)?,note.id)?.status == .Ready
+            }
+        }
+    }
+}
+
+test "Director delivery refuses a stale offline answer after reconnect and continues with independent work" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+        defer Host.release(move h)
+        h.t3_cli = "$root/fixture t3"
+        let epoch = h.attach_test_browser()?
+        defer h.detach("web",epoch)
+        std.sys.Fs.write_atomic("$root/ask","")?
+        h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Repaint the door"})))?
+        let _ = h.delivery_step("paint")
+        let question = load_notes(root)?.records()[0].clone()
+        let first = read_text("$root/paint.sent")?
+        std.sys.Fs.write_atomic("$root/offline","")?
+        h.receive("web",epoch,.BrowserAnnotations(.Reply {id:question.id.clone(),revision:question.revision,text:"Blue"}))?
+        let _ = h.delivery_step("paint")
+        assert std.sys.Fs.exists("$root/unavailable")?
+        let _ = h.take_outgoing("web",epoch)?
+        std.sys.Fs.remove("$root/question")?
+        std.sys.Fs.remove("$root/offline")?
+        let _ = h.delivery_step("paint")
+        let _ = h.delivery_step("paint")
+        assert read_text("$root/paint.sent")? == first
+        let rejected = h.take_outgoing("web",epoch)?
+        assert rejected.any({ m => m is .DirectorDelivery {id,error:.Some(_)} && id == question.id })
+        let saved = annotation(load_notes(root)?,question.id)?
+        assert saved.replies[1].text == "Blue"
+        // A retry must not answer someone else's question on the same thread.
+        std.sys.Fs.write_atomic("$root/question","")?
+        for marker in ["another-run","replacement","approval"] {
+            std.sys.Fs.write_atomic("$root/$marker","")?
+            h.receive("web",epoch,.BrowserAnnotations(.Retry {id:saved.id.clone(),revision:saved.revision}))?
+            let _ = h.delivery_step("paint")
+            let messages = h.take_outgoing("web",epoch)?
+            assert messages.any({ m => m is .DirectorDelivery {id,error:.Some(_)} && id == question.id })
+            assert read_text("$root/paint.sent")? == first
+            std.sys.Fs.remove("$root/$marker")?
+        }
+        std.sys.Fs.remove("$root/question")?
+        h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Fix the bench"})))?
+        let _ = h.delivery_step("paint")
+        assert read_text("$root/paint.prompt")?.contains("Fix the bench")
+        // After the agent confirms completion through MCP, a new explicit
+        // follow-up belongs to the normal FIFO, including after a restart.
+        let _ = h.notes_tool("update_annotation",progress_args(saved.id,saved.revision,"ready"))?
+        let ready = annotation(load_notes(root)?,saved.id)?
+        h.receive("web",epoch,.BrowserAnnotations(.Reply {id:ready.id.clone(),revision:ready.revision,text:"Add a brass handle"}))?
+        let _ = h.delivery_step("paint")
+        assert read_text("$root/paint.prompt")?.contains("Add a brass handle")
+    }
+}
+
+test "Director delivery authenticates native submissions and preserves human edits across a waiting CLI" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        let server = start_host(root, mycelium.protocol.EngineConfig { mcp_port:0, watchdog_ms: 10000 })?
+        defer RunningHost.close(move server)?
+        server.host.t3_cli = "$root/fixture t3"
+        let child = server.host.launch("demo", "standalone", .Recover)?
+        wait_file("$root/ticket-present")?
+        let ticket = server.host.test_ticket("demo")
+        let hello = game_hello()
+        hello.pid = child.pid
+        save_instruction(root, "human", "Repaint this door. $(touch injected)")?
+        save_instruction(root, "later", "Move the bench")?
+        scope {
+            let task = fork { server.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let addr = server.session.mcp_addr
+            let control = server.session.control_addr
+            let denied = connect_game(control, "", .Hello(hello.clone()))?
+            defer std.sys.Net.close_quiet(move denied)
+            let rejected = std.bytes.Bytes.new()
+            assert game_read(denied, mut rejected)? is .Refused(_)
+            let fd = connect_game(control, "", .BrowserHello { hello, proof: ticket.clone() })?
+            defer std.sys.Net.close_quiet(move fd)
+            let rx = std.bytes.Bytes.new()
+            assert game_read(fd, mut rx)? is .Welcome
+            let instruction = mycelium.protocol.GameMessage.DirectorInstruction { id:"human", revision:1, ticket:ticket.clone() }
+            game_send(fd, instruction)?
+            assert delivery_message(fd, mut rx)? is .DirectorDelivery { error:.Some(e),.. } && e.contains("saved")
+            let route = json(r#"{"role":"standalone","name":"demo","director_thread":"paint"}"#)?
+            let attached = data(addr, "start_process", route)?
+            assert field(attached,"director_bound") == .Bool(true) && field(attached,"pid").as_u64() == .Some((child.pid ?? 0).to_u64())
+            assert !data(addr,"list_processes",obj([]))?.encode().contains(ticket)
+            let rule = data(addr,"add_annotation",json(r#"{"text":"Never move the tower","kind":"rule"}"#)?)?
+            assert delivery_message(fd,mut rx)? is .FilesChanged(paths) && paths.contains("world.annotations.json")
+            for bad in [
+                mycelium.protocol.GameMessage.DirectorInstruction { id:"human", revision:1, ticket:"forged" },
+                .DirectorInstruction { id:"human", revision:2, ticket:ticket.clone() },
+                .DirectorInstruction { id:string(rule,"id"), revision:1, ticket:ticket.clone() },
+            ] {
+                game_send(fd,bad)?
+                assert delivery_message(fd, mut rx)? is .DirectorDelivery { error:.Some(_),.. }
+            }
+            assert !std.sys.Fs.exists("$root/paint.sent")?
+            std.sys.Fs.write_atomic("$root/hold","")?
+            game_send(fd,instruction)?
+            wait_file("$root/started")?
+            let first = read_text("$root/paint.prompt")?
+            assert first.contains("Repaint this door. $(touch injected)") && !std.sys.Fs.exists("$root/injected")?
+            game_send(fd,instruction)?
+            game_send(fd,.DirectorInstruction { id:"later", revision:1, ticket:ticket.clone() })?
+            loop {
+                let msg = game_read(fd,mut rx)?
+                if msg is .AgentStatus(status) && status.connection == .Busy && status.queued == 1 { break }
+            }
+            assert field(invoke(addr,"update_annotation",progress_args("later",1,"working"))?,"isError") == .Bool(true)
+            let other = json(r#"{"role":"standalone","name":"demo","director_thread":"other"}"#)?
+            assert field(invoke(addr,"start_process",other)?,"isError") == .Bool(true)
+            // A waiting send on one thread cannot stall another thread.
+            let web = server.host.launch("review","web",.External,false,"other")?
+            let proof = server.host.issue_browser_proof("web", web.url ?? "") ?? fail problem("no browser proof")
+            let greeting = mycelium.protocol.Hello {role:"web",process_id:.Some("review"),title:"Review"}
+            let browser = connect_game(control,server.host.web_origin,.BrowserHello {hello:greeting,proof})?
+            defer std.sys.Net.close_quiet(move browser)
+            let inbox = std.bytes.Bytes.new()
+            assert game_read(browser,mut inbox)? is .Welcome
+            assert game_read(browser,mut inbox)? is .Content(_)
+            game_send(browser, .BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Another thread"})))?
+            assert delivery_message(browser,mut inbox)? is .BrowserAnnotations {result:.Ok(_),..}
+            assert delivery_message(browser,mut inbox)? is .DirectorDelivery {error:.None,..}
+            assert read_text("$root/other.sent")?.contains("Another thread")
+            let progress = json(r#"{"id":"human","revision":1,"status":"working","reply":"Mixing paint"}"#)?
+            let _ = data(addr,"update_annotation",progress)?
+            assert delivery_message(fd,mut rx)? is .FilesChanged(paths) && paths.contains("world.annotations.json")
+            let undo: Option<Undo> = .None
+            let (deleted,_) = browser_notes(root,mut undo,.Delete { id:"later",revision:1 })
+            assert deleted is .BrowserAnnotations { result:.Ok(_),.. }
+            std.sys.Fs.remove("$root/hold")?
+            assert delivery_message(fd,mut rx)? is .DirectorDelivery { id:"human",error:.None }
+            assert delivery_message(fd,mut rx)? is .DirectorDelivery { id:"later",error:.Some(_) }
+            let actual = annotation(load_notes(root)?,"human")?
+            assert actual.status == .Ready && actual.replies[0].text == "Mixing paint" && actual.replies[1].text == "Painted."
+            assert read_text("$root/paint.sent")? == "$first\n" && !std.sys.Fs.exists("$root/overlap")?
+            // A late CLI reply must not reopen a human resolution.
+            std.sys.Fs.remove("$root/started")?
+            std.sys.Fs.write_atomic("$root/hold","")?
+            save_instruction(root,"reviewed","Use cedar")?
+            game_send(fd,.DirectorInstruction { id:"reviewed",revision:1,ticket:ticket.clone() })?
+            wait_file("$root/started")?
+            let (resolved,_) = browser_notes(root,mut undo,.Resolve {id:"reviewed",revision:1})
+            assert resolved is .BrowserAnnotations {result:.Ok(_),..}
+            std.sys.Fs.remove("$root/hold")?
+            assert delivery_message(fd,mut rx)? is .DirectorDelivery {id:"reviewed",error:.None}
+            let reviewed = annotation(load_notes(root)?,"reviewed")?
+            assert reviewed.status == .Resolved && reviewed.replies.is_empty()
+            let _ = data(addr,"start_process",other)?
+            save_instruction(root,"again","New route")?
+            game_send(fd,.DirectorInstruction { id:"again",revision:1,ticket:ticket.clone() })?
+            assert delivery_message(fd,mut rx)? is .DirectorDelivery { id:"again",error:.None }
+            assert read_text("$root/other.sent")?.contains("New route")
+        }
+    }
+}
+
+test "Director delivery answers only its active question after host restart and then drains the FIFO" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        std.sys.Fs.make_dir_all("$root/.mycelium/web/web")?
+        std.sys.Fs.write_atomic("$root/.mycelium/web/web/index.html",web_page("Game",true))?
+        std.sys.Fs.write_atomic("$root/ask","")?
+        for asking in [true,false] {
+            let server = start_host(root, mycelium.protocol.EngineConfig {mcp_port:0})?
+            defer RunningHost.close(move server)?
+            server.host.t3_cli = "$root/fixture t3"
+            let web = server.host.launch("web","web",.External,false,"paint")?
+            scope {
+                let task = fork { server.run() }
+                defer std.tasks.Task.join_ok(move task)
+                defer server.host.shutdown()
+                let proof = browser_launch_proof(server,web.url ?? "")?
+                let hello = mycelium.protocol.Hello {role:"web",process_id:.Some("web"),title:"Preview"}
+                let fd = connect_game(server.session.control_addr,server.host.web_origin,.BrowserHello { hello,proof })?
+                defer std.sys.Net.close_quiet(move fd)
+                let rx = std.bytes.Bytes.new()
+                assert game_read(fd,mut rx)? is .Welcome
+                assert game_read(fd,mut rx)? is .Content(_)
+                let text = if asking { "Repaint the door" } else { "Fix the bench" }
+                game_send(fd,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text})))?
+                assert delivery_message(fd,mut rx)? is .BrowserAnnotations {result:.Ok(_),..}
+                if asking {
+                    assert delivery_message(fd,mut rx)? is .DirectorDelivery {error:.None,..}
+                    let store = load_notes(root)?
+                    assert store.records()[0].status == .NeedsInput && store.records()[0].replies[0].text.contains("T3")
+                } else {
+                    loop {
+                        let msg = game_read(fd,mut rx)?
+                        if msg is .AgentStatus(s) && s.connection == .NeedsInput && s.queued == 1 { break }
+                    }
+                    let store = load_notes(root)?
+                    let question = store.records()[0]
+                    let next = store.records()[1]
+                    game_send(fd,.BrowserAnnotations(.Reply { id:question.id.clone(),revision:question.revision,text:"Blue" }))?
+                    assert delivery_message(fd,mut rx)? is .BrowserAnnotations {result:.Ok(_),..}
+                    assert delivery_message(fd,mut rx)? is .DirectorDelivery {id,error:.None} && id == question.id
+                    assert delivery_message(fd,mut rx)? is .DirectorDelivery {id,error:.None} && id == next.id
+                    let final_store = load_notes(root)?
+                    assert final_store.records()[0].status == .Ready && final_store.records()[0].replies[2].text == "Painted."
+                    assert final_store.records()[1].status == .Ready && read_text("$root/paint.prompt")?.contains("Fix the bench")
+                    assert !std.sys.Fs.exists("$root/wrong-answer")?
+                }
+            }
+        }
+    }
+}
+
+test "Director delivery waits out offline and busy probes, rejects mismatches and never retries uncertain sends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost", "http://localhost")?
+        defer Host.release(move h)
+        h.t3_cli = "$root/fixture t3"
+        let epoch = h.attach_test_browser()?
+        defer h.detach("web", epoch)
+        std.sys.Fs.write_atomic("$root/other-tree","")?
+        for invalid in ["-help","two words","","missing","other"] {
+            assert (try h.start_process("web", "web", false, .Some(invalid.clone()))).is_err()
+        }
+        std.sys.Fs.remove("$root/other-tree")?
+        for marker in ["wrong-tree","mismatch"] {
+            std.sys.Fs.write_atomic("$root/$marker","")?
+            h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Change me"})))?
+            let _ = h.delivery_step("paint")
+            let messages = h.take_outgoing("web",epoch)?
+            assert messages.any({ msg => msg is .DirectorDelivery {error:.Some(_),..} })
+            std.sys.Fs.remove("$root/$marker")?
+        }
+        h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Try once"})))?
+        for marker in ["offline","child"] {
+            std.sys.Fs.write_atomic("$root/$marker","")?
+            let _ = h.delivery_step("paint")
+            assert std.sys.Fs.exists(if marker == "offline" { "$root/unavailable" } else { "$root/child-seen" })?
+            assert !std.sys.Fs.exists("$root/paint.sent")?
+            std.sys.Fs.remove("$root/$marker")?
+        }
+        std.sys.Fs.write_atomic("$root/uncertain","")?
+        let _ = h.delivery_step("paint")
+        let messages = h.take_outgoing("web",epoch)?
+        assert messages.any({ msg => msg is .DirectorDelivery {error:.Some(_),..} })
+        let original = read_text("$root/paint.sent")?
+        assert original.contains("Try once") && !original.contains("Change me")
+        std.sys.Fs.remove("$root/uncertain")?
+        let _ = h.delivery_step("paint")
+        assert read_text("$root/paint.sent")? == original
+        std.sys.Fs.write_atomic("$root/ask","")?
+        std.sys.Fs.write_atomic("$root/queued","")?
+        h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Ask me"})))?
+        let _ = h.delivery_step("paint")
+        let denied = h.take_outgoing("web",epoch)?
+        assert denied.any({ msg => msg is .DirectorDelivery {error:.Some(_),..} })
+        let store = load_notes(root)?
+        let note = store.records()[store.records().len()-1]
+        assert note.status == .Queued && std.sys.Fs.exists("$root/question")?
+    }
+}

@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.host_dev
+
+// Never interpolate editor text into a command line. Clipboard access is
+// confined to explicit copy/cut/paste gestures in the native dev client.
+fn clipboard_command(copy:bool) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(if copy { "pbcopy" } else { "pbpaste" })
+    if std.os.target() == .Windows {
+        cmd = std.sys.command("powershell.exe")
+        cmd.args = ["-NoProfile","-NonInteractive","-Command",if copy {
+            "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+        } else {
+            r#"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::Write((Get-Clipboard -Raw))"#
+        }]
+    } else if std.os.target() != .MacOs {
+        if std.sys.Env.var("WAYLAND_DISPLAY").is_some() {
+            cmd = std.sys.command(if copy { "wl-copy" } else { "wl-paste" })
+            if !copy { cmd.args = ["--no-newline"] }
+        } else {
+            cmd = std.sys.command("xclip")
+            cmd.args = ["-selection","clipboard",if copy { "-in" } else { "-out" }]
+        }
+    }
+    std.sys.timeout(mut cmd,2000000000)
+    move cmd
+}
+
+fn copy_text(text:str) -> bool needs { std.sys.Env,std.sys.Process } {
+    let cmd = clipboard_command(true)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.stdout = .Null
+    let child = std.sys.spawn_io(cmd,options) ?? return false
+    defer child.abort()
+    if (try child.write_all(text)).is_err() { return false }
+    child.close_stdin()
+    (try child.wait_within(2000000000)) is .Ok(.Some(.Code(0)))
+}
+
+fn read_clipboard() -> Option<str> needs { std.sys.Env,std.sys.Process } {
+    if (try std.sys.run_bytes(clipboard_command(false),1048576)) is .Ok(out) &&
+        !out.timed_out && !out.truncated && out.status == .Code(0) {
+        if (try std.text.from_utf8_slice(out.stdout)) is .Ok(value) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+// The user can paste and submit in the same event batch. Prime only for
+// an explicit shortcut, leaving key ordering and insertion to the editor.
+fn prime_clipboard(mut dev:mycelium.client_dev.DevSession,events:[mycelium.client.Event]) needs { std.sys.Env,std.sys.Process } {
+    // A pointer or key earlier in this batch can open a text field.
+    let director = dev.director.mode != .Playing
+    let ctrl = dev.has_control_down()
+    for event in events {
+        if event is .Key {token,down,repeat} {
+            if token is .ControlLeft | .ControlRight | .SuperLeft | .SuperRight { ctrl = down }
+            if token == .Tab && down && !repeat { director = true }
+            if director && token == .KeyV && ctrl && down && !repeat {
+                if read_clipboard() is .Some(text) { dev.prime_paste(text) }
+                return
+            }
+        }
+    }
+}
+
+fn service_clipboard(mut dev:mycelium.client_dev.DevSession) needs { std.sys.Env,std.sys.Process } {
+    if dev.take_clipboard_text() is .Some(text) && !copy_text(text) { dev.director.editor.error = "Copy failed" }
+    if !dev.take_paste_request() { return }
+    if read_clipboard() is .Some(text) { dev.text(text) }
+    else { dev.director.editor.error = "Paste failed" }
+}

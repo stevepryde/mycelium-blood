@@ -17,11 +17,13 @@ fn pin_at(s: mycelium.sim.Simulation, hit: mycelium.render.gpu.PickHit) -> mycel
     let size = s.world.chunk_size().to_f64()
     let pin = mycelium.protocol.DirectorPin {
         chunk: p.chunk, local_pos: p.local, normal: hit.normal, lineage: origin(s,hit.lineage),
+        nav_island:s.nav.anchor_island(p),walkable:hit.normal.y >= 0.7,
         global_pos: .Some([p.chunk.x.to_f64()*size+p.local.x.to_f64(),p.chunk.y.to_f64()*size+p.local.y.to_f64(),
             p.chunk.z.to_f64()*size+p.local.z.to_f64()]),
     }
     if hit.entity is .Some(id) {
         pin.entity = .Some(id.raw())
+        pin.world_aabb = s.hierarchy.anchor_bounds(s.world,id)
         let m = s.world.manifest()
         let syms = s.world.symbols()
         let fields = std.json.object()
@@ -38,53 +40,293 @@ fn pin_at(s: mycelium.sim.Simulation, hit: mycelium.render.gpu.PickHit) -> mycel
     }
     move pin
 }
+priv fn mesh(w:mycelium.ecs.World,id:mycelium.schema.EntityId) -> Option<mycelium.schema.AssetId> {
+    let cid = w.resolve_id("mesh3d")?
+    let bytes = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+    if !w.read_raw(id,cid,mut bytes) { return .None }
+    .Some(mycelium.api.Mesh3d.read_bytes(bytes).asset)
+}
+pub fn Director.enrich(mut d:Director,s:mycelium.sim.Simulation,assets:mycelium.render.AssetSource) {
+    for i in d.saved_pins..d.pins.len() {
+        let .Some(raw) = d.pins[i].entity else { continue }
+        let id = mycelium.schema.EntityId.from_raw(raw) ?? continue
+        if mesh(s.world,id) is .Some(key) && assets.asset_path(key) is .Some(path) {
+            d.pins[i].asset_path = .Some(path.to_owned())
+        }
+    }
+}
+
+priv fn nearby(s:mycelium.sim.Simulation,p:mycelium.protocol.DirectorPin,id:mycelium.schema.EntityId) -> bool {
+    if p.world_aabb is .Some(old) {
+        let .Some(box) = s.hierarchy.anchor_bounds(s.world,id) else { return false }
+        return box[0].add(box[1]).sub(old[0].add(old[1])).scale(0.5).length_sq() < 0.01
+    }
+    let .Some(pos) = s.hierarchy.world_pos(id) else { return false }
+    pos.distance_squared_to(mycelium.api.WorldPos3d {chunk:p.chunk,local:p.local_pos},s.world.chunk_size()) < 0.01
+}
+/// Keep the captured components and IDs on disk. Only the tool-facing copy
+/// follows a replacement instance, and ambiguous matches stay unresolved.
+priv fn resolve_anchor(s:mycelium.sim.Simulation,p:mycelium.protocol.DirectorPin,ids:[mycelium.schema.EntityId]) -> Option<u64> {
+    let original = p.entity?
+    if p.lineage == .Dynamic && p.asset_path.is_none() {
+        let id = mycelium.schema.EntityId.from_raw(original)?
+        if s.world.header(id).is_some() && nearby(s,p,id) { return .Some(original) }
+        return .None
+    }
+    let matches = 0u64
+    let candidate:Option<u64> = .None
+    let matched:Option<u64> = .None
+    for id in ids {
+        let .Some(h) = s.world.header(id) else { continue }
+        if p.lineage != .Dynamic {
+            if origin(s,h.lineage) != p.lineage { continue }
+        } else if p.asset_path is .Some(path) {
+            let .Some(key) = mesh(s.world,id) else { continue }
+            if mycelium.schema.AssetId.from_path(path) != key &&
+                (!path.starts_with("assets/") || mycelium.schema.AssetId.from_path(path[7..]) != key) { continue }
+        }
+        candidate = .Some(id.raw())
+        matches += 1
+        if nearby(s,p,id) {
+            if matched.is_some() { return .None }
+            matched = .Some(id.raw())
+        }
+    }
+    if matches == 1 { candidate } else { matched }
+}
+pub fn Director.bind_anchors(mut d:Director,s:mycelium.sim.Simulation) {
+    if d.saved_pins == 0 { return }
+    let ids = s.world.entities()
+    let i = 0u64
+    for n in d.annotations {
+        for p in n.pins {
+            d.pins[i].entity = resolve_anchor(s,p,ids)
+            i += 1
+        }
+    }
+}
 fn read(path: str) -> str needs { std.sys.Fs } fails { Error } {
     try { std.sys.Fs.read_text(path)? } catch { _ => fail invalid("cannot read $path") }
 }
 fn write(path: str, text: str) needs { std.sys.Fs } fails { Error } {
     try { std.sys.Fs.write_atomic(path,text)? } catch { _ => fail invalid("cannot write $path") }
 }
-fn Director.save(mut d: Director, root: str, kind: mycelium.protocol.AnnotationKind,
-    id: str, revision: u64, text: str, tick: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn path_parts(move path: str) -> Vec<str> { path.split("/") }
+
+struct Undo {
+    id:str, after:Option<u64>, before:Option<mycelium.protocol.DirectorAnnotation>,
+}
+pub fn Director.can_undo(d:Director) -> bool { !d.undo.is_empty() }
+pub fn Director.opened(d:Director) -> Option<view mycelium.protocol.DirectorAnnotation> {
+    for i in 0..d.annotations.len() {
+        if d.annotations[i].id == d.editor.opened { return d.annotations.get_view(i) }
+    }
+    .None
+}
+pub fn Director.refresh_annotations(mut d:Director,root:str) needs { std.sys.Fs } fails { Error } {
+    let path = project_path(root,"world.annotations.json")?
+    let data = if std.sys.Fs.exists(path) ?? fail invalid("annotation read failed") { read(path)? } else { "[]" }
+    d.annotations = try { mycelium.protocol.parse_annotations_json(data)? }
+        catch { e => fail invalid(e.message.clone()) }
+    let _ = d.sync_anchors(d.editor.panel == .Compose)
+    // The version an edit or reply started against is immutable.
+    if d.editor.panel == .Detail && d.opened() is .Some(note) { d.editor.revision = note.revision }
+}
+// The shared store treats a leading @ as optional when assigning labels.
+fn same_label(a:str,b:str) -> bool {
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() && a.byte(i) == '@' { i += 1 }
+    while j < b.len() && b.byte(j) == '@' { j += 1 }
+    a[i..] == b[j..]
+}
+priv fn Director.claimed(d:Director,name:str) -> bool {
+    for p in d.pins[..d.saved_pins] { if same_label(p.name,name) { return true } }
+    for z in d.zones[..d.saved_zones] { if same_label(z.name,name) { return true } }
+    false
+}
+fn Director.sync_anchors(mut d:Director,keep_draft:bool) -> bool {
+    let old_pins = std.mem.replace(mut d.pins,[])
+    let old_zones = std.mem.replace(mut d.zones,[])
+    for note in d.annotations {
+        for p in note.pins { d.pins.push(p.clone()) }
+        if note.zone is .Some(z) { d.zones.push(z.clone()) }
+    }
+    let pins = d.saved_pins
+    let zones = d.saved_zones
+    d.saved_pins = d.pins.len()
+    d.saved_zones = d.zones.len()
+    if !keep_draft { return false }
+    // Reserve every draft label before resolving collisions. Removing an
+    // earlier selection must not renumber a later pin mentioned in the draft.
+    for i in pins..old_pins.len() { d.pins.push(old_pins[i].clone()) }
+    for i in zones..old_zones.len() { d.zones.push(old_zones[i].clone()) }
+    let changed = false
+    for i in d.saved_pins..d.pins.len() {
+        if !d.claimed(d.pins[i].name) { continue }
+        let next = d.available_name("")
+        d.editor.relabel(d.pins[i].name,next)
+        d.pins[i].name = move next
+        changed = true
+    }
+    for i in d.saved_zones..d.zones.len() {
+        if !d.claimed(d.zones[i].name) { continue }
+        let next = d.available_name("zone_")
+        d.editor.relabel(d.zones[i].name,next)
+        d.zones[i].name = move next
+        changed = true
+    }
+    changed
+}
+pub fn Director.jump(mut d:Director) fails { Error } {
+    let .Some(n) = d.opened() else { fail invalid("Annotation removed") }
+    if n.camera_forward == math.Vec3.ZERO {
+        if n.pins.is_empty() { fail invalid("No saved view") }
+        let target = mycelium.api.WorldPos3d {chunk:n.pins[0].chunk,local:n.pins[0].local_pos}
+        d.flight = Flight {}
+        d.approach(target,4.0)
+        return
+    }
+    let dir = n.camera_forward
+    let fov = n.fov_y_degrees
+    let chunk = n.camera_chunk
+    d.camera.pose.local.position = n.camera_local
+    d.camera.pose.chunk = chunk
+    if fov > 0.0 && fov < 180.0 { d.camera.lens.fov_y_degrees = fov }
+    d.angles(dir)
+    d.look(0.0,0.0)
+    d.flight = Flight {}
+}
+priv fn Director.anchor(d:Director,id:str,kind:mycelium.protocol.AnnotationKind,text:str,tick:u64,screenshot:Option<str>) -> mycelium.protocol.DirectorAnnotation {
+    let note = mycelium.protocol.DirectorAnnotation {
+        id:id.clone(), kind, text:text.clone(), tick, author:"human",
+        status:if kind == .Instruction { .Queued } else { .Saved },
+        pins:d.pins[d.saved_pins..].to_vec(), camera_chunk:d.camera.pose.chunk, camera_local:d.camera.pose.local.position,
+        camera_forward:d.forward(), fov_y_degrees:d.camera.lens.fov_y_degrees, screenshot_path:screenshot.clone(),
+    }
+    if d.zones.len() > d.saved_zones { note.zone = .Some(d.zones[d.zones.len()-1].clone()) }
+    if d.attach_clip && !d.clips.is_empty() { note.clip = .Some(d.clips[d.clips.len()-1].clone()) }
+    move note
+}
+/// Use the same lock and revision check as agent writes. Only publish the new
+/// cache and undo entry once both encoding and atomic replacement succeeded.
+priv fn Director.change(mut d:Director,root:str,command:Action,id:str,rev:u64,text:str,tick:u64,screenshot:Option<str>,create:bool,tape:Option<str> = .None)
+    -> u64 needs { std.sys.Fs } fails { Error } {
     let lock = project_path(root,".mycelium/annotations.lock",true)?
     try {
         std.sys.Fs.with_lock(lock,.Exclusive) {
-            d.save_locked(project_path(root,"world.annotations.json")?,kind,id,revision,text,tick)?
+            let path = project_path(root,"world.annotations.json")?
+            let data = if std.sys.Fs.exists(path) ?? fail invalid("annotation read failed") { read(path)? } else { "[]" }
+            let store = mycelium.protocol.AnnotationStore.from_json(data)?
+            let before:Option<mycelium.protocol.DirectorAnnotation> = .None
+            for n in store.records() {
+                if n.id == id && n.revision == rev { before = .Some(n.clone()); break }
+            }
+            let after:Option<u64> = .None
+            if command == .Undo {
+                let .Some(last) = d.undo.get_view(std.u64.saturating_sub(d.undo.len(),1)) else { fail invalid("Nothing to undo") }
+                if last.before is .Some(old) {
+                    let restored = if last.after is .Some(version) { store.replace_annotation(last.id,version,old.clone())? }
+                        else { store.insert_annotation(old.clone())? }
+                    after = .Some(restored.revision)
+                } else { store.remove_annotation(last.id,last.after ?? fail invalid("Nothing to undo"))? }
+            } else if command is .Save {kind} && create {
+                // Catch an agent write that raced the last refresh. Keep the
+                // edited draft open for review before the new labels are sent.
+                if d.editor.panel == .Compose {
+                    d.annotations.clear()
+                    for n in store.records() { d.annotations.push(n.clone()) }
+                    if d.sync_anchors(true) { fail invalid(d.editor.error.clone()) }
+                }
+                let fresh = d.anchor(id,kind,text,tick,screenshot)
+                fresh.tape_path = tape.clone()
+                after = .Some(store.insert_annotation(move fresh)?.revision)
+            } else {
+                let .Some(previous) = before else { fail invalid("Annotation changed or removed. Refresh and reopen it.") }
+                if command == .Delete { store.remove_annotation(id,rev)? }
+                else {
+                    let next = previous.clone()
+                    match command {
+                        .Save {kind} if kind != .Instruction && next.kind != .Instruction => {
+                            next.text = text.clone()
+                            next.kind = kind
+                            next.author = "human"
+                        },
+                        .Reply if next.kind == .Instruction => {
+                            if text.trim().is_empty() { fail invalid("Empty reply") }
+                            next.replies.push(mycelium.protocol.AnnotationReply {author:"human",text:text.clone()})
+                            next.status = .Queued
+                        },
+                        .Resolve if next.kind == .Instruction => next.status = .Resolved,
+                        _ => fail invalid("Unavailable annotation action"),
+                    }
+                    after = .Some(store.replace_annotation(id,rev,move next)?.revision)
+                }
+            }
+            write(path,mycelium.protocol.encode_annotations_json(store.records())?)?
+            d.annotations.clear()
+            for n in store.records() { d.annotations.push(n.clone()) }
+            let _ = d.sync_anchors(false)
+            if command == .Undo {
+                if d.undo.try_pop() is .Some(last) && last.before is .Some(old) {
+                    let i = d.undo.len()
+                    while i > 0 {
+                        i -= 1
+                        if d.undo[i].id == last.id {
+                            if d.undo[i].after == .Some(old.revision) { d.undo[i].after = after }
+                            break
+                        }
+                    }
+                }
+            } else { d.undo.push(Undo {id:id.clone(),before:move before,after}) }
+            after ?? 0
         }?
-    } catch { std.sys.IoError {..} => fail invalid("annotation lock failed"), _ => ? }
-}
-priv fn Director.save_locked(mut d:Director,path:str,kind:mycelium.protocol.AnnotationKind,id:str,revision:u64,text:str,tick:u64)
-    -> u64 needs { std.sys.Fs } fails { Error } {
-    let before = if std.sys.Fs.exists(path) ?? fail invalid("annotation read failed") { read(path)? } else { "[]" }
-    let note = mycelium.protocol.DirectorAnnotation {
-        id: id.clone(), kind, text: text.clone(), tick, author: "director",
-        status: if kind == .Instruction { .Queued } else { .Saved },
-        pins: d.pins.clone(), camera_chunk: d.camera.pose.chunk, camera_local: d.camera.pose.local.position,
-        camera_forward: d.forward(), fov_y_degrees: d.camera.lens.fov_y_degrees,
+    } catch {
+        std.sys.IoError {..} => fail invalid("annotation lock failed"),
+        mycelium.protocol.Error {message} => fail invalid(message.clone()),
+        _ => ?,
     }
-    if !d.zones.is_empty() { note.zone = .Some(d.zones[d.zones.len()-1].clone()) }
-    if !d.clips.is_empty() { note.clip = .Some(d.clips[d.clips.len()-1].clone()) }
-    try {
-        let store = mycelium.protocol.AnnotationStore.from_json(before)?
-        let saved = if revision == 0 { store.insert_annotation(move note)? } else { store.replace_annotation(id,revision,move note)? }
-        let content = mycelium.protocol.encode_annotations_json(store.records())?
-        write(path,content)?
-        d.annotations.clear()
-        for n in store.records() { d.annotations.push(n.clone()) }
-        d.composer = false
-        saved.revision
-    } catch { mycelium.protocol.Error { message } => fail invalid(message.clone()), _ => ? }
 }
-pub fn Director.save_note(mut d: Director, root: str, id: str, revision: u64, text: str, tick: u64) needs { std.sys.Fs } fails { Error } {
-    let _ = d.save(root,.Note,id,revision,text,tick)?
+pub fn Director.save_note(mut d:Director,root:str,id:str,revision:u64,text:str,tick:u64) needs { std.sys.Fs } fails { Error } {
+    let _ = d.change(root,.Save {kind:.Note},id,revision,text,tick,.None,revision == 0)?
 }
-pub fn Director.save_rule(mut d: Director, root: str, id: str, revision: u64, text: str, tick: u64) needs { std.sys.Fs } fails { Error } {
-    let _ = d.save(root,.Rule,id,revision,text,tick)?
+pub fn Director.save_rule(mut d:Director,root:str,id:str,revision:u64,text:str,tick:u64) needs { std.sys.Fs } fails { Error } {
+    let _ = d.change(root,.Save {kind:.Rule},id,revision,text,tick,.None,revision == 0)?
 }
-pub fn Director.submit_instruction(mut d: Director, root: str, tick: u64, id: str, ticket: str, text: str)
+pub fn Director.submit_instruction(mut d:Director,root:str,tick:u64,id:str,ticket:str,text:str)
     -> mycelium.protocol.GameMessage needs { std.sys.Fs } fails { Error } {
-    let revision = d.save(root,.Instruction,id,0,text,tick)?
-    .DirectorInstruction { revision, ticket: ticket.clone(), id: id.clone() }
+    let revision = d.change(root,.Save {kind:.Instruction},id,0,text,tick,.None,true)?
+    .DirectorInstruction {revision,ticket:ticket.clone(),id:id.clone()}
 }
-
-priv fn path_parts(move path: str) -> Vec<str> { path.split("/") }
+pub fn Director.apply_annotation(mut d:Director,root:str,action:Action,new_id:str,tick:u64,ticket:str,screenshot:Option<str>,tape:Option<str> = .None)
+    -> Option<mycelium.protocol.GameMessage> needs { std.sys.Fs } fails { Error } {
+    // A retry must not mint a new delivery identity while the original run
+    // may already be active. The receiver checks the revision again on claim.
+    if action == .Retry {
+        let revision = d.editor.revision
+        d.refresh_annotations(root)?
+        let .Some(note) = d.opened() else { fail invalid("Annotation removed") }
+        if note.revision != revision || note.kind != .Instruction || note.status != .Queued {
+            fail invalid("This request is no longer queued at this revision")
+        }
+        return .Some(.DirectorInstruction {id:note.id.clone(),revision,ticket:ticket.clone()})
+    }
+    let create = d.editor.panel == .Compose && action is .Save {..}
+    let id = if create { new_id.clone() } else { d.editor.opened.clone() }
+    let command = if d.editor.panel == .Reply && action is .Save {..} { Action.Reply } else { action }
+    let text = d.editor.draft.clone()
+    let revision = d.change(root,command,id,if create { 0 } else { d.editor.revision },text,tick,screenshot,create,tape)?
+    if create || command == .Delete || command == .Undo {
+        d.editor.close()
+        d.editor.inbox = !create
+        d.attach_clip = false
+    } else {
+        d.editor.reset()
+        d.editor.panel = .Detail
+        d.editor.revision = revision
+    }
+    if command is .Reply | .Save {kind:.Instruction} {
+        return .Some(.DirectorInstruction {revision,ticket:ticket.clone(),id})
+    }
+    .None
+}

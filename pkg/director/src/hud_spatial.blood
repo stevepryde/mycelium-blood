@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director.gpu
+
+struct Projection {
+    eye:mycelium.api.WorldPos3d, rotation:math.Quat, center:math.Vec2, focal:f32, near:f32, chunk_size:f32, orthographic:bool,
+    white:sgl.r2d.Handle<sgl.r2d.Texture>,
+}
+fn Projection.point(p:Projection,relative:math.Vec3) -> Option<math.Vec2> {
+    let v = p.rotation.mul_vec3(relative)
+    if -v.z <= p.near || !v.is_finite() { return .None }
+    let pixels = if p.orthographic { p.focal } else { p.focal/(-v.z) }
+    .Some(math.Vec2.new(v.x,-v.y).scale(pixels).add(p.center))
+}
+fn Projection.edge(p:Projection,mut f:sgl.r2d.ui.Frame,a:math.Vec3,b:math.Vec3) {
+    let .Some(x) = p.point(a) else { return }
+    let .Some(y) = p.point(b) else { return }
+    let v = y.sub(x)
+    let line = sgl.r2d.SpriteInstance.new(p.white,x.add(y).scale(0.5))
+    line.scale = math.Vec2.new(v.length(),1.5)
+    line.rot = std.f32.atan2(v.y,v.x)
+    line.color = GREEN
+    f.sprite(line)
+}
+priv fn corner(c:math.Vec3,h:math.Vec3,cylinder:bool,i:u64) -> math.Vec3 {
+    if cylinder {
+        let angle = i.to_f32()*std.f32.PI/10.0
+        return c.add(math.Vec3.new(std.f32.cos(angle)*h.x,-h.y,std.f32.sin(angle)*h.z))
+    }
+    c.add(math.Vec3.new(if i == 0 || i == 3 { -h.x } else { h.x },-h.y,if i < 2 { -h.z } else { h.z }))
+}
+fn Projection.zone(p:Projection,mut f:sgl.r2d.ui.Frame,z:mycelium.protocol.DirectorZone) {
+    let c = p.eye.delta_to(mycelium.api.WorldPos3d {chunk:z.center_chunk,local:z.center_local},p.chunk_size)
+    let up = math.Vec3.Y.scale(2.0*z.half_extents.y)
+    let n = if z.cylinder { 20u64 } else { 4u64 }
+    for i in 0..n {
+        let a = corner(c,z.half_extents,z.cylinder,i)
+        let b = corner(c,z.half_extents,z.cylinder,(i+1)%n)
+        p.edge(mut f,a,b)
+        p.edge(mut f,a.add(up),b.add(up))
+        if !z.cylinder || i%5 == 0 { p.edge(mut f,a,a.add(up)) }
+    }
+}
+priv fn ring(mut f:sgl.r2d.ui.Frame,point:math.Vec2,color:[f32;4]) {
+    f.rounded_rect(rect(point.x-9.0,point.y-9.0,18.0,18.0),9.0,[0.0;4],3.0,PANEL)
+    f.rounded_rect(rect(point.x-8.0,point.y-8.0,16.0,16.0),8.0,[0.0;4],2.0,color)
+}
+fn spatial(mut f:sgl.r2d.ui.Frame,d:mycelium.director.Director,size:f32,screen:math.Vec2,white:sgl.r2d.Handle<sgl.r2d.Texture>,
+    show:bool,mut scratch:str) -> (mycelium.director.Action,bool) {
+    let over = false
+    let lens = d.camera.lens
+    let height = if lens.orthographic { lens.ortho_height } else { 2.0*std.f32.tan(lens.fov_y_degrees*std.f32.PI/360.0) }
+    let p = Projection {eye:mycelium.api.WorldPos3d {chunk:d.camera.pose.chunk,local:d.camera.pose.local.position},
+        rotation:d.camera.pose.local.rotation.conjugate(),center:screen.scale(0.5),chunk_size:size,white,
+        focal:screen.y/height,near:lens.near,orthographic:lens.orthographic}
+    let action = mycelium.director.Action.Ignore
+    if d.editor.markers && !show {
+        for i in 0..d.annotations.len() {
+            let note = d.annotations[i]
+            let (_,color) = status(note)
+            if note.zone is .Some(z) { p.zone(mut f,z) }
+            for pin in note.pins {
+                let v = p.eye.delta_to(mycelium.api.WorldPos3d {chunk:pin.chunk,local:pin.local_pos},size)
+                let .Some(at) = p.point(v) else { continue }
+                if at.x < 0.0 || at.x > screen.x || at.y < 48.0 || at.y > screen.y-54.0 { continue }
+                let w = std.num.min(104.0,f.measure_text(pin.name,13.0).x+18.0)
+                let badge = rect(if at.x+10.0+w < screen.x { at.x+10.0 } else { at.x-w-10.0 },at.y-10.0,w,21.0)
+                scratch.clear()
+                scratch.push(note.id)
+                scratch.push("/")
+                scratch.push(pin.name)
+                if f.button(scratch,badge,"",13.0) { action = .Open {index:i} }
+                label(mut f,rect(badge.min.x+7.0,badge.min.y,w-10.0,21.0),pin.name,color,13.0)
+                over = over || inside(badge,d.cursor)
+            }
+        }
+    }
+    for z in d.zones[d.saved_zones..] { p.zone(mut f,z) }
+    if d.pending_zone(size) is .Some(z) { p.zone(mut f,z) }
+    for pin in d.pins[d.saved_pins..] {
+        let v = p.eye.delta_to(mycelium.api.WorldPos3d {chunk:pin.chunk,local:pin.local_pos},size)
+        if p.point(v) is .Some(at) { ring(mut f,at,GREEN) }
+    }
+    if d.hover.is_some() && !d.flight.look && !over { ring(mut f,d.cursor,BLUE) }
+    (action,over)
+}

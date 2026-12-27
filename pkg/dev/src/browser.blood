@@ -7,17 +7,27 @@ enum Undo {
     Replace { note: mycelium.protocol.DirectorAnnotation, revision: u64 },
 }
 
-fn browser_edit(mut undo: Option<Undo>, mut store: mycelium.protocol.AnnotationStore, req: mycelium.protocol.BrowserAnnotationRequest) needs { std.sys.Random } fails { Error } {
+// Only an explicit submission can nominate a revision for delivery. Neither
+// reading the inbox nor restoring a queued instruction is a send action.
+fn browser_edit(mut undo: Option<Undo>, mut store: mycelium.protocol.AnnotationStore,
+    req: mycelium.protocol.BrowserAnnotationRequest) -> Option<(str,u64)> needs { std.sys.Random } fails { Error } {
     try {
         match req {
             .Refresh => (),
             .Create(note) => {
                 let n = note.clone()
-                if n.id.is_empty() { n.id = token()? }
+                n.id = token()?
                 n.author = "human"
                 n.revision = 0
+                n.replies.clear()
+                n.status = if n.kind == .Instruction { .Queued } else { .Saved }
+                // A browser cannot produce native captures.
+                n.screenshot_path = .None
+                n.tape_path = .None
+                for pin in mut n.pins { pin.thumbnail_path = .None }
                 let added = store.insert_annotation(move n)?
                 undo = .Some(.Remove { id: added.id.clone(), revision: added.revision })
+                if added.kind == .Instruction { return .Some((added.id.clone(), added.revision)) }
             },
             .Delete { id, revision } => {
                 undo = .Some(.Restore(annotation(store, id)?))
@@ -25,6 +35,7 @@ fn browser_edit(mut undo: Option<Undo>, mut store: mycelium.protocol.AnnotationS
             },
             .Update { id, revision, kind, text } => {
                 let n = annotation(store, id)?
+                if n.kind == .Instruction || kind == .Instruction { fail problem("Reply to an instruction to follow up.") }
                 let previous = n.clone()
                 n.kind = kind
                 n.text = text.clone()
@@ -33,10 +44,16 @@ fn browser_edit(mut undo: Option<Undo>, mut store: mycelium.protocol.AnnotationS
             },
             .Reply { id, revision, text } => {
                 let n = annotation(store, id)?
+                let blank = for c in text.chars() {
+                    if !std.text.is_whitespace(c) { break false }
+                } else { true }
+                if n.kind != .Instruction || blank { fail problem("Choose an instruction and enter a reply.") }
                 let previous = n.clone()
                 n.replies.push(mycelium.protocol.AnnotationReply { author: "human", text: text.clone() })
+                n.status = .Queued
                 let updated = store.replace_annotation(id, revision, move n)?
                 undo = .Some(.Replace { note: previous, revision: updated.revision })
+                return .Some((id.clone(), updated.revision))
             },
             .Resolve { id, revision } => {
                 let n = annotation(store, id)?
@@ -47,10 +64,10 @@ fn browser_edit(mut undo: Option<Undo>, mut store: mycelium.protocol.AnnotationS
             },
             .Retry { id, revision } => {
                 let n = annotation(store, id)?
-                let previous = n.clone()
-                n.status = .Queued
-                let updated = store.replace_annotation(id, revision, move n)?
-                undo = .Some(.Replace { note: previous, revision: updated.revision })
+                if n.kind != .Instruction || n.status != .Queued || n.revision != revision {
+                    fail problem("Only a current queued instruction can be retried.")
+                }
+                return .Some((id.clone(), revision))
             },
             .Undo => {
                 match undo {
@@ -63,20 +80,32 @@ fn browser_edit(mut undo: Option<Undo>, mut store: mycelium.protocol.AnnotationS
             },
         }
     } catch { mycelium.protocol.Error { message } => fail problem(message), _ => ? }
+    .None
 }
 
-fn browser_notes(root: str, mut undo: Option<Undo>, request: mycelium.protocol.BrowserAnnotationRequest) -> mycelium.protocol.HostMessage needs { std.sys.Fs, std.sys.Random } {
+fn browser_notes(root: str, mut undo: Option<Undo>, request: mycelium.protocol.BrowserAnnotationRequest)
+    -> (mycelium.protocol.HostMessage, Option<(str,u64)>) needs { std.sys.Fs, std.sys.Random } {
+    let delivery: Option<(str,u64)> = .None
     let result = try {
         std.sys.Fs.with_lock("$root/.mycelium/annotations.lock", .Exclusive) {
             let store = load_notes(root)?
-            let next = undo.clone()
-            browser_edit(mut next, mut store, request)?
-            if !(request is .Refresh) { save_notes(root, store)?; undo = move next }
+            if !(request is .Refresh) {
+                let next = undo.clone()
+                let send = browser_edit(mut next, mut store, request)?
+                if !(request is .Retry { .. }) {
+                    save_notes(root, store)?
+                    undo = move next
+                }
+                delivery = move send
+            }
             Result<Vec<mycelium.protocol.DirectorAnnotation>, str>.Ok(store.records().to_vec())
         }?
     } catch {
         std.sys.IoError { kind, path } => .Err("$path: $kind"),
         Error { message,.. } => .Err(message.clone()),
     }
-    .BrowserAnnotations { submitted: !(request is .Refresh) && result.is_ok(), result }
+    // An error still acknowledges the submission so the tab can retain its
+    // draft and allow correction. A background refresh must never clear it.
+    if result.is_err() { delivery = .None }
+    (.BrowserAnnotations { submitted: !(request is .Refresh), result }, delivery)
 }

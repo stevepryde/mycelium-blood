@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+test "Director delivery retains the owner of an MCP question after a normal turn and restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        {
+            let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+            defer Host.release(move h)
+            h.t3_cli = "$root/fixture t3"
+            let epoch = h.attach_test_browser()?
+            defer h.detach("web",epoch)
+            // Unlike a pending CLI request, each of these questions frees
+            // the same thread to continue taking other instructions.
+            for text in ["Repaint the door", "Repaint the window"] {
+                h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:text.clone()})))?
+                let store = load_notes(root)?
+                let note = store.records()[store.records().len()-1]
+                std.sys.Fs.write_atomic("$root/hold","")?
+                scope {
+                    let task = fork { let _ = h.delivery_step("paint") }
+                    defer std.tasks.Task.join_ok(move task)
+                    defer std.sys.Fs.remove("$root/hold")?
+                    wait_file("$root/started")?
+                    std.sys.Fs.remove("$root/started")?
+                    let args = obj([("id",.Str(note.id.clone())),("revision",num(note.revision)),("status",.Str("needs_input")),("reply",.Str("Which colour?"))])
+                    let _ = h.notes_tool("update_annotation",args)?
+                }
+                assert annotation(load_notes(root)?,note.id)?.status == .NeedsInput
+            }
+        }
+        let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+        defer Host.release(move h)
+        h.t3_cli = "$root/fixture t3"
+        let epoch = h.attach_test_browser("other")?
+        defer h.detach("web",epoch)
+        let note = load_notes(root)?.records()[0].clone()
+        h.receive("web",epoch,.BrowserAnnotations(.Reply {id:note.id.clone(),revision:note.revision,text:"Blue"}))?
+        let _ = h.delivery_step("other")
+        assert !std.sys.Fs.exists("$root/other.sent")?
+        let messages = h.take_outgoing("web",epoch)?
+        assert messages.any({ m => m is .DirectorDelivery {id,error:.Some(_)} && id == note.id })
+        let _ = h.start_process("web","web",false,.Some("paint"))?
+        let saved = annotation(load_notes(root)?,note.id)?
+        h.receive("web",epoch,.BrowserAnnotations(.Retry {id:note.id.clone(),revision:saved.revision}))?
+        let _ = h.delivery_step("paint")
+        let prompt = read_text("$root/paint.prompt")?
+        assert prompt.contains("Repaint the door") && prompt.contains("Which colour?") && prompt.contains("Blue")
+        assert annotation(load_notes(root)?,note.id)?.status == .Ready
+    }
+}
+
+test "Director delivery sends all human replies to one pending question after reconnect" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+        defer Host.release(move h)
+        h.t3_cli = "$root/fixture t3"
+        let epoch = h.attach_test_browser()?
+        defer h.detach("web",epoch)
+        std.sys.Fs.write_atomic("$root/ask","")?
+        h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Repaint the door"})))?
+        let _ = h.delivery_step("paint")
+        let first = read_text("$root/paint.sent")?
+        std.sys.Fs.write_atomic("$root/offline","")?
+        for text in ["Blue","Include the handle"] {
+            let note = load_notes(root)?.records()[0].clone()
+            h.receive("web",epoch,.BrowserAnnotations(.Reply {id:note.id.clone(),revision:note.revision,text:text.clone()}))?
+            let _ = h.delivery_step("paint")
+        }
+        assert read_text("$root/paint.sent")? == first
+        std.sys.Fs.remove("$root/offline")?
+        std.sys.Fs.write_atomic("$root/combined","")?
+        let _ = h.delivery_step("paint")
+        let _ = h.delivery_step("paint")
+        assert read_text("$root/paint.sent")? == "${first}Blue\nInclude the handle\n"
+        assert load_notes(root)?.records()[0].status == .Ready
+        let messages = h.take_outgoing("web",epoch)?
+        assert !messages.any({ m => m is .DirectorDelivery {error:.Some(_),..} })
+    }
+}
+
+test "Director delivery checks a fresh launch and dispatches on idle threads despite previous failures" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        child_fixture(root)?
+        let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+        defer Host.release(move h)
+        h.t3_cli = "$root/fixture t3"
+        std.sys.Fs.write_atomic("$root/other-tree","")?
+        for thread in ["missing","other"] {
+            assert (try h.start_process("client","demo",false,.Some(thread.clone()))).is_err()
+        }
+        std.sys.Fs.write_atomic("$root/offline","")?
+        let child = h.start_process("client","demo",false,.Some("paint"))?
+        let hello = game_hello()
+        hello.pid = child.pid
+        let proof = h.test_ticket("demo")
+        let epoch = h.attach(hello,false,proof)?.1
+        defer h.detach("demo",epoch)
+        save_instruction(root,"retry","Repaint the door")?
+        h.receive("demo",epoch,.DirectorInstruction {id:"retry",revision:1,ticket:proof.clone()})?
+        std.sys.Fs.remove("$root/offline")?
+        std.sys.Fs.write_atomic("$root/preparing","")?
+        let _ = h.delivery_step("paint")
+        assert !std.sys.Fs.exists("$root/paint.sent")?
+        std.sys.Fs.remove("$root/preparing")?
+        std.sys.Fs.write_atomic("$root/failed","")?
+        std.sys.Fs.write_atomic("$root/fork","")?
+        let _ = h.delivery_step("paint")
+        assert read_text("$root/paint.prompt")?.contains("Repaint the door")
+        assert annotation(load_notes(root)?,"retry")?.status == .Ready
+    }
+}
+
+test "Director delivery retains the owner through approval and delayed MCP progress" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+        defer Host.release(move h)
+        h.t3_cli = "$root/fixture t3"
+        let epoch = h.attach_test_browser()?
+        defer h.detach("web",epoch)
+        std.sys.Fs.write_atomic("$root/approval","")?
+        std.sys.Fs.write_atomic("$root/ask","")?
+        h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Repaint the door"})))?
+        let _ = h.delivery_step("paint")
+        let first = read_text("$root/paint.sent")?
+        let note = load_notes(root)?.records()[0].clone()
+        h.receive("web",epoch,.BrowserAnnotations(.Retry {id:note.id.clone(),revision:note.revision}))?
+        let _ = h.delivery_step("paint")
+        std.sys.Fs.remove("$root/question")?
+        let _ = h.delivery_step("paint")
+        assert read_text("$root/paint.sent")? == first
+        let _ = h.start_process("web","web",false,.Some("other"))?
+        let args = obj([("id",.Str(note.id.clone())),("revision",num(note.revision)),("status",.Str("needs_input")),("reply",.Str("Which colour?"))])
+        let _ = h.notes_tool("update_annotation",args)?
+        let question = annotation(load_notes(root)?,note.id)?
+        h.receive("web",epoch,.BrowserAnnotations(.Reply {id:note.id.clone(),revision:question.revision,text:"Blue"}))?
+        let _ = h.delivery_step("other")
+        assert !std.sys.Fs.exists("$root/other.sent")?
+        let saved = annotation(load_notes(root)?,note.id)?
+        let _ = h.start_process("web","web",false,.Some("paint"))?
+        h.receive("web",epoch,.BrowserAnnotations(.Retry {id:note.id.clone(),revision:saved.revision}))?
+        let _ = h.delivery_step("paint")
+        let done = annotation(load_notes(root)?,note.id)?
+        assert done.status == .Ready && read_text("$root/paint.prompt")?.contains("Blue")
+        let _ = h.start_process("web","web",false,.Some("other"))?
+        h.receive("web",epoch,.BrowserAnnotations(.Reply {id:note.id.clone(),revision:done.revision,text:"Change the hinges"}))?
+        let _ = h.delivery_step("other")
+        assert read_text("$root/other.prompt")?.contains("Change the hinges")
+    }
+}
+
+test "Director delivery retains ownership mid-send and refuses a question unverified across restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        t3_fixture(root)?
+        let h = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+        defer Host.release(move h)
+        h.t3_cli = "$root/fixture t3"
+        let epoch = h.attach_test_browser()?
+        defer h.detach("web",epoch)
+        h.receive("web",epoch,.BrowserAnnotations(.Create(mycelium.protocol.DirectorAnnotation {kind:.Instruction,text:"Repaint the door"})))?
+        let note = load_notes(root)?.records()[0].clone()
+        std.sys.Fs.write_atomic("$root/hold","")?
+        std.sys.Fs.write_atomic("$root/uncertain","")?
+        let resumed = Host.new(root, mycelium.protocol.EngineConfig {}, "ws://localhost","http://localhost")?
+        defer Host.release(move resumed)
+        resumed.t3_cli = "$root/fixture t3"
+        let session = resumed.attach_test_browser("other")?
+        defer resumed.detach("web",session)
+        scope {
+            let task = fork { let _ = h.delivery_step("paint") }
+            defer std.tasks.Task.join_ok(move task)
+            defer std.sys.Fs.remove("$root/hold")?
+            wait_file("$root/started")?
+            // A replacement supervisor must see the binding before the
+            // original waiter can report its outcome.
+            resumed.receive("web",session,.BrowserAnnotations(.Retry {id:note.id.clone(),revision:note.revision}))?
+            let _ = resumed.delivery_step("other")
+            assert !std.sys.Fs.exists("$root/other.sent")?
+        }
+        std.sys.Fs.remove("$root/uncertain")?
+        let first = read_text("$root/paint.sent")?
+        let args = obj([("id",.Str(note.id.clone())),("revision",num(note.revision)),("status",.Str("needs_input")),("reply",.Str("Which colour?"))])
+        let _ = resumed.notes_tool("update_annotation",args)?
+        let _ = resumed.start_process("web","web",false,.Some("paint"))?
+        let question = annotation(load_notes(root)?,note.id)?
+        std.sys.Fs.write_atomic("$root/question","")?
+        let _ = resumed.take_outgoing("web",session)?
+        resumed.receive("web",session,.BrowserAnnotations(.Reply {id:note.id.clone(),revision:question.revision,text:"Blue"}))?
+        let _ = resumed.delivery_step("paint")
+        std.sys.Fs.remove("$root/question")?
+        let _ = resumed.delivery_step("paint")
+        assert read_text("$root/paint.sent")? == first
+        let messages = resumed.take_outgoing("web",session)?
+        assert messages.any({ m => m is .DirectorDelivery {id,error:.Some(_)} && id == note.id })
+    }
+}

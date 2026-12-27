@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+test "material discovery resolves bundled slugs and raw map aliases, exact overrides and removal" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let path = "assets/materials/brick.mat.ron"
+        let doc = r#"(roughness_factor:0.24,normal_texture:Some("textures/brick_directx_normal.png"))"#
+        let image_bytes = kit_ktx2()
+        let archive = mycelium.schema.pack_bundle([
+            mycelium.schema.BundleFile {path:path.clone(),bytes:doc},
+            mycelium.schema.BundleFile {path:"assets/textures/brick_directx_normal.ktx2",bytes:image_bytes.view_of()},
+        ])?
+        let a = mycelium.render.AssetSource.from_bundle(mycelium.schema.BundleReader.from_bytes(archive)?)
+        let f = Presentation {}
+        let parts = [triangle(0),triangle(1)]
+        parts[0].material_key = mycelium.schema.AssetId.from_path("brick")
+        parts[1].material_key = mycelium.schema.AssetId.from_path("materials/brick")
+        f.preloads.push(mycelium.api.PreloadAsset3d.material(parts[0].material_key))
+        let upload = sgl.gpu_mock.Upload {}
+        b.prepare(f,a,parts,test_frame(),[])?
+        assert b.status.failed_uploads == 0 && b.status.material_fallbacks == 0
+        let pin = b.preload.kits[0].id
+        assert b.scene.material(pin)?.values.roughness == 0.24
+        assert b.stream.residents[0].ids.materials[0] == pin && b.objects.kits.maps.len() == 1
+        assert b.scene.material(b.stream.residents[1].ids.materials[0])?.values.roughness == 0.24
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert upload.pixel == [128,191,238,255]
+        // The loose raster needs green correction. The bundled one already has it.
+        let raster = "textures/brick_directx_normal.png"
+        a.put_path(raster,image.png_encode(image.Image {w:1,h:1,pixels:[128,42,207,255]})?)
+        b.prepare(f,a,parts,test_frame(),[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert upload.pixel == [128,213,207,255] && (try b.scene.material(pin)).is_err()
+        a.remove(mycelium.schema.AssetId.from_path(raster))
+        b.prepare(f,a,parts,test_frame(),[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert upload.pixel == [128,191,238,255]
+        a.put_path("brick",b"(roughness_factor:0.4)")
+        a.put_path(path,b"(roughness_factor:0.72)")
+        b.prepare(f,a,parts,test_frame(),[])?
+        assert b.scene.material(b.preload.kits[0].id)?.values.roughness == 0.4
+        assert b.objects.kits.maps.is_empty()
+        a.remove(parts[0].material_key)
+        b.prepare(f,a,parts,test_frame(),[])?
+        assert b.scene.material(b.preload.kits[0].id)?.values.roughness == 0.72
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "material discovery refreshes stem and image pins as sibling maps arrive, compete and depart" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let parts = [triangle(0),triangle(1),triangle(2)]
+        let base = "assets/textures/wall_basecolor.ktx2"
+        parts[0].material_key = mycelium.schema.AssetId.from_path("textures/wall")
+        parts[1].material_key = mycelium.schema.AssetId.from_path("assets/textures/wall")
+        parts[2].material_key = mycelium.schema.AssetId.from_path(base)
+        f.preloads.push(mycelium.api.PreloadAsset3d.material(parts[2].material_key))
+        a.put_path(base,kit_ktx2())
+        b.prepare(f,a,parts,test_frame(),[])?
+        assert b.status.failed_uploads == 0 && b.status.material_fallbacks == 0
+        let pin = b.preload.kits[0].id
+        assert b.scene.material(pin)?.values.metallic == 0.0 && b.objects.kits.maps.len() == 1
+        a.put_path("assets/textures/wall_nrm.jpeg",kit_ktx2())
+        a.put_path("./assets/textures/wall_arm.png",png()?)
+        a.put_path("assets/textures/wall_emissive.jpg",kit_ktx2())
+        b.prepare(f,a,parts,test_frame(),[])?
+        assert b.status.admitted == 3 && b.status.material_fallbacks == 0
+        assert (try b.scene.material(pin)).is_err() && b.objects.kits.maps.len() == 4
+        // SGL packs occlusion into the MR sample and omits a separate binding.
+        for kit in b.objects.kits.items { assert kit.authored.packed_occlusion() }
+        for c in b.stream.residents {
+            let mat = b.scene.material(c.ids.materials[0])?
+            assert mat.values.metallic == 1.0 && mat.values.roughness == 1.0
+            assert sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_EMISSION_MAP) != b.scene.sources.textures.white
+            let mr = sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_MR_MAP)
+            assert mr != 0 && mr != b.scene.sources.textures.white && !mat.extra_maps
+        }
+        let upload = sgl.gpu_mock.Upload {}
+        a.put_path("assets/textures/wall_albedo.png",image.png_encode(image.Image {w:1,h:1,pixels:[101,51,22,255]})?)
+        b.prepare(f,a,parts,test_frame(),[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert upload.pixel == [101,51,22,255]
+        let preferred = "assets/textures/wall_albedo.ktx2"
+        a.put_path(preferred,kit_ktx2())
+        b.prepare(f,a,parts,test_frame(),[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert upload.pixel == [128,191,238,255]
+        a.remove(mycelium.schema.AssetId.from_path(preferred))
+        b.prepare(f,a,parts,test_frame(),[])?
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert upload.pixel == [101,51,22,255] && b.objects.kits.maps.len() == 4
+        for _ in 0..6 { b.render_frame(f,a,parts,test_frame(),[])?; assert b.finish_frame() }
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        warm_kits(mut b,f,a,parts)?
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director.gpu
+
+fn tools(mut f:sgl.r2d.ui.Frame,r:sgl.r2d.Rect,mut d:mycelium.director.Director,h:History,mut offset:f32,mut scratch:str)
+    -> mycelium.director.Action {
+    let menu = d.editor.menu
+    let heading = if menu == .Help { "Controls" } else if menu == .Diagnostics { "Diagnostics" } else { "Tools" }
+    label(mut f,rect(r.min.x,r.min.y,r.size().x-44.0,26.0),heading,TEXT,16.0)
+    let area = rect(r.min.x,r.min.y+34.0,r.size().x,r.size().y-34.0)
+    let height = if menu == .Help { 264.0f32 } else { 206.0f32 }
+    f.scroll_area_begin("tools",area,height,mut offset)
+    let x = area.min.x
+    let y = area.min.y-offset
+    let w = area.size().x-10.0
+    let action = mycelium.director.Action.Ignore
+    if menu == .Help {
+        for (key,desc) in [("Click / Shift-click","Select / add a target"),("Right mouse","Hold to look around"),
+            ("WASD / Q E","Fly / descend and rise"),("Wheel / Shift","Speed / boost"),("F / F2","Focus / live tuning"),
+            ("Space","Play or pause"),("Left / Right","Step a tick, Shift for 1 s"),("N / P","Notes / agent view"),
+            ("Enter / Shift+Enter","Send / new line"),("Ctrl or Cmd+S","Save note, Shift for rule"),
+            ("Delete / Ctrl+Z","Delete / undo"),("Esc / H / Tab","Back / hide / exit")] {
+            let split = std.num.min(155.0,w*0.435)
+            label(mut f,rect(x,y,split,22.0),key,BLUE,13.0)
+            label(mut f,rect(x+split,y,w-split,22.0),desc,TEXT,13.0)
+            y += 22.0
+        }
+    } else if menu == .Diagnostics {
+        for (name,n) in [("Latest tick",h.latest),("Viewing tick",h.tick)] {
+            label(mut f,rect(x,y,100.0,25.0),name,MUTED)
+            scratch.clear()
+            std.text.push_u64(mut scratch,n)
+            label(mut f,rect(x+108.0,y,w-108.0,25.0),scratch,TEXT)
+            y += 27.0
+        }
+        label(mut f,rect(x,y,w,25.0),if d.locked { "Agent controls input" } else { "Player input available" },TEXT)
+        let err = rect(x,y+27.0,w,25.0)
+        label(mut f,err,if d.error.is_empty() { "No build errors" } else { d.error },if d.error.is_empty() { GREEN } else { GOLD })
+        if !d.error.is_empty() { f.tooltip(err,r,d.error,13.0) }
+    } else {
+        if d.mode != .HistoryPreview {
+            if button(mut f,rect(x,y,w,27.0),"Live tuning") { action = .Tune }
+        } else { label(mut f,rect(x,y,w,27.0),"Live tuning unavailable in history",MUTED) }
+        let _ = f.checkbox("camera",rect(x,y+36.0,w,22.0),"Agent camera",14.0,mut d.pip)
+        let _ = f.checkbox("markers",rect(x,y+68.0,w,22.0),"Annotation markers",14.0,mut d.editor.markers)
+        let _ = f.checkbox("game",rect(x,y+100.0,w,22.0),"Game HUD",14.0,mut d.editor.game_hud)
+        if button(mut f,rect(x,y+134.0,w,27.0),"Diagnostics") { d.editor.menu = .Diagnostics }
+        if button(mut f,rect(x,y+168.0,w,27.0),"Hide controls") { d.hidden = true; d.editor.menu = .Closed }
+    }
+    f.scroll_area_end(mut offset)
+    action
+}
+
+fn tuning(mut f:sgl.r2d.ui.Frame,r:sgl.r2d.Rect,mut drawer:mycelium.director.TunerDrawer,screen:math.Vec2)
+    -> mycelium.director.Action {
+    let action = mycelium.director.Action.Ignore
+    label(mut f,rect(r.min.x,r.min.y,130.0,26.0),"Live tuning",TEXT,16.0)
+    let bounds = rect(0.0,0.0,screen.x,screen.y)
+    let area = rect(r.min.x,r.min.y+31.0,r.size().x,r.size().y-66.0)
+    let w = r.size().x-14.0
+    f.scroll_area_begin("tuners",area,drawer.rows.len().to_f32()*32.0,mut drawer.offset)
+    for i in 0..drawer.rows.len() {
+        let y = area.min.y+i.to_f32()*32.0-drawer.offset
+        if y+32.0 < area.min.y || y > area.max.y { continue }
+        let field = drawer.rows[i]
+        let key = drawer.fields[i]
+        let r0 = rect(area.min.x+4.0,y+1.0,w-4.0,26.0)
+        if field.dirty { f.rect(rect(area.min.x,y+1.0,3.0,26.0),GOLD) }
+        if field.toggle {
+            let checked = field.values[0] != 0.0
+            if f.checkbox(key,r0,field.label,13.0,mut checked) {
+                action = .Adjust {index:i,fraction:if checked { 1.0 } else { 0.0 },channel:0}
+            }
+        } else if !field.options.is_empty() {
+            let split = w*0.54
+            label(mut f,rect(r0.min.x,r0.min.y,split-7.0,26.0),field.label,TEXT,13.0)
+            let selected = field.selected
+            let choices = rect(r0.min.x+split,r0.min.y,w-split-4.0,26.0)
+            let last = std.num.max(1u64,field.options.len()-1).to_f32()
+            // The popup inherits its scroll area's clip. Keep every variant
+            // reachable on short displays and at the end of the list.
+            if choices.max.y+2.0+26.0*field.options.len().to_f32() > area.max.y {
+                let v = selected.to_f32()
+                let slider = sgl.r2d.ui.Slider.new(key,choices,0.0,last).step(1.0).px(13.0).label(field.options[selected]).show_value(false)
+                if f.slider(slider,mut v) { action = .Adjust {index:i,fraction:v/last,channel:0} }
+            } else if f.dropdown(key,choices,field.options,mut selected,13.0) {
+                action = .Adjust {index:i,fraction:selected.to_f32()/last,channel:0}
+            }
+        } else if !field.channels.is_empty() {
+            let split = w*0.37
+            let c = field.values
+            f.rect(rect(r0.min.x,y+5.0,18.0,18.0),[c[0],c[1],c[2],1.0])
+            label(mut f,rect(r0.min.x+22.0,y,split-26.0,26.0),field.label,TEXT,13.0)
+            let channels = rect(r0.min.x+split,y,w-split-4.0,26.0)
+            for j in 0..field.channels.len() {
+                let control = slot(channels,j,field.channels.len())
+                let v = c[j]
+                let slider = sgl.r2d.ui.Slider.new(field.channels[j],control,0.0,1.0).px(12.0).step(0.01)
+                if f.slider(slider,mut v) { action = .Adjust {index:i,fraction:v,channel:j} }
+            }
+        } else if field.slider {
+            let v = field.values[0]
+            let slider = sgl.r2d.ui.Slider.new(key,r0,field.min,field.max).step(field.step).label(field.label).px(13.0)
+                .decimals(if field.step >= 1.0 { 0 } else if field.step < 0.01 { 3 } else { 2 })
+            if f.slider(slider,mut v) { action = .Adjust {index:i,fraction:(v-field.min)/(field.max-field.min),channel:0} }
+        } else { label(mut f,r0,field.label,MUTED,13.0) }
+        if f.hovered(r0) { f.tooltip(rect(r0.min.x,r0.min.y,90.0,26.0),bounds,key,12.0) }
+    }
+    f.scroll_area_end(mut drawer.offset)
+    let row = rect(r.min.x,r.max.y-27.0,r.size().x,27.0)
+    if button(mut f,slot(row,0,2),"Commit to Source") { action = .Commit }
+    if button(mut f,slot(row,1,2),"Revert") { action = .Revert }
+    action
+}

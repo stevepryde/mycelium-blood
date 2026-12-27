@@ -31,6 +31,10 @@ fn effect_mask(uv: vec2<f32>) -> u32 { return 0u; }
 
 const GLOW_PRELUDE: str = r#"struct GlowContext { uv: vec2<f32>, pixel: vec2<f32>, view_depth: f32, time: f32, phase: f32, }
 "#
+const SKY_PRELUDE: str = r#"struct SkyLayerContext { ray_dir: vec3f, sun_dir: vec3f, time: f32, phase: f32, }
+"#
+const EMISSION_PRELUDE: str = r#"struct RayEmissionContext { time: f32, phase: f32, }
+"#
 
 fn shader_error(line: u32, col: u32, msg: str) -> Error {
     Error { message:"$line:$col: $msg",line:.Some(line),column:.Some(col) }
@@ -71,6 +75,8 @@ fn wgsl_metadata(b: [u8]) -> str fails { Error } {
     let has_material = false
     let has_effect = false
     let has_glow = false
+    let contract_line = 0u32
+    let contract_col = 0u32
     let row = 0u32
     for line in src.lines() {
         row += 1
@@ -113,13 +119,21 @@ fn wgsl_metadata(b: [u8]) -> str fails { Error } {
                 if ident == "material_vertex" || ident == "material_surface" { has_material = true }
                 else if ident == "hdr_effect" { has_effect = true }
                 else if ident == "glow_fragment" { has_glow = true }
+                else if ident == "sky_layer" || ident == "ray_emission" || ident == "emission_surface" {
+                    entry = ident.clone()
+                    contract_line = row
+                    contract_col = start.to_u32()+1
+                }
                 after_fn = false
             } else {
                 after_fn = ident == "fn"
             }
         }
     }
-    let prelude = if has_material {
+    let prelude = if contract_line != 0 {
+        if !resources.is_empty() { fail shader_error(contract_line,contract_col,"sky and emission shaders have no resource inputs") }
+        if entry == "sky_layer" { SKY_PRELUDE.clone() } else { EMISSION_PRELUDE.clone() }
+    } else if has_material {
         let p = MATERIAL_PRELUDE.clone()
         p.push(resource_stubs(resources,true))
         move p
@@ -135,8 +149,18 @@ fn wgsl_metadata(b: [u8]) -> str fails { Error } {
     let offset = count_lines(prelude)
     let full = prelude
     full.push(src)
+    // Type-check the call made by SGL, even when the module itself never calls
+    // the entry point. Map diagnostics in this call back to the authored function.
+    if contract_line != 0 {
+        let args = if entry == "sky_layer" { "v:vec3f, c:SkyLayerContext, p:SkyLayerParams" }
+            else { "v:vec2f, c:RayEmissionContext, p:RayEmissionParams" }
+        full.push("\nfn mycelium_check_entry($args) -> vec3f { return ${entry}(v,c,p); }")
+    }
     try { wgsl.check(full)? } catch { e => {
         let line = if e.line > offset { e.line - offset } else { 1u32 }
+        if contract_line != 0 && line > count_lines(src)+1 {
+            fail shader_error(contract_line,contract_col,"invalid $entry signature: ${e.message}")
+        }
         fail shader_error(line,e.column,e.message)
     } }
     "{\"entry\":${std.json.encode(entry)}}"

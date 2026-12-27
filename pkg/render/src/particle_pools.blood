@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+@derive(Copy, Eq)
+struct PoolConfig {
+    owner:mycelium.schema.EntityId, center:mycelium.api.WorldPos3d,
+    value:mycelium.api.ParticlePool3d, revision:u64,
+}
+@derive(Copy)
+struct ParticleImage { key:mycelium.schema.AssetId, revision:u64, id:sgl.r3d.SpriteImageId }
+@derive(Copy)
+struct QueuedBurst {
+    row:Placed<mycelium.api.ParticleBurst3d>,
+    owner:Option<mycelium.schema.EntityId> = .None, reset:u32 = 0,
+}
+
+fn PoolConfig.bounds(c:PoolConfig,origin:mycelium.schema.ChunkCoord,size:f32) -> [math.Vec3;2] {
+    let center = c.center.relative_to(origin,size)
+    [center.sub(c.value.half_extents),center.add(c.value.half_extents)]
+}
+fn Effects.retire_distant_pools(mut e:Effects,mut s:sgl.r3d.Scene,by:math.Vec3)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let i = e.pools.len()
+    while i > 0 {
+        i -= 1
+        // SGL shifts the low corner and keeps the simulated extent unchanged.
+        let pool = s.particle_pool(e.pools[i].id)?
+        let low = pool.desc.bounds[0].sub(by)
+        let extent = pool.params.extent
+        if valid_box(low,low.add(math.Vec3.new(extent[0],extent[1],extent[2]))) { continue }
+        s.remove_particle_pool(e.pools[i].id)?
+        if (try e.pools.swap_remove(i)).is_err() { fail .InvalidFrame }
+    }
+}
+fn PoolConfig.descriptor(c:PoolConfig,origin:mycelium.schema.ChunkCoord,size:f32) -> sgl.r3d.ParticlePool {
+    let v = c.value
+    let desc = sgl.r3d.ParticlePool.new(v.capacity,c.bounds(origin,size))
+    desc.lifetime = v.lifetime
+    desc.seed = v.seed
+    desc.gravity = v.gravity
+    desc.drag = v.drag
+    desc.size = v.size
+    desc.blend = match mycelium.api.ParticleBlend3d.from_u32(v.blend) {
+        .Additive => .Additive,
+        .Blended => .Blended,
+    }
+    desc.fade_in = v.fade_in
+    desc.fade_out = v.fade_out
+    desc.size_scale = [v.size_scale.x,v.size_scale.y]
+    desc.size_jitter = v.size_jitter
+    desc.brightness_jitter = v.brightness_jitter
+    desc.color = rgba(v.color)
+    desc.soft_distance = v.soft_distance
+    move desc
+}
+
+// Keep the radial-orb fallback usable while a sprite is missing or malformed.
+// The pool config includes the asset revision, so a corrected image rebinds it.
+fn Effects.sprite_pixels(mut e:Effects,a:mycelium.render.AssetSource,c:PoolConfig) -> Option<image.Image> {
+    let key = c.value.image
+    if e.rejected.lookup(key) == .Some(c.revision) { return .None }
+    let bytes = a.resolve_bytes(key)?
+    let .Ok(pixels) = try decode_texture(bytes) else {
+        e.rejected.insert(key,c.revision)
+        return .None
+    }
+    .Some(move pixels)
+}
+
+priv fn sprite_cost(src:image.Image) -> u64 {
+    // Sprite images upload the sRGB chain alone.
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let cost = w*h*4
+    while w > 1 || h > 1 {
+        w = std.num.max(1u64,w/2)
+        h = std.num.max(1u64,h/2)
+        cost += w*h*4
+    }
+    cost
+}
+fn Effects.admit_pool(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,c:PoolConfig,
+    origin:mycelium.schema.ChunkCoord,size:f32,budget:UploadBudget,mut status:RenderStatus)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    // The pool writes its parameters and two indirect dispatch triples on admission.
+    let cost = sgl.r3d.ParticleParams.BYTE_SIZE + 2*3*4
+    if !budget.admits(status.upload_bytes,cost) { status.pending += 1; return }
+    let desc = c.descriptor(origin,size)
+    let key = c.value.image
+    let before = s.frame_upload_bytes()
+    defer status.upload_bytes += s.frame_upload_bytes()-before
+    if !key.is_none() {
+        for img in e.particle_images {
+            if img.key == key && img.revision == c.revision { desc.image = .Some(img.id); break }
+        }
+        if desc.image.is_none() && e.sprite_pixels(a,c) is .Some(pixels) {
+            if !budget.admits(status.upload_bytes,cost+sprite_cost(pixels)) { status.pending += 1; return }
+            let id = s.add_sprite_image(.Rgba8(move pixels))?
+            e.particle_images.push(ParticleImage {key,revision:c.revision,id})
+            desc.image = .Some(id)
+        }
+    }
+    e.pools.push(Pool {id:s.add_particle_pool(desc)?,config:.Some(c)})
+}
+fn Effects.sync_fields(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,f:Presentation,
+    origin:mycelium.schema.ChunkCoord,budget:UploadBudget,mut status:RenderStatus)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if !f.history_preview {
+        e.wanted.clear()
+        for row in f.particle_pools {
+            if !row.value.active { continue }
+            let center = mycelium.api.WorldPos3d {chunk:row.pose.chunk,local:row.pose.local.position}
+            let half = row.value.half_extents
+            let pos = center.relative_to(origin,f.size)
+            if !centered_box(pos,half) {
+                // Off-range pools are reconsidered when the render origin moves.
+                if !pos.is_finite() || !centered_box(math.Vec3.ZERO,half) { status.failed_uploads += 1 }
+                continue
+            }
+            e.wanted.push(PoolConfig {owner:row.id,center,value:row.value,revision:a.revision(row.value.image)})
+        }
+        e.wanted.sort_by { a,b => a.owner.raw().cmp(b.owner.raw()) }
+        let i = e.pools.len()
+        while i > 0 {
+            i -= 1
+            let .Some(c) = e.pools[i].config else { continue }
+            if e.wanted.any({ next => next == c }) { continue }
+            s.remove_particle_pool(e.pools[i].id)?
+            if (try e.pools.swap_remove(i)).is_err() { fail .InvalidFrame }
+        }
+        // SGL validates the complete pool, including its device-specific capacity.
+        // Don't repeatedly upload the sprite for a permanently inadmissible row.
+        e.invalid.retain({ old => e.wanted.any({ c => old == c }) })
+        let kept = 0u64
+        for j in 0..e.wanted.len() {
+            let c = e.wanted[j]
+            if e.invalid.any({ old => old == c }) { status.failed_uploads += 1; continue }
+            if !e.pools.any({ p => p.config == .Some(c) }) {
+                if (try e.admit_pool(mut s,a,c,origin,f.size,budget,mut status)) is .Err(error) {
+                    if error is .ParticleCapacity | .InvalidParticle { e.invalid.push(c) }
+                    status.failed_uploads += 1
+                    continue
+                }
+            }
+            e.wanted[kept] = c
+            kept += 1
+        }
+        e.wanted.truncate(kept)
+        i = e.particle_images.len()
+        while i > 0 {
+            i -= 1
+            let img = e.particle_images[i]
+            if e.pools.any({ p => p.config is .Some(c) && c.value.image == img.key && c.revision == img.revision }) { continue }
+            s.remove_sprite_image(img.id)?
+            if (try e.particle_images.swap_remove(i)).is_err() { fail .InvalidFrame }
+        }
+    }
+    e.fog.sync(mut s,f,origin,budget,mut status)?
+}
+priv fn inside_pool(pos:math.Vec3,bounds:[math.Vec3;2]) -> bool {
+    let local = pos.sub(bounds[0])
+    local.is_finite() && local.max(math.Vec3.ZERO) == local && local.min(bounds[1].sub(bounds[0])) == local
+}
+fn Effects.route(e:Effects,f:Presentation,row:Placed<mycelium.api.ParticleBurst3d>,origin:mycelium.schema.ChunkCoord)
+    -> Option<QueuedBurst> {
+    let tag = row.value.pool_tag
+    for c in e.wanted {
+        if c.value.pool_tag != tag { continue }
+        if row.value.count > c.value.capacity || !inside_pool(relative(row.pose,origin,f.size),c.bounds(origin,f.size)) { return .None }
+        return .Some(QueuedBurst {row,owner:.Some(c.owner),reset:c.value.reset_revision})
+    }
+    // The original standalone burst controls apply only to unauthored tag zero.
+    if tag != 0 || f.particle_pools.any({ p => p.value.pool_tag == tag }) { return .None }
+    .Some(QueuedBurst {row})
+}

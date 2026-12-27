@@ -25,7 +25,7 @@ void check_abi(Module *m) {
 fn verify_replay(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
     let path = "$root/tapes/walk.tape.ron"
     let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
-    let first_tick = "9846c8229c973cafac3f3f5f2949b323c9c63622c79064b699d06d9c244d0f9b"
+    let first_tick = "414a1ef874b336bb1f897e7b40399ceb25cef32e68ad0293488fdb98f34ca660"
     let tape = "(name:\"walk\",world_seed:1,tick_hz:60,start_tick:0,total_ticks:1,inputs:[],checkpoints:[(tick:1,blake3_hex:\"$zeros\")])"
     std.sys.Fs.write_atomic(path, tape.replace(zeros, zeros.replace("0", "Z")))?
     assert rejection(root, ["test"]).contains("hex digit")
@@ -52,7 +52,7 @@ fn verify_replay(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, st
     assert rejection(root, ["test", "walk"]).contains("base.ron")
     std.sys.Fs.write_atomic("$root/tapes/base.ron", "(world_seed:1,tick_hz:60,tick:1)")?
     assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
-    let tick_two = "581da7c8663377c31671fe7a6ea5b2498732ad67711a85373ddd48cba4f12b9b"
+    let tick_two = "0456f1311575537874acdc74bd4fdd9c590c6072e7fe5bef2ccf5b6206046ebb"
     std.sys.Fs.write_atomic(path, snapshot.replace(zeros, tick_two))?
     assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
     // A snapshot restoring a damaged actor diverges from the healthy prefix digest.
@@ -87,7 +87,7 @@ test "the first hot tick creates a healthy actor and survives a missing generati
             })
         })
         assert actors == 1
-        assert rt.world.state_digest().to_hex() == "9846c8229c973cafac3f3f5f2949b323c9c63622c79064b699d06d9c244d0f9b"
+        assert rt.world.state_digest().to_hex() == "414a1ef874b336bb1f897e7b40399ceb25cef32e68ad0293488fdb98f34ca660"
         let _ = loader.swap_and_migrate(mut rt.world,3,CHUNK_LIBRARY)?
         let payload = loader.generate_chunk(0,19,mycelium.schema.ChunkCoord.new(-5,0,0),64.0)?
         assert std.bytes.load_u32_le(payload,0) == 8 && std.bytes.load_u64_le(payload,4) == 64
@@ -318,12 +318,21 @@ fn verify_frozen(root:str,addr:str) needs { std.sys.Fs,std.sys.Process,std.sys.C
     let start = 28+std.bytes.load_u32_le(changed,12).to_u64()
     for i in 0..3 { changed.put_u32_le(start+12*i,(12.0f32+i.to_f32()).to_bits()) }
     let captures = "$root/.mycelium/captures"
-    let clip = scope {
+    let clips = scope {
         let job = fork { call_tool(addr,"capture_clip",args)? }
         let concurrent = fork { call_tool(addr,"capture_clip",args)? }
         let edited:Option<()> = try {
             let begin = std.sys.Clock.now()
-            while !std.sys.Fs.exists(captures)? || std.sys.Fs.list(captures)?.len() < 2 {
+            // Each worker reserves one MP4 after freezing its inputs. The
+            // encoder creates extra staging files even for a single clip.
+            loop {
+                let active = 0u64
+                if std.sys.Fs.exists(captures)? {
+                    for entry in std.sys.Fs.list(captures)? {
+                        if entry.name.ends_with(".tmp.mp4") { active += 1 }
+                    }
+                }
+                if active == 2 { break }
                 assert std.sys.Clock.now()-begin < 10000000000
                 std.sys.Clock.sleep(std.time.millis(20))
             }
@@ -334,22 +343,24 @@ fn verify_frozen(root:str,addr:str) needs { std.sys.Fs,std.sys.Process,std.sys.C
             assert decoded.pixels[(192*384+192)*4] == 0
         }
         let reply = job.join()
-        let other = game_result(concurrent.join()?)?
-        assert other.get("gpu_telemetry")?.len() == 60
+        let other = concurrent.join()
         assert edited.is_some()
-        game_result(reply?)?
+        [game_result(reply?)?,game_result(other?)?]
     }
     std.sys.Fs.write_atomic(path,original)?
-    let samples = clip.get("gpu_telemetry")?
-    assert samples.len() == 60
-    for i in 0..60 { assert samples.at(i)?.get("triangles")?.as_u64() == .Some(1) }
-    let decode = std.sys.command("ffmpeg")
-    let file = clip.get("mp4_path")?
-    decode.args = ["-v","error","-i",file.as_str() ?? fail problem("clip path"),"-vf","crop=2:2:64:48","-pix_fmt","rgb24","-f","rawvideo","$root/center.rgb"]
-    let _ = std.sys.Process.run(decode)?
-    let pixels = std.sys.Fs.read("$root/center.rgb")?
-    assert pixels.len() == 60*12
-    for i in 0..60 { assert pixels[i*12] > 100 }
+    assert clips[0].get("mp4_path")? != clips[1].get("mp4_path")?
+    for clip in clips {
+        let samples = clip.get("gpu_telemetry")?
+        assert samples.len() == 60
+        for i in 0..60 { assert samples.at(i)?.get("triangles")?.as_u64() == .Some(1) }
+        let decode = std.sys.command("ffmpeg")
+        let file = clip.get("mp4_path")?.as_str() ?? fail problem("clip path")
+        decode.args = ["-v","error","-i",file.clone(),"-vf","crop=2:2:64:48","-pix_fmt","rgb24","-f","rawvideo","$file.rgb"]
+        let _ = std.sys.Process.run(decode)?
+        let pixels = std.sys.Fs.read("$file.rgb")?
+        assert pixels.len() == 60*12
+        for i in 0..60 { assert pixels[i*12] > 100 }
+    }
 }
 
 const CHECK_CAPTURE:str = r#"namespace mycelium.host
@@ -412,7 +423,8 @@ test "a reused capture draws the replacement sprite and refuses a removed PNG" {
 // browser globals and a Canvas surface, including the browser Origin header.
 const DEV_BROWSER: str = r#"
 import assert from "node:assert/strict";
-import {writeFile} from "node:fs/promises";
+import {readFile,writeFile} from "node:fs/promises";
+import {get as navigate} from "node:http";
 import {setTimeout as delay} from "node:timers/promises";
 import {pathToFileURL} from "node:url";
 const page = new URL(process.argv[1]);
@@ -424,7 +436,15 @@ async function get(path) {
   assert.equal(response.headers.get("cross-origin-embedder-policy"),"require-corp");
   return response;
 }
-assert.ok((await (await get(page)).text()).length);
+// fetch sets Sec-Fetch-Mode to cors. Only a document navigation can claim
+// the launch, and its credential must actually authorize the socket below.
+const html = await new Promise((resolve,reject) => {
+  navigate(page,{headers:{"Sec-Fetch-Mode":"navigate","Sec-Fetch-Dest":"document","Sec-Fetch-Site":"none"}},response => {
+    let body = "";
+    response.setEncoding("utf8").on("data",chunk => body += chunk).on("end",() => resolve(body)).on("error",reject);
+  }).on("error",reject);
+});
+let meta = {content:html.match(/<meta id="mycelium-browser-launch" content="([^"]+)">/)?.[1],remove(){meta=null}};
 const module = await (await get("mycelium-web.mjs")).text();
 const wasm = await (await get("live.wasm")).arrayBuffer();
 assert.ok(WebAssembly.validate(wasm));
@@ -439,7 +459,19 @@ globalThis.cancelAnimationFrame = () => {};
 const canvas = {width:64,height:36,addEventListener,getContext:() => ({
   createImageData: (w,h) => ({data:new Uint8Array(w*h*4)}), putImageData() {}
 })};
-globalThis.document = {body:{},addEventListener,querySelector:() => canvas};
+class Element extends EventTarget {
+  value = ""; open = false; dataset = {};
+  toggleAttribute() {} replaceChildren() {} append() {} focus() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+const elements = new Map();
+function element(id) {
+  if (id === "mycelium-browser-launch") return meta;
+  if (!elements.has(id)) elements.set(id,new Element());
+  return elements.get(id);
+}
+globalThis.document = {body:{},addEventListener,querySelector:() => canvas,getElementById:element,createElement:() => new Element()};
 globalThis.WebSocket = class extends WebSocket {
   constructor(url) { super(url,{headers:{Origin:page.origin}}); }
 };
@@ -448,10 +480,14 @@ await writeFile("preview.mjs",module);
 const session = await (await import(pathToFileURL(process.cwd()+"/preview.mjs"))).ready;
 try {
   frame(0); frame(40);
+  async function tool(name,args,signal) {
+    const reply = await request(new URL("/mcp",page),{method:"POST",signal,headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:args}})});
+    return (await reply.json()).result;
+  }
   async function browser() {
-    const reply = await request(new URL("/mcp",page),{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"list_processes",arguments:{}}})});
-    return (await reply.json()).result.structuredContent.processes.find(p => p.id === page.searchParams.get("process"));
+    const list = await tool("list_processes",{});
+    return list.structuredContent.processes.find(p => p.id === page.searchParams.get("process"));
   }
   let status;
   for (let i=0;i<60;i++) {
@@ -461,10 +497,24 @@ try {
   }
   assert.equal(status.connected,true);
   assert.ok(status.last_tick > 0);
+  element("director-launch").dispatchEvent(new Event("click"));
+  if (!status.director_bound) assert.equal(element("director-agent").textContent,"Agent offline");
+  const unsupported = await tool("describe_schemas",{process:status.id},AbortSignal.timeout(5000));
+  assert.equal(unsupported.isError,true);
+  assert.match(unsupported.structuredContent.error,/not implemented/);
+  const draft = element("director-draft");
+  draft.value = "Keep this browser note";
+  draft.dispatchEvent(new Event("input"));
   await writeFile("world/tuning/browser.ron","(health:27)");
   await browser();
+  for (let i=0;i<100 && !element("director-build").textContent;i++) await delay(50);
+  assert.ok(element("director-build").textContent);
+  assert.equal(reloads,0);
+  element("director-note").dispatchEvent(new Event("click"));
   for (let i=0;i<100 && !reloads;i++) await delay(50);
   assert.equal(reloads,1);
+  const notes = JSON.parse(await readFile("world.annotations.json","utf8"));
+  assert.ok(notes.some(n => n.text === "Keep this browser note" && n.kind === "note" && n.status === "saved"));
   const next = Buffer.from(await (await get("game.bundle")).arrayBuffer());
   assert.ok(next.includes("(health:27)"));
 } finally { session.stop(); }

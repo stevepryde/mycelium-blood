@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+test "Director drawer scrubs reflected enum values through the typed graphics row" {
+    provide { std.sys.Host } {
+        let sim = mycelium.sim.Simulation.new(123,60,.Standalone,32.0)
+        defer sim.release()
+        let drawer = TunerDrawer {}
+        drawer.present_tuners(sim.world,["graphics_settings3d_tuner.ambient_occlusion"])?
+        drawer.adjust(mut sim.world,.Director,0,0.2)?
+        let reg = sim.world.tuners()
+        let row = reg.read(mycelium.schema.fnv1a_64("graphics_settings3d_tuner")) ?? fail invalid("missing graphics")
+        assert mycelium.api.GraphicsSettings3d.read_bytes(row).ambient_occlusion == .Low
+        assert (try drawer.adjust(mut sim.world,.HistoryPreview,0,0.8)).is_err()
+    }
+}
+
+test "Director text edits preserve an agent rule's attachments and guard stale undo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let path = tmp.join("world.annotations.json")?
+        std.sys.Fs.write_atomic(path,r#"[{"id":"light","revision":3,"kind":"rule","text":"warm","author":"agent",
+          "replies":[{"text":"sunset","author":"human"}],"camera_forward":[0,0,-1],"camera_local":[0,12,3],
+          "zone":{"name":"@room","center_chunk":{"x":2,"y":0,"z":0},"center_local":[1,1,1],"half_extents":[2,3,4],"cylinder":false},
+          "tick":821,"screenshot_path":"before.png"}]"#)?
+        let d = Director.new()
+        d.refresh_annotations(root)?
+        d.editor.edit(d.annotations[0])
+        d.editor.insert(" light")
+        assert d.apply_annotation(root,.Save {kind:.Rule},"",1234,"",.None)?.is_none()
+        let saved = mycelium.protocol.parse_annotations_json(std.sys.Fs.read_text(path)?)?
+        assert saved[0].text == "warm light" && saved[0].revision == 4 && saved[0].author == "human"
+        assert saved[0].zone is .Some(z) && z.center_chunk.x == 2 && saved[0].replies[0].text == "sunset"
+        assert saved[0].screenshot_path == .Some("before.png") && saved[0].tick == 821
+        d.jump()?
+        assert d.camera.pose.local.position == math.Vec3.new(0.0,12.0,3.0)
+        let other = Director.new()
+        other.save_rule(root,"light",4,"cool after dusk",1235)?
+        assert (try d.apply_annotation(root,.Undo,"",1236,"",.None)).is_err()
+        d.refresh_annotations(root)?
+        assert d.annotations[0].text == "cool after dusk"
+    }
+}

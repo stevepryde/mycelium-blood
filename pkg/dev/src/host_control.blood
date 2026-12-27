@@ -16,6 +16,7 @@ pub fn Host.sync_before_tool(h: Host) -> BuildStatus needs { std.sys.Fs, std.sys
         let result = h.compiler.sync_changes_detailed()?
         let status = h.compiler.build_status()
         let ready = std.BTreeSet.new<str>()
+        let failed = std.BTreeSet.new<str>()
         if result.code == .Built || !result.content.paths.is_empty() {
             let roles = h.state.with { mut s =>
                 let roles = std.BTreeSet.new<str>()
@@ -27,7 +28,7 @@ pub fn Host.sync_before_tool(h: Host) -> BuildStatus needs { std.sys.Fs, std.sys
             while roles.pop_first() is .Some(role) {
                 match try h.build_web(role) {
                     .Ok(_) => { let _ = ready.insert(role.clone()) },
-                    .Err(e) => h.fault(role,e.message),
+                    .Err(e) => { let _ = failed.insert(role.clone()); h.fault(role,e.message) },
                 }
             }
         }
@@ -36,6 +37,9 @@ pub fn Host.sync_before_tool(h: Host) -> BuildStatus needs { std.sys.Fs, std.sys
                 if !p.info.connected || p.info.state != "running" { continue }
                 if p.browser && !p.external {
                     if ready.contains(p.info.role) { p.queue.push(.Restart) }
+                    else if failed.contains(p.info.role) || result.code == .Failed {
+                        p.queue.push(.BuildDiagnostics(std.num.max(1u64, status.diagnostics.len())))
+                    }
                     continue
                 }
                 if !result.content.paths.is_empty() {
@@ -67,14 +71,15 @@ fn Host.attach(h: Host, hello: mycelium.protocol.Hello, browser: bool, proof: st
             if id.is_empty() { fail problem("missing process id") }
             let i = s.index(id)?
             let p = s.processes[i]
-            if p.info.state != "running" || p.browser != browser || (browser && p.proof != proof) {
+            if p.info.state != "running" || p.browser != browser {
                 fail problem("invalid launch credentials")
             }
             if !p.external && p.info.pid.is_some() && hello.pid != p.info.pid {
                 fail problem("child PID mismatch")
             }
+            if p.proof != proof || (browser && !p.issued) { fail problem("invalid launch credentials") }
             let role = p.info.role
-            let client = browser || role == "standalone" || role == "client"
+            let client = !browser && (role == "standalone" || role == "client")
             if role != hello.role && !(client && (hello.role == "standalone" || hello.role == "client")) {
                 fail problem("expected role $role")
             }
@@ -91,6 +96,10 @@ fn Host.attach(h: Host, hello: mycelium.protocol.Hello, browser: bool, proof: st
             s.processes[i].queue.push(.Welcome)
             if browser && s.processes[i].external { s.processes[i].queue.push(.Content(move files)) }
             s.processes[i].send_build(status)
+            let thread = s.processes[i].thread.clone()
+            if !thread.is_empty() && s.deliveries.any({ job => job.thread == thread && job.active }) {
+                s.report(thread, .Busy, .None)
+            }
             (id.clone(), s.processes[i].epoch)
         }
     }
@@ -117,21 +126,13 @@ fn Host.receive(h: Host, id: str, epoch: u64, msg: mycelium.protocol.GameMessage
         let i = s.index(id)?
         if s.processes[i].epoch != epoch { fail problem("superseded connection") }
         if msg is .DirectorInstruction { id: note, revision, ticket } {
-            let result = try queue_instruction(h.root, s.processes[i].focus, note, revision)
-            match result {
-                .Err(e) => s.processes[i].queue.push(.DirectorDelivery { id: note.clone(), error: .Some(e.message.clone()) }),
-                .Ok(_) => {
-                    s.processes[i].queue.push(.DirectorDelivery { id: note.clone(), error: .None })
-                    s.enqueue(i, note, ticket)
-                },
-            }
+            if s.processes[i].browser || ticket.is_empty() || s.processes[i].proof != ticket {
+                s.processes[i].queue.push(.DirectorDelivery { id: note.clone(), error: .Some("Invalid launch credentials.") })
+            } else { s.submit(h.root, i, note, revision) }
         } else if msg is .BrowserAnnotations(request) && s.processes[i].browser {
-            let reply = browser_notes(h.root, mut s.processes[i].undo, request)
-            let accepted = reply is .BrowserAnnotations { result: .Ok(_), .. }
+            let (reply, send) = browser_notes(h.root, mut s.processes[i].undo, request)
             s.processes[i].queue.push(move reply)
-            if accepted {
-                if (try load_notes(h.root)) is .Ok(store) { s.sync_deliveries(store) }
-            }
+            if send is .Some((note, revision)) { s.submit(h.root, i, note, revision) }
         } else { h.apply_message(mut s.processes[i], msg)? }
     }
 }

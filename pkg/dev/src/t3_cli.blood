@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+// Commands never see user text in argv or inherit a shell. Discard stderr
+// (CLI diagnostics may contain secrets), cap stdout before decoding it, and
+// poll shutdown while the thread is running so joining workers stays bounded.
+struct CliReply { exit: std.sys.Exit, data: std.json.Value }
+
+fn Host.pump_cli(h: Host, mut child: std.sys.IoChild, input: [u8], budget: u64)
+    -> CliReply needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let start = now_ms()
+    let offset = 0u64
+    let out = std.bytes.Bytes.new()
+    let failure = problem("T3 interrupted. Check the thread before retrying.")
+    if input.len == 0 { child.close_stdin() }
+    while !h.stopped() && now_ms() - start < budget {
+        if offset < input.len {
+            let n = try { child.write_some(input[offset..])? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                _ => fail failure,
+            }
+            offset += n
+            if offset == input.len { child.close_stdin() }
+        }
+        let n = try { child.read_stdout_within(mut out, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } | std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            _ => fail failure,
+        }
+        if out.len() > 4194304 { fail failure }
+        if n > 0 { continue }
+        if (child.try_wait() ?? fail failure) is .Some(exit) {
+            if offset < input.len { fail failure }
+            while (child.read_stdout_within(mut out, 0) ?? 0) > 0 {
+                if out.len() > 4194304 { fail failure }
+            }
+            let data = std.json.Value.parse_bytes(out) ?? fail failure
+            return CliReply { exit, data }
+        }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    fail failure
+}
+
+// None means spawn failed before any bytes could reach T3. Once a child
+// exists a failed write, wait or parse is an uncertain send, never a retry.
+fn Host.run_t3(h: Host, move args: Vec<str>, input: str, budget: u64) -> Option<CliReply>
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if h.stopped() { return .None }
+    let cmd = std.sys.command(h.t3_cli)
+    cmd.cwd = h.root.clone()
+    cmd.args = move args
+    std.sys.timeout(mut cmd, budget * 1000000)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) ?? return .None
+    defer std.sys.IoChild.abort(move child)
+    .Some(h.pump_cli(mut child, input, budget)?)
+}
+
+fn Host.query_t3(h: Host, move args: Vec<str>) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(reply) = h.run_t3(move args, "", 4000) ?? .None else { return .None }
+    if reply.exit != .Code(0) { return .None }
+    .Some(reply.data.clone())
+}

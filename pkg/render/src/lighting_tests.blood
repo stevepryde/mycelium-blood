@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+priv fn lighting_row(d:mycelium.schema.Descriptor,source:str) -> Vec<u8>
+    fails { mycelium.ron.Error,mycelium.schema.CodecError } {
+    let doc = mycelium.ron.parse(source)?
+    let row = d.default_bytes.clone()
+    let symbols = mycelium.schema.SymbolTable.new()
+    mycelium.schema.decode_component_ron_patch(d,doc.root,mut row,mut symbols)?
+    move row
+}
+
+test "graphics profiles select effective filtering, shadow maps and reflections" {
+    let low = graphics(mycelium.api.GraphicsSettings3d.low())
+    let mid = graphics(mycelium.api.GraphicsSettings3d.medium())
+    let high = graphics(mycelium.api.GraphicsSettings3d.high())
+    let ultra = graphics(mycelium.api.GraphicsSettings3d.ultra())
+    assert low.anisotropic_filtering.clamp(low.preset) == 2 && !low.bloom.enabled(low.preset)
+    assert low.shadow_quality.resolve(low.preset).cascade_size() == 1024
+    assert low.planar_reflections.scale().is_none() && low.water_caustics == .Off
+    assert mid.anisotropic_filtering.clamp(mid.preset) == 4 && mid.bloom.enabled(mid.preset)
+    assert mid.planar_reflections.scale() == .Some(0.25) && mid.dynamic_gi.resolve(mid.preset) == .Medium
+    assert high.anisotropic_filtering.clamp(high.preset) == 8 && high.soft_shadows.enabled(high.preset)
+    assert high.shadow_quality.resolve(high.preset).cascade_size() == 2048
+    assert high.screen_space_reflections.resolve(high.preset) == .Half && high.water_caustics == .Low
+    assert ultra.anisotropic_filtering.clamp(ultra.preset) == 16 && ultra.water_caustics == .High
+    assert ultra.screen_space_reflections.resolve(ultra.preset) == .Full && ultra.world_space_reflections == .Moving
+}
+
+test "graphics RON overrides reach SGL independently of the base profile" {
+    let row = lighting_row(mycelium.api.GraphicsSettings3d.schema(),r#"(
+        preset:Low,scene_resolution:ThreeQuarter,upscaling:On,antialiasing:MetalFx,
+        fsr_quality:Balanced,sharpening:On,sharpness:2,smaa_quality:Ultra,
+        anisotropic_filtering:X16,bloom:On,tone_mapping:Agx,shadow_quality:High,soft_shadows:Off,
+        ambient_occlusion:Ultra,screen_space_reflections:Full,reflection_method:Crystal,
+        world_space_reflections:All,planar_reflections:Full,ray_traced_shadow_quality:High,
+        contact_shadows:Long,ocean:High,water_caustics:High,fog_quality:Low,dynamic_gi:Medium,
+        depth_of_field:High,motion_blur:Reduced,fog_fields:false,hardware_ray_tracing:false,
+        ray_traced_shadows:true,occlusion_culling:true,atmosphere:false,fog_filter:false,
+        volume_paths:false,heat_distortion:true
+    )"#)?
+    let s = graphics(mycelium.api.GraphicsSettings3d.read_bytes(row))
+    assert s.preset == .Low && s.antialiasing == .MetalFx && s.smaa_quality == .Ultra
+    assert s.scene_resolution == .ThreeQuarter && s.upscaling == .On && s.fsr_quality == .Balanced
+    assert s.sharpening == .On && s.sharpness == 1.0 && s.anisotropic_filtering.clamp(s.preset) == 16
+    assert s.bloom.enabled(s.preset) && s.tone_mapping == .Agx && s.ambient_occlusion == .Ultra
+    assert s.shadow_quality.resolve(s.preset).cascade_size() == 2048 && !s.soft_shadows.enabled(s.preset)
+    assert s.screen_space_reflections.resolve(s.preset) == .Full && s.reflection_method == .Crystal
+    assert s.world_space_reflections == .All && s.planar_reflections.scale() == .Some(1.0)
+    assert !s.hardware_ray_tracing && s.ray_traced_shadows && s.ray_traced_shadow_quality.resolve(s.preset) == .High
+    assert s.contact_shadows == .Long && s.occlusion_culling && s.dynamic_gi == .Medium
+    assert !s.atmosphere && s.fog_quality == .Low && !s.fog_fields && !s.fog_filter
+    assert !s.volume_paths && s.heat_distortion && s.water_caustics == .High && s.ocean == .High
+    assert s.depth_of_field.rings() == .Some(4) && s.motion_blur.shutter_scale() == 0.5
+}
+
+test "graphics environment preserves sky lighting, exposure and grading on rebased views" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let a = mycelium.render.AssetSource.new()
+        let key = mycelium.schema.AssetId {value:271}
+        a.put(key,std.slice.to_vec<u8>(sgl.r3d.SKY_LAYER_IDENTITY))
+        validated(sgl.r3d.SKY_LAYER_IDENTITY)
+        b.load_sky(a,key)?
+        let row = lighting_row(mycelium.api.Environment3d.schema(),r#"(
+            ground_color:(0.25,0.5,0.75),sky_color:(-1,2,3),hemisphere_intensity:4,
+            backdrop_yaw_rad:0.5,backdrop_brightness:1.5,backdrop_color:(1,0.25,-1),
+            diffuse_env_intensity:2,reflection_env_intensity:3,atmosphere:true,
+            fog_density:0.25,fog_albedo:(-1,0.5,2),fog_anisotropy:-1,fog_height:75,
+            fog_height_falloff:2,fog_start:3,fog_length:100,fog_ambient:0.5,fog_sky_affect:0.25,
+            mist_thin_color:(1,0,0),mist_dense_color:(0,1,0),mist_opacity:1.5,
+            mist_width:5,mist_height:6,mist_drift:(-0.5,0.75),
+            auto_exposure:true,exposure_stops:-1,auto_exposure_speed_brighten:6,
+            auto_exposure_speed_darken:2,auto_exposure_min_stops:-4,auto_exposure_max_stops:5,
+            local_exposure_highlight_contrast:0.25,local_exposure_shadow_contrast:2,
+            bloom_intensity:2,ambient_occlusion_radius:-1,shadow_softness:-0.5,
+            cg_temperature:0.25,cg_tint:-0.5,cg_hue:1,cg_midtones_start:0.5,cg_midtones_end:0.1,
+            cg_post_saturation:1.5,cg_agx_look:Golden,cg_shadows:(gamma:0,lift:-0.25),
+            cg_midtones:(saturation:0.75),cg_highlights:(contrast:-1,gain:1.25)
+        )"#)?
+        let f = Presentation {environment:mycelium.api.Environment3d.read_bytes(row),size:24.0}
+        f.primary.pose.chunk.y = 3
+        let frame = test_frame()
+        let agents = [AgentView {camera:Camera3d {},target:sgl.r3d.ViewTarget {view_id:52,size:[64;2],format:.Rgba8Unorm}}]
+        b.prepare(f,a,[],frame,agents)?
+        for i in 0..2 {
+            let v = b.views[i].input
+            assert v.environment is .Sky(sky) && sky.layer.is_some()
+            assert v.hemisphere_light.ground_color[2] == 0.75
+            assert v.backdrop is .Environment {yaw,brightness} && yaw == 0.5 && brightness == 1.5
+            assert v.hemisphere_light.sky_color[0] == 0.0 && v.hemisphere_light.intensity == 4.0
+            assert v.diffuse_environment.intensity == 2.0 && v.reflection_environment.intensity == 3.0
+            assert v.diffuse_environment.yaw == 0.5 && v.reflection_environment.yaw == 0.5 && v.atmosphere
+            assert v.fog.height == 3.0 && v.fog.density == 0.25 && v.fog.height_falloff == 2.0
+            assert v.fog.albedo == [0.0,0.5,1.0] && v.fog.anisotropy == -0.9 && v.fog.ambient == 0.5
+            assert v.fog.start == 3.0 && v.fog.length == 100.0 && v.fog.sky_affect == 0.25
+            assert v.mist.thin_color[0] == 1.0 && v.mist.dense_color[1] == 1.0 && v.mist.opacity == 1.0
+            assert v.mist.width == 5.0 && v.mist.height == 6.0 && v.mist.drift == [-0.5,0.75]
+            assert v.exposure.stops == -1.0 && v.exposure.automatic is .Some(exposure) &&
+                exposure.correction_min == -4.0 && exposure.correction_max == 5.0 &&
+                exposure.speed_brighten == 6.0 && exposure.speed_darken == 2.0
+            assert v.local_exposure.highlight_contrast == 0.25 && v.local_exposure.shadow_contrast == 1.0
+            assert v.bloom.intensity == 1.0 && v.ambient_occlusion_radius == 0.01 && v.shadow_softness == 0.0
+            let cg = v.color_grading
+            assert cg.global.temperature == 0.25 && cg.global.tint == -0.5 && cg.global.hue == 1.0
+            assert cg.global.midtones_end == 0.5 && cg.global.post_saturation == 1.5 && cg.agx_look == .Golden
+            assert cg.shadows.gamma == 0.0001 && cg.shadows.lift == -0.25 && cg.midtones.saturation == 0.75
+            assert cg.highlights.contrast == 0.0 && cg.highlights.gain == 1.25
+        }
+        let director = Camera3d {}
+        director.pose.chunk.y = -2
+        frame.director = .Some(move director)
+        f.environment.procedural_sky = false
+        f.environment.auto_exposure = false
+        b.prepare(f,a,[],frame,agents)?
+        for i in 0..2 {
+            let v = b.views[i].input
+            assert v.fog.height == 123.0 && v.exposure.automatic.is_none()
+            assert v.environment is .None && v.backdrop is .Color(color) && color == [1.0,0.25,0.0]
+        }
+    }
+}
+
+test "graphics indoor sky follows effective GI on all cameras while preserving other lights" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer RenderBridge.release(move b)
+        let f = Presentation {environment:mycelium.api.Environment3d.indoor()}
+        f.environment.diffuse_env_intensity = 2.0
+        f.environment.reflection_env_intensity = 3.0
+        f.environment.auto_exposure = true
+        f.sun = .Some(Sun {rotation:math.Quat.IDENTITY,light:mycelium.api.DirectionalLight3d {illuminance:900.0}})
+        let a = mycelium.render.AssetSource.new()
+        let frame = test_frame()
+        let agents = [AgentView {camera:Camera3d {},target:sgl.r3d.ViewTarget {view_id:52,size:[64;2],format:.Rgba8Unorm}}]
+        b.prepare(f,a,[],frame,agents)?
+        for i in 0..2 {
+            let v = b.views[i].input
+            assert v.diffuse_environment.intensity == 0.0 && v.reflection_environment.intensity == 0.0
+            assert v.environment is .Sky(_) && v.hemisphere_light.intensity > 0.0
+            assert v.directional_lights[0] is .Some(sun) && sun.illuminance == 900.0
+        }
+        f.graphics = .Some(mycelium.api.GraphicsSettings3d.medium())
+        frame.director = .Some(Camera3d {})
+        b.prepare(f,a,[],frame,agents)?
+        for i in 0..2 {
+            let v = b.views[i].input
+            assert v.diffuse_environment.intensity == 2.0 && v.reflection_environment.intensity == 3.0
+        }
+        let heap = std.perf.heap_allocs()
+        let resources = sgl.gpu_mock.Record.resources()
+        b.prepare(f,a,[],frame,agents)?
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == resources
+        f.environment.dynamic_gi = false
+        b.prepare(f,a,[],frame,agents)?
+        assert b.views[0].settings.dynamic_gi == .Off && b.views[1].input.diffuse_environment.intensity == 0.0
+
+        // A scene without ray data cannot supply visibility even when the profile requests GI.
+        f.environment.dynamic_gi = true
+        let no_rays = sgl.r3d.Scene.new(b.renderer.gpu,sgl.r3d.SceneOptions {ray_data:.Disabled})?
+        sgl.r3d.Scene.release(std.mem.replace(mut b.scene,move no_rays))
+        b.prepare(f,a,[],frame,agents)?
+        assert b.views[0].input.reflection_environment.intensity == 0.0 && b.views[1].input.diffuse_environment.intensity == 0.0
+    }
+}
+
+test "live exposure changes leave a completed probe valid while changing sky radiance refreshes it" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(7,60,.Standalone,32.0)
+        defer mycelium.sim.Simulation.release(move sim)
+        let _ = sim.apply_module_manifest(mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"look"}]})?
+        let b = test_bridge()?
+        defer b.release()
+        let f = Presentation.new()
+        let a = mycelium.render.AssetSource.new()
+        let env = mycelium.schema.fnv1a_64("environment3d_tuner")
+        let quality = mycelium.schema.fnv1a_64("graphics_settings3d_tuner")
+        let profile = lighting_row(mycelium.api.GraphicsSettings3d.schema(),"(preset:Low,scene_resolution:Half,antialiasing:Off)")?
+        assert sim.world.write_tuner_raw(quality,profile)
+        f.extract(mut sim,true)
+        let probe = b.add_probe(LiveSpecularProbe3d {position:mycelium.api.WorldPos3d {},half_extent:math.Vec3.ONE,face_size:64},f.size)?
+        submit_frames(mut b,f,a,7)?
+        assert !b.scene.probe_needs_refresh(probe)?
+        assert b.views[0].view.diagnostic_target(.Depth) is .Some(depth) && depth.size == [32;2]
+        assert sim.world.write_tuner_raw(env,lighting_row(mycelium.api.Environment3d.schema(),"(exposure_stops:-2.0)")?)
+        f.extract(mut sim,true)
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.views[0].input.exposure.stops == -2.0 && !b.scene.probe_needs_refresh(probe)?
+        assert sim.world.write_tuner_raw(env,lighting_row(mycelium.api.Environment3d.schema(),
+            "(exposure_stops:-2.0,sky_color:(1,0.1,0.1))")?)
+        f.extract(mut sim,true)
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.probe_needs_refresh(probe)?
+    }
+}

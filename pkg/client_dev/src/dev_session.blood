@@ -7,12 +7,21 @@ pub linear struct DevSession {
     pub loader: mycelium.loader.LogicLoader, pub drawer: mycelium.director.TunerDrawer = mycelium.director.TunerDrawer {},
     pub preview: Option<mycelium.director.HistoryPreview> = .None, pub control: Option<mycelium.director.ControlClient> = .None,
     pub tools: mycelium.director.ToolDispatcher,
+    priv header:mycelium.api.LogicModuleHeader,
     pub agent: mycelium.protocol.AgentStatus = mycelium.protocol.AgentStatus {}, pub shutdown: bool = false,
-    pub ticket: str = "", pub draft: str = "", pub outgoing: Vec<mycelium.protocol.GameMessage> = [],
+    priv delivery_error: Option<(str,str)> = .None,
+    priv reported_shaders: Map<u64,u64> = Map.new<u64,u64>(),
+    priv load_blocker:Option<(mycelium.schema.AssetId,mycelium.render.gpu.UploadKind,u64)> = .None,
+    pub ticket: str = "", priv capture_enabled:bool = true, pub outgoing: Vec<mycelium.protocol.GameMessage> = [],
     pub picking: Option<mycelium.director.Observation> = .None,
     priv jobs:Option<std.sync.Sink<Experiment>> = .None, priv completed:std.sync.Channel<Completion>, priv results:std.sync.Sink<Completion>,
     priv batches:Vec<Batch> = [],
     priv focus_clips:u64 = 0,
+    priv live_seconds:f64 = 0.0,
+    priv review:Option<mycelium.director.TapePlayer> = .None,
+    priv mark:Option<u64> = .None, priv playing_back:bool = false, priv play_until:u64 = 0, priv play_time:f64 = 0.0,
+    priv pointer_held:bool = false, priv refresh:bool = false,
+    priv paste:Option<str> = .None,
     priv control_down:bool = false, priv scrubbing:bool = false, priv focus_dirty:bool = false, priv camera_changed:bool = false,
     priv player_id:u32, priv logic_path: str = "", priv events: Vec<mycelium.client.Event> = [], priv interactive: bool = false, priv pending: bool = false,
     priv history_frame: mycelium.render.gpu.Presentation = mycelium.render.gpu.Presentation.new(),
@@ -39,7 +48,7 @@ pub fn DevSession.new(gpu: sgl.r3d.UploadContext,config: mycelium.client.Config,
     if (try drawer.discover(".",mut session.sim.world)) is .Err(e) { director.error = e.message.clone() }
     let completed = std.sync.Channel.new<Completion>(0)
     let results = completed.sink()
-    DevSession { completed,results,drawer,director,player_id:config.player_id,pool:mycelium.director.ForkPool.new(),session: move session,hud: move hud,loader: mycelium.loader.LogicLoader.new(config.header),
+    DevSession { completed,results,drawer,director,header:config.header,player_id:config.player_id,pool:mycelium.director.ForkPool.new(),session: move session,hud: move hud,loader: mycelium.loader.LogicLoader.new(config.header),
         tools: mycelium.director.ToolDispatcher.new(move actions) }
 }
 pub fn DevSession.release(move s: DevSession) needs { sgl.gpu.Driver,sgl.audio.Driver,mycelium.loader.Native,std.sys.Net } {
@@ -55,6 +64,9 @@ pub fn DevSession.release(move s: DevSession) needs { sgl.gpu.Driver,sgl.audio.D
     mycelium.client.Session.release(move session)
 }
 pub fn DevSession.leave_preview(mut s: DevSession) {
+    s.review = .None
+    s.playing_back = false
+    s.play_until = 0
     if s.preview.take() is .Some(p) { mycelium.director.HistoryPreview.release(move p) }
     if s.director.mode == .HistoryPreview { s.director.mode = .Director; s.tools.previous = .None; s.picking = .None; s.focus_dirty = true }
 }
@@ -62,10 +74,14 @@ pub fn DevSession.scrub_history(mut s: DevSession,tick: u64,run: (u64,mycelium.a
     if s.director.mode == .Playing { fail error("enter Director first") }
     let .Some(ring) = s.session.sim.recording else { fail error("no recording") }
     let p = mycelium.director.reconstruct(s.session.sim,ring,tick,run)?
+    s.review = .None
     let old = std.mem.replace(mut s.preview,.Some(move p))
     if move old is .Some(previous) { mycelium.director.HistoryPreview.release(move previous) }
     s.tools.previous = .None
     s.picking = .None
+    s.playing_back = false
+    s.play_until = 0
+    s.drawer.open = false
     s.director.mode = .HistoryPreview
     s.focus_dirty = true
     s.director.cancel()
@@ -73,10 +89,25 @@ pub fn DevSession.scrub_history(mut s: DevSession,tick: u64,run: (u64,mycelium.a
 pub fn DevSession.tick(s: DevSession) -> u64 {
     if s.preview is .Some(p) { p.world().tick() } else { s.session.sim.world.tick() }
 }
+// The live clock can belong to a different run altogether. Use the recorded
+// simulation clock for archived frames, matching still and clip captures.
+fn DevSession.material_seconds(s:DevSession) -> f64 {
+    let .Some(p) = s.preview else { return s.live_seconds }
+    let hz = p.world().tick_hz().to_f64()
+    if s.review.is_some() { return p.world().tick().to_f64()/hz }
+    let behind = s.session.sim.world.tick().saturating_sub(p.world().tick())
+    std.num.max(0.0,s.live_seconds-behind.to_f64()/hz)
+}
 pub fn DevSession.toggle(mut s: DevSession) {
     s.leave_preview()
+    // Discard buffered game input, but keep window state changes that
+    // arrived in the same native batch as Tab.
+    for e in s.events {
+        if e is .Focus {..} | .Resize {..} | .Occluded {..} { let _ = s.session.handle_event(e) }
+    }
     s.session.input.focus(false)
-    s.session.input.focus(true)
+    let focused = s.session.status().focused
+    s.session.input.focus(focused)
     s.session.input.consume_tick()
     s.session.input.apply(mut s.session.sim.world,s.player_id)
     s.events.clear()
@@ -84,116 +115,189 @@ pub fn DevSession.toggle(mut s: DevSession) {
     s.scrubbing = false
     s.focus_dirty = true
     s.drawer.open = false
-    s.drawer.dragging = .None
+    s.mark = .None
+    s.pointer_held = false
+    s.hud.cancel()
+    s.refresh = s.director.mode == .Playing
     s.picking = .None
     s.director.toggle(s.session.sim.world.role(),s.session.presentation.primary)
 }
-priv fn DevSession.event(mut s: DevSession,e: mycelium.client.Event,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
-    if e is .Key { token:.Tab,down:true,repeat:false } { s.toggle(); return }
-    if e is .Key { token:.F2,down:true,repeat:false } {
-        if s.director.mode == .Playing { s.toggle() }
-        if s.drawer.open { s.drawer.open = false }
-        else {
-            if s.drawer.root != s.tools.root && s.director.mode != .HistoryPreview { s.drawer.discover(s.tools.root,mut s.session.sim.world)? }
-            s.drawer.present_tuners(s.session.sim.world,[])?
+priv fn DevSession.widgets(mut s:DevSession,event:mycelium.director.gpu.Gesture,encoder:Option<u64> = .None)
+    -> mycelium.director.Action needs { sgl.gpu.Driver } {
+    let h = s.history()
+    if !h.archived { s.hud.record_markers(s.session.sim.world.trace,h.first) }
+    s.hud.update(mut s.director,mut s.drawer,h,s.agent,s.session.sim.world.chunk_size(),event,encoder)
+}
+priv fn DevSession.key_action(mut s:DevSession,k:mycelium.schema.KeyToken,down:bool,repeat:bool)
+    -> mycelium.director.Action needs { sgl.gpu.Driver } {
+    if k is .ControlLeft | .ControlRight | .SuperLeft | .SuperRight { s.control_down = down; return .Ignore }
+    if k is .ShiftLeft | .ShiftRight { s.director.flight.boost = down; return .Ignore }
+    if down && k == .Escape && !repeat { return .Dismiss }
+    let shift = s.director.flight.boost
+    if down && s.director.editor.typing() && !s.drawer.open && !s.director.hidden {
+        let action = s.director.editor.key(k,mycelium.director.Modifiers {shift,ctrl:s.control_down,repeat})
+        if s.paste is .Some(text) && s.director.editor.take_paste_request() {
+            let contents = text.clone()
+            s.text(contents)
         }
-        return
+        return action
     }
-    if e is .CloseRequested { s.shutdown = true; return }
+    if repeat { return .Ignore }
+    if down && !s.director.hidden && !s.drawer.open && s.director.editor.menu == .Closed && !s.director.editor.compare {
+        if s.control_down && k == .KeyZ { return .Undo }
+        if s.control_down && k == .KeyC && s.director.editor.panel == .Detail && !s.director.editor.inbox { return .Copy }
+        if k == .Delete && s.director.editor.panel == .Detail && !s.director.editor.inbox { return .Delete }
+    }
+    if down && !s.director.hidden && (s.drawer.open || s.director.editor.menu != .Closed ||
+        s.director.editor.inbox || s.director.editor.panel == .Detail) &&
+        k is .ArrowLeft | .ArrowRight | .ArrowDown | .ArrowUp | .Home | .End | .Enter | .Space {
+        return s.widgets(mycelium.director.gpu.Gesture {key:.Some(k)})
+    }
+    match k {
+        .KeyT if down && s.director.mode == .Director => return .Teleport,
+        .KeyW => s.director.flight.forward = down, .KeyS => s.director.flight.back = down,
+        .KeyD => s.director.flight.right = down, .KeyA => s.director.flight.left = down,
+        .KeyQ => s.director.flight.down = down, .KeyE => s.director.flight.up = down,
+        .KeyF if down => return .Focus,
+        .F1 if down => {
+            s.drawer.open = false
+            s.director.hidden = false
+            s.director.editor.menu = if s.director.editor.menu == .Help { .Closed } else { .Help }
+        },
+        .KeyH if down => s.director.hidden = !s.director.hidden,
+        .KeyZ if down => { s.director.cancel(); s.director.area = !s.director.area },
+        .KeyP if down => s.director.pip = !s.director.pip,
+        .KeyN if down => return .Inbox,
+        .Space if down => return .Pause,
+        .ArrowLeft | .ArrowRight if down => return .Step {forward:k == .ArrowRight},
+        _ => (),
+    }
+    .Ignore
+}
+priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    -> mycelium.director.Action needs { std.sys.Fs,sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.director.Error } {
+    if e is .Key {token:.Tab,down:true,repeat:false} {
+        if !(s.director.editor.panel is .Compose | .Reply | .Edit) { s.toggle() }
+        return .Ignore
+    }
+    if e is .Key {token:.F2,down:true,repeat:false} { return .Tune }
+    if e is .CloseRequested { s.shutdown = true; return .Ignore }
     if s.director.mode == .Playing {
-        if !s.director.locked || !(e is .Key {..} | .PointerMove {..} | .MouseButton {..} | .Scroll {..}) { s.events.push(e) }
-        return
+        if !s.director.locked || !(e is .Key {..} | .Text {..} | .PointerMove {..} | .MouseButton {..} | .Scroll {..}) { s.events.push(e) }
+        return .Ignore
     }
     match e {
-        .Key { token,down,repeat } => {
-            if token is .ControlLeft | .ControlRight { s.control_down = down; return }
-            if down && s.director.composer && s.compose(token,repeat)? { return }
-            if repeat { return }
-            match token {
-                .Escape if down => {
-                    s.director.cancel()
-                    if s.director.composer { s.director.composer = false; s.draft.clear() }
-                    else if s.drawer.open { s.drawer.open = false }
-                    else if s.director.help { s.director.help = false }
-                    else if s.preview.is_some() { s.leave_preview() }
-                    else { s.toggle() }
-                },
-                .Enter if down && s.director.composer => {
-                    let id = "director-${s.tick()}-${s.director.annotations.len()+1}"
-                    let t = s.tick()
-                    s.outgoing.push(s.director.submit_instruction(s.tools.root,t,id,s.ticket,s.draft)?)
-                    s.focus_dirty = true
-                    s.draft.clear()
-                },
-                .KeyT if down && s.director.mode == .Director => s.teleport_selected()?,
-                .KeyW => s.director.flight.forward = down, .KeyS => s.director.flight.back = down,
-                .KeyD => s.director.flight.right = down, .KeyA => s.director.flight.left = down,
-                .KeyQ => s.director.flight.down = down, .KeyE => s.director.flight.up = down,
-                .ShiftLeft | .ShiftRight => s.director.flight.boost = down,
-                .KeyF if down => s.director.focus(s.session.sim.world.chunk_size()),
-                .F1 if down => s.director.help = !s.director.help,
-                .KeyH if down => s.director.hidden = !s.director.hidden,
-                .KeyZ if down => { s.director.cancel(); s.director.area = !s.director.area },
-                .KeyP if down => s.director.pip = !s.director.pip,
-                _ => (),
+        .Text {codepoint} => {
+            if !s.control_down && !s.drawer.open && !s.director.hidden && s.director.editor.typing() &&
+                codepoint >= 32 && !(codepoint >= 127 && codepoint <= 159) &&
+                !(codepoint >= 0xd800 && codepoint <= 0xdfff) && codepoint <= 0x10ffff {
+                let text = ""
+                text.push_scalar(codepoint)
+                s.text(text)
             }
         },
-        .PointerMove { x,y,dx,dy } => {
+        .Key {token,down,repeat} => return s.key_action(token,down,repeat),
+        .PointerMove {x,y,dx,dy} => {
             s.director.pointer(math.Vec2.new(x,y))
-            if s.scrubbing { s.timeline(x,run)?; return }
-            if s.director.flight.look { s.director.look(dx,dy) }
-            else if s.drawer.open && s.drawer.dragging is .Some(index) { s.drag(index,x)? }
+            if s.scrubbing { s.timeline(x,run)? }
+            else if s.director.flight.look { s.director.look(dx,dy) }
+            else if s.pointer_held { return s.widgets(mycelium.director.gpu.Gesture {held:true}) }
             else { s.update_hover(x,y) }
         },
-        .MouseButton { button,down,x,y } => {
+        .MouseButton {button,down,x,y} => {
             s.director.pointer(math.Vec2.new(x,y))
-            if button == 1 { s.director.cancel(); s.director.flight.look = down }
-            if button == 0 {
-                if s.drawer.open && !s.director.hidden && s.drawer_click(x,y,down)? { return }
-                if !down && s.scrubbing { s.scrubbing = false; return }
-                if down && !s.director.hidden && (y-s.session.size[1].to_f32()+40.0).abs() <= 7.0 {
+            if button == 1 {
+                s.director.cancel()
+                if down && !s.director.hidden {
+                    let _ = s.widgets(mycelium.director.gpu.Gesture {})
+                    if s.hud.over { return .Ignore }
+                }
+                s.director.flight.look = down
+            }
+            if button != 0 { return .Ignore }
+            if !down && s.scrubbing { defer { s.scrubbing = false }; s.timeline(x,run)?; return .Ignore }
+            if !s.director.hidden || s.pointer_held {
+                let action = s.widgets(mycelium.director.gpu.Gesture {pressed:down,held:down,released:!down})
+                if s.pointer_held || s.hud.over || action != .Ignore {
+                    s.pointer_held = down
+                    s.director.cancel()
+                    s.director.hover = .None
+                    return action
+                }
+                if down && (y-mycelium.director.gpu.track_y(math.Vec2.new(s.session.size[0].to_f32(),s.session.size[1].to_f32()))).abs() <= 7.0 {
                     s.timeline(x,run)?
                     s.scrubbing = true
-                    return
+                    return .Ignore
                 }
-                s.update_hover(x,y)
-                if !down { s.focus_dirty = true }
-                if down { s.director.begin() }
-                else if s.preview is .Some(p) { s.director.select(p.simulation()) }
-                else { s.director.select(s.session.sim) }
+            }
+            s.update_hover(x,y)
+            if down { s.director.begin() }
+            else {
+                s.focus_dirty = true
+                if s.preview is .Some(p) {
+                    s.director.select(p.simulation())
+                    s.director.enrich(p.simulation(),s.session.assets)
+                } else {
+                    s.director.select(s.session.sim)
+                    s.director.enrich(s.session.sim,s.session.assets)
+                }
+                if s.director.editor.panel == .Compose { s.playing_back = false }
             }
         },
-        .Scroll { dy,.. } => {
-            if s.drawer.open && s.director.cursor.x >= s.session.size[0].to_f32()-236.0 {
-                let last = s.drawer.fields.len()-s.drawer.visible(s.session.size[1].to_f32())
-                if dy < 0.0 { s.drawer.first = std.num.min(last,s.drawer.first+1) }
-                else { s.drawer.first = std.u64.saturating_sub(s.drawer.first,1) }
-            } else { s.director.wheel(dy) }
-        },
-        .Resize { width,height } => {
-            let _ = s.session.handle_event(e)
-            if width > 0 && height > 0 { s.drawer.first = 0 }
+        .Scroll {dy,..} => {
+            if !s.director.hidden {
+                let action = s.widgets(mycelium.director.gpu.Gesture {scroll:dy})
+                if s.hud.over { return action }
+            }
+            s.director.wheel(dy)
         },
         .PointerLockChanged {..} => s.session.input.capture(false),
-        .Focus { focused:false } => {
+        .Focus {focused:false} => {
             s.director.cancel()
+            s.hud.cancel()
             s.control_down = false
+            s.pointer_held = false
             s.scrubbing = false
             s.director.flight = mycelium.director.Flight {}
             let _ = s.session.handle_event(e)
         },
         _ => { let _ = s.session.handle_event(e) },
     }
+    .Ignore
 }
 pub fn DevSession.step_frame(mut s: DevSession,events: [mycelium.client.Event],pad: Option<view sgl.input.Gamepad>,
     chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),network:bool = false)
+    -> mycelium.client.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Fs,std.sys.Clock } fails { mycelium.director.Error } {
+    s.capture_enabled = false
+    defer { s.capture_enabled = true }
+    s.step_with_capture(events,pad,chunks,frame,run,network,{ _,_,_,_ => .Err(error("No capture source")) })?
+}
+pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.Event],pad: Option<view sgl.input.Gamepad>,
+    chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),network:bool,
+    capture:(mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     -> mycelium.client.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Fs,std.sys.Clock } fails { mycelium.director.Error } {
     if s.pending { fail error("unsettled frame") }
     s.pool.expire(std.sys.Clock.now()/1000000000)
     s.events.clear()
     let old_pose = s.director.camera.pose
     let old_fov = s.director.camera.lens.fov_y_degrees
-    for e in events { s.event(e,run)? }
+    if s.playing_back && (try s.play_history(frame.dt_seconds,run)) is .Err(e) {
+        s.playing_back = false
+        s.director.editor.error = e.message.clone()
+    }
+    // A new readback can change the target under a stationary pointer.
+    if s.director.mode != .Playing && s.picking.is_some() && !s.pointer_held && !s.scrubbing && !s.director.flight.look && !s.hud.over {
+        s.update_hover(s.director.cursor.x,s.director.cursor.y)
+    }
+    for e in events {
+        let outcome = try { s.perform(s.event(e,run)?,run,capture)? }
+        if outcome is .Err(err) { s.director.editor.error = err.message.clone() }
+    }
+    s.paste = .None
+    if s.refresh {
+        s.refresh = false
+        if (try s.director.refresh_annotations(s.tools.root)) is .Err(e) { s.director.editor.error = e.message.clone() }
+    }
     if old_pose != s.director.camera.pose { s.camera_changed = true }
     if s.shutdown { return .Closed }
     let hidden = s.session.status().occluded
@@ -206,8 +310,20 @@ pub fn DevSession.step_frame(mut s: DevSession,events: [mycelium.client.Event],p
     f.target = s.hud.target(frame.target.size)?
     // Network prediction already stepped the client. Keep real dt for effects and camera motion.
     f.dt_seconds = if s.director.paused { 0.0 } else { frame.dt_seconds*s.tools.scale }
+    // The fly camera keeps the wall clock. Simulation-dependent materials
+    // instead hold the live timestamp while paused and follow the rewind cursor.
+    let frozen = s.preview.is_some() || (s.director.paused && !network)
+    s.session.audio.set_paused(frozen)
+    if !frozen && !s.session.is_loading() && f.dt_seconds.is_finite() && f.dt_seconds > 0.0 {
+        s.live_seconds += f.dt_seconds
+    }
+    f.elapsed_seconds = s.material_seconds()
     let outcome = encode(mut s.session,mut s.loader,mut s.director,mut s.preview,mut s.history_frame,
         s.events,pad,chunks,f,frame.dt_seconds,network,mut s.interactive,run)?
+    if outcome == .LoadingGate || outcome == .Rendered {
+        s.report_shaders()
+        s.report_loading()
+    }
     if s.session.sim.faulted {
         let msg = if s.loader.last_fault() is .Some(fault) { fault.to_owned() }
             else { mycelium.loader.SystemFault { slug:"simulation",code:0,message:"tick rolled back" } }
@@ -220,7 +336,7 @@ pub fn DevSession.step_frame(mut s: DevSession,events: [mycelium.client.Event],p
     if outcome == .Rendered {
         s.pending = true
         if s.director.mode != .Playing || s.director.pill() {
-            s.hud.draw(s.director,s.drawer,s.session.sim.world.chunk_size(),s.draft,frame.encoder)
+            let _ = s.widgets(mycelium.director.gpu.Gesture {dt:frame.dt_seconds.to_f32(),held:s.pointer_held},.Some(frame.encoder))
         }
         s.hud.present(frame.encoder,frame.target)
     }
@@ -258,22 +374,32 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
         fail error("client frame failed")
     }
     d.fly(dt.to_f32(),session.sim.world.chunk_size())
-    if !d.paused && !network {
-        let _ = session.sim.advance(frame.dt_seconds,{ i,f,ids,mut v,mut q =>
+    if !d.paused && !network && d.mode != .HistoryPreview {
+        let result = try session.advance_frame(frame.dt_seconds,{ i,f,ids,mut v,mut q =>
             if loader.is_loaded() {
                 if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
             } else { run(i,f,ids,mut v,mut q) }
         })
+        if result.is_err() { fail error("director tick failed") }
+    }
+    if session.is_loading() && preview.is_none() {
+        session.advance_frame(0.0,run) ?? fail error("director load tick failed")
+        return session.present_frame(chunks,frame,{ _ => .None }) ?? fail error("director load failed")
     }
     let render = mycelium.render.gpu.Frame { encoder:frame.encoder,target:frame.target,director:.Some(d.camera.clone()),
-        picking:true,elapsed_seconds:frame.elapsed_seconds,frame_time_ms:dt.to_f32()*1000.0 }
+        picking:true,elapsed_seconds:frame.elapsed_seconds,frame_time_ms:frame.dt_seconds.to_f32()*1000.0 }
+    if !d.hidden && !d.flight.look && d.hover.is_some() { render.hover = d.hover_source }
     if preview.take() is .Some(p) {
         p.extract(mut history)
+        render.frame_time_ms = 0.0
+        if !d.editor.game_hud { history.sprites.clear(); history.texts.clear() }
         let old = std.mem.replace(mut preview,.Some(move p))
         if move old is .Some(prev) { mycelium.director.HistoryPreview.release(move prev) }
         if (try session.bridge.render_frame(history,session.assets,chunks,render,[])).is_err() { fail error("history render failed") }
     } else {
         session.presentation.extract(mut session.sim,d.paused,.Snap)
+        render.audio = session.sync_audio(frame.dt_seconds)
+        if !d.editor.game_hud { session.presentation.sprites.clear(); session.presentation.texts.clear() }
         if (try session.bridge.render_frame(session.presentation,session.assets,chunks,render,[])).is_err() { fail error("director render failed") }
     }
     .Rendered
@@ -282,39 +408,21 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
 /// The host feeds the last completed ID/depth/normal copy, paired with the
 /// camera and source snapshot that were active when that copy was encoded.
 priv fn DevSession.update_hover(mut s:DevSession,x:f32,y:f32) {
+    s.director.hover_source = .None
     let .Some(sample) = s.picking else {
         let hit = if s.preview is .Some(p) { ray(p.simulation(),s.director.camera,s.session.size,x,y) }
             else { ray(s.session.sim,s.director.camera,s.session.size,x,y) }
         s.director.hover = hit
+        if hit is .Some(h) && h.entity is .Some(id) && s.session.bridge.instance(id) is .Some(instance) {
+            s.director.hover_source = .Some(mycelium.render.gpu.Pick {instance,entity:h.entity,lineage:h.lineage})
+        }
         return
     }
     s.director.hover = .None
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= sample.request.width.to_f32() || y >= sample.request.height.to_f32() { return }
     s.director.hover = sample.frame.pick(sample.request,x.to_u32(),y.to_u32(),s.session.sim.world.chunk_size())
-}
-priv fn DevSession.drag(mut s:DevSession,index:u64,x:f32) fails { mycelium.director.Error } {
-    let ratio = (x-s.session.size[0].to_f32()+220.0)/192.0
-    s.drawer.adjust(mut s.session.sim.world,s.director.mode,index,ratio)?
-    s.session.sim.checkpoint()
-    s.focus_dirty = true
-}
-priv fn DevSession.drawer_click(mut s:DevSession,x:f32,y:f32,down:bool) -> bool needs { std.sys.Fs } fails { mycelium.director.Error } {
-    if !down && s.drawer.dragging.take().is_some() { return true }
-    let count = s.drawer.visible(s.session.size[1].to_f32())
-    let offset = x-s.session.size[0].to_f32()+236.0
-    if offset < 0.0 || offset > 224.0 || y < 12.0 || y > 64.0+24.0*count.to_f32() { return false }
-    s.director.cancel()
-    if !down || s.director.mode == .HistoryPreview { return true }
-    let i = ((y-12.0)/24.0).to_u64()
-    if i < count {
-        s.drag(s.drawer.first+i,x)?
-        s.drawer.dragging = .Some(s.drawer.first+i)
-    } else {
-        s.drawer.root = s.tools.root.clone()
-        if offset < 125.0 { s.drawer.commit_tuners(mut s.session.sim.world,s.director.mode)? }
-        else { s.drawer.revert_tuners(mut s.session.sim.world,s.director.mode)? }
-        s.session.sim.checkpoint()
-        s.focus_dirty = true
+    if s.director.hover.is_some() {
+        let source = sample.frame.ids[y.to_u64()*sample.request.width.to_u64()+x.to_u64()]
+        s.director.hover_source = sample.frame.sources[source.to_u64()-1]
     }
-    true
 }

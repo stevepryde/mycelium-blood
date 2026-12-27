@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+priv const SKY_SHADER:str = r#"struct SkyLayerParams { a: vec4f, b: vec4f, c: vec4f, d: vec4f, e: vec4f, f: vec4f }
+fn sky_layer(sky: vec3f, ctx: SkyLayerContext, p: SkyLayerParams) -> vec3f { return sky + p.f.rgb; }"#
+priv const RAY_SHADER:str = r#"struct RayEmissionParams { a: vec4f, b: vec4f, c: vec4f, d: vec4f }
+fn ray_emission(uv: vec2f, ctx: RayEmissionContext, p: RayEmissionParams) -> vec3f { return p.d.rgb; }"#
+
+// Use the SGL validator ABI to exercise different parameter layouts with gpu_mock.
+priv fn shader_layout(source:str,size:u32) needs { sgl.gpu_mock.Record } {
+    let reply = Vec.new<u8>()
+    for word in [0u32,0,size,16,0,0,source.len().to_u32()] { reply.push_u32_le(word) }
+    reply.push_bytes(source)
+    sgl.gpu_mock.Record.validation(reply)
+}
+priv fn layer_in(v:sgl.r3d.FrameInput) -> sgl.r3d.SkyLayer fails { sgl.r3d.SceneError } {
+    if v.environment is .Sky(sky) && sky.layer is .Some(layer) { return layer.clone() }
+    fail .InvalidFrame
+}
+test "sky and emission scene sky renders all six vectors on both cameras and rolls back a broken edit" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let key = mycelium.schema.AssetId.from_path("shaders/light.wgsl")
+        a.put(key,std.slice.to_vec<u8>(SKY_SHADER))
+        let row = lighting_row(mycelium.api.SkyLayer3d.schema(),r#"(shader:"shaders/light.wgsl",enabled:true,
+            params:[(1,2,3,4),(5,6,7,8),(9,10,11,12),(13,14,15,16),(17,18,19,20),(21,22,23,24)])"#)?
+        insert(mut sim.world,id,"sky_layer3d",row)
+        let agents = [AgentView {camera:Camera3d {},target:sgl.r3d.ViewTarget {view_id:52,size:[64;2],format:.Rgba8Unorm}}]
+        f.extract(mut sim,false)
+        shader_layout(SKY_SHADER,96)
+        b.render_frame(f,a,[],test_frame(),agents)?
+        assert b.finish_frame()
+        let initial = layer_in(b.views[0].input)?
+        assert layer_in(b.views[1].input)? == initial
+        assert std.bytes.load_u32_le(initial.parameters,92) == 24.0f32.to_bits()
+        let frame = test_frame()
+        for _ in 0..20 {
+            b.render_frame(f,a,[],frame,agents)?
+            assert b.finish_frame()
+        }
+        let gpu = sgl.gpu_mock.Record.resources()
+        let heap = std.perf.heap_allocs()
+        for _ in 0..8 {
+            f.extract(mut sim,false)
+            b.render_frame(f,a,[],frame,agents)?
+            assert b.finish_frame()
+        }
+        assert std.perf.heap_allocs() == heap
+        assert sgl.gpu_mock.Record.resources() == gpu
+        a.put(key,b"invalid")
+        parse_failure()
+        b.prepare(f,a,[],frame,agents)?
+        assert b.shader_diagnostics()[0].error is .Shader(.Parse {line,column,..}) && line == 3 && column == 7
+        assert layer_in(b.views[0].input)? == initial
+        a.put(key,std.slice.to_vec<u8>(sgl.r3d.SKY_LAYER_IDENTITY))
+        shader_layout(sgl.r3d.SKY_LAYER_IDENTITY,4)
+        b.render_frame(f,a,[],frame,agents)?
+        assert b.finish_frame()
+        let next = layer_in(b.views[1].input)?
+        assert next.id != initial.id && (try b.scene.sky_layer_parameters_layout(initial.id)).is_err()
+        assert std.bytes.load_u32_le(next.parameters,0) == 1.0f32.to_bits() && std.bytes.load_u32_le(next.parameters,4) == 0
+        f.sky_layer = .Some(mycelium.api.SkyLayer3d {shader:key,enabled:false})
+        b.prepare(f,a,[],frame,agents)?
+        assert b.views[0].input.environment is .Sky(sky) && sky.layer.is_none()
+        assert b.views[1].input.environment is .Sky(other) && other.layer.is_none()
+        assert (try b.scene.sky_layer_parameters_layout(next.id)).is_ok()
+        f.sky_layer = .None
+        b.prepare(f,a,[],frame,agents)?
+        assert (try b.scene.sky_layer_parameters_layout(next.id)).is_err()
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+// Isolate SGL's ray producer and mip dispatches from unrelated post-processing work.
+priv fn bake_frame(mut s:sgl.r3d.Scene) -> u32 needs { sgl.gpu.Driver,sgl.gpu_mock.Record } fails { sgl.r3d.SceneError } {
+    let frame = s.begin_frame()
+    errdefer { let _ = s.discard_frame(frame) }
+    s.prepare_frame()?
+    let before = sgl.gpu_mock.Record.dispatches()
+    s.encode_ray_updates(1)?
+    if !s.finish_frame(frame) { fail .InvalidFrame }
+    sgl.gpu_mock.Record.dispatches()-before
+}
+priv fn ray_image(s:sgl.r3d.Scene,id:sgl.r3d.MaterialId) -> u64 fails { sgl.r3d.SceneError } {
+    let word = s.material(id)?.ray.start + (sgl.r3d.SCENE_MATERIAL_TEXTURES+sgl.r3d.SCENE_TEXTURE_EMISSION).to_u64()
+    std.bytes.load_u32_le(s.models.geometry.source.mirror.bytes,word*4).to_u64()
+}
+test "sky and emission kit receives a quantized HDR pattern and releases its bake after visibility changes" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        errdefer b.release()
+        let f = Presentation {}
+        let a = mycelium.render.AssetSource.new()
+        let kit = mycelium.schema.AssetId.from_path("assets/light.mat.ron")
+        a.put(kit,b"()")
+        let chunks = [triangle(0)]
+        chunks[0].material_key = kit
+        let owner = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let row = lighting_row(mycelium.api.RayEmission3d.schema(),r#"(target_asset:"assets/light.mat.ron",
+            pattern:2,phase:0.51,color_a:(7,2,1),color_b:(0,1,2),intensity:3)"#)?
+        insert(mut sim.world,owner,"ray_emission3d",row)
+        f.extract(mut sim,false)
+        shader_layout(EMISSION_PATTERNS,48)
+        let frame = test_frame()
+        b.prepare(f,a,chunks,frame,[])?
+        let start = sgl.gpu_mock.Record.dispatches()
+        assert bake_frame(mut b.scene)? > 0
+        let material = b.stream.residents[0].ids.materials[0]
+        assert ray_image(b.scene,material)? != 0
+        let draw = sgl.gpu_mock.Dispatch {}
+        sgl.gpu_mock.Record.dispatch(start,mut draw)
+        let params = sgl.gpu_mock.Record.bound(draw.group,2)
+        assert draw.x == 8 && draw.y == 8
+        assert sgl.gpu_mock.Record.word(params,0) == 7.0f32.to_bits() && sgl.gpu_mock.Record.word(params,3) == 0.5f32.to_bits()
+        assert sgl.gpu_mock.Record.word(params,7) == 3.0f32.to_bits() && sgl.gpu_mock.Record.word(params,8) == 2.0f32.to_bits()
+        let id = b.emissions.bound[0].id
+        assert (try b.scene.remove_ray_emission_shader(id)) is .Err(.ShaderResourceInUse)
+        f.emissions[0].value.phase = 0.52
+        b.prepare(f,a,chunks,frame,[])?
+        assert bake_frame(mut b.scene)? == 0
+        let gpu = sgl.gpu_mock.Record.resources()
+        let heap = std.perf.heap_allocs()
+        for i in 0..12 {
+            f.emissions[0].value.phase = 0.75+i.to_f32()*0.05
+            b.prepare(f,a,chunks,frame,[])?
+            assert bake_frame(mut b.scene)? > 0
+        }
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        assert sim.world.set_flags(owner,mycelium.schema.EntityFlags.ENABLED)
+        f.extract(mut sim,false)
+        b.prepare(f,a,chunks,frame,[])?
+        assert ray_image(b.scene,material)? == 0
+        assert (try b.scene.ray_emission_parameters_layout(id)) is .Err(.UnknownShaderResource)
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "sky and emission authored bake matches one shader variant and replaces programs only on resolution or revision changes" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let f = populated(mut b)?
+        let a = mycelium.render.AssetSource.new()
+        let surface = mycelium.schema.AssetId.from_path("shaders/screen.wgsl")
+        let shader = mycelium.schema.AssetId.from_path("shaders/emit.wgsl")
+        a.put(surface,std.slice.to_vec<u8>(SURFACE))
+        a.put(shader,std.slice.to_vec<u8>(RAY_SHADER))
+        f.actors[1].mesh.shader = surface
+        let frame = test_frame()
+        validated(SURFACE)
+        b.prepare(f,a,[],frame,[])?
+        let unshaded = b.objects.models[0].ids.materials[0]
+        let shaded = b.objects.models[1].ids.materials[0]
+        let row = lighting_row(mycelium.api.RayEmission3d.schema(),r#"(
+            target_shader:"shaders/screen.wgsl",shader:"shaders/emit.wgsl",shader_width:513,shader_height:0,
+            shader_params:[(0,0,0,0),(0,0,0,0),(0,0,0,0),(11,12,13,14)])"#)?
+        let v = mycelium.api.RayEmission3d.read_bytes(row)
+        let pose = mycelium.api.WorldTransform3d {}
+        f.emissions.push(Placed {id:f.actors[1].id,pose,value:v})
+        v.shader_width = 21
+        v.shader_height = 7
+        f.emissions.push(Placed {id:f.actors[0].id,pose,value:v})
+        shader_layout(RAY_SHADER,64)
+        b.prepare(f,a,[],frame,[])?
+        let first = b.emissions.bound[0].id
+        let start = sgl.gpu_mock.Record.dispatches()
+        assert bake_frame(mut b.scene)? > 0
+        assert ray_image(b.scene,unshaded)? == 0
+        let image = ray_image(b.scene,shaded)?
+        assert image != 0 && std.bytes.load_u32_le(b.scene.models.geometry.source.mirror.bytes,image*4) == 21
+        let draw = sgl.gpu_mock.Dispatch {}
+        sgl.gpu_mock.Record.dispatch(start,mut draw)
+        assert draw.x == 3 && draw.y == 1
+        let params = sgl.gpu_mock.Record.bound(draw.group,2)
+        assert sgl.gpu_mock.Record.word(params,14) == 13.0f32.to_bits()
+        f.emissions[1].value.shader_params[3].z = 5.0
+        b.prepare(f,a,[],frame,[])?
+        assert bake_frame(mut b.scene)? > 0 && sgl.gpu_mock.Record.word(params,14) == 5.0f32.to_bits()
+        assert (try b.scene.remove_ray_emission_shader(first)) is .Err(.ShaderResourceInUse)
+        f.emissions[1].value.shader_width = 513
+        f.emissions[1].value.shader_height = 0
+        b.prepare(f,a,[],frame,[])?
+        let resized = b.emissions.bound[0].id
+        assert (try b.scene.ray_emission_parameters_layout(first)) is .Err(.UnknownShaderResource)
+        assert bake_frame(mut b.scene)? > 0
+        let chain = ray_image(b.scene,shaded)?
+        assert std.bytes.load_u32_le(b.scene.models.geometry.source.mirror.bytes,chain*4) == 512
+        assert std.bytes.load_u32_le(b.scene.models.geometry.source.mirror.bytes,chain*4+4) == 1
+        a.put(shader,b"invalid")
+        parse_failure()
+        b.prepare(f,a,[],frame,[])?
+        assert b.shader_diagnostics()[0].error is .Shader(.Parse {line,column,..}) && line == 3 && column == 7
+        assert (try b.scene.remove_ray_emission_shader(resized)) is .Err(.ShaderResourceInUse)
+        let heap = std.perf.heap_allocs()
+        b.prepare(f,a,[],frame,[])?
+        assert std.perf.heap_allocs() == heap && bake_frame(mut b.scene)? == 0
+        a.put(shader,std.slice.to_vec<u8>(RAY_SHADER))
+        shader_layout(RAY_SHADER,64)
+        b.prepare(f,a,[],frame,[])?
+        assert (try b.scene.ray_emission_parameters_layout(resized)) is .Err(.UnknownShaderResource)
+        assert bake_frame(mut b.scene)? > 0
+        let final = b.emissions.bound[0].id
+        f.actors.clear()
+        b.prepare(f,a,[],frame,[])?
+        assert (try b.scene.ray_emission_parameters_layout(final)) is .Err(.UnknownShaderResource)
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "sky and emission mesh override cannot bleed into a shared chunk kit while upload is deferred" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let f = Presentation {}
+        let a = mycelium.render.AssetSource.new()
+        let key = mycelium.schema.AssetId {value:1}
+        let kit = mycelium.schema.AssetId {value:2}
+        a.put(kit,b"(roughness:0.6)")
+        let chunks = [triangle(0)]
+        chunks[0].material_key = kit
+        b.register_mesh(key,chunks[0])?
+        let .Some(id) = mycelium.schema.EntityId.new(7,2) else { assert false; return }
+        f.actors.push(Actor {id,mesh:mycelium.api.Mesh3d {asset:key}})
+        let frame = test_frame()
+        b.prepare(f,a,chunks,frame,[])?
+        let shared = b.stream.residents[0].ids.materials[0]
+        assert shared == b.objects.models[0].ids.materials[0]
+        f.emissions.push(Placed {id,pose:mycelium.api.WorldTransform3d {},value:mycelium.api.RayEmission3d {target_asset:key}})
+        shader_layout(EMISSION_PATTERNS,48)
+        b.budget.max_upload_bytes_per_frame = 0
+        b.prepare(f,a,chunks,frame,[])?
+        assert b.render_status().pending == 1 && bake_frame(mut b.scene)? == 0
+        b.budget = UploadBudget {}
+        b.prepare(f,a,chunks,frame,[])?
+        assert bake_frame(mut b.scene)? > 0
+        assert ray_image(b.scene,b.objects.models[0].ids.materials[0])? != 0 && ray_image(b.scene,shared)? == 0
+        f.emissions[0].value.target_asset = kit
+        b.prepare(f,a,chunks,frame,[])?
+        let _ = bake_frame(mut b.scene)?
+        assert ray_image(b.scene,shared)? != 0
+        f.emissions[0].value.active = false
+        b.prepare(f,a,chunks,frame,[])?
+        assert ray_image(b.scene,shared)? == 0
+    }
+}

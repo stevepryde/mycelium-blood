@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.dev
 
-fn compile_media(path: str, kind: AssetKind, b: [u8], mut e: Entry, mut out: Vec<u8>) -> str fails { Error } {
+fn compile_media(root: str, path: str, kind: AssetKind, b: [u8], mut e: Entry, mut out: Vec<u8>) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
     match kind {
-        .Audio => wav_metadata(b)?,
+        .Audio => {
+            let lower = std.text.ascii_lower_str(path)
+            if lower.ends_with(".wav") { return wav_metadata(b)? }
+            out = decode_audio(root,b,lower.ends_with(".ogg"))?
+            wav_metadata(out)?
+        },
         .Environment => hdr_metadata(b,mut out)?,
         .Texture => texture_metadata(std.text.ascii_lower_str(path),b,mut e,mut out)?,
         .Shader => wgsl_metadata(b)?,
@@ -11,7 +17,7 @@ fn compile_media(path: str, kind: AssetKind, b: [u8], mut e: Entry, mut out: Vec
             let text = std.text.from_utf8_slice(b) ?? fail problem("material RON must be UTF-8")
             let doc = try { mycelium.ron.parse(text)? } catch { err => fail problem("invalid material RON: ${err.message}") }
             if doc.root.as_struct_fields().is_none() { fail problem("material RON must be a record") }
-            "{}"
+            material_maps(root,doc.root,mut e)?
         },
         .Font => {
             let face = try { font.Font.from_bytes(b,font.Settings.default())? } catch { err => {
@@ -31,6 +37,22 @@ fn compile_media(path: str, kind: AssetKind, b: [u8], mut e: Entry, mut out: Vec
         },
         .Model => fail problem("expected media"),
     }
+}
+
+fn material_maps(root: str, material: mycelium.ron.Node, mut e: Entry) -> str needs { std.sys.Fs } fails { Error } {
+    // Color takes precedence when one map serves both roles. The renderer
+    // builds both sampling variants from the original full-resolution texels.
+    for slot in ["albedo_texture","emissive_texture","normal_texture","detail_normal_texture","orm_texture"] {
+        let .Some(node) = material.field(slot) else { continue }
+        let .Some(map) = node.as_option() ?? fail problem("expected optional texture in $slot") else { continue }
+        let path = map.as_str() ?? fail problem("expected texture path in $slot")
+        if asset_kind(path) != .Some(.Texture) || e.dependencies.any({ dep => dep.path == path }) { continue }
+        let color = slot == "albedo_texture" || slot == "emissive_texture"
+        // A missing map is optional. Track it so later creation updates the kit.
+        let hash = if safe_kind(root,path)?.is_none() { "" } else { asset_hash(asset_bytes(root,path)?) }
+        e.dependencies.push(Dependency {path:path.to_owned(),hash,texture_space:if color { "sRGB" } else { "linear" }})
+    }
+    "{\"textures\":${e.dependencies.len()}}"
 }
 
 fn unsupported_font(b: [u8]) -> str fails { Error } {
@@ -62,6 +84,7 @@ fn wav_metadata(b: [u8]) -> str fails { Error } {
     let rate = 0u32
     let channels = 0u16
     let bits = 0u16
+    let floating = false
     let frame = 0u16
     let samples = 0u64
     while at < b.len {
@@ -73,6 +96,7 @@ fn wav_metadata(b: [u8]) -> str fails { Error } {
         if tag == 0x20746d66 {
             if n < 16 || rate != 0 { fail problem("invalid WAV format chunk") }
             let format = std.bytes.load_u16_le(b,at)
+            floating = format == 3
             channels = std.bytes.load_u16_le(b,at+2)
             rate = std.bytes.load_u32_le(b,at+4)
             frame = std.bytes.load_u16_le(b,at+12)
@@ -85,6 +109,14 @@ fn wav_metadata(b: [u8]) -> str fails { Error } {
         } else if tag == 0x61746164 {
             if frame == 0 || samples != 0 || n == 0 || n%frame.to_u64() != 0 { fail problem("invalid WAV data chunk") }
             samples = n/frame.to_u64()
+            if floating {
+                // SGL rejects non-finite or out-of-range PCM on admission.
+                // Reject this edit before it can replace a playable artifact.
+                for i in 0..n/4 {
+                    let sample = std.f32.from_bits(std.bytes.load_u32_le(b,at+4*i))
+                    if !sample.is_finite() || sample.abs() > 1.0 { fail problem("invalid float WAV sample at index $i") }
+                }
+            }
         }
         at += n+n%2
     }

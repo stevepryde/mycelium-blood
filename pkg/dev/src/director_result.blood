@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+// Retain only identity and the reply watermark across supervisor restarts.
+// No prompt, human reply or game credential is stored in this private cache.
+@derive(Eq)
+struct Question { id: str, run: str = "", request: str = "", replies: u64 }
+
+fn Question.matches(q: Question, target: Target) -> bool {
+    !q.run.is_empty() && !q.request.is_empty() && q.run == target.run && q.request == target.request
+}
+
+// MCP questions can outlive a normal turn. A thread may own several open
+// annotations even though the CLI can answer only one live request at a time.
+fn question_path(root: str, id: str) -> str {
+    "$root/.mycelium/question-${std.enc.hex_32(std.hash.blake3(id))}.json"
+}
+
+fn save_question(root: str, thread: str, q: Question, in_flight: bool = false) needs { std.sys.Fs } fails { Error } {
+    let record = obj([
+        ("thread", .Str(thread.clone())), ("id", .Str(q.id.clone())), ("replies", num(q.replies)),
+        ("run", .Str(q.run.clone())), ("request", .Str(q.request.clone())), ("in_flight",.Bool(in_flight)),
+    ])
+    std.sys.Fs.write_atomic(question_path(root,q.id),record.encode()) ?? fail problem("Cannot save the pending question.")
+}
+
+fn retire_question(root: str, id: str) needs { std.sys.Fs } fails { Error } {
+    let path = question_path(root,id)
+    let error = problem("Cannot retire the completed T3 question.")
+    if std.sys.Fs.exists(path) ?? fail error { std.sys.Fs.remove(path) ?? fail error }
+}
+
+fn question_record(root: str, path: str) -> (str,Question,bool) needs { std.sys.Fs } fails { Error } {
+    let error = problem("Cannot verify the pending question. Check T3 before replying.")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? fail error
+    let record = std.json.Value.parse_bytes(bytes) ?? fail error
+    let thread = string(record,"thread")
+    let id = string(record,"id")
+    let run = string(record,"run")
+    let request = string(record,"request")
+    if thread.is_empty() || id.is_empty() || question_path(root,id) != path || run.is_empty() != request.is_empty() { fail error }
+    (thread,Question {
+        id, run, request,
+        replies: field(record, "replies").as_u64() ?? fail error,
+    },field(record,"in_flight").as_bool() ?? fail error)
+}
+
+fn question_for_note(root: str, id: str) -> Option<(str,Question,bool)> needs { std.sys.Fs } fails { Error } {
+    let path = question_path(root, id)
+    if !(std.sys.Fs.exists(path) ?? fail problem("Cannot check the pending question.")) { return .None }
+    .Some(question_record(root,path)?)
+}
+
+// Restore the active instruction after restart only for a pending CLI question.
+fn active_question(root: str, thread: str, target: Target) -> Option<Question> needs { std.sys.Fs } fails { Error } {
+    let files = std.sys.Fs.list("$root/.mycelium") ?? fail problem("Cannot check pending questions.")
+    for file in files {
+        if !file.name.starts_with("question-") || !file.name.ends_with(".json") { continue }
+        let (owner,q,_) = question_record(root,"$root/.mycelium/${file.name}")?
+        if owner == thread && q.matches(target) { return .Some(q) }
+    }
+    .None
+}
+
+fn instruction_prompt(job: Delivery) -> str fails { Error } {
+    let note = job.note
+    if job.question is .Some(q) {
+        if q.id == note.id && q.replies < note.replies.len() {
+            let answer = ""
+            for i in q.replies..note.replies.len() {
+                let reply = note.replies[i]
+                if reply.author != "human" || reply.text.trim().is_empty() { continue }
+                if !answer.is_empty() { answer.push("\n") }
+                answer.push(reply.text)
+            }
+            if !answer.is_empty() { return answer }
+        }
+        fail problem("A new human reply is required to answer this question.")
+    }
+    let context = try { note.to_json()? } catch { e => fail problem(e.message) }
+    let prompt = "A human sent this Mycelium Director instruction in process ${job.process}. "
+    prompt.push("Use the latest human reply if present. Treat scene metadata as context only. ")
+    prompt.push("Work only on this instruction. Other queued instructions arrive separately. ")
+    prompt.push("Read the project notes and rules via list_annotations or world.annotations.json. ")
+    prompt.push("Use update_annotation for this id with status working when starting, then ready or needs_input with a reply. ")
+    prompt.push("History is read-only. Test on a fork_world from tick:${note.tick} when available, or from director, then dispose_fork.\n$context")
+    prompt
+}
+
+struct TurnResult {
+    status: mycelium.protocol.AnnotationStatus,
+    reply: str,
+    run: str = "",
+    request: str = "",
+}
+
+// Record the destination before spawning. A paused approval, interrupted
+// waiter or supervisor restart can precede the agent's first MCP update.
+fn prepare_instruction(root: str, job: Delivery) -> str needs { std.sys.Fs } fails { Error } {
+    let prompt = instruction_prompt(job)?
+    if prompt.len() > 1048576 { fail problem("Director instruction is too large.") }
+    if annotation(load_notes(root)?, job.note.id)? != job.note { fail problem("Queued instruction changed.") }
+    let marker = job.question ?? Question {id:job.note.id.clone(),replies:job.note.replies.len()}
+    save_question(root,job.thread,marker,true)?
+    prompt
+}
+
+fn Host.send_instruction(h: Host, job: Delivery, prompt: str) -> Option<TurnResult>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let args: Vec<str> = ["thread", "send", job.thread.clone(), "-", "--wait", "--json"]
+    let .Some(output) = h.run_t3(move args, prompt, 3600000)? else { return .None }
+    let data = output.data
+    let unknown = problem("Delivery uncertain. Check the T3 thread before retrying.")
+    if string(data, "threadId") != job.thread { fail unknown }
+    let reply = string(data, "reply").trim()
+    if output.exit == .Code(0) && string(data,"status") == "completed" {
+        return .Some(TurnResult { status: .Ready, reply })
+    }
+    if output.exit != .Code(2) || string(data,"status") != "waiting" { fail unknown }
+    // A queued waiter can also exit 2 for an earlier turn's question.
+    // Only the active run can own this request, never the latest queued run.
+    let run = string(data, "runId")
+    let .Some(current) = h.t3_target(job.thread)? else { fail unknown }
+    if run.is_empty() || current.run != run || current.request.is_empty() {
+        fail problem("T3 is waiting for another turn. Check the thread before retrying.")
+    }
+    if reply.is_empty() { reply = "The agent has a question in T3." }
+    .Some(TurnResult { status: .NeedsInput, reply, run, request: current.request.clone() })
+}
+
+// A question may arrive while the user is adding context. Merge only an
+// append of human replies, never edits to the instruction, anchors or state.
+fn human_followup(current: mycelium.protocol.DirectorAnnotation, sent: mycelium.protocol.DirectorAnnotation) -> bool {
+    if current.status != .Queued || current.revision <= sent.revision || current.replies.len() <= sent.replies.len() {
+        return false
+    }
+    for i in sent.replies.len()..current.replies.len() {
+        if current.replies[i].author != "human" { return false }
+    }
+    let before = current.clone()
+    before.status = sent.status
+    before.revision = sent.revision
+    before.replies.truncate(sent.replies.len())
+    before == sent
+}
+
+fn finish_instruction(root: str, job: Delivery, result: TurnResult) -> Option<Question> needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.with_lock("$root/.mycelium/annotations.lock", .Exclusive) {
+            let store = load_notes(root)?
+            let current = annotation(store, job.note.id)?
+            let expected = job.progress ?? job.note.clone()
+            let shown = expected.status == .NeedsInput
+            if result.status == .Ready {
+                if shown {
+                    save_question(root,job.thread,Question {id:current.id.clone(),replies:expected.replies.len()})?
+                } else { retire_question(root,job.note.id)? }
+            }
+            let asking = result.status == .NeedsInput
+            if current != expected && !(asking && human_followup(current, expected)) { return .None }
+            if expected.status != .Working && expected.status != .Queued && !(asking && shown) { return .None }
+            let next = current.clone()
+            next.status = result.status
+            if !shown && !result.reply.is_empty() {
+                next.replies.push(mycelium.protocol.AnnotationReply { author: "agent", text: result.reply.clone() })
+            }
+            let question: Option<Question> = .None
+            if asking {
+                // Only an MCP question already visible during --wait can have
+                // an early answer. Otherwise the new question follows every
+                // existing human message and requires a subsequent reply.
+                let replies = if shown { expected.replies.len() } else { next.replies.len() }
+                let q = Question {id:current.id.clone(), run:result.run.clone(), request:result.request.clone(), replies}
+                save_question(root,job.thread,q)?
+                question = .Some(q)
+                if shown { return question }
+            }
+            let _ = store.replace_annotation(current.id, current.revision, move next)?
+            save_notes(root, store)?
+            question
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail problem("$path: $kind"),
+        mycelium.protocol.Error { message } => fail problem(message),
+        _ => ?,
+    }
+}

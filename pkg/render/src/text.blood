@@ -11,7 +11,7 @@ fn Canvas.font(mut c:Canvas,key:mycelium.schema.AssetId,explicit:bool,assets:myc
     let revision = assets.revision(key)
     if c.fonts.get_view(key) is .Some(entry) && entry.revision == revision { return c.fonts.index_of_opt(key) }
     let .Some(bytes) = assets.resolve_bytes(key) else {
-        if explicit { status.failed_uploads += 1 }
+        if explicit { status.reject_asset(key,.Font) }
         return .None
     }
     if !budget.admits(status.upload_bytes,bytes.len()) { status.pending += 1; return .None }
@@ -21,11 +21,11 @@ fn Canvas.font(mut c:Canvas,key:mycelium.schema.AssetId,explicit:bool,assets:myc
             if (try entry.renderer.replace_font(bytes)).is_err() { ok = false; return }
             entry.revision = revision
         })
-        if !ok { status.failed_uploads += 1; return .None }
+        if !ok { status.reject_asset(key,.Font); return .None }
         status.upload_bytes += bytes.len()
         return .Some(index)
     }
-    let .Ok(renderer) = try sgl.r2d.TextRenderer.new(bytes) else { status.failed_uploads += 1; return .None }
+    let .Ok(renderer) = try sgl.r2d.TextRenderer.new(bytes) else { status.reject_asset(key,.Font); return .None }
     status.upload_bytes += bytes.len()
     c.fonts.insert(key,FontEntry {revision,renderer:move renderer})
     c.fonts.index_of_opt(key)
@@ -39,9 +39,12 @@ fn Canvas.draw_text(mut c:Canvas,mut r:sgl.r2d.Renderer,assets:mycelium.render.A
         let key = if explicit { row.style.font } else { c.default_font }
         let .Some(i) = c.font(key,explicit,assets,budget,mut status) else { continue }
         let .Some(value) = std.text.get_view(f.text_buffer,row.start,row.end) else { continue }
+        // Generate all glyphs during planning. The loading overlay draws only
+        // the screen channel, leaving the world labels off the loading screen.
+        let channel:sgl.r2d.TextChannel = if status.loading_gate && !row.style.screen_space { .World } else { .Screen }
         c.fonts.with_value_mut(i,{ mut font =>
             font.used = true
-            layout_text(mut font.renderer,row,row_i.to_f32(),value,camera,width)
+            layout_text(mut font.renderer,row,row_i.to_f32(),value,camera,width,channel)
         })
     }
     let sprites = c.draws.screen.len()
@@ -103,7 +106,7 @@ fn apply_text_scale(mut screen:Vec<sgl.r2d.SpriteInstance>,start:u64,texts:[Text
     }
 }
 
-fn layout_text(mut r:sgl.r2d.TextRenderer,row:Text,tag:f32,value:str,cam:sgl.r2d.Camera,width:f32) {
+fn layout_text(mut r:sgl.r2d.TextRenderer,row:Text,tag:f32,value:str,cam:sgl.r2d.Camera,width:f32,channel:sgl.r2d.TextChannel) {
     let col = rgba(row.style.color)
     if col[3] <= 0.0 || !col[3].is_finite() { return }
     let sx = row.pose.scale.x.abs()
@@ -141,7 +144,7 @@ fn layout_text(mut r:sgl.r2d.TextRenderer,row:Text,tag:f32,value:str,cam:sgl.r2d
         }
         let .Some(line) = std.text.get_view(value,start,end) else { return }
         let x = pos.x-align*r.measure(line,px).x
-        r.draw_rotated(line,math.Vec2.new(x,y),pos,angle,style,tag,.Screen)
+        r.draw_rotated(line,math.Vec2.new(x,y),pos,angle,style,tag,channel)
         y += r.line_height(px)
         start = next
         if start < value.len() && value.byte(start) == 10 { start += 1 }

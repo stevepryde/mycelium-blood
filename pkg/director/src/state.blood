@@ -12,27 +12,39 @@ pub struct Flight {
     pub forward: bool = false, pub back: bool = false, pub left: bool = false, pub right: bool = false,
     pub up: bool = false, pub down: bool = false, pub boost: bool = false, pub look: bool = false,
 }
+@derive(Copy)
+struct Glide {
+    start:mycelium.api.WorldPos3d, target:mycelium.api.WorldPos3d, distance:f32, elapsed:f32 = 0.0,
+}
 pub struct Director {
     pub mode: Mode = .Playing, pub paused: bool = false, priv prior: bool = false,
     pub camera: mycelium.render.gpu.Camera3d = mycelium.render.gpu.Camera3d {},
     pub flight: Flight = Flight {}, pub speed: f32 = 6.0, priv yaw: f32 = 0.0, priv pitch: f32 = 0.0,
-    pub help: bool = false, pub hidden: bool = false, pub pip: bool = false,
-    pub locked: bool = false, pub error: str = "", pub area: bool = false, pub composer: bool = false,
+    pub speed_seconds:f32 = 0.0,
+    pub playback_rate:f64 = 1.0,
+    priv glide:Option<Glide> = .None, pub standalone:bool = false,
+    pub editor: Editor = Editor {}, pub hidden: bool = false, pub pip: bool = false,
+    pub locked: bool = false, pub error: str = "", pub area: bool = false, pub attach_clip:bool = false, pub cylinder:bool = false, priv undo:Vec<Undo> = [],
     pub hover: Option<mycelium.render.gpu.PickHit> = .None,
+    pub hover_source:Option<mycelium.render.gpu.Pick> = .None,
     pub cursor: math.Vec2 = math.Vec2.ZERO, priv press: Option<math.Vec2> = .None,
-    priv start: Option<mycelium.api.WorldPos3d> = .None,
+    priv start: Option<mycelium.render.gpu.PickHit> = .None,
     pub pins: Vec<mycelium.protocol.DirectorPin> = [], pub zones: Vec<mycelium.protocol.DirectorZone> = [],
+    // The suffix is the active draft. Only the prefix is loaded from disk.
+    pub saved_pins:u64 = 0, pub saved_zones:u64 = 0,
     pub clips: Vec<mycelium.protocol.DirectorClip> = [], pub annotations: Vec<mycelium.protocol.DirectorAnnotation> = [],
 }
 pub fn Director.pill(d: Director) -> bool { d.paused || d.mode == .HistoryPreview || d.locked || !d.error.is_empty() }
 pub fn Director.pip_rect(d: Director, size: [u32;2]) -> Option<[u32;4]> {
     if d.mode == .Playing || !d.pip { return .None }
-    .Some([std.u32.saturating_sub(size[0], 248), 8, 240, 135])
+    .Some([std.u32.saturating_sub(size[0], 248), 50, 240, 135])
 }
 pub fn Director.cancel(mut d: Director) { d.press = .None; d.start = .None }
 pub fn Director.toggle(mut d: Director, role: mycelium.api.SimRole, camera: mycelium.render.gpu.Camera3d) {
     d.cancel()
     d.flight = Flight {}
+    d.glide = .None
+    d.standalone = role == .Standalone
     d.hover = .None
     if d.mode == .Playing {
         d.prior = d.paused
@@ -43,8 +55,9 @@ pub fn Director.toggle(mut d: Director, role: mycelium.api.SimRole, camera: myce
     } else {
         d.mode = .Playing
         d.paused = d.prior
-        d.composer = false
-        d.help = false
+        d.editor.close()
+        d.clear_selection()
+        d.hidden = false
     }
 }
 fn Director.forward(d: Director) -> math.Vec3 { d.camera.pose.local.rotation.mul_vec3(math.Vec3.new(0.0,0.0,-1.0)) }
@@ -53,10 +66,14 @@ fn Director.angles(mut d: Director, v: math.Vec3) {
     d.pitch = std.f32.atan2(v.y, std.f32.sqrt(v.x*v.x + v.z*v.z))
 }
 pub fn Director.wheel(mut d: Director, delta: f32) {
-    if delta.is_finite() { d.speed = std.num.clamp(d.speed * (1.0 + std.num.clamp(delta,-4.0,4.0)*0.2),0.1,512.0) }
+    if delta.is_finite() {
+        d.speed = std.num.clamp(d.speed * (1.0 + std.num.clamp(delta,-4.0,4.0)*0.2),0.1,512.0)
+        d.speed_seconds = 1.25
+    }
 }
 pub fn Director.look(mut d: Director, dx: f32, dy: f32) {
     d.cancel()
+    d.glide = .None
     if !dx.is_finite() || !dy.is_finite() { return }
     d.yaw -= dx*0.003
     d.pitch = std.num.clamp(d.pitch-dy*0.003,-1.569,1.569)
@@ -66,18 +83,48 @@ priv fn axis(a: bool, b: bool) -> f32 { if a == b { 0.0 } else if a { 1.0 } else
 pub fn Director.fly(mut d: Director, dt: f32, size: f32) {
     let f = d.flight
     let v = math.Vec3.new(axis(f.right,f.left),axis(f.up,f.down),axis(f.back,f.forward))
-    if v == math.Vec3.ZERO || !dt.is_finite() || dt <= 0.0 { return }
+    if !dt.is_finite() || dt <= 0.0 { return }
+    if v == math.Vec3.ZERO {
+        let .Some(g) = d.glide.take() else { return }
+        g.elapsed += dt
+        let t = std.num.min(g.elapsed/0.35,1.0)
+        let goal = g.target.add_offset(d.forward().scale(-g.distance),size)
+        let next = g.start.add_offset(g.start.delta_to(goal,size).scale(t*t*(3.0-2.0*t)),size)
+        d.camera.pose.chunk = next.chunk
+        d.camera.pose.local.position = next.local
+        if t < 1.0 { d.glide = .Some(g) }
+        return
+    }
+    d.glide = .None
     d.cancel()
     let step = d.camera.pose.local.rotation.mul_vec3(v.normalize_or_zero()).scale(dt*d.speed*(if f.boost { 4.0 } else { 1.0 }))
     d.camera.pose.local.position = d.camera.pose.local.position.add(step)
     d.camera.pose.normalize(size)
 }
+pub fn Director.target(d:Director) -> Option<(mycelium.api.WorldPos3d,math.Vec3)> {
+    if d.opened() is .Some(n) && !n.pins.is_empty() {
+        let p = n.pins[0]
+        return .Some((mycelium.api.WorldPos3d {chunk:p.chunk,local:p.local_pos},p.normal))
+    }
+    if d.pins.len() > d.saved_pins {
+        let p = d.pins[d.saved_pins]
+        return .Some((mycelium.api.WorldPos3d {chunk:p.chunk,local:p.local_pos},p.normal))
+    }
+    if d.zones.len() > d.saved_zones {
+        let z = d.zones[d.saved_zones]
+        return .Some((mycelium.api.WorldPos3d {chunk:z.center_chunk,local:z.center_local},math.Vec3.Y))
+    }
+    .None
+}
+fn Director.approach(mut d:Director,target:mycelium.api.WorldPos3d,distance:f32) {
+    let start = mycelium.api.WorldPos3d {chunk:d.camera.pose.chunk,local:d.camera.pose.local.position}
+    d.glide = .Some(Glide {start,target,distance})
+}
 pub fn Director.focus(mut d: Director, size: f32) {
-    if d.pins.is_empty() { return }
-    let p = d.pins[d.pins.len()-1]
-    let target = mycelium.api.WorldPos3d { chunk: p.chunk, local: p.local_pos }
+    let .Some((target,_)) = d.target() else { return }
     let v = target.relative_to(d.camera.pose.chunk,size).sub(d.camera.pose.local.position)
     if v != math.Vec3.ZERO { d.angles(v); d.look(0.0,0.0) }
+    d.approach(target,std.num.clamp(v.length()*0.35,1.5,12.0))
 }
 pub fn Director.pointer(mut d: Director, at: math.Vec2) {
     d.cursor = at
@@ -89,31 +136,74 @@ priv fn Flight.moving(f:Flight) -> bool {
 pub fn Director.begin(mut d: Director) {
     d.cancel()
     if d.mode == .Playing || d.flight.moving() { return }
-    if d.hover is .Some(hit) { d.press = .Some(d.cursor); d.start = .Some(hit.world_pos) }
+    if d.hover is .Some(hit) { d.press = .Some(d.cursor); d.start = .Some(hit); d.glide = .None }
+}
+pub fn Director.pending_zone(d:Director,size:f32) -> Option<mycelium.protocol.DirectorZone> {
+    if !d.area || d.flight.moving() { return .None }
+    let .Some(first) = d.start else { return .None }
+    let a = first.world_pos
+    let .Some(hit) = d.hover else { return .None }
+    let half = a.delta_to(hit.world_pos,size).scale(0.5)
+    if half == math.Vec3.ZERO { return .None }
+    let center = a.add_offset(half,size)
+    let radius = std.num.max(half.x.abs(),half.z.abs())
+    if d.cylinder { half.x = radius; half.z = radius }
+    .Some(mycelium.protocol.DirectorZone { name:"", center_chunk:center.chunk,center_local:center.local,
+        cylinder:d.cylinder,half_extents:math.Vec3.new(half.x.abs(),std.num.max(0.5,half.y.abs()),half.z.abs()) })
 }
 pub fn Director.select(mut d: Director, s: mycelium.sim.Simulation) {
-    let .Some(a) = d.start else { return }
-    d.cancel()
+    let .Some(hit) = d.start else { return }
+    defer d.cancel()
     if d.flight.moving() { return }
-    let .Some(hit) = d.hover else { return }
-    let b = hit.world_pos
-    let size = s.world.chunk_size()
+    let additive = d.flight.boost && d.editor.panel == .Compose
     if d.area {
-        let half = a.delta_to(b,size).scale(0.5)
-        if half == math.Vec3.ZERO { return }
-        let center = a.add_offset(half,size)
-        d.zones.push(mycelium.protocol.DirectorZone { name: "@zone_${d.zones.len()+1}", center_chunk: center.chunk,
-            center_local: center.local, half_extents: math.Vec3.new(half.x.abs(),std.num.max(0.5,half.y.abs()),half.z.abs()) })
+        let .Some(zone) = d.pending_zone(s.world.chunk_size()) else { return }
+        if !additive { d.clear_selection() }
+        d.zones.truncate(d.saved_zones)
+        zone.name = d.available_name("zone_")
+        d.zones.push(move zone)
     } else {
-        if !d.flight.boost { d.pins.clear() }
+        if !additive { d.clear_selection() }
+        for i in d.saved_pins..d.pins.len() {
+            let p = d.pins[i]
+            let same = if hit.entity is .Some(id) { p.entity == .Some(id.raw()) }
+                else { p.entity.is_none() && p.chunk == hit.world_pos.chunk && p.local_pos == hit.world_pos.local }
+            if same {
+                let _ = d.pins.try_remove(i)
+                if d.pins.len() == d.saved_pins && d.zones.len() == d.saved_zones && !d.attach_clip { d.editor.close() }
+                return
+            }
+        }
         let pin = pin_at(s,hit)
-        pin.name = "@${d.pins.len()+1}"
+        pin.name = d.available_name("")
         d.pins.push(move pin)
     }
-    d.composer = true
+    d.editor.compose(d.cursor,additive)
+    if d.standalone { d.paused = true }
+    d.flight = Flight {boost:d.flight.boost}
+}
+pub fn Director.clear_selection(mut d:Director) {
+    d.pins.truncate(d.saved_pins)
+    d.zones.truncate(d.saved_zones)
+    d.attach_clip = false
+}
+fn Director.available_name(d:Director,prefix:str) -> str {
+    let i = 1u64
+    loop {
+        let name = "@$prefix$i"
+        if !d.pins.any({ p => same_label(p.name,name) }) && !d.zones.any({ z => same_label(z.name,name) }) { return name }
+        i += 1
+    }
 }
 pub fn Director.bookmark_clip(mut d: Director, start: u64, end: u64) fails { Error } {
     if start >= end { fail invalid("empty clip") }
+    d.attach_clip = true
+    for i in 0..d.clips.len() {
+        if d.clips[i].start_tick == start && d.clips[i].end_tick == end {
+            if d.clips.try_remove(i) is .Some(existing) { d.clips.push(move existing) }
+            return
+        }
+    }
     d.clips.push(mycelium.protocol.DirectorClip { name: "@clip_${d.clips.len()+1}", start_tick: start, end_tick: end })
 }
 pub fn Director.focus_state(d: Director, world: mycelium.ecs.World, tick: u64) -> mycelium.protocol.DirectorFocusState {

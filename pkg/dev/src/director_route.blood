@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn t3_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("T3CODE_CLI_PATH") is .Some(path) { return path.clone() }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let path = "$home/.t3/bin/t3"
+        if std.sys.Fs.exists(path) ?? false { return path }
+    }
+    "t3"
+}
+
+fn validate_thread(id: str) fails { Error } {
+    if id.is_empty() || id.len() > 256 || id.starts_with("-") { fail problem("invalid T3 thread id") }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+            fail problem("invalid T3 thread id")
+        }
+    }
+}
+
+fn Host.issue_browser_proof(h: Host, role: str, url: str) -> Option<str> {
+    h.state.with { mut s =>
+        for p in mut s.processes {
+            if !p.browser || p.info.state != "running" || p.issued || p.info.role != role { continue }
+            if p.info.url is .Some(page) && page == url {
+                p.issued = true
+                return .Some(p.proof.clone())
+            }
+        }
+        .None
+    }
+}
+
+fn Host.bound_thread(h: Host, id: str) -> str {
+    h.state.with { mut s =>
+        if (try s.index(id)) is .Ok(i) { s.processes[i].thread.clone() } else { "" }
+    }
+}
+
+// A second myce invocation can bind an offline game or move an idle session.
+// Check both routes without holding the process lock, then ensure the launch
+// and its queue didn't change while the CLI was running.
+fn Host.reuse(h: Host, id: str, role: str, target: Option<str>) -> Option<ProcessInfo>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Error } {
+    check_id(id)?
+    let prior: Option<(str, str)> = h.state.with { mut s =>
+        let .Ok(i) = (try s.index(id)) else { return .None }
+        let p = s.processes[i]
+        if p.info.state != "running" { return .None }
+        if p.info.role != role { fail problem("process id already used") }
+        if target.is_some() && p.proof.is_empty() { fail problem("this process has no Director launch credentials") }
+        .Some((p.thread.clone(), p.proof.clone()))
+    }
+    let .Some((old, proof)) = prior else { return .None }
+    let next = target ?? old.clone()
+    if old != next {
+        if !old.is_empty() {
+            let .Some(state) = h.t3_target(old)? else { fail problem("reconnect the previous thread before switching") }
+            if state.connection != .Connected { fail problem("finish work on the previous thread before switching") }
+        }
+        // An unbound launch can queue offline. Never displace a working
+        // route without first verifying the selected project and worktree.
+        let selected = h.t3_target(next)?
+        if selected.is_none() && !old.is_empty() { fail problem("reconnect the selected thread before switching") }
+    }
+    h.state.with { mut s =>
+        let i = s.index(id)?
+        if s.processes[i].info.state != "running" || s.processes[i].thread != old || s.processes[i].proof != proof {
+            fail problem("the game changed while attaching")
+        }
+        if old != next {
+            for job in s.deliveries {
+                if job.thread == old { fail problem("finish queued work before switching threads") }
+            }
+            s.processes[i].thread = next.clone()
+            s.processes[i].info.director_bound = true
+            s.processes[i].agent = mycelium.protocol.AgentStatus {}
+            if s.processes[i].info.connected { s.processes[i].queue.push(.AgentStatus(mycelium.protocol.AgentStatus {})) }
+        }
+        // A tab can close after navigation consumed the launch but before its
+        // first control handshake. Explicit relaunch supersedes that attempt.
+        if s.processes[i].browser && !s.processes[i].info.connected && s.processes[i].issued {
+            s.processes[i].proof = token()?
+            s.processes[i].issued = false
+        }
+        .Some(s.processes[i].info.clone())
+    }
+}
+
+// A worktree path from T3 can contain symlinks. Compare canonical directories
+// using path components. A null worktree denotes the main checkout only.
+fn same_worktree(root: str, thread: std.json.Value) -> bool needs { std.sys.Fs } {
+    let .Some(path) = thread.get_view("worktreePath") else { return false }
+    if path.is_null() {
+        let dir = root.clone()
+        loop {
+            if std.sys.Fs.exists("$dir/.git") ?? return false {
+                return (try std.sys.Fs.lstat("$dir/.git")) is .Ok(stat) && stat.kind == .Dir
+            }
+            let parent = std.path.parent(dir) ?? break
+            if parent == dir { break }
+            dir = parent
+        }
+        return true
+    }
+    let tree = path.as_str() ?? return false
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, tree) { return false }
+    let resolved = std.sys.Fs.resolve(tree) ?? return false
+    root == resolved || std.path.is_under_in(flavor, root, resolved)
+}
+
+fn t3_busy(t: std.json.Value) -> bool {
+    // Settlement is a sidebar preference. Activity and pending tasks are
+    // authoritative even for a pinned thread that never auto-settles.
+    if !field(t, "activeRunId").is_null() || field(t,"waitingForInput") == .Bool(true) ||
+        (field(t,"pendingRequestCount").as_u64() ?? 0) > 0 ||
+        field(t, "blockedOnThreadWait") == .Bool(true) || field(t, "pendingBackgroundTasks").len() > 0 { return true }
+    match string(t, "status") {
+        "running" | "queued" | "starting" | "preparing" | "waiting" | "needs_input" | "needs input" => true,
+        _ => false,
+    }
+}
+
+struct Target {
+    connection: mycelium.protocol.AgentConnection,
+    run: str,
+    request: str,
+}
+
+// List is scoped to the CLI's project in the game root. Show independently
+// identifies the selected thread and its active run, including pending input.
+fn Host.t3_target(h: Host, id: str) -> Option<Target>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Error } {
+    let .Some(.List(items)) = h.query_t3(["thread", "list", "--json"]) else { return .None }
+    let project = ""
+    let busy = false
+    for t in items.view_of() {
+        if string(t, "threadId") == id {
+            if !project.is_empty() { fail problem("ambiguous T3 thread") }
+            project = string(t, "projectId")
+            busy = busy || t3_busy(t)
+        } else if string(t, "parentThreadId") == id && string(t,"relationshipToParent") != "fork" && field(t,"archived") != .Bool(true) {
+            busy = busy || t3_busy(t)
+        }
+    }
+    if project.is_empty() { fail problem("the selected T3 thread is not in this project") }
+    let .Some(state) = h.query_t3(["thread", "show", id.clone(), "--messages", "0", "--json"]) else { return .None }
+    let t = field(state, "thread")
+    // A successful show includes the previous failed run's error.
+    if string(t, "threadId") != id || string(t, "projectId") != project ||
+        (t.get_view("archived").is_some() && field(t, "archived") != .Bool(false)) || string(t, "status").is_empty() {
+        fail problem("the selected T3 thread is unavailable")
+    }
+    if !same_worktree(h.root, t) { fail problem("the selected T3 thread uses another worktree") }
+    let pending = field(t, "pendingRequestCount").as_u64() ?? fail problem("unknown T3 request state")
+    let run = string(t, "activeRunId")
+    // The count includes approvals. Only one pending question can be
+    // answered by thread send, and a run can ask multiple in sequence.
+    let request = if pending == 1 && field(t,"pendingQuestionRequestIds") is .List(ids) && ids.len() == 1 {
+        ids.view_of()[0].as_str() ?? ""
+    } else { "" }
+    let connection: mycelium.protocol.AgentConnection = if !request.is_empty() {
+        mycelium.protocol.AgentConnection.NeedsInput
+    } else if busy || t3_busy(t) { .Busy } else { .Connected }
+    .Some(Target { connection, run, request })
+}

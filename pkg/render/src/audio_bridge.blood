@@ -8,30 +8,103 @@ pub struct Emitter {
     pub id: mycelium.schema.EntityId, pub position: mycelium.api.WorldPos3d, pub sound: mycelium.api.AudioEmitter3d,
 }
 @derive(Copy)
-struct CachedClip { clip: sgl.audio.ClipId, revision: u64 }
+struct CachedClip { clip: Option<sgl.audio.ClipId>, revision: u64 }
 pub struct AudioBridge {
     priv origin: Option<mycelium.schema.ChunkCoord> = .None,
     priv engine: sgl.audio.AudioEngine = sgl.audio.AudioEngine.offline(48000),
     priv clips: Map<mycelium.schema.AssetId,CachedClip> = Map.new<mycelium.schema.AssetId,CachedClip>(),
+    priv settings: mycelium.api.AudioSettings = mycelium.api.AudioSettings {},
+    priv host_muted: bool = false,
+    priv host_paused: bool = false,
+    priv host_volume: f32 = 1.0,
 }
 pub fn AudioBridge.load_pcm(mut b: AudioBridge, id: mycelium.schema.AssetId, samples: [f32], channels: sgl.audio.PcmChannels, rate: u32) fails { sgl.audio.PcmError } {
     let clip = b.engine.load_pcm("${id.value}",samples,channels,rate)?
-    b.clips.insert(id,CachedClip {clip, revision:0})
+    b.clips.insert(id,CachedClip {clip:.Some(clip), revision:0})
 }
-fn AudioBridge.clip(mut b: AudioBridge, id: mycelium.schema.AssetId, assets: AssetSource) -> Option<sgl.audio.ClipId> {
+/// SGL's convenience WAV loader returns a ClipId even for invalid bytes.
+/// Check decoding and PCM admission once per revision, including failures.
+pub fn AudioBridge.preload(mut b: AudioBridge, assets: AssetSource, id: mycelium.schema.AssetId) -> bool {
+    b.clip(id,assets).is_some()
+}
+@derive(Copy)
+pub struct AudioPreloads {
+    pub pending:u64 = 0, pub failed:u64 = 0, pub failed_asset:mycelium.schema.AssetId = mycelium.schema.AssetId.NONE,
+}
+
+/// Count only new decodes against the frame budget. A bad revision stays
+/// failed until a new artifact arrives, without re-decoding on every frame.
+pub fn AudioBridge.preload_scene(mut b:AudioBridge,assets:AssetSource,entries:[mycelium.api.PreloadAsset3d],
+    budget:u64,emitters:u64) -> AudioPreloads {
+    let result = AudioPreloads {}
+    // SGL accepts up to 64 simultaneous one-shots alongside retained emitters.
+    // Prewarm on demand and after a change of spatialization, before first use.
+    if entries.any({ e => e.kind == mycelium.api.PreloadAssetKind3d.Audio.tag() }) {
+        b.engine.reserve_voices(emitters+64)
+    }
+    let remaining = budget
+    for entry in entries {
+        if entry.kind != mycelium.api.PreloadAssetKind3d.Audio.tag() { continue }
+        let id = entry.asset
+        if b.clips.lookup(id) is .Some(cached) && cached.revision == assets.revision(id) {
+            if cached.clip.is_some() { continue }
+        } else {
+            if remaining == 0 { result.pending += 1; continue }
+            remaining -= 1
+            if b.preload(assets,id) { continue }
+        }
+        result.failed += 1
+        if result.failed_asset.is_none() { result.failed_asset = id }
+    }
+    result
+}
+priv fn AudioBridge.clip(mut b: AudioBridge, id: mycelium.schema.AssetId, assets: AssetSource) -> Option<sgl.audio.ClipId> {
     let revision = assets.revision(id)
-    let cached = b.clips.lookup(id)
-    if cached is .Some(c) && c.revision == revision { return .Some(c.clip) }
+    if b.clips.lookup(id) is .Some(c) && c.revision == revision { return c.clip }
     let bytes = assets.resolve_bytes(id)?
     let name = "${id.value}"
-    let clip = b.engine.replace_clip_immediate(name,bytes)
+    let clip:Option<sgl.audio.ClipId> = .None
+    if sgl.audio.decode_wav(bytes) is .Some(pcm) {
+        if (try b.engine.replace_pcm_immediate(name,pcm.samples,pcm.channels,pcm.rate)) is .Ok(loaded) { clip = .Some(loaded) }
+    }
+    if clip.is_none() { b.engine.remove_clip(name) }
     b.clips.insert(id,CachedClip {clip, revision})
-    .Some(clip)
+    clip
 }
-fn audio_bus(bus: mycelium.api.AudioBus) -> sgl.audio.Bus {
+
+priv fn audio_bus(bus: mycelium.api.AudioBus) -> sgl.audio.Bus {
     match bus { .Sfx => .Sfx, .Ambience => .Ambience, .Music => .Music, .Ui => .Ui }
 }
 
+priv fn AudioBridge.update_bus(mut b:AudioBridge, bus:sgl.audio.Bus, volume:f32, muted:bool, paused:bool) {
+    if volume != b.engine.bus_volume(bus) { b.engine.set_bus_volume(bus,volume) }
+    if muted != b.engine.is_bus_muted(bus) { b.engine.set_bus_muted(bus,muted) }
+    if paused != b.engine.is_bus_paused(bus) { b.engine.set_bus_paused(bus,paused) }
+}
+
+/// Removing the local component restores the default mix. Session controls
+/// stay independent so an edit can never unmute a host that requested silence.
+pub fn AudioBridge.apply_settings(mut b:AudioBridge, settings:Option<mycelium.api.AudioSettings>) {
+    let next = settings ?? mycelium.api.AudioSettings {}
+    let old = b.settings
+    if next == old { return }
+    if next.muted != old.muted { b.engine.set_muted(b.host_muted || next.muted) }
+    if next.paused != old.paused { b.engine.set_paused(b.host_paused || next.paused) }
+    if next.master_volume != old.master_volume { b.engine.set_master_volume(b.host_volume*next.master_volume) }
+    b.update_bus(.Sfx,next.sfx_volume,next.sfx_muted,next.sfx_paused)
+    b.update_bus(.Ambience,next.ambience_volume,next.ambience_muted,next.ambience_paused)
+    b.update_bus(.Music,next.music_volume,next.music_muted,next.music_paused)
+    b.update_bus(.Ui,next.ui_volume,next.ui_muted,next.ui_paused)
+    if next.spatialization != old.spatialization {
+        b.engine.set_spatialization(match next.spatialization { .Stereo => .Stereo, .Binaural => .Binaural })
+    }
+    if next.reverb_wet != old.reverb_wet || next.reverb_decay != old.reverb_decay ||
+        next.reverb_damping != old.reverb_damping || next.reverb_predelay != old.reverb_predelay {
+        b.engine.set_reverb(sgl.audio.Reverb {wet:next.reverb_wet,decay:next.reverb_decay,
+            damping:next.reverb_damping,predelay:next.reverb_predelay})
+    }
+    b.settings = next
+}
 /// Pass the current batch of fresh one-shots once.
 pub fn AudioBridge.sync(mut b: AudioBridge, assets: AssetSource, listener: Listener3d, size: f32,
     emitters: [Emitter], events: [mycelium.api.PlaySoundEvent], dt: f32) {
@@ -51,11 +124,12 @@ pub fn AudioBridge.sync(mut b: AudioBridge, assets: AssetSource, listener: Liste
         if !e.sound.playing { continue }
         let .Some(clip) = b.clip(e.sound.clip,assets) else { b.engine.remove_emitter(e.id.raw()); continue }
         b.engine.sync_emitter(e.id.raw(),sgl.audio.EmitterState { clip, position:.Some(e.position.relative_to(origin,size)),
-            range:e.sound.range, volume:e.sound.volume, playing:true, looping:e.sound.looping, bus:audio_bus(e.sound.bus) })
+            range:e.sound.range, volume:e.sound.volume, playing:true, looping:e.sound.looping,
+            bus:audio_bus(e.sound.bus), reverb:1.0 })
     }
     for sound in events {
         if b.clip(sound.clip,assets) is .Some(clip) {
-            let options = sgl.audio.Oneshot {volume:sound.volume,bus:audio_bus(sound.bus)}
+            let options = sgl.audio.Oneshot {volume:sound.volume,bus:audio_bus(sound.bus),reverb:1.0}
             if sound.spatial {
                 let p = mycelium.api.WorldPos3d {chunk:sound.chunk,local:sound.local_position}
                 options.spatial = .Some((p.relative_to(origin,size),sound.range))
@@ -83,6 +157,19 @@ pub fn AudioBridge.pump(mut b: AudioBridge, move output: Option<sgl.audio.Output
 }
 pub fn AudioBridge.offline() -> AudioBridge { AudioBridge {} }
 
-pub fn AudioBridge.set_muted(mut b:AudioBridge, muted:bool) { b.engine.set_muted(muted) }
-pub fn AudioBridge.set_master_volume(mut b:AudioBridge, volume:f32) { b.engine.set_master_volume(volume) }
+/// A preview can silence the live transport without losing the current
+/// positions of looping sources or overriding an authored pause on return.
+pub fn AudioBridge.set_paused(mut b:AudioBridge, paused:bool) {
+    if paused == b.host_paused { return }
+    b.host_paused = paused
+    b.engine.set_paused(paused || b.settings.paused)
+}
+pub fn AudioBridge.set_muted(mut b:AudioBridge, muted:bool) {
+    b.host_muted = muted
+    b.engine.set_muted(muted || b.settings.muted)
+}
+pub fn AudioBridge.set_master_volume(mut b:AudioBridge, volume:f32) {
+    b.host_volume = if volume.is_finite() && volume > 0.0 { volume } else { 0.0 }
+    b.engine.set_master_volume(b.host_volume*b.settings.master_volume)
+}
 pub fn AudioBridge.stop_oneshots(mut b:AudioBridge) { b.engine.stop_all_oneshots() }

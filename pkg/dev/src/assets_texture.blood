@@ -1,34 +1,54 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.dev
 
-fn texture_metadata(path: str, b: [u8], mut e: Entry, mut out: Vec<u8>) -> str fails { Error } {
-    let png = path.ends_with(".png")
-    let stem = path[0..path.len()-(if png { 4u64 } else { 5u64 })]
+// Match individual slot names, so "platform" and "chaos" are still color maps.
+fn texture_slot(path: str) -> (str,bool) {
+    let parts = path.split("/")
+    let name = parts[parts.len()-1].replace("-","_").replace(".","_").replace(" ","_")
     let space = "unspecified"
-    for suffix in ["_normal","_nrm","_roughness","_metallic","_metal","_ao","_orm","_height","_mask","_normal_dx"] {
-        if stem.ends_with(suffix) { space = "linear" }
+    let dx = false
+    for token in name.split("_") {
+        match token {
+            "dx" | "directx" | "normaldx" => { dx = true; space = "linear" },
+            "normal" | "norm" | "nrm" | "normalgl" | "rough" | "roughness" | "metal" | "metallic" |
+            "metalness" | "metallicroughness" | "ao" | "occlusion" | "ambientocclusion" | "orm" | "arm" |
+            "height" | "disp" | "displacement" | "mask" | "linear" => space = "linear",
+            "albedo" | "basecolor" | "diffuse" | "color" | "emissive" => space = "sRGB",
+            _ => (),
+        }
     }
-    for suffix in ["_albedo","_basecolor","_diffuse","_color","_emissive"] {
-        if stem.ends_with(suffix) { space = "sRGB" }
-    }
-    if stem.ends_with("_dx") { warn_dx(mut e) }
+    (space,dx)
+}
+
+fn texture_metadata(path: str, b: [u8], mut e: Entry, mut out: Vec<u8>) -> str fails { Error } {
+    let (space,dx) = texture_slot(path)
+    if !e.texture_space.is_empty() { space = e.texture_space.clone() }
     let w = 0u32
     let h = 0u32
     let levels = 1u64
-    if png {
-        if b.len < 24 || std.bytes.load_u32_be(b,0) != 0x89504e47 || std.bytes.load_u32_be(b,16) > 8192 || std.bytes.load_u32_be(b,20) > 8192 {
-            fail problem("invalid or oversized PNG")
+    if !path.ends_with(".ktx2") {
+        let png = path.ends_with(".png")
+        let format = if png { image.Format.Png } else { image.Format.Jpeg }
+        let caps = image.Caps { max_pixels:67108864 }
+        let info = image.probe(b,caps) ?? fail problem("invalid $format header")
+        if info.format != format || info.w > 8192 || info.h > 8192 {
+            fail problem("expected $format texture up to 8192 per axis")
         }
-        let img = image.decode(b,image.Caps { max_pixels:67108864 }) ?? fail problem("invalid PNG data")
+        let img = image.decode(b,caps) ?? fail problem("invalid $format data")
         w = img.w
         h = img.h
-        let tag = png_space(b)?
-        if space == "unspecified" { space = tag.clone() }
+        let tag = if png { png_space(b)? } else { "unspecified" }
+        if space == "unspecified" { space = if tag == "linear" { "linear" } else { "sRGB" } }
         if tag != "unspecified" && tag != space {
             e.warnings.push(Warning { code:"texture.color_space",message:"PNG tagged $tag but slot requires $space" })
         }
+        if dx && space == "linear" {
+            for i in 0..img.pixels.len()/4 { img.pixels[4*i+1] = 255-img.pixels[4*i+1] }
+            e.warnings.push(Warning { code:"texture.normal_dx",message:"Flipped DirectX normal map green channel for OpenGL (+Y)" })
+        }
         levels = mip_chain(move img,space == "sRGB",mut out)
     } else {
+        if dx { warn_dx(mut e) }
         let reader = ktx2.Reader.new(b) ?? fail problem("invalid KTX2 container")
         let info = reader.header()
         w = info.pixel_width
@@ -96,42 +116,107 @@ fn png_space(b: [u8]) -> str fails { Error } {
     tag
 }
 
-// MTEX: sRGB flag and level count, then width, height and packed RGBA8 per level.
-fn mip_chain(move img: image.Image, srgb: bool, mut out: Vec<u8>) -> u64 {
-    out.push_str("MTEX")
-    out.push_u32_le(if srgb { 1 } else { 0 })
+// Khronos basic data format descriptor, RGBSDA with BT.709 primaries.
+// Four 8-bit normalized samples occupy one 4-byte texel. Alpha stays linear.
+fn rgba8_descriptor(srgb: bool, mut out: Vec<u8>) {
+    out.push_u32_le(92)
     out.push_u32_le(0)
-    let levels = 0u64
-    let w = img.w.to_u64()
-    let h = img.h.to_u64()
-    let pixels = move img.pixels
-    loop {
-        levels += 1
-        out.push_u32_le(w.to_u32())
-        out.push_u32_le(h.to_u32())
-        out.push_bytes(pixels)
-        if w == 1 && h == 1 { break }
-        let nw = std.num.max(1u64,w/2)
-        let nh = std.num.max(1u64,h/2)
-        let next = Vec.new<u8>()
-        for y in 0..nh {
-            for x in 0..nw {
-                let sum = [0u32;4]
-                let n = 0u32
-                for j in y*h/nh..(y+1)*h/nh {
-                    for i in x*w/nw..(x+1)*w/nw {
-                        for c in 0..4 { sum[c] += pixels[4*(j*w+i)+c].to_u32() }
-                        n += 1
+    out.push_u16_le(2)
+    out.push_u16_le(88)
+    out.push_bytes([1u8,1,if srgb { 2 } else { 1 },0])
+    out.push_u32_le(0)
+    out.push_u64_le(4)
+    for i in 0..4 {
+        out.push_u16_le((i*8).to_u16())
+        out.push(7)
+        out.push(if i < 3 { i.to_u8() } else if srgb { 0x1f } else { 0x0f })
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(255)
+    }
+}
+
+fn linear_byte(value: u64) -> f64 {
+    let v = value.to_f64()/255.0
+    if v <= 0.04045 { v/12.92 } else { std.f64.pow((v+0.055)/1.055,2.4) }
+}
+
+fn srgb_byte(v: f64) -> u8 {
+    let encoded = if v <= 0.0031308 { 12.92*v } else { 1.055*std.f64.pow(v,1.0/2.4)-0.055 }
+    (encoded*255.0).round().to_u8()
+}
+
+// Area-weighted box filter. In units of 1/nw by 1/nh source pixels each
+// destination footprint has area w*h, including the edges of odd sizes.
+fn downsample(pixels: [u8], w: u64, h: u64, nw: u64, nh: u64, srgb: bool, linear: [f64]) -> Vec<u8> {
+    let next = Vec.with_capacity<u8>(nw*nh*4)
+    let area = (w*h).to_f64()
+    for y in 0..nh {
+        for x in 0..nw {
+            let sum = [0.0f64;4]
+            for j in y*h/nh..((y+1)*h+nh-1)/nh {
+                let dy = std.num.min((y+1)*h,(j+1)*nh)-std.num.max(y*h,j*nh)
+                for i in x*w/nw..((x+1)*w+nw-1)/nw {
+                    let dx = std.num.min((x+1)*w,(i+1)*nw)-std.num.max(x*w,i*nw)
+                    let weight = (dx*dy).to_f64()
+                    for c in 0..4 {
+                        let v = pixels[4*(j*w+i)+c]
+                        sum[c] += weight*(if srgb && c < 3 { linear[v.to_u64()] } else { v.to_f64() })
                     }
                 }
-                for value in sum { next.push(((value+n/2)/n).to_u8()) }
+            }
+            for c in 0..4 {
+                let v = sum[c]/area
+                next.push(if srgb && c < 3 { srgb_byte(v) } else { v.round().to_u8() })
             }
         }
-        pixels = move next
+    }
+    move next
+}
+
+fn mip_chain(move img: image.Image, srgb: bool, mut out: Vec<u8>) -> u64 {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let levels = 1u64
+    let size = 4*w*h
+    while w > 1 || h > 1 {
+        w = std.num.max(1u64,w/2)
+        h = std.num.max(1u64,h/2)
+        levels += 1
+        size += 4*w*h
+    }
+    let descriptor = 80+24*levels
+    out = Vec.with_capacity<u8>(descriptor+92+size)
+    out.push_bytes([171u8,75,84,88,32,50,48,187,13,10,26,10])
+    out.push_u32_le(if srgb { 43 } else { 37 })
+    for word in [1u32,img.w,img.h,0,0,1,levels.to_u32(),0,descriptor.to_u32(),92,0,0,0,0,0,0] {
+        out.push_u32_le(word)
+    }
+    out.resize_u8(descriptor,0)
+    rgba8_descriptor(srgb,mut out)
+    // The level index starts with the full image, but the texels on disk
+    // start with the smallest mip. All RGBA8 byte lengths are 4-aligned.
+    let end = out.len()+size
+    out.resize_u8(end,0)
+    let linear = [0.0f64;256]
+    if srgb && levels > 1 { for i in 0..256 { linear[i] = linear_byte(i) } }
+    w = img.w.to_u64()
+    h = img.h.to_u64()
+    let pixels = move img.pixels
+    for i in 0..levels {
+        end -= pixels.len()
+        let at = 80+24*i
+        out.put_u64_le(at,end)
+        out.put_u64_le(at+8,pixels.len())
+        out.put_u64_le(at+16,pixels.len())
+        out.copy_from_slice(end,pixels,0,pixels.len())
+        if i+1 == levels { break }
+        let nw = std.num.max(1u64,w/2)
+        let nh = std.num.max(1u64,h/2)
+        pixels = downsample(pixels,w,h,nw,nh,srgb,linear)
         w = nw
         h = nh
     }
-    out.put_u32_le(8,levels.to_u32())
     levels
 }
 

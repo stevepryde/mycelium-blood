@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+/// One attached actor and the span of its resolved node name in clip_names.
+@derive(Copy)
+pub struct Socket {
+    pub actor:u64, pub value:mycelium.api.BoneAttachment3d, pub name:[u64;2] = [0;2],
+}
+
+@derive(Copy)
+struct SocketPose { pose:math.Mat4, world:[f64;3], visible:bool }
+struct SocketScratch {
+    rest:sgl.r3d.Pose = sgl.r3d.Pose.default(), ik:sgl.r3d.IkWorkspace = sgl.r3d.IkWorkspace.default(),
+    pending:Map<mycelium.schema.EntityId,Option<u64>> = Map.new<mycelium.schema.EntityId,Option<u64>>(),
+    path:Vec<u64> = [],
+}
+
+fn Socket.node(socket:Socket,rig:sgl.r3d.Rig,names:str) -> Option<u64> {
+    if socket.value.bone_name != mycelium.schema.SymbolId.EMPTY {
+        let span = socket.name
+        if span[0] >= span[1] || span[1] > names.len() { return .None }
+        return rig.node_index(names[span[0]..span[1]])
+    }
+    let i = socket.value.bone_index
+    if i >= 0 && i.to_u64() < rig.nodes.len() { .Some(i.to_u64()) } else { .None }
+}
+
+// Joint palettes include inverse bind transforms and omit non-skin nodes.
+// Ask SGL for the global matrix of the same pose submitted for deformation.
+fn SocketScratch.bone(mut scratch:SocketScratch,parent:Object,models:[Model],socket:Socket,names:str) -> math.Mat4 {
+    for model in models {
+        if model.ids.model != parent.model { continue }
+        let .Some(rig) = model.rig else { break }
+        let .Some(i) = socket.node(rig,names) else { break }
+        if parent.animation is .Some(anim) {
+            return anim.pose.node_global(rig,i,mut scratch.ik) ?? math.Mat4.IDENTITY
+        }
+        scratch.rest.set_rest(rig)
+        return scratch.rest.node_global(rig,i,mut scratch.ik) ?? math.Mat4.IDENTITY
+    }
+    math.Mat4.IDENTITY
+}
+fn Objects.socket_pose(mut o:Objects,s:sgl.r3d.Scene,socket:Socket,names:str) -> Option<SocketPose> fails { sgl.r3d.SceneError } {
+    let a = socket.value
+    let .Some(id) = a.parent_entity.get() else { return .None }
+    let i = slot(id)
+    if i >= o.slots.len() || o.sockets.pending.lookup(id).is_some() { return .None }
+    let .Some(parent) = o.slots[i] else { return .None }
+    if parent.actor.id != id { return .None }
+    let bone = o.sockets.bone(parent,o.models,socket,names)
+    let local = math.Mat4.from_scale_rotation_translation(a.local_scale,a.local_rotation.normalize_or_identity(),a.local_position)
+    // Keep the translation in the parent's precise world frame. Preserve the
+    // entire basis, including shear from rotated nonuniform scales.
+    let p = s.instance(parent.instance)?.placement
+    let basis = p.pose
+    basis.w_axis = math.Vec4.W
+    let pose = basis.mul(bone).mul(local)
+    let offset = pose.w_axis
+    .Some(SocketPose {pose,visible:parent.actor.entity_visible,world:[
+        p.world[0]+offset.x.to_f64(),p.world[1]+offset.y.to_f64(),p.world[2]+offset.z.to_f64()]})
+}
+
+// Walk only attached actors. Unwind parents first even when child rows precede
+// them. A pending entry without an index marks a cycle on the current path.
+fn Objects.attach(mut o:Objects,mut s:sgl.r3d.Scene,mut table:Sources,f:Presentation,assets:mycelium.render.AssetSource,
+    budget:UploadBudget,mut status:RenderStatus) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    o.sockets.pending.clear()
+    o.sockets.path.clear()
+    for i in 0..f.sockets.len() {
+        let index = f.sockets[i].actor
+        if index < f.actors.len() && f.actors[index].socket == .Some(i) {
+            o.sockets.pending.insert(f.actors[index].id,.Some(i))
+        }
+    }
+    for socket in f.sockets {
+        if socket.actor >= f.actors.len() { continue }
+        let id = f.actors[socket.actor].id
+        while o.sockets.pending.lookup(id) is .Some(.Some(i)) {
+            o.sockets.path.push(i)
+            o.sockets.pending.insert(id,.None)
+            let .Some(next) = f.sockets[i].value.parent_entity.get() else { break }
+            id = next
+        }
+        while (try o.sockets.path.pop()) is .Ok(i) {
+            let row = f.sockets[i]
+            let actor = f.actors[row.actor].clone()
+            let pose = o.socket_pose(s,row,f.clip_names)?
+            let _ = o.sockets.pending.remove(actor.id)
+            let .Some(at) = pose else {
+                if o.slots[slot(actor.id)].take() is .Some(old) {
+                    s.remove_instance(old.instance)?
+                    table.rows[old.row] = .None
+                    let _ = o.reverse.remove(old.instance)
+                }
+                continue
+            }
+            actor.mobility = .Moving
+            actor.entity_visible = actor.entity_visible && at.visible
+            actor.mesh.visible = actor.mesh.visible && actor.entity_visible
+            o.update_actor(mut s,mut table,f,assets,budget,mut status,actor,pose)?
+            o.animate(mut s,f,actor)?
+        }
+    }
+}

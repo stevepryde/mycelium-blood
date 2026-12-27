@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+// The WebGPU baseline leaves 128 MiB for packed ray images and geometry.
+// Choose the first fitting SGL mip before estimating or charging the upload.
+fn baseline_ray_storage(scene:sgl.r3d.Scene) -> bool needs { sgl.gpu.Driver } {
+    scene.ray_data() == .Enabled && sgl.gpu.Driver.limit(scene.gpu.device,2) <= 134217728
+}
+fn fits_ray_map(p:image.Image) -> bool { std.num.max(p.w,p.h) <= 512 }
+fn ray_map_mip(p:image.Image,srgb:bool) -> image.Image fails { sgl.r3d.SceneError } {
+    let .Ok(chain) = try sgl.r3d.Rgba8MipChain.new(p) else { fail .MissingDecodedImage }
+    for level in chain.levels(srgb) { if fits_ray_map(level) { return level.clone() } }
+    fail .MissingDecodedImage
+}
+fn fit_glb_maps(mut asset:sgl.r3d.Asset,reflective:bool) fails { sgl.r3d.SceneError } {
+    for i in 0..asset.images.len() {
+        let .Rgba8(p) = asset.images[i] else { continue }
+        if fits_ray_map(p) { continue }
+        let srgb = false
+        // Any masked or blended base reference needs the original coverage.
+        let preserve = for m in asset.materials {
+            if m.base_texture is .Some(t) && t.image == i {
+                if reflective || !(m.alpha is .Opaque) { break true }
+                srgb = true
+            }
+            for slot in [m.emissive_texture,m.specular_color_texture,m.sheen_color_texture,m.diffuse_transmission_color_texture] {
+                if slot is .Some(t) && t.image == i { srgb = true }
+            }
+        } else { false }
+        if !preserve {
+            let mip = ray_map_mip(p,srgb)?
+            asset.images[i] = .Rgba8(move mip)
+        }
+    }
+}
+
+// A single image can be a colour map and a DirectX or RG-only normal.
+// Small maps need no filtering, so their colour and data uses can still share.
+@derive(Copy,Eq)
+enum MapFilter { Full, Color, Data, Small }
+@derive(Copy,Eq)
+enum MapKind { Raw, Normal, Flip, Unchanged, Flat([u8;4]), Checker([u8;4]) }
+@derive(Copy,Eq)
+struct MapKey { source:Dependency = Dependency {}, kind:MapKind, filter:MapFilter = .Full }
+fn MapKey.matches(k:MapKey,want:MapKey) -> bool {
+    k.source == want.source && (k.filter == .Small || k.filter == want.filter) &&
+        (k.kind == want.kind || (k.kind == .Unchanged && want.kind is .Raw | .Normal))
+}
+fn normal_kind(path:str,bytes:Option<[u8]>,flip:bool) -> MapKind {
+    if flip { return .Flip }
+    let name = std.text.ascii_lower_str(path)
+    // Only the compiler's linear RGBA8 conversion flips DirectX rasters.
+    // Shared colour maps compile to sRGB and authored KTX2 passes through.
+    if !name.ends_with(".ktx2") && bytes is .Some(b) && is_ktx2(b) &&
+        b.len >= 16 && std.bytes.load_u32_le(b,12) == 37 { return .Normal }
+    let parts = name.split("/")
+    let file = parts[parts.len()-1].replace("-","_").replace(".","_").replace(" ","_")
+    for token in file.split("_") {
+        if token == "dx" || token == "normaldx" || token == "directx" { return .Flip }
+    }
+    .Normal
+}
+fn prepare_pixels(mut pixels:image.Image,kind:MapKind) -> MapKind {
+    let rg = for i in 0..pixels.pixels.len()/4 {
+        if pixels.pixels[i*4+2] != 0 { break false }
+    } else { true }
+    if !rg && kind != .Flip { return .Unchanged }
+    if kind == .Raw { return .Raw }
+    for i in 0..pixels.pixels.len()/4 {
+        let j = i*4
+        if kind == .Flip { pixels.pixels[j+1] = 255-pixels.pixels[j+1] }
+        if rg {
+            let x = pixels.pixels[j].to_f32()/127.5-1.0
+            let y = pixels.pixels[j+1].to_f32()/127.5-1.0
+            let z = std.f32.sqrt(std.num.max(1.0-x*x-y*y,0.0))
+            pixels.pixels[j+2] = normalized_byte(z*0.5+0.5)
+        }
+    }
+    kind
+}
+
+@overflow(wrap)
+fn checker(key:mycelium.schema.AssetId) -> MapKind {
+    let h = key.value*0x9e3779b97f4a7c15
+    .Checker([96+(h&127).to_u8(),96+((h>>8)&127).to_u8(),96+((h>>16)&127).to_u8(),255])
+}
+fn PreparedKit.substitute(mut p:PreparedKit,slot:u64) -> Option<MapKey> {
+    if p.fallback == .None { return .None }
+    let kind:MapKind = match slot {
+        0 => {
+            let c = p.authored.base
+            if p.fallback == .Checkerboard { checker(p.key) }
+            else { .Flat([normalized_byte(c[0]),normalized_byte(c[1]),normalized_byte(c[2]),normalized_byte(c[3])]) }
+        },
+        1 => .Flat([128,128,255,255]),
+        2 => {
+            // ORM already carries the effective factors. Don't multiply twice.
+            let pixel = [255u8,normalized_byte(p.authored.roughness),normalized_byte(p.authored.metallic),255]
+            p.authored.roughness = 1.0
+            p.authored.metallic = 1.0
+            .Flat(pixel)
+        },
+        _ => return .None,
+    }
+    .Some(MapKey {kind})
+}
+fn fallback_pixels(color:[u8;4],checked:bool) -> image.Image {
+    let bytes = Vec.with_capacity<u8>(4096)
+    for y in 0..32 {
+        for x in 0..32 {
+            let dim:u8 = if checked && ((x/4)^(y/4))&1 == 1 { 48 } else { 0 }
+            bytes.push_bytes([color[0]-dim,color[1]-dim,color[2]-dim,color[3]])
+        }
+    }
+    image.Image {w:32,h:32,pixels:move bytes}
+}
+
+struct DecodedMap { key:MapKey, pixels:Option<image.Image> }
+struct StagedMaps { parts:Vec<PreparedKit> = [], images:Vec<DecodedMap> = [] }
+fn StagedMaps.clear(mut s:StagedMaps) {
+    s.parts.clear()
+    s.images.clear()
+}
+fn Kits.stage_map(mut k:Kits,a:mycelium.render.AssetSource,want:MapKey) -> Option<MapKey> {
+    for t in k.maps { if t.key.matches(want) { return .Some(t.key) } }
+    for t in k.staged.images { if t.key.matches(want) { return .Some(t.key) } }
+    let key = want
+    let pixels = match want.kind {
+        .Checker(c) => fallback_pixels(c,true),
+        .Flat(c) => fallback_pixels(c,false),
+        _ => {
+            let bytes = a.resolve_bytes(want.source.key)?
+            let .Ok(p) = try decode_texture(bytes) else { return .None }
+            key.kind = prepare_pixels(mut p,want.kind)
+            move p
+        },
+    }
+    if fits_ray_map(pixels) { key.filter = .Small }
+    else if want.filter != .Full {
+        let .Ok(mip) = try ray_map_mip(pixels,want.filter == .Color) else { return .None }
+        pixels = move mip
+    }
+    k.staged.images.push(DecodedMap {key,pixels:.Some(move pixels)})
+    .Some(key)
+}
+fn Kits.stage_maps(mut k:Kits,a:mycelium.render.AssetSource,parts:[mycelium.api.ChunkVisualMesh],mut status:RenderStatus,
+    baseline:bool,meta:Metadata = Metadata {}) -> u64 {
+    k.staged.clear()
+    for m in parts {
+        let key = m.material_key
+        if key.is_none() { continue }
+        let revision = a.revision(key)
+        let failed = false
+        let p = match try parse_kit(a,m,revision) {
+            .Ok(prepared) => move prepared,
+            .Err(_) => {
+                // Keep the mesh factors. Neutral ORM leaves both multipliers intact.
+                failed = true
+                let fallback = scalar_kit(m,revision)
+                fallback.maps[0] = .Some(MapKey {kind:checker(key)})
+                fallback.maps[1] = .Some(MapKey {kind:.Flat([128,128,255,255])})
+                fallback.maps[2] = .Some(MapKey {kind:.Flat([255;4])})
+                move fallback
+            }
+        }
+        for i in 0..p.maps.len() {
+            let .Some(map) = p.maps[i] else { continue }
+            let preserve = i == 0 && (meta.reflective || !(p.authored.alpha is .Opaque))
+            if baseline && !preserve {
+                map.filter = if i == 0 || i == 3 { .Color } else { .Data }
+            }
+            p.maps[i] = k.stage_map(a,map)
+            if p.maps[i].is_none() {
+                failed = true
+                if p.substitute(i) is .Some(replacement) { p.maps[i] = k.stage_map(a,replacement) }
+            }
+        }
+        if p.maps[4].is_none() { p.authored.micro_detail = .None }
+        if failed {
+            if !(k.rejected.get_view(key) is .Some(bad) && bad == p.revision) {
+                k.rejected.insert(key,p.revision.clone())
+                status.material_fallbacks += 1
+            }
+        } else { let _ = k.rejected.remove(key) }
+        k.staged.parts.push(move p)
+    }
+    // Charge both linear and sRGB mip chains once for each distinct upload.
+    let cost = 0u64
+    for entry in k.staged.images {
+        if entry.pixels is .Some(p) {
+            let w = p.w.to_u64()
+            let h = p.h.to_u64()
+            loop {
+                cost += w*h*8
+                if w == 1 && h == 1 { break }
+                w = std.num.max(1u64,w/2)
+                h = std.num.max(1u64,h/2)
+            }
+        }
+    }
+    cost
+}

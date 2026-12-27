@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+fn is_ktx2(bytes:[u8]) -> bool {
+    bytes.len() >= 12 && std.bytes.eq(bytes[..12],[0xabu8,0x4b,0x54,0x58,0x20,0x32,0x30,0xbb,0x0d,0x0a,0x1a,0x0a])
+}
+
+// All 2D consumers need CPU RGBA8 (including sprite atlases, cookies and
+// decals). SGL builds the color and data chains from these same texels.
+fn decode_texture(bytes:[u8]) -> image.Image fails { sgl.r3d.SceneError } {
+    if !is_ktx2(bytes) {
+        return image.decode(bytes,image.Caps {max_pixels:67108864}) ?? fail .MissingDecodedImage
+    }
+    let reader = ktx2.Reader.new(bytes) ?? fail .MissingDecodedImage
+    let header = reader.header()
+    let w = header.pixel_width
+    let h = header.pixel_height
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || header.pixel_depth != 0 ||
+        header.layer_count > 1 || header.face_count != 1 { fail .MissingDecodedImage }
+    let vk = header.format.vk_code()
+    let x = w.to_u64()
+    let y = h.to_u64()
+    let count = x*y
+    if vk >= 131 && vk <= 146 {
+        let block = if vk <= 134 || vk == 139 || vk == 140 { 8u64 } else { 16u64 }
+        let length = ((x+3)/4)*((y+3)/4)*block
+        let data = reader.level_data(0,length) ?? fail .MissingDecodedImage
+        if data.len() != length { fail .MissingDecodedImage }
+        let pixels = unpack_blocks(vk,x,y,block,data) ?? fail .MissingDecodedImage
+        return image.Image {w,h,pixels:move pixels}
+    }
+    let stride = match vk {
+        9 => 1u64, 16 | 76 => 2, 37 | 43 | 44 | 50 | 83 | 100 => 4, 97 | 103 => 8, 109 => 16,
+        _ => fail .MissingDecodedImage,
+    }
+    let data = reader.level_data(0,count*stride) ?? fail .MissingDecodedImage
+    if data.len() != count*stride { fail .MissingDecodedImage }
+    if vk == 37 || vk == 43 { return image.Image {w,h,pixels:move data} }
+    let pixels = Vec.zeroed_u8(4*count)
+    for i in 0..count {
+        let from = stride*i
+        let at = 4*i
+        pixels[at+3] = 255
+        match vk {
+            9 | 16 => {
+                pixels[at] = data[from]
+                if vk == 16 { pixels[at+1] = data[from+1] }
+            },
+            44 | 50 => {
+                pixels[at] = data[from+2]
+                pixels[at+1] = data[from+1]
+                pixels[at+2] = data[from]
+                pixels[at+3] = data[from+3]
+            },
+            _ => {
+                let width = if vk < 100 { 2u64 } else { 4u64 }
+                for ch in 0..stride/width {
+                    let p = from+ch*width
+                    let v = if width == 2 { sgl.r3d.f16_to_f32(std.bytes.load_u16_le(data,p)) }
+                        else { std.f32.from_bits(std.bytes.load_u32_le(data,p)) }
+                    pixels[at+ch] = normalized_byte(v)
+                }
+            },
+        }
+    }
+    image.Image {w,h,pixels:move pixels}
+}
+
+fn normalized_byte(v:f32) -> u8 {
+    if !(v > 0.0) { 0 } else if v >= 1.0 { 255 } else { (v*255.0).round().to_u8() }
+}
+
+fn unpack_blocks(vk:u32,w:u64,h:u64,block:u64,data:[u8]) -> Vec<u8> fails { bcdec.Error } {
+    let pixels = Vec.zeroed_u8(w*h*4)
+    let bytes = [0u8;64]
+    let floats = [0.0f32;48]
+    let channels = match vk { 139 | 140 => 1u64,141 | 142 => 2,143 | 144 => 3,_ => 4 }
+    for j in 0..(h+3)/4 {
+        for i in 0..(w+3)/4 {
+            let p = (j*((w+3)/4)+i)*block
+            let b = data[p..p+block]
+            match vk {
+                131 | 132 | 133 | 134 => bcdec.bc1(b,mut bytes,16)?,
+                135 | 136 => bcdec.bc2(b,mut bytes,16)?,
+                137 | 138 => bcdec.bc3(b,mut bytes,16)?,
+                139 | 140 => bcdec.bc4(b,mut bytes,4,vk == 140)?,
+                141 | 142 => bcdec.bc5(b,mut bytes,8,vk == 142)?,
+                143 | 144 => bcdec.bc6h_float(b,mut floats,12,vk == 144)?,
+                _ => bcdec.bc7(b,mut bytes,16)?,
+            }
+            for dy in 0..std.num.min(4u64,h-4*j) {
+                for dx in 0..std.num.min(4u64,w-4*i) {
+                    let src = (4*dy+dx)*channels
+                    let dst = ((4*j+dy)*w+4*i+dx)*4
+                    pixels[dst+3] = 255
+                    for ch in 0..channels {
+                        pixels[dst+ch] = if channels == 3 { normalized_byte(floats[src+ch]) }
+                            else if vk == 140 || vk == 142 { bytes[src+ch] ^ 128 }
+                            else { bytes[src+ch] }
+                    }
+                    if vk == 131 || vk == 132 { pixels[dst+3] = 255 }
+                }
+            }
+        }
+    }
+    move pixels
+}

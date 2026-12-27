@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.ecs
 
-pub linear struct WorldSnapshot { priv world: World }
+pub linear struct WorldSnapshot { priv world: World, priv checkpoint: bool = false }
 fn State.references(s: State, mut p: Pools, retain: bool) {
     for t in s.storage.tables {
         for h in t.pages { if retain { p.pages.retain(h) } else { p.pages.release(h) } }
@@ -83,7 +83,7 @@ pub fn World.fork(w: World) -> World {
 pub fn World.snapshot(w: World) -> WorldSnapshot { WorldSnapshot { world: w.fork() } }
 pub fn WorldSnapshot.fork(snap: WorldSnapshot) -> World { snap.world.fork() }
 pub fn WorldSnapshot.tick(snap: WorldSnapshot) -> u64 { snap.world.tick() }
-pub fn WorldSnapshot.release(move snap: WorldSnapshot) { let WorldSnapshot { world } = move snap; World.release(move world) }
+pub fn WorldSnapshot.release(move snap: WorldSnapshot) { let WorldSnapshot { world, .. } = move snap; World.release(move world) }
 pub fn World.release_snapshot(w: World, move snap: WorldSnapshot) { WorldSnapshot.release(move snap) }
 pub fn World.restore(mut w: World, snap: WorldSnapshot) {
     let restored = snap.fork()
@@ -109,7 +109,7 @@ pub fn RewindRing.release(move r: RewindRing) {
     Vec.drain_with(move frames) { move frame => WorldSnapshot.release(move frame) }
 }
 fn RewindRing.recycle(mut r: RewindRing, move snap: WorldSnapshot) {
-    let WorldSnapshot { world } = move snap
+    let WorldSnapshot { world, .. } = move snap
     let World { host, state, .. } = move world
     lease(host, { mut p => state.references(mut p, false) })
     std.sync.Shared.release_mutex(move host)
@@ -140,14 +140,19 @@ fn RewindRing.invalidate(mut r: RewindRing, tick: u64) {
 fn RewindRing.evict(mut r: RewindRing) {
     r.trim_before(std.u64.saturating_sub(r.head, r.window_ticks))
 }
-pub fn RewindRing.record_keyframe(mut r: RewindRing, w: World) {
+pub fn RewindRing.record_keyframe(mut r: RewindRing, w: World) { r.store_frame(w,true) }
+priv fn RewindRing.store_frame(mut r: RewindRing, w: World, checkpoint: bool) {
+    // A periodic frame can immediately follow an explicit edit at this tick.
+    // Preserve the fact that inputs alone cannot reproduce that boundary.
+    let boundary = checkpoint || (!r.frames.is_empty() && r.frames[r.frames.len()-1].tick() == w.tick() &&
+        r.frames[r.frames.len()-1].checkpoint)
     r.invalidate(w.tick())
     if w.tick() < r.start { r.count = 0 }
     else { r.count = std.num.min(r.count, w.tick() - r.start + 1) }
     r.head = w.tick()
     let state = w.state.snapshot_into(r.spare.try_pop())
     lease(w.host, { mut p => state.references(mut p, true) })
-    r.frames.push_linear(WorldSnapshot { world: World { host: w.host.share(), state } })
+    r.frames.push_linear(WorldSnapshot { world: World { host: w.host.share(), state }, checkpoint: boundary })
     r.evict()
 }
 /// Supply inputs for the tick they will drive, before that tick runs.
@@ -180,7 +185,7 @@ fn RewindRing.begin_input(mut r: RewindRing, tick: u64) -> u64 {
     slot
 }
 pub fn RewindRing.record(mut r: RewindRing, w: World) {
-    if r.frames.len() == 0 || w.tick() < r.head || w.tick() % r.interval == 0 { r.record_keyframe(w) }
+    if r.frames.len() == 0 || w.tick() < r.head || w.tick() % r.interval == 0 { r.store_frame(w,false) }
     let slot = r.begin_input(w.tick() + 1)
     lease(w.host, { mut p => r.inputs[slot].refill(p.inputs.entries[w.state.inputs].data) })
 }
@@ -208,4 +213,26 @@ pub fn RewindRing.reconstruct_tick(r: RewindRing, tick: u64, step: (mut World) -
         if w.tick() != t { World.release(move w); return .None }
     }
     .Some(move w)
+}
+
+/// The starting snapshot includes edits at the start tick. Later explicit
+/// checkpoints require a fresh snapshot, even after a newer edit is made.
+pub fn RewindRing.crosses_checkpoint(r: RewindRing, start: u64, end: u64) -> bool {
+    for i in 0..r.frames.len() {
+        let tick = r.frames[i].tick()
+        if tick > end { break }
+        if tick > start && r.frames[i].checkpoint { return true }
+    }
+    false
+}
+
+/// Continue an isolated preview in place. At an external edit or a gap the
+/// caller must reconstruct the destination from its latest recorded keyframe.
+pub fn RewindRing.apply_next_input(r: RewindRing, mut w: World) -> bool {
+    let tick = w.tick()+1
+    let .Some((i,base)) = r.replay_window(tick) else { return false }
+    if base == tick && r.frames[i].checkpoint { return false }
+    let .Some(recorded) = r.input_at(tick) else { return false }
+    w.edit_input({ mut input => input.refill(recorded) })
+    true
 }

@@ -51,24 +51,39 @@ fn WaterState.rasterize(mut w:WaterState,f:Presentation,center:math.Vec3,origin:
         for z in z0..z1 { for x in x0..x1 { w.scratch[z*n+x] = true } }
     }
 }
-fn RenderBridge.sync_water(mut b:RenderBridge,f:Presentation,dt:f32) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let .Some(item) = f.water else {
-        if b.water.body is .Some(id) {
-            b.scene.set_water_medium(.None)?
-            b.scene.set_water_caustics(.None)?
-            b.drop_users(false)?
-            b.scene.remove_water_body(id)?
-            b.water.body = .None
-            b.water.entity = .None
-            b.objects.inputs.field = .None
-            b.objects.inputs.shore = .None
-        }
-        return
+priv fn water_box(origin:math.Vec3,extent:f32,depths:[f32;2]) -> bool {
+    valid_box(math.Vec3.new(origin.x,origin.y-depths[1],origin.z),
+        math.Vec3.new(origin.x+extent,origin.y-depths[0],origin.z+extent))
+}
+fn RenderBridge.retire_water(mut b:RenderBridge) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let .Some(id) = b.water.body else { return }
+    b.scene.set_water_medium(.None)?
+    b.scene.set_water_caustics(.None)?
+    b.drop_users(false)?
+    b.scene.remove_water_body(id)?
+    b.water.body = .None
+    b.water.entity = .None
+    b.objects.inputs.field = .None
+    b.objects.inputs.shore = .None
+}
+fn RenderBridge.retire_distant_water(mut b:RenderBridge,by:math.Vec3) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.water.body is .Some(id) {
+        let v = b.scene.water_body(id)?.basin
+        if !water_box(v.origin.sub(by),v.extent,[0.0,v.depth]) { b.retire_water()?; return }
     }
+    // The medium is rebuilt from its world bounds in sync_optics every frame.
+    if b.scene.water.medium.is_some() { b.scene.set_water_medium(.None)? }
+    if b.scene.water.caustics is .Some(c) && !water_box(c.origin.sub(by),c.extent,c.depths) {
+        b.scene.set_water_caustics(.None)?
+    }
+}
+fn RenderBridge.sync_water(mut b:RenderBridge,f:Presentation,dt:f32) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let .Some(item) = f.water else { b.retire_water()?; return }
     let v = item.value
     let center = relative(item.pose,b.render_origin_chunk,f.size)
     let origin = center.sub(math.Vec3.new(v.extent*0.5,0.0,v.extent*0.5))
     if v.resolution < 2 || v.resolution > 8192 || v.extent <= 0.0 { fail .InvalidWaterMedium }
+    if v.depth > 0.0 && !water_box(origin,v.extent,[0.0,v.depth]) { b.retire_water()?; return }
     b.water.rasterize(f,center,b.render_origin_chunk,v)
     let previous = b.water.body
     let rebuild = previous.is_none() || b.water.entity != .Some(item.id) || b.water.reset != v.reset_revision
@@ -226,7 +241,9 @@ fn RenderBridge.sync_optics(mut b:RenderBridge,f:Presentation) needs { sgl.gpu.D
         let origin = relative(row.pose,b.render_origin_chunk,f.size).sub(math.Vec3.new(v.extent*0.5,0.0,v.extent*0.5))
         let min_depth = std.num.max(v.min_depth,b.scene.water_body(field)?.basin.displacement_bound+0.0001)
         let depths = [min_depth,v.max_depth]
-        if !(b.scene.water.caustics is .Some(old) && old.receiver == receiver && old.field == field &&
+        if !water_box(origin,v.extent,depths) {
+            if b.scene.water.caustics.is_some() { b.scene.set_water_caustics(.None)? }
+        } else if !(b.scene.water.caustics is .Some(old) && old.receiver == receiver && old.field == field &&
             old.extent == v.extent && old.origin == origin && old.depths == depths && old.ior == v.ior &&
             old.attenuation_color == rgb(v.attenuation_color) && old.attenuation_distance == v.attenuation_distance) {
             match try b.scene.set_water_caustics(.Some(sgl.r3d.WaterCaustics {field,receiver,origin,extent:v.extent,

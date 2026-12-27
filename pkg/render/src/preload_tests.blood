@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+fn indirect_pipelines(first:u32) -> Vec<u64> needs { sgl.gpu_mock.Record } {
+    let result = Vec.new<u64>()
+    for i in first..sgl.gpu_mock.Record.passes() {
+        let pass = sgl.gpu_mock.Pass {}
+        sgl.gpu_mock.Record.pass(i,mut pass)
+        for j in 0..pass.draws {
+            let draw = sgl.gpu_mock.Draw {}
+            sgl.gpu_mock.Record.draw(i,j,mut draw)
+            if draw.indirect != 0 { result.push(draw.pipeline) }
+        }
+    }
+    move result
+}
+
+test "preload gate compiles real GLB and procedural shader draws before a zero-budget spawn" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let glb_key = mycelium.schema.AssetId {value:1001}
+        let procedural = mycelium.schema.AssetId {value:1002}
+        let shader = mycelium.schema.AssetId {value:1003}
+        a.put(glb_key,glb())
+        a.put(shader,std.slice.to_vec<u8>(SURFACE))
+        validated(SURFACE)
+        b.register_mesh(procedural,triangle(0))?
+        for key in [glb_key,procedural,glb_key] { f.preloads.push(mycelium.api.PreloadAsset3d.model_with_shader(key,shader)) }
+        let gate = test_frame()
+        gate.loading_gate = true
+        b.budget.max_upload_bytes_per_frame = 1
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.pending == 1 && b.status.failed_uploads == 0 && b.status.upload_bytes > 1
+        let first = sgl.gpu_mock.Record.passes()
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.pending == 0 && b.status.failed_uploads == 0 && b.status.upload_bytes > 1
+        let planned = indirect_pipelines(first)
+        assert !planned.is_empty() && b.pick(1).is_none()
+        let models = Vec.new<sgl.r3d.ModelId>()
+        for model in b.objects.models {
+            if model.shader.is_none() { continue }
+            models.push(model.ids.model)
+            assert b.scene.models.get_view(model.ids.model)?.references == 0
+        }
+        assert models.len() == 2
+        b.budget.max_upload_bytes_per_frame = 0
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && b.status.instances == 0 && b.status.upload_bytes == 0
+        for key in [glb_key,procedural] {
+            let id = mycelium.schema.EntityId.new(f.actors.len().to_u32()+1,1).get()?
+            let pose = mycelium.api.WorldTransform3d {}
+            pose.local.position.z = -3.0
+            f.actors.push(Actor {id,pose,mobility:.Moving,mesh:mycelium.api.Mesh3d {asset:key,shader}})
+        }
+        let live = sgl.gpu_mock.Record.passes()
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && b.status.pending == 0 && b.status.upload_bytes == 0 && b.status.instances == 2
+        let draws = indirect_pipelines(live)
+        assert !draws.is_empty() && draws.all({ p => planned.contains(p) })
+        for actor in f.actors {
+            let instance = b.instance(actor.id) ?? fail sgl.r3d.SceneError.UnknownInstance
+            assert models.contains(b.scene.instance(instance)?.model)
+        }
+        f.actors.clear()
+        b.prepare(f,a,[],test_frame(),[])?
+        for id in models { assert b.scene.models.get_view(id)?.references == 0 }
+        f.preloads.clear()
+        b.prepare(f,a,[],test_frame(),[])?
+        for id in models { assert (try b.scene.models.get_view(id)).is_err() }
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "preload gate retains only requested decal channels for stamps and spot cookies" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let color = mycelium.schema.AssetId {value:1004}
+        let normal = mycelium.schema.AssetId {value:1005}
+        a.put(color,png()?)
+        a.put(normal,png()?)
+        f.preloads.push(mycelium.api.PreloadAsset3d.decal_color(color))
+        f.preloads.push(mycelium.api.PreloadAsset3d.decal_data(normal))
+        let gate = test_frame()
+        gate.loading_gate = true
+        b.budget.max_upload_bytes_per_frame = 1
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.pending == 1 && b.fx.images.len() == 1
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.pending == 0 && b.status.failed_uploads == 0
+        let base = b.fx.images[0].id
+        let data = b.fx.images[1].id
+        assert b.scene.estimate_decal_image_upload_bytes(base,false)? == 0 && b.scene.estimate_decal_image_upload_bytes(base,true)? > 0
+        assert b.scene.estimate_decal_image_upload_bytes(data,true)? == 0 && b.scene.estimate_decal_image_upload_bytes(data,false)? > 0
+        for img in b.fx.images {
+            let anchor = img.anchor ?? fail sgl.r3d.SceneError.UnknownDecal
+            assert b.scene.decal(anchor)?.color[3] == 0.0
+        }
+        b.budget.max_upload_bytes_per_frame = 0
+        let pose = mycelium.api.WorldTransform3d {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        f.decals.push(Placed {id,pose,value:mycelium.api.Decal3d {base_color_map:color,normal_map:normal}})
+        f.lights.push(Lamp {id,pose,light:mycelium.api.PointSpotLight3d {shape:1,cookie:color}})
+        let uploads = sgl.gpu_mock.Record.uploads()
+        b.prepare(f,a,[],test_frame(),[])?
+        // Limit the measured writes to scene uploads. View creation may upload unrelated lighting textures.
+        let attempt = b.scene.begin_frame()
+        b.scene.prepare_frame()?
+        assert b.scene.finish_frame(attempt) && b.status.pending == 0 && b.status.upload_bytes == 0
+        assert sgl.gpu_mock.Record.uploads() == uploads
+        let .Some(stamp) = b.fx.stamps[slot(id)] else { assert false; return }
+        let .Some(lamp) = b.lights[slot(id)] else { assert false; return }
+        assert b.scene.decal(stamp.id)?.base_color == base && b.scene.decal(stamp.id)?.normal == .Some(data)
+        assert b.scene.light(lamp.id)?.cookie is .Some(c) && c.image == base
+        f.decals.clear()
+        f.lights.clear()
+        f.preloads.push(mycelium.api.PreloadAsset3d.decal_data(color))
+        b.budget = UploadBudget {}
+        b.prepare(f,a,[],gate,[])?
+        assert b.scene.estimate_decal_image_upload_bytes(base,true)? == 0 && b.scene.estimate_decal_image_upload_bytes(base,false)? == 0
+        a.put(color,image.png_encode(image.Image {w:1,h:1,pixels:[120,40,70,255]})?)
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 0 && (try b.scene.estimate_decal_image_upload_bytes(base,true)).is_err()
+        f.preloads.clear()
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.fx.images.is_empty() && (try b.scene.estimate_decal_image_upload_bytes(data,true)).is_err()
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "loading retries a missing or corrupt spot cookie and binds its repaired image" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let key = mycelium.schema.AssetId.from_path("light.png")
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        f.lights.push(Lamp {id,pose:mycelium.api.WorldTransform3d {},light:mycelium.api.PointSpotLight3d {shape:1,cookie:key}})
+        let gate = test_frame()
+        gate.loading_gate = true
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 1 && b.status.failed_asset == key
+        a.put(key,[1,2,3])
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 1 && b.status.failed_asset == key
+        assert (try b.prepare(f,a,[],test_frame(),[])) is .Err(.MissingDecodedImage)
+        a.put(key,png()?)
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 0 && b.status.pending == 0
+        let .Some(lamp) = b.lights[slot(id)] else { assert false; return }
+        assert b.scene.light(lamp.id)?.cookie is .Some(cookie) && cookie.image == b.fx.images[0].id
+    }
+}
+
+test "preload gate kit pins survive streaming and replace repaired map revisions once" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let kit = mycelium.schema.AssetId.from_path("stone.mat.ron")
+        let map = mycelium.schema.AssetId.from_path("stone.png")
+        let doc = r#"(albedo_texture:Some("stone.png"),roughness_factor:0.31)"#
+        let gate = test_frame()
+        gate.loading_gate = true
+        f.preloads.push(mycelium.api.PreloadAsset3d.material(kit))
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 1
+        a.put(kit,std.slice.to_vec<u8>(doc))
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 1
+        a.put(map,png()?)
+        b.budget.max_upload_bytes_per_frame = 0
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.pending == 1 && b.objects.kits.items.is_empty()
+        b.budget = UploadBudget {}
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 0 && b.status.upload_bytes > 0
+        let id = b.objects.kits.items[0].id
+        assert b.scene.material(id)?.values.roughness == 0.31
+        let chunks = [triangle(0)]
+        chunks[0].material_key = kit
+        let uploads = sgl.gpu_mock.Record.uploads()
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.stream.residents[0].ids.materials[0] == id && sgl.gpu_mock.Record.uploads() == uploads
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.stream.residents.is_empty() && b.scene.material(id)?.values.roughness == 0.31
+        a.remove(map)
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 1 && b.scene.material(id)?.values.roughness == 0.31
+        a.put(map,image.png_encode(image.Image {w:1,h:1,pixels:[12,22,34,255]})?)
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 0 && b.status.upload_bytes > 0 && (try b.scene.material(id)).is_err()
+        let next = b.objects.kits.items[0].id
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.stream.residents[0].ids.materials[0] == next
+        f.preloads.clear()
+        b.prepare(f,a,chunks,test_frame(),[])?
+        assert b.scene.material(next)?.values.roughness == 0.31
+        b.prepare(f,a,[],test_frame(),[])?
+        assert (try b.scene.material(next)).is_err() && b.objects.kits.maps.is_empty()
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "preload gate warms particle dispatch and draw without advancing or losing the first burst" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let pose = mycelium.api.WorldTransform3d {}
+        f.particle_pools.push(Placed {id,pose,value:mycelium.api.ParticlePool3d {seed:19,capacity:64,blend:1}})
+        f.bursts.push(Placed {id,pose,value:mycelium.api.ParticleBurst3d {serial:3,count:11}})
+        let gate = test_frame()
+        gate.loading_gate = true
+        b.budget.max_upload_bytes_per_frame = 1
+        b.prepare(f,a,[],gate,[])?
+        let pool = b.fx.pools[0].id
+        assert b.status.pending == 1 && !b.scene.particle_pool(pool)?.pending
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.pending == 0 && b.scene.particle_pool(pool)?.params.seed == 19
+        let planned = indirect_pipelines(0)
+        let planned_compute = Vec.new<u64>()
+        let start = sgl.gpu_mock.Record.dispatches()
+        for i in 0..start {
+            let dispatch = sgl.gpu_mock.Dispatch {}
+            sgl.gpu_mock.Record.dispatch(i,mut dispatch)
+            planned_compute.push(dispatch.pipeline)
+        }
+        let first = sgl.gpu_mock.Record.passes()
+        b.render_frame(f,a,[],test_frame(),[])?
+        let state = b.scene.particle_pool(pool)?
+        assert state.params.count == 11
+        let matched = 0u64
+        for i in start..sgl.gpu_mock.Record.dispatches() {
+            let dispatch = sgl.gpu_mock.Dispatch {}
+            sgl.gpu_mock.Record.dispatch(i,mut dispatch)
+            if dispatch.group != 0 && sgl.gpu_mock.Record.recorded_binding(dispatch.group,4) == state.bursts {
+                assert planned_compute.contains(dispatch.pipeline)
+                matched += 1
+            }
+        }
+        assert matched >= 2
+        let draws = indirect_pipelines(first)
+        assert !draws.is_empty() && draws.all({ p => planned.contains(p) })
+        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 30
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "preload gate keeps the last working model until repaired and stays allocation-free after recovery" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let key = mycelium.schema.AssetId.from_path("prop.glb")
+        let shader = mycelium.schema.AssetId.from_path("prop.wgsl")
+        let color = mycelium.schema.AssetId.from_path("prop.png")
+        let kit = mycelium.schema.AssetId.from_path("prop.mat.ron")
+        let gate = test_frame()
+        gate.loading_gate = true
+        f.preloads.push(mycelium.api.PreloadAsset3d.model_with_shader(key,shader))
+        a.put(shader,std.slice.to_vec<u8>(SURFACE))
+        validated(SURFACE)
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 1 && b.objects.models.is_empty()
+        assert b.status.failed_asset == key && b.shader_diagnostics().is_empty()
+        // A deferred registration can fail geometry validation after the
+        // shader compiled. The source must stay eligible for future edits.
+        let part = triangle(0)
+        part.material_key = kit
+        part.normals.push(math.Vec3.Y)
+        a.put(kit,b"()")
+        b.register_mesh(key,part)?
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_asset == key && b.status.failed_kind == .Model && b.shader_diagnostics().is_empty()
+        b.unregister_mesh(key)?
+        a.put(key,glb())
+        b.prepare(f,a,[],gate,[])?
+        let old = b.objects.models[0].ids.model
+        a.put(shader,b"fn broken(")
+        parse_failure()
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 1 && !b.shader_diagnostics().is_empty()
+        assert b.status.failed_asset == shader && b.shader_diagnostics()[0].asset == shader
+        assert b.scene.models.get_view(old)?.references == 0
+        a.put(shader,std.slice.to_vec<u8>(SURFACE))
+        validated(SURFACE)
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 0 && b.status.upload_bytes == 0
+        a.put(key,animated_triangle())
+        b.budget.max_upload_bytes_per_frame = 0
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.pending == 1 && b.scene.models.get_view(old)?.references == 0
+        b.budget = UploadBudget {}
+        a.put(color,png()?)
+        f.preloads.push(mycelium.api.PreloadAsset3d.material(kit))
+        f.preloads.push(mycelium.api.PreloadAsset3d.decal_color_and_data(color))
+        gate.target.size = [80,64]
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 0 && b.status.pending == 0 && (try b.scene.models.get_view(old)).is_err()
+        assert b.scene.models.get_view(b.objects.models[0].ids.model)?.joints > 0
+        for _ in 0..6 { b.render_frame(f,a,[],test_frame(),[])?; assert b.finish_frame() }
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        warm_kits(mut b,f,a,[])?
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        assert b.status.upload_bytes == 0 && b.status.failed_uploads == 0
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "preload gate drops planning instances on a failed compile and retries the same registration" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let key = mycelium.schema.AssetId {value:1011}
+        b.register_mesh(key,triangle(0))?
+        f.preloads.push(mycelium.api.PreloadAsset3d.model(key))
+        b.prepare(f,a,[],test_frame(),[])?
+        let model = b.objects.models[0].ids.model
+        let gate = test_frame()
+        gate.loading_gate = true
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+1)
+        assert (try b.prepare(f,a,[],gate,[])).is_err()
+        assert b.scene.models.get_view(model)?.references == 0
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.pipelines > 0 && b.scene.models.get_view(model)?.references == 0
+        b.unregister_mesh(key)?
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 1
+        b.register_mesh(key,triangle(0))?
+        b.prepare(f,a,[],gate,[])?
+        assert b.status.failed_uploads == 0 && (try b.scene.models.get_view(model)).is_err()
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

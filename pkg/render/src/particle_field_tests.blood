@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+priv fn insert_fx(mut world:mycelium.ecs.World,id:mycelium.schema.EntityId,d:mycelium.schema.Descriptor,source:str)
+    fails { mycelium.ron.Error,mycelium.schema.CodecError } {
+    let doc = mycelium.ron.parse(source)?
+    let row = d.default_bytes.clone()
+    let symbols = mycelium.schema.SymbolTable.new()
+    mycelium.schema.decode_component_ron_patch(d,doc.root,mut row,mut symbols)?
+    insert(mut world,id,d.slug,row)
+}
+test "particle fields from RON animate without heap or GPU allocations across complete frames" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let pose = mycelium.api.WorldTransform3d {}
+        pose.local.position = math.Vec3.new(2.0,1.0,-5.0)
+        pose.local.scale = math.Vec3.new(-2.0,1.0,0.5)
+        pose.local.rotation = math.Quat.from_rotation_y(1.5707963)
+        let data = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+        pose.write_bytes(mut data)
+        insert(mut sim.world,id,"world_transform3d",data)
+        insert_fx(mut sim.world,id,mycelium.api.ParticlePool3d.schema(),r#"(
+            pool_tag:27,capacity:128,half_extents:(5,6,7),seed:13,lifetime:0.04,gravity:(0,4,0),drag:0.8,
+            blend:1,size:0.25,fade_in:0.2,fade_out:0.4,size_scale:(1,2),size_jitter:0.3,
+            brightness_jitter:0.7,color:(1,2,3,0.8),soft_distance:0.2)"#)?
+        insert_fx(mut sim.world,id,mycelium.api.ParticleBurst3d.schema(),"(pool_tag:27,count:3,serial:1,velocity:(0,1,2),spread:0.5)")?
+        insert_fx(mut sim.world,id,mycelium.api.FogField3d.schema(),r#"(
+            size:(2,4,6),density:0.8,albedo:(0.1,0.2,0.3),emission:(0.2,0,2),edge_fade:0.6,pattern:1,seed:19)"#)?
+        f.extract(mut sim,false)
+        f.environment.atmosphere = true
+        b.render_frame(f,a,[],test_frame(),[])?
+        let pool = b.fx.pools[0].id
+        let state = b.scene.particle_pool(pool)?
+        assert state.params.count == 3 && state.desc.blend == .Blended && state.params.gravity[1] == 4.0
+        assert state.desc.bounds[0] == math.Vec3.new(-3.0,-5.0,-12.0) && state.params.max_size == 0.65
+        assert state.params.color[2] == 3.0 && state.params.brightness_jitter == 0.7 && state.params.drag == 0.8
+        assert sgl.gpu_mock.Record.word(state.bursts,0) == 5.0f32.to_bits()
+        assert sgl.gpu_mock.Record.word(state.bursts,6) == 2.0f32.to_bits()
+        let field = b.scene.resources.fog_fields()[0]
+        assert field.volume.size.sub(math.Vec3.new(4.0,4.0,3.0)).length() < 0.00001
+        assert field.volume.center == pose.local.position
+        assert field.volume.rotation.mul_vec3(math.Vec3.X).z < -0.99 && field.emission[2] == 2.0
+        assert field.volume.density == 0.8 && field.volume.albedo[1] == 0.2 && field.volume.edge_fade == 0.6
+        assert b.finish_frame()
+        let frame = test_frame()
+        for pass in 0..2 {
+            let gpu = sgl.gpu_mock.Record.resources()
+            for i in 0..12 {
+                let heap = std.perf.heap_allocs()
+                f.extract(mut sim,false)
+                f.environment.atmosphere = true
+                f.bursts[0].value.serial = (pass*12+i+2).to_u32()
+                f.fog_fields[0].pose.local.position.x += i.to_f32()*0.1
+                f.fog_fields[0].value.phase = i.to_f32()*0.04
+                b.prepare(f,a,[],frame,[])?
+                b.render_prepared(f,frame)?
+                assert b.finish_frame()
+                if pass == 1 { assert std.perf.heap_allocs() == heap }
+            }
+            if pass == 1 { assert sgl.gpu_mock.Record.resources() == gpu }
+        }
+        assert b.scene.particle_pool(pool)?.params.seed == 88
+        f.fog_fields.clear()
+        for _ in 0..6 {
+            f.bursts[0].value.serial += 1
+            b.render_frame(f,a,[],frame,[])?
+            assert b.finish_frame()
+        }
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        for _ in 0..12 {
+            f.bursts[0].value.serial += 1
+            b.render_frame(f,a,[],frame,[])?
+            assert b.finish_frame()
+        }
+        assert std.perf.heap_allocs() == heap
+        assert sgl.gpu_mock.Record.resources() == gpu
+        // Hidden emitters still simulate. Visual fields follow entity visibility.
+        assert sim.world.set_flags(id,mycelium.schema.EntityFlags.ENABLED)
+        f.extract(mut sim,false)
+        let previous = b.scene.particle_pool(pool)?.params.seed
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == previous+3
+        assert b.scene.resources.fog_fields().is_empty()
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "particle fields share budgeted sprites and release them after the last pool retires" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let low = mycelium.schema.EntityId.new(1,1).get()?
+        let high = mycelium.schema.EntityId.new(2,1).get()?
+        let sprite = mycelium.schema.AssetId {value:41}
+        a.put(sprite,png()?)
+        let pose = mycelium.api.WorldTransform3d {}
+        let value = mycelium.api.ParticlePool3d {pool_tag:7,image:sprite}
+        f.particle_pools.push(Placed {id:high,pose,value})
+        f.particle_pools.push(Placed {id:low,pose,value})
+        f.bursts.push(Placed {id:high,pose,value:mycelium.api.ParticleBurst3d {pool_tag:7,count:8,serial:1}})
+        b.budget.max_upload_bytes_per_frame = 0
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && b.status.pending == 2 && b.fx.pools.is_empty()
+        f.bursts.clear()
+        b.budget.max_upload_bytes_per_frame = 1
+        b.render_frame(f,a,[],test_frame(),[])?
+        let first = b.fx.pools[0].id
+        let image = b.scene.particle_pool(first)?.desc.image.get()?
+        assert b.finish_frame() && b.status.pending == 1 && b.scene.particle_pool(first)?.params.seed == 8
+        let bytes = b.status.upload_bytes
+        b.render_frame(f,a,[],test_frame(),[])?
+        let second = b.fx.pools[1].id
+        assert b.finish_frame() && b.status.pending == 0 && b.status.upload_bytes < bytes
+        assert b.scene.particle_pool(second)?.desc.image == .Some(image)
+        assert b.scene.particle_pool(second)?.params.seed == 0 && b.scene.particle_pool(first)?.desc.blend == .Additive
+        f.particle_pools[1].value.active = false
+        b.prepare(f,a,[],test_frame(),[])?
+        assert (try b.scene.particle_pool(first)).is_err() && (try b.scene.remove_sprite_image(image)) is .Err(.SpriteImageInUse)
+        a.put(sprite,b"corrupt")
+        b.prepare(f,a,[],test_frame(),[])?
+        assert (try b.scene.particle_pool(second)).is_err() && (try b.scene.remove_sprite_image(image)) is .Err(.UnknownSpriteImage)
+        assert b.scene.particle_pool(b.fx.pools[0].id)?.desc.image.is_none()
+        a.put(sprite,png()?)
+        b.prepare(f,a,[],test_frame(),[])?
+        let next = b.scene.particle_pool(b.fx.pools[0].id)?.desc.image.get()?
+        f.particle_pools.clear()
+        b.prepare(f,a,[],test_frame(),[])?
+        assert (try b.scene.remove_sprite_image(next)) is .Err(.UnknownSpriteImage)
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "particle fields preserve queued bursts across discarded frames and rebases, then honor resets" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let pose = mycelium.api.WorldTransform3d {}
+        let config = mycelium.api.ParticlePool3d {capacity:4,half_extents:math.Vec3.splat(3.0),pool_tag:9,lifetime:0.015}
+        f.particle_pools.push(Placed {id,pose,value:config})
+        f.bursts.push(Placed {id,pose,value:mycelium.api.ParticleBurst3d {pool_tag:9,count:4,serial:1}})
+        let frame = test_frame()
+        frame.loading_gate = true
+        b.prepare(f,a,[],frame,[])?
+        let pool = b.fx.pools[0].id
+        assert b.scene.particle_pool(pool)?.params.seed == 0
+        frame.loading_gate = false
+        frame.frame_time_ms = 10.0
+        f.paused = true
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 0
+        f.paused = false
+        f.bursts[0].pose.local.position.x = 4.0
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 0
+        f.bursts[0].pose.local.position.x = -1.0
+        f.bursts[0].value.serial = 2
+        b.render_frame(f,a,[],frame,[])?
+        assert b.discard_frame() && b.scene.particle_pool(pool)?.pending
+        f.bursts[0].pose.local.position.x = 2.0
+        f.bursts[0].value.serial = 3
+        f.bursts[0].value.count = 3
+        b.render_frame(f,a,[],frame,[])?
+        assert b.discard_frame()
+        f.bursts.clear()
+        f.primary.pose.chunk.x = 8
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 4
+        assert b.scene.particle_pool(pool)?.desc.bounds[0].x == -259.0
+        for _ in 0..2 {
+            b.render_frame(f,a,[],frame,[])?
+            assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 4
+        }
+        b.render_frame(f,a,[],frame,[])?
+        assert sgl.gpu_mock.Record.word(b.scene.particle_pool(pool)?.bursts,0) == 5.0f32.to_bits()
+        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 7
+        f.history_preview = true
+        f.particle_pools[0].value.active = false
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 7
+        f.history_preview = false
+        f.particle_pools[0].value.active = true
+        f.particle_pools[0].value.reset_revision = 1
+        f.bursts.push(Placed {id,pose,value:mycelium.api.ParticleBurst3d {pool_tag:9,count:3,serial:3}})
+        b.render_frame(f,a,[],frame,[])?
+        let next = b.fx.pools[0].id
+        assert b.finish_frame() && (try b.scene.particle_pool(pool)).is_err()
+        assert b.scene.particle_pool(next)?.params.seed == 0
+        f.bursts[0].value.active = false
+        f.bursts[0].value.serial = 4
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.scene.particle_pool(next)?.params.seed == 0
+        f.bursts[0].value.active = true
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.scene.particle_pool(next)?.params.seed == 3
+        // This serial cannot fit in the pool yet. Clearing it must also
+        // clear its queue, even while the emitter still advertises serial 5.
+        f.bursts[0].value.serial = 5
+        b.render_frame(f,a,[],frame,[])?
+        assert b.discard_frame()
+        f.particle_pools[0].value.reset_revision += 1
+        for _ in 0..2 {
+            b.render_frame(f,a,[],frame,[])?
+            assert b.finish_frame() && b.scene.particle_pool(b.fx.pools[0].id)?.params.seed == 0
+        }
+    }
+}
+test "particle fields bound fog by entity order, reuse textures, and throttle phase changes" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        for i in 0..7 {
+            let n = (7-i).to_u32()
+            let id = mycelium.schema.EntityId.new(n,1).get()?
+            let pose = mycelium.api.WorldTransform3d {}
+            pose.local.position.x = n.to_f32()
+            let value = mycelium.api.FogField3d {pattern:n%4,seed:n}
+            if n == 1 { value.density = -1.0 }
+            f.fog_fields.push(Placed {id,pose,value})
+        }
+        b.budget.max_upload_bytes_per_frame = 1
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.pending == 4 && b.scene.resources.fog_fields().len() == 1
+        let texture = b.scene.resources.fog_fields()[0].texture
+        let first = b.scene.resources.get_view(texture)?.revision
+        assert b.scene.resources.fog_fields()[0].volume.center.x == 2.0
+        b.budget = UploadBudget {}
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.resources.fog_fields().len() == 5 && b.scene.resources.fog_fields()[4].volume.center.x == 6.0
+        f.fog_fields[5].value.phase = 0.01
+        f.primary.pose.chunk.x = 8
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.resources.fog_fields()[0].volume.center.x == -254.0
+        assert b.scene.resources.get_view(texture)?.revision == first && b.status.upload_bytes == 0
+        b.budget.max_upload_bytes_per_frame = 0
+        f.fog_fields[5].value.phase = 0.04
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.pending == 1 && b.scene.resources.get_view(texture)?.revision == first
+        b.budget = UploadBudget {}
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.resources.get_view(texture)?.revision != first
+        let phase = b.fx.fog.bytes.clone()
+        f.fog_fields[5].value.seed += 1
+        b.prepare(f,a,[],test_frame(),[])?
+        assert std.bytes.cmp(phase,b.fx.fog.bytes) != .Equal
+        f.fog_fields[5].value.visible = false
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.resources.fog_fields()[4].volume.center.x == -249.0
+        f.fog_fields.clear()
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.scene.resources.fog_fields().is_empty() && b.scene.resources.get_view(texture)?.references == 0
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "particle fields protect a recycled emitter slot when old bursts drain or reset" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        for reset in [true,false] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let b = test_bridge()?
+            defer b.release()
+            let a = mycelium.render.AssetSource.new()
+            let f = Presentation {}
+            let first = mycelium.schema.EntityId.new(1,1).get()?
+            let second = mycelium.schema.EntityId.new(2,1).get()?
+            let emitter = mycelium.schema.EntityId.new(3,1).get()?
+            let replacement = mycelium.schema.EntityId.new(3,2).get()?
+            let pose = mycelium.api.WorldTransform3d {}
+            f.particle_pools.push(Placed {id:first,pose,value:mycelium.api.ParticlePool3d {pool_tag:1,capacity:1,lifetime:0.025}})
+            f.particle_pools.push(Placed {id:second,pose,value:mycelium.api.ParticlePool3d {pool_tag:2,capacity:8}})
+            f.bursts.push(Placed {id:emitter,pose,value:mycelium.api.ParticleBurst3d {pool_tag:1,count:1,serial:1}})
+            let frame = test_frame()
+            frame.frame_time_ms = 10.0
+            for serial in [1u32,2] {
+                f.bursts[0].value.serial = serial
+                b.render_frame(f,a,[],frame,[])?
+                assert b.finish_frame()
+            }
+            // Pool one is still full. Its second burst waits as the slot changes hands.
+            let old_pool = b.fx.pools[0].id
+            let new_pool = b.fx.pools[1].id
+            f.bursts[0] = Placed {id:replacement,pose,value:mycelium.api.ParticleBurst3d {pool_tag:2,count:2,serial:1}}
+            b.render_frame(f,a,[],frame,[])?
+            assert b.finish_frame() && b.scene.particle_pool(new_pool)?.params.seed == 2
+            if reset { f.particle_pools[0].value.reset_revision += 1 }
+            for _ in 0..3 {
+                b.render_frame(f,a,[],frame,[])?
+                assert b.finish_frame()
+            }
+            assert b.scene.particle_pool(new_pool)?.params.seed == 2
+            if !reset { assert b.scene.particle_pool(old_pool)?.params.seed == 2 }
+        }
+    }
+}
+
+test "particle fields retire before a distant rebase and recover when their bounds fit again" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let pose = mycelium.api.WorldTransform3d {}
+        let fog = Placed {id,pose,value:mycelium.api.FogField3d {}}
+        let pool = Placed {id,pose,value:mycelium.api.ParticlePool3d {half_extents:math.Vec3.splat(2.0)}}
+        f.fog_fields.push(fog)
+        f.particle_pools.push(pool)
+        let frame = test_frame()
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame()
+        let texture = b.scene.resources.fog_fields()[0].texture
+        let revision = b.scene.resources.get_view(texture)?.revision
+        let first = b.fx.pools[0].id
+
+        // Both sides of a four metre box round to the same f32 at this distance.
+        f.primary.pose.chunk.x = 9000000
+        f.fog_fields.clear()
+        f.particle_pools.clear()
+        b.prepare(f,a,[],frame,[])?
+        assert b.scene.resources.get_view(texture)?.references == 0 && (try b.scene.particle_pool(first)).is_err()
+
+        f.fog_fields.push(fog)
+        f.particle_pools.push(pool)
+        b.prepare(f,a,[],frame,[])?
+        assert b.scene.resources.fog_fields().is_empty() && b.fx.pools.is_empty()
+        assert b.status.upload_bytes == 0 && b.status.failed_uploads == 0 && b.status.pending == 0
+
+        f.primary.pose.chunk.x = 0
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame()
+        assert b.scene.resources.fog_fields()[0].texture == texture && b.scene.resources.get_view(texture)?.revision == revision
+        assert b.scene.particle_pool(b.fx.pools[0].id)?.desc.bounds[0].x == -2.0
+
+        // Standalone bursts create larger simulation boxes, which also collapse
+        // near the limits of the chunk coordinate range.
+        f.fog_fields.clear()
+        f.particle_pools.clear()
+        f.bursts.push(Placed {id,pose,value:mycelium.api.ParticleBurst3d {count:2,serial:1}})
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame()
+        let automatic = b.fx.pools[0].id
+        f.primary.pose.chunk.z = 2000000000
+        f.bursts[0].value.serial = 2
+        b.prepare(f,a,[],frame,[])?
+        assert (try b.scene.particle_pool(automatic)).is_err() && b.status.failed_uploads == 0
+        f.primary.pose.chunk.z = 0
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.scene.particle_pool(b.fx.pools[0].id)?.params.seed == 2
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

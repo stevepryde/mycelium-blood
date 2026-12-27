@@ -12,6 +12,7 @@ pub struct ProcessInfo {
     pub url: Option<str> = .None,
     pub watchdog_restarts: u64 = 0,
     pub headless: bool = false,
+    pub director_bound: bool = false,
     pub last_tick: u64 = 0,
     pub generation: u64 = 0,
 }
@@ -24,7 +25,7 @@ fn ProcessInfo.value(p: ProcessInfo) -> std.json.Value {
         ("exit_status", match p.exit_status { .Some(status) => std.json.Value.Str(status.clone()), _ => .Null }),
         ("url", match p.url { .Some(url) => std.json.Value.Str(url.clone()), _ => .Null }),
         ("watchdog_restarts", num(p.watchdog_restarts)), ("last_tick", num(p.last_tick)),
-        ("generation", num(p.generation)),
+        ("generation", num(p.generation)), ("director_bound", .Bool(p.director_bound)),
     ])
 }
 
@@ -35,6 +36,9 @@ struct Process {
     external: bool,
     browser: bool,
     proof: str = "",
+    issued: bool = false,
+    thread: str = "",
+    agent: mycelium.protocol.AgentStatus = mycelium.protocol.AgentStatus {},
     undo: Option<Undo> = .None,
     epoch: u64 = 0,
     started_at: u64,
@@ -50,7 +54,8 @@ struct Process {
 
 fn Process.log(mut p: Process, level: mycelium.protocol.LogLevel, message: str) {
     for line in message.lines() {
-        bounded(mut p.logs, LogLine { level, message: line.clone() }, 2000)
+        let text = if p.proof.is_empty() { line.clone() } else { line.replace(p.proof, "[REDACTED]") }
+        bounded(mut p.logs, LogLine { level, message: text }, 2000)
     }
 }
 
@@ -60,6 +65,8 @@ fn Process.disconnect(mut p: Process) {
     p.last_ping = 0
     p.last_pong = 0
     p.focus = .None
+    p.undo = .None
+    p.agent = mycelium.protocol.AgentStatus {}
     p.pending.clear()
     p.queue.clear()
 }
@@ -67,6 +74,7 @@ fn Process.disconnect(mut p: Process) {
 struct State {
     processes: Vec<Process> = [],
     deliveries: Vec<Delivery> = [],
+    probes: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
     sequence: u64 = 0,
     watchdog_ms: u64,
     request_ms: u64 = 30000,
@@ -103,6 +111,8 @@ pub struct Host {
     pub control_url: str,
     pub web_origin: str,
     priv environment: Vec<str>,
+    priv t3_cli: str,
+    priv launch_thread: Option<str>,
     priv checkpoint: Option<str>,
     priv state: std.sync.Mutex<State>,
     priv children: std.sync.Mutex<Vec<Child>>,
@@ -112,7 +122,7 @@ pub struct Host {
     priv stopping: std.sync.Atomic<bool>,
 }
 
-pub fn Host.new(root: str, config: mycelium.protocol.EngineConfig, control_url: str, web_origin: str, package: str = "game_logic_hot") -> Host needs { std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn Host.new(root: str, config: mycelium.protocol.EngineConfig, control_url: str, web_origin: str, package: str = "game_logic_hot") -> Host needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
     let dir = try { std.sys.Fs.resolve(root)? } catch { e => fail io(e) }
     try { std.sys.Fs.make_dir_all("$dir/.mycelium")? } catch { e => fail io(e) }
     let timeout = std.num.max(2000u64, std.num.min(config.watchdog_ms, std.u64.MAX / 4) * 4)
@@ -120,6 +130,7 @@ pub fn Host.new(root: str, config: mycelium.protocol.EngineConfig, control_url: 
     for entry in std.sys.Env.vars() {
         if entry.0 != "BLOOD_CC" && entry.0 != "MYCELIUM_HOST_COMPILER" && entry.0 != "MYCELIUM_RECOVER_CHECKPOINT"
             && entry.0 != mycelium.protocol.ENV_PROCESS_ID && entry.0 != mycelium.protocol.ENV_CONTROL_URL
+            && entry.0 != mycelium.protocol.ENV_DIRECTOR_TICKET && !entry.0.starts_with("T3CODE_")
             && entry.0 != mycelium.protocol.ENV_DATA_DIR {
             env.push("${entry.0}=${entry.1}")
         }
@@ -128,6 +139,7 @@ pub fn Host.new(root: str, config: mycelium.protocol.EngineConfig, control_url: 
     let compiler = Compiler.new(dir, package)?
     Host {
         root: dir, environment: env, checkpoint: std.sys.Env.var("MYCELIUM_RECOVER_CHECKPOINT"), config: config.clone(), compiler,
+        t3_cli: t3_path(), launch_thread: std.sys.Env.var("T3CODE_THREAD_ID"),
         control_url: control_url.clone(), web_origin: web_origin.clone(),
         state: std.sync.Mutex.new(State { watchdog_ms: timeout }),
         children: std.sync.Mutex.new(Vec.new<Child>()),
@@ -190,9 +202,10 @@ fn check_id(id: str) fails { Error } {
     }
 }
 
-priv fn Host.install(h: Host, info: ProcessInfo, external: bool, browser: bool, proof: str) -> ProcessInfo needs { std.sys.Clock } {
+priv fn Host.install(h: Host, info: ProcessInfo, external: bool, browser: bool, proof: str, thread: str) -> ProcessInfo needs { std.sys.Clock } {
     h.state.with { mut s =>
-        let p = Process { info: info.clone(), external, browser, proof: proof.clone(), started_at: now_ms() }
+        let p = Process { info: info.clone(), external, browser, proof: proof.clone(), thread: thread.clone(), started_at: now_ms() }
+        p.info.director_bound = !thread.is_empty()
         if (try s.index(info.id)) is .Ok(i) {
             let prior = s.processes[i]
             p.info.watchdog_restarts = prior.info.watchdog_restarts
@@ -211,7 +224,7 @@ pub fn Host.register_external_process(h: Host, id: str, role: str) -> ProcessInf
     }
 }
 
-fn Host.launch(h: Host, id: str, role: str, mode: Launch, headless:bool = false) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+fn Host.launch(h: Host, id: str, role: str, mode: Launch, headless:bool = false, thread: str = "") -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
     if h.stopped() { fail problem("host shutting down") }
     let external = mode == .External
     check_id(id)?
@@ -224,12 +237,13 @@ fn Host.launch(h: Host, id: str, role: str, mode: Launch, headless:bool = false)
     }
     let data_dir = "${h.root}/.mycelium/data/$id"
     let info = ProcessInfo { headless,id: id.clone(), role: role.clone(), data_dir: data_dir.clone() }
+    let director = cfg.browser || (!external && role != "server")
+    let proof = if director { token()? } else { "" }
     if cfg.browser {
-        let proof = token()?
         check_id(role)?
         let base = if role == "web" { "" } else { "/$role" }
-        info.url = .Some("${h.web_origin}$base/?control=${h.control_url}&process=$id#proof=$proof")
-        return h.install(info, external, true, proof)
+        info.url = .Some("${h.web_origin}$base/?control=${h.control_url}&process=$id")
+        return h.install(info, external, true, proof, thread)
     }
     try { std.sys.Fs.make_dir_all(data_dir)? } catch { e => fail io(e) }
     if !external {
@@ -246,6 +260,7 @@ fn Host.launch(h: Host, id: str, role: str, mode: Launch, headless:bool = false)
         env.push("${mycelium.protocol.ENV_PROCESS_ID}=$id")
         env.push("${mycelium.protocol.ENV_CONTROL_URL}=${h.control_url}")
         env.push("${mycelium.protocol.ENV_DATA_DIR}=$data_dir")
+        if director { env.push("${mycelium.protocol.ENV_DIRECTOR_TICKET}=$proof") }
         if mode == .Recover {
             let local = "$data_dir/recovery.snap"
             let shared = "${h.root}/.mycelium/recovery.snap"
@@ -260,19 +275,16 @@ fn Host.launch(h: Host, id: str, role: str, mode: Launch, headless:bool = false)
         info.pid = .Some(child.pid())
         h.children.with { mut children => children.push(Child { id: id.clone(), handle: move child }) }
     }
-    h.install(info, external, false, "")
+    h.install(info, external, false, proof, if director { thread.clone() } else { "" })
 }
 
 // Serialize name selection and builds, but leave the lifecycle lock free for
 // watchdog, child reaping and control handshakes throughout compilation.
-fn Host.build_and_launch(h: Host, id: str, role: str,headless:bool) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+fn Host.build_and_launch(h: Host, id: str, role: str, headless:bool, thread: str) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
     check_id(id)?
     let .Some(cfg) = h.config.roles.get_view(role) else { fail problem("unknown role $role") }
     for info in h.list_processes() {
-        if info.id == id && info.state == "running" {
-            if info.role != role { fail problem("process id already used") }
-            return info.clone()
-        }
+        if info.id == id && info.state == "running" { fail problem("process already running") }
     }
     if cfg.browser {
         h.sync_lock.with { mut guard => let _ = guard; h.build_web(role)? }
@@ -291,10 +303,28 @@ fn Host.build_and_launch(h: Host, id: str, role: str,headless:bool) -> ProcessIn
         if output.status != .Code(0) { fail problem("${output.stdout}${output.stderr}") }
         try { std.sys.Fs.write_atomic("$dir/$id.compiler", version)? } catch { e => fail io(e) }
     }
-    h.lifecycle.with { mut guard => let _ = guard; h.launch(id, role, .Build,headless)? }
+    h.lifecycle.with { mut guard => let _ = guard; h.launch(id, role, .Build, headless, thread)? }
 }
 
-pub fn Host.start_process(h: Host, role: str, name: str = "",headless:bool = false) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+pub fn Host.start_process(h: Host, role: str, name: str = "", headless:bool = false, director_thread: Option<str> = .None) -> ProcessInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Error } {
+    if director_thread is .Some(thread) {
+        if role == "server" { fail problem("the server has no Director") }
+        validate_thread(thread)?
+    }
+    if !name.is_empty() || role != "client" {
+        let id = if name.is_empty() { role.clone() } else { name.clone() }
+        if h.reuse(id, role, director_thread)? is .Some(info) { return info }
+    }
+    let thread = if role == "server" { "" } else {
+        let target = if director_thread.is_some() { director_thread.clone() } else { h.launch_thread.clone() }
+        if target is .Some(t) {
+            validate_thread(t)?
+            // Allow offline launches, but reject a confirmed mismatch before
+            // installing a route that could never deliver or be replaced.
+            let _ = h.t3_target(t)?
+        }
+        target ?? ""
+    }
     h.launch_lock.with { mut guard =>
         let _ = guard
         let id = if name.is_empty() { role.clone() } else { name.clone() }
@@ -305,7 +335,7 @@ pub fn Host.start_process(h: Host, role: str, name: str = "",headless:bool = fal
             while used.contains("client-$n") { n += 1 }
             id = "client-$n"
         }
-        h.build_and_launch(id, role,headless)?
+        h.build_and_launch(id, role, headless, thread)?
     }
 }
 
@@ -396,7 +426,7 @@ pub fn Host.restart_process(h: Host, process: str) -> ProcessInfo needs { std.sy
         let _ = guard
         let prior = h.graceful_stop(process)?
         if prior.1 { h.register_external_process(prior.0.id, prior.0.role)? }
-        else { h.build_and_launch(prior.0.id, prior.0.role,prior.0.headless)? }
+        else { h.build_and_launch(prior.0.id, prior.0.role, prior.0.headless, h.bound_thread(prior.0.id))? }
     }
 }
 

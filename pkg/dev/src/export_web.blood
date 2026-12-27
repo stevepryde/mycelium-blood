@@ -10,8 +10,17 @@ fn xml(text: str) -> str {
     text.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&apos;")
 }
 
-fn web_page(title: str) -> str {
-    "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>${xml(title)}</title>\n<style>body{margin:0;background:#151923;display:grid;place-items:center;min-height:100dvh;color:white}canvas{width:min(100vw,177.78vh);height:auto;touch-action:none}</style><canvas width=640 height=360 aria-label=\"${xml(title)}\"></canvas><script type=\"module\" src=\"./mycelium-web.mjs\"></script></html>\n"
+const WEB_DEV_HEAD: str = "<!doctype html>\n<html lang=\"en\" data-mycelium-dev><head>"
+
+fn web_page(title: str, development: bool = false) -> str {
+    let html = if development { WEB_DEV_HEAD } else { "<!doctype html>\n<html lang=\"en\"><head>" }
+    html.push("<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>${xml(title)}</title>\n")
+    html.push("<style>body{margin:0;background:#151923;display:grid;place-items:center;min-height:100dvh;color:white}canvas{display:block;width:min(100vw,177.78vh);height:auto;touch-action:none}</style>")
+    if development { html.push(WEB_DIRECTOR_STYLE) }
+    html.push("</head><body><main><canvas width=640 height=360 aria-label=\"${xml(title)}\"></canvas></main>")
+    if development { html.push(WEB_DIRECTOR_HTML) }
+    html.push("<script type=\"module\" src=\"./mycelium-web.mjs\"></script></body></html>\n")
+    html
 }
 
 // Read the browser adapters from the exact packages installed by Blood.
@@ -39,6 +48,8 @@ fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str,
         out.push(WEB_CONTROL)
     }
     out.push(WEB_START)
+    let controls = if role.is_empty() { "" } else { "devControl" }
+    out.push("\nexport const ready = start($controls);\nready.catch(error => { document.body.textContent = error.message; });\n")
     out
 }
 
@@ -49,7 +60,7 @@ async function download(path) {
   return response.arrayBuffer();
 }
 
-async function start() {
+async function start(openControls) {
   const args = new URLSearchParams(location.search);
   const connect = args.get("connect");
   const name = args.get("name") ?? "";
@@ -223,7 +234,8 @@ async function start() {
     context = canvas.getContext("2d");
   }
   function render(dt,now) {
-    gamepads.poll();
+    if (!control?.active) gamepads.poll();
+    else if (!connect) dt = 0;
     if (!device) {
       if (game.mycelium_step(dt) === -1) throw Error("Game connection rejected or disconnected");
       if (game.mycelium_render_frame(frame,canvas.width,canvas.height)) throw Error("Cannot render game");
@@ -234,9 +246,17 @@ async function start() {
     const encoder = device.createCommandEncoder();
     const view = context.getCurrentTexture().createView();
     const encId = gpu.hold(encoder), viewId = gpu.hold(view);
-    let outcome;
+    let outcome, compilation;
     try {
-      outcome = game.mycelium_render_gpu(encId,viewId,canvas.width,canvas.height,dt,now/1000);
+      if (game.mycelium_is_loading() === 1) {
+        // SGL visits every required pipeline synchronously. The planning
+        // encoder is disposable and the HUD has its own ready pipelines.
+        compilation = gpu.compilePipelines(() => {
+          outcome = game.mycelium_render_gpu(encId,viewId,canvas.width,canvas.height,dt,now/1000);
+        }).catch(fail);
+      } else {
+        outcome = game.mycelium_render_gpu(encId,viewId,canvas.width,canvas.height,dt,now/1000);
+      }
     } finally {
       gpu.release(viewId);
       gpu.release(encId);
@@ -246,7 +266,21 @@ async function start() {
       throw bridgeError;
     }
     if (outcome === -2) throw Error("Game connection rejected or disconnected");
-    if (outcome === 1 || outcome === 2) return;
+    if (outcome === 2) return;
+    if (outcome === 1) {
+      // Scene planning has already discarded its recording. Submit only the HUD.
+      const hud = device.createCommandEncoder();
+      const hudId = gpu.hold(hud), surface = gpu.hold(view);
+      try {
+        if (game.mycelium_draw_loading(hudId,surface,canvas.width,canvas.height)) throw Error("Cannot draw loading progress");
+        if (bridgeError) throw bridgeError;
+        device.queue.submit([hud.finish()]);
+      } finally {
+        gpu.release(surface);
+        gpu.release(hudId);
+      }
+      return compilation;
+    }
     if (outcome !== 0) throw Error("WebGPU frame failed (" + outcome + ")");
     let submitted = 0;
     try {
@@ -312,7 +346,7 @@ async function start() {
       },
       disconnect(index) { game.mycelium_gamepad(index,-1,0,0,0,0,0,0); }
     });
-    if (!events.signal.aborted && typeof devControl === "function") control = devControl(args,game,stop);
+    if (!events.signal.aborted) control = openControls?.(game,stop,listen,releaseInputs);
     if (events.signal.aborted) {
       control?.close();
       return session();
@@ -340,6 +374,8 @@ async function start() {
     game.mycelium_input(code, Number(down), device ? x : 0, device ? y : 0);
   }
   for (const type of ["keydown","keyup"]) listen(globalThis,type,event => {
+    if (control?.active || event.defaultPrevented) return;
+    if (event.target?.tagName === "BUTTON" && (event.key === "Enter" || event.key === " ")) return;
     if (type === "keydown" && (event.repeat || document.hidden || suspended)) return;
     if (type === "keydown") wakeAudio();
     const code = 256 + keys[event.code];
@@ -348,7 +384,8 @@ async function start() {
   let focused = true, dragPointer;
   function focus() {
     const hidden = !!document.hidden || suspended;
-    game.mycelium_focus(+(focused && !hidden),+hidden,+(!hidden && (dragPointer !== undefined || document.pointerLockElement === canvas)));
+    const playing = focused && !hidden && !control?.active;
+    game.mycelium_focus(+playing,+hidden,+(playing && (dragPointer !== undefined || document.pointerLockElement === canvas)));
   }
   function releaseInputs() {
     for (const code of held) edge(code,false);
@@ -401,14 +438,18 @@ async function start() {
           if (game.mycelium_net_recv(packet, event.bytes.length)) throw new Error("Invalid game packet");
         } else throw new Error("WebSocket " + event.kind);
       }
-      render(last === undefined ? 0 : now-last,now);
-      last = now;
+      const compilation = render(last === undefined ? 0 : now-last,now);
+      // Standalone excludes compilation time. Online prediction and polling keep ticking.
+      last = compilation && !online ? undefined : now;
       pumpAudio();
       while (online && socket.buffered_amount() < 1048576) {
         const length = game.mycelium_net_poll(packet, capacity);
         if (length === 0) break;
         if (length < 0 || !socket.send_binary(bytes(packet, length))) throw new Error("Cannot send game packet");
       }
+      if (compilation) return compilation.then(() => {
+        if (!events.signal.aborted) request = requestAnimationFrame(draw);
+      });
       request = requestAnimationFrame(draw);
     } catch (error) {
       fail(error);
@@ -418,31 +459,4 @@ async function start() {
   return session();
 }
 
-export const ready = start();
-ready.catch(error => { document.body.textContent = error.message; });
-"#
-
-const WEB_CONTROL:str = r#"
-function devControl(args,game,stop) {
-  const url = args.get("control"), id = args.get("process");
-  const proof = new URLSearchParams(location.hash.slice(1)).get("proof");
-  if (!url || !id || !proof) return;
-  const ws = new WebSocket(url);
-  ws.onopen = () => {
-    greeting.hello.process_id = id;
-    greeting.proof = proof;
-    ws.send(JSON.stringify(greeting));
-  };
-  ws.onmessage = event => {
-    const message = JSON.parse(event.data);
-    switch (message.type) {
-      case "heartbeat_ping":
-        ws.send(JSON.stringify({type:"heartbeat_pong", seq:message.seq, tick:game.mycelium_step(0) >>> 0}));
-        break;
-      case "shutdown": case "refused": stop(); break;
-      case "restart": case "files_changed": case "swap_logic": stop(); location.reload(); break;
-    }
-  };
-  return ws;
-}
 "#

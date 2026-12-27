@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director.gpu
+
+fn status(note:mycelium.protocol.DirectorAnnotation) -> (view str,[f32;4]) {
+    if note.kind == .Note { return ("Note",TEXT) }
+    if note.kind == .Rule { return ("Rule",GREEN) }
+    match note.status {
+        .Queued => ("Queued",BLUE), .Working => ("Working",BLUE), .NeedsInput => ("Needs input",GOLD),
+        .Ready => ("Ready",GREEN), .Resolved => ("Resolved",MUTED), .Saved => ("Saved",TEXT),
+    }
+}
+priv fn summary(s:str) -> view str {
+    for i in 0..s.len() { if s.byte(i) == 10 { return s[..i] } }
+    s
+}
+/// Offsets into the original UTF-8 preserve line breaks and selection ranges.
+priv fn wrap(f:sgl.r2d.ui.Frame,text:str,width:f32,mut lines:Vec<(u64,u64)>) {
+    lines.clear()
+    let start = 0u64
+    let split = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let c = std.text.decode_char(text,i)
+        let end = i+c.len
+        if c.c == 10 {
+            lines.push((start,i))
+            start = end
+        } else {
+            if i > start && f.measure_text(text[start..end],14.0).x > width {
+                let stop = if split > start { split } else { i }
+                lines.push((start,stop))
+                start = stop
+            }
+            if c.c == 32 { split = end }
+        }
+        i = end
+    }
+    lines.push((start,text.len()))
+}
+priv fn list(mut f:sgl.r2d.ui.Frame,r:sgl.r2d.Rect,notes:[mycelium.protocol.DirectorAnnotation],agent:mycelium.protocol.AgentStatus,
+    can_undo:bool,mut offset:f32,mut lines:Vec<(u64,u64)>,mut scratch:str) -> mycelium.director.Action {
+    let action = mycelium.director.Action.Ignore
+    label(mut f,rect(r.min.x,r.min.y,120.0,26.0),"Annotations",TEXT,16.0)
+    if can_undo && button(mut f,rect(r.max.x-170.0,r.min.y,56.0,26.0),"Undo") { action = .Undo }
+    if button(mut f,rect(r.max.x-108.0,r.min.y,70.0,26.0),"Refresh") { action = .Refresh }
+    let (state,color) = agent_state(agent)
+    scratch.clear()
+    scratch.push(state)
+    scratch.push("    ")
+    std.text.push_u64(mut scratch,agent.queued)
+    scratch.push(" waiting")
+    label(mut f,rect(r.min.x,r.min.y+30.0,r.size().x,20.0),scratch,color,13.0)
+    let area = rect(r.min.x,r.min.y+56.0,r.size().x,r.size().y-56.0)
+    let extra = 0.0f32
+    if agent.active is .Some(active) {
+        wrap(f,active,area.size().x-18.0,mut lines)
+        extra = 28.0+lines.len().to_f32()*19.0
+    }
+    f.scroll_area_begin("inbox",area,notes.len.to_f32()*56.0+extra,mut offset)
+    let y = area.min.y-offset
+    let w = area.size().x-12.0
+    if agent.active is .Some(active) {
+        label(mut f,rect(r.min.x,y,w,20.0),"Current instruction",BLUE,13.0)
+        for i in 0..lines.len() {
+            let (a,b) = lines[i]
+            label(mut f,rect(r.min.x,y+20.0+i.to_f32()*19.0,w,19.0),active[a..b],TEXT)
+        }
+        y += extra
+    }
+    if notes.len == 0 { label(mut f,rect(r.min.x,y,w,22.0),"No saved annotations",MUTED) }
+    for j in 0..notes.len {
+        if y > area.max.y { break }
+        if y+56.0 >= area.min.y {
+            let i = notes.len-j-1
+            let note = notes[i]
+            if f.button(note.id,rect(r.min.x,y,w,51.0),"",14.0) { action = .Open {index:i} }
+            let (name,tint) = status(note)
+            label(mut f,rect(r.min.x+9.0,y+4.0,98.0,19.0),name,tint,13.0)
+            label(mut f,rect(r.min.x+109.0,y+4.0,w-119.0,19.0),note.author,MUTED,13.0)
+            label(mut f,rect(r.min.x+9.0,y+24.0,w-18.0,21.0),summary(note.text),TEXT)
+        }
+        y += 56.0
+    }
+    f.scroll_area_end(mut offset)
+    action
+}
+priv fn detail(mut f:sgl.r2d.ui.Frame,r:sgl.r2d.Rect,n:mycelium.protocol.DirectorAnnotation,mut offset:f32,
+    mut lines:Vec<(u64,u64)>,mut scratch:str) -> mycelium.director.Action {
+    let action = mycelium.director.Action.Ignore
+    let (state,color) = status(n)
+    label(mut f,rect(r.min.x,r.min.y,100.0,26.0),state,color,16.0)
+    label(mut f,rect(r.min.x+106.0,r.min.y,r.size().x-220.0,26.0),n.author,MUTED,13.0)
+    if button(mut f,rect(r.max.x-108.0,r.min.y,70.0,26.0),"Refresh") { action = .Refresh }
+    scratch.clear()
+    scratch.push(n.text)
+    for reply in n.replies {
+        scratch.push("\n\n")
+        scratch.push(reply.author)
+        scratch.push("\n")
+        scratch.push(reply.text)
+    }
+    let area = rect(r.min.x,r.min.y+32.0,r.size().x,r.size().y-100.0)
+    wrap(f,scratch,area.size().x-14.0,mut lines)
+    f.scroll_area_begin("thread",area,lines.len().to_f32()*19.0,mut offset)
+    for i in 0..lines.len() {
+        let y = area.min.y+i.to_f32()*19.0-offset
+        if y > area.max.y { break }
+        if y+19.0 < area.min.y { continue }
+        let (a,b) = lines[i]
+        label(mut f,rect(r.min.x,y,area.size().x-10.0,19.0),scratch[a..b],TEXT)
+    }
+    f.scroll_area_end(mut offset)
+    let nav = rect(r.min.x,r.max.y-60.0,r.size().x,26.0)
+    let count = 2u64
+    if n.screenshot_path.is_some() { count += 1 }
+    if n.clip.is_some() { count += 1 }
+    if button(mut f,slot(nav,0,count),"View") { action = .Jump }
+    if button(mut f,slot(nav,1,count),"Copy") { action = .Copy }
+    if n.screenshot_path.is_some() && button(mut f,slot(nav,2,count),"Compare") { action = .Compare }
+    if n.clip.is_some() && button(mut f,slot(nav,count-1,count),"Replay") { action = .Replay }
+    let row = rect(r.min.x,r.max.y-27.0,r.size().x,27.0)
+    let request = n.kind == .Instruction
+    count = if request && n.status != .Resolved { 3 } else { 2 }
+    if button(mut f,slot(row,0,count),"Delete") { action = .Delete }
+    if count == 3 {
+        if n.status == .Queued {
+            if button(mut f,slot(row,1,count),"Retry") { action = .Retry }
+        } else if button(mut f,slot(row,1,count),"Resolve") { action = .Resolve }
+    }
+    if button(mut f,slot(row,count-1,count),if request { "Reply" } else { "Edit" }) {
+        action = if request { .Reply } else { .Edit }
+    }
+    action
+}
+
+priv fn text_area(mut f:sgl.r2d.ui.Frame,r:sgl.r2d.Rect,mut e:mycelium.director.Editor,g:Gesture,shift:bool) {
+    f.rounded_rect(r,4.0,[0.035,0.05,0.075,1.0],1.0,BLUE)
+    let x = r.min.x+7.0
+    let w = r.size().x-22.0
+    let area = rect(x,r.min.y+4.0,w+12.0,r.size().y-8.0)
+    wrap(f,e.draft,w,mut e.lines)
+    if e.reveal {
+        let y = e.row().to_f32()*19.0
+        if y < e.offset { e.offset = y }
+        else if y+19.0 > e.offset+area.size().y { e.offset = y+19.0-area.size().y }
+        e.reveal = false
+    }
+    f.scroll_area_begin("draft",area,19.0*e.lines.len().to_f32(),mut e.offset)
+    if g.pressed { e.selecting = inside(r,f.mouse_pos()) && f.mouse_pos().x <= x+w }
+    if e.selecting && g.held {
+        let point = f.mouse_pos()
+        let row = std.num.min(e.lines.len()-1,(std.num.max(0.0,point.y-area.min.y+e.offset)/19.0).to_u64())
+        let (start,end) = e.lines[row]
+        let at = start
+        while at < end {
+            let next = at+std.text.decode_char(e.draft,at).len
+            if x+f.measure_text(e.draft[start..next],14.0).x > point.x { break }
+            at = next
+        }
+        e.point(at,!g.pressed || shift)
+    }
+    if g.released { e.selecting = false }
+    if e.draft.is_empty() {
+        label(mut f,rect(x,r.min.y+4.0,w,19.0),if e.panel == .Reply { "Reply to the agent..." } else { "Write a note, rule or instruction..." },MUTED)
+    }
+    e.blink = std.f32.rem_euclid(e.blink+g.dt,1.0)
+    for i in (e.offset/19.0).floor().to_u64()..e.lines.len() {
+        let y = area.min.y+i.to_f32()*19.0-e.offset
+        if y >= area.max.y { break }
+        let (a,b) = e.lines[i]
+        let lo = std.num.max(a,std.num.min(e.anchor,e.caret))
+        let hi = std.num.min(b,std.num.max(e.anchor,e.caret))
+        if hi > lo {
+            let left = f.measure_text(e.draft[a..lo],14.0).x
+            let right = f.measure_text(e.draft[a..hi],14.0).x
+            f.rect(rect(x+left,y,right-left,19.0),[0.12,0.34,0.55,1.0])
+        }
+        label(mut f,rect(x,y,w,19.0),e.draft[a..b],TEXT)
+        if e.row() == i && e.blink < 0.65 {
+            let caret = f.measure_text(e.draft[a..e.caret],14.0).x
+            f.rect(rect(x+caret,y+1.0,1.5,17.0),TEXT)
+        }
+    }
+    f.scroll_area_end(mut e.offset)
+}
+
+priv fn draft(mut f:sgl.r2d.ui.Frame,r:sgl.r2d.Rect,mut d:mycelium.director.Director,g:Gesture,mut scratch:str) -> mycelium.director.Action {
+    let action = mycelium.director.Action.Ignore
+    let composing = d.editor.panel == .Compose
+    let reply = d.editor.panel == .Reply
+    let compact = r.size().x < 340.0
+    let title = if reply { "Reply" } else if !composing { if d.editor.kind == .Rule { "Edit rule" } else { "Edit note" } }
+        else if d.zones.len() > d.saved_zones { "Area" } else if d.attach_clip { "Clip" }
+        else if d.pins.len()-d.saved_pins > 1 { "Multiple objects" } else { "Selection" }
+    let top = r.min.y+33.0
+    let info = rect(r.min.x,top,r.size().x,24.0)
+    let width = r.size().x-38.0
+    if composing && d.pins.len() > d.saved_pins {
+        let controls = if compact { 178.0f32 } else { 212.0f32 }
+        width -= controls+6.0
+        let bar = rect(r.max.x-38.0-controls,r.min.y,controls,26.0)
+        if button(mut f,slot(bar,0,3),"Focus") { action = .Focus }
+        if button(mut f,slot(bar,1,3),if compact { "Info" } else { "Inspect" },d.editor.inspect) { action = .Inspect }
+        if d.mode != .HistoryPreview && d.standalone && button(mut f,slot(bar,2,3),"Teleport") { action = .Teleport }
+        if d.editor.inspect {
+            let pin = d.pins[d.pins.len()-1]
+            scratch.clear()
+            scratch.push(pin.name)
+            if pin.entity is .Some(id) { scratch.push("   Entity "); std.text.push_u64(mut scratch,id) }
+            for v in [pin.local_pos.x,pin.local_pos.y,pin.local_pos.z] { scratch.push("   "); scratch.push_f32_ties_even(v,2) }
+            label(mut f,info,scratch,MUTED,13.0)
+            top += 28.0
+        }
+    }
+    label(mut f,rect(r.min.x,r.min.y,width,26.0),title,TEXT,if compact { 13.0 } else { 16.0 })
+    if reply && d.opened() is .Some(note) && !note.replies.is_empty() {
+        label(mut f,info,summary(note.replies[note.replies.len()-1].text),MUTED,13.0)
+        top += 28.0
+    }
+    if composing && d.zones.len() > d.saved_zones {
+        let i = d.zones.len()-1
+        let zone = d.zones[i]
+        let dims = [zone.half_extents.x,zone.half_extents.y,zone.half_extents.z]
+        let count = if zone.cylinder { 2u64 } else { 3u64 }
+        let less = ["-W","-H","-D"]
+        let more = ["+W","+H","+D"]
+        for j in 0..count {
+            let side = slot(info,j,count)
+            if button(mut f,rect(side.min.x,top,24.0,24.0),less[j]) { dims[j] = std.num.max(0.25,dims[j]-0.25) }
+            if button(mut f,rect(side.max.x-24.0,top,24.0,24.0),more[j]) { dims[j] += 0.25 }
+            scratch.clear()
+            scratch.push_f32_ties_even(dims[j]*2.0,1)
+            scratch.push(" m")
+            label(mut f,rect(side.min.x+27.0,top,side.size().x-51.0,24.0),scratch,MUTED,12.0)
+        }
+        if zone.cylinder { dims[2] = dims[0] }
+        d.zones[i].half_extents = math.Vec3.new(dims[0],dims[1],dims[2])
+        top += 30.0
+    }
+    text_area(mut f,rect(r.min.x,top,r.size().x,r.max.y-top-36.0),mut d.editor,g,d.flight.boost)
+    let row = rect(r.min.x,r.max.y-28.0,r.size().x,28.0)
+    if reply {
+        if button(mut f,row,"Send reply",true) { action = .Save {kind:.Instruction} }
+    } else {
+        let count = if composing { 3u64 } else { 2u64 }
+        if button(mut f,slot(row,0,count),"Save note",!composing && d.editor.kind == .Note) { action = .Save {kind:.Note} }
+        if button(mut f,slot(row,1,count),"Save rule",!composing && d.editor.kind == .Rule) { action = .Save {kind:.Rule} }
+        if composing && button(mut f,slot(row,2,count),"Send",true) { action = .Save {kind:.Instruction} }
+    }
+    action
+}
+
+fn DirectorHud.panel(mut h:DirectorHud,mut f:sgl.r2d.ui.Frame,mut d:mycelium.director.Director,mut drawer:mycelium.director.TunerDrawer,
+    history:History,agent:mycelium.protocol.AgentStatus,screen:math.Vec2,g:Gesture) -> mycelium.director.Action {
+    let e = d.editor
+    let menu = e.menu != .Closed
+    let compose = !menu && !drawer.open && e.typing()
+    let compact = screen.y < 300.0
+    let gap = if compact { 6.0f32 } else { 52.0f32 }
+    let width = std.num.min(screen.x-12.0,if e.compare { screen.x-12.0 } else if menu && e.menu != .Help { 284.0 }
+        else if compose { 396.0 } else { 434.0 })
+    let y = gap+if e.error.is_empty() { 0.0f32 } else { 30.0f32 }
+    let height = if compact { screen.y-y-gap } else { track_y(screen)-y-12.0 }
+    if compose { height = std.num.min(height,if e.inspect || e.panel == .Reply || d.zones.len() > d.saved_zones { 216.0 } else { 184.0 }) }
+    if menu { height = std.num.min(height,if e.menu == .Help { 332.0 } else { 266.0 }) }
+    if e.compare && e.current { height = 44.0 }
+    let x = screen.x-width-6.0
+    if compose && e.panel == .Compose && !compact {
+        x = if e.position.x+width+24.0 <= screen.x { e.position.x+18.0 } else { std.num.max(6.0,e.position.x-width-18.0) }
+        y = std.num.max(y,std.num.min(e.position.y-height*0.35,screen.y-height-gap))
+    }
+    let box = rect(x,y,width,height)
+    h.over = h.over || inside(box,d.cursor)
+    if e.compare { h.over = true }
+    let r = rect(x+10.0,y+9.0,width-20.0,height-18.0)
+    f.overlay_panel_begin(box)
+    f.set_clip(.Some(box))
+    let close = button(mut f,rect(r.max.x-30.0,r.min.y,30.0,26.0),"X")
+    let action = mycelium.director.Action.Ignore
+    if e.compare {
+        label(mut f,rect(r.min.x,r.min.y,72.0,26.0),if e.current { "Current" } else { "Before" },TEXT)
+        if button(mut f,rect(r.min.x+75.0,r.min.y,120.0,26.0),if e.current { "Show before" } else { "Show current" }) {
+            d.editor.current = !d.editor.current
+        }
+        if !d.editor.current && h.saved is .Some(texture) && r.size().y > 32.0 {
+            let image = rect(r.min.x,r.min.y+32.0,r.size().x,r.size().y-32.0)
+            let sprite = sgl.r2d.SpriteInstance.new(texture,image.min.add(image.size().scale(0.5)))
+            sprite.scale = math.Vec2.splat(std.num.min(image.size().x/h.dimensions.x,image.size().y/h.dimensions.y))
+            f.sprite(sprite)
+        }
+    } else if menu {
+        action = tools(mut f,r,mut d,history,mut h.menu_offset,mut h.scratch)
+    } else if drawer.open {
+        action = tuning(mut f,r,mut drawer,screen)
+    } else if e.inbox {
+        let can_undo = d.can_undo()
+        action = list(mut f,r,d.annotations,agent,can_undo,mut d.editor.list_offset,mut h.lines,mut h.scratch)
+    } else if e.panel == .Detail {
+        let index = for i in 0..d.annotations.len() { if d.annotations[i].id == e.opened { break i } } else { d.annotations.len() }
+        if index == d.annotations.len() { label(mut f,r,"Annotation removed",MUTED) }
+        else { action = detail(mut f,r,d.annotations[index],mut d.editor.detail_offset,mut h.lines,mut h.scratch) }
+    } else { action = draft(mut f,r,mut d,g,mut h.scratch) }
+    f.set_clip(.None)
+    f.overlay_panel_end()
+    if close { .Dismiss } else { action }
+}

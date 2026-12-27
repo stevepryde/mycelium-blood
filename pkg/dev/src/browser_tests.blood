@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+const NAVIGATION: str = "Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\n"
+
+fn launch_meta(page: http.Reply) -> str fails { Error } {
+    let html = page.body.to_str() ?? fail problem("invalid page")
+    let field = "<meta id=\"mycelium-browser-launch\" content=\""
+    let start = html.find(field) ?? return ""
+    let rest = html[start+field.len()..]
+    let end = rest.find("\"") ?? fail problem("malformed launch document")
+    rest[..end].clone()
+}
+
+fn browser_launch_proof(server: RunningHost, url: str) -> str needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let addr = server.session.web_addr
+    let target = url[server.host.web_origin.len()..]
+    let page = exchange(addr, "GET $target HTTP/1.1\r\nHost: $addr\r\n$NAVIGATION\r\n")?
+    let proof = launch_meta(page)?
+    if page.status != 200 || proof.is_empty() { fail problem("missing browser launch") }
+    proof
+}
+
+test "browser launch is claimed once by the exact top-level navigation and bound to its process" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let server = start_host(t.path(), mycelium.protocol.EngineConfig { mcp_port: 0, watchdog_ms: 5000 })?
+        defer RunningHost.close(move server)?
+        let addr = server.session.web_addr
+        let control = server.session.control_addr
+        let origin = server.host.web_origin
+        let page = server.host.register_external_process("first","web")?.url ?? fail problem("missing URL")
+        let other = server.host.register_external_process("second","web")?.url ?? fail problem("missing URL")
+        let target = page[origin.len()..]
+        let file = "${t.path()}/.mycelium/web/web/index.html"
+        std.sys.Fs.make_dir_all("${t.path()}/.mycelium/web/web")?
+        std.sys.Fs.write_atomic(file, web_page("Unsupervised"))?
+        scope {
+            let task = fork { server.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let get = "GET $target HTTP/1.1\r\nHost: $addr\r\n"
+            assert launch_meta(exchange(addr, "$get$NAVIGATION\r\n")?)?.is_empty()
+            std.sys.Fs.write_atomic(file, web_page("Development",true))?
+            for headers in [
+                "", "Sec-Fetch-Dest: document\r\nSec-Fetch-Mode: cors\r\n",
+                "Sec-Fetch-Dest: iframe\r\nSec-Fetch-Mode: navigate\r\n",
+                "${NAVIGATION}Purpose: prefetch\r\n", "${NAVIGATION}sec-purpose: prefetch;prerender\r\n",
+                "${NAVIGATION}Sec-Fetch-Dest: iframe\r\n", "${NAVIGATION}Sec-Fetch-Site: cross-site\r\n",
+                "${NAVIGATION}Origin: http://127.0.0.1:1\r\n",
+            ] {
+                assert launch_meta(exchange(addr, "$get$headers\r\n")?)?.is_empty()
+            }
+            for request in [
+                "GET $target HTTP/1.1\r\nHost: localhost\r\n",
+                "GET ${target}&process=other HTTP/1.1\r\nHost: $addr\r\n",
+                "GET /index.html${target[1..]} HTTP/1.1\r\nHost: $addr\r\n",
+                "GET /web$target HTTP/1.1\r\nHost: $addr\r\n",
+            ] {
+                assert launch_meta(exchange(addr, "$request$NAVIGATION\r\n")?)?.is_empty()
+            }
+            let abandoned = browser_launch_proof(server, page)?
+            let reload = exchange(addr, "$get$NAVIGATION\r\n")?
+            assert launch_meta(reload)?.is_empty()
+            assert http.reply_header(reload,"Cache-Control")? == "no-store"
+            assert http.reply_header(reload,"Content-Security-Policy")?.contains("frame-ancestors 'none'")
+            // The tab closed during asset loading, before browser_hello.
+            let _ = server.host.start_process("web","first")?
+            let proof = browser_launch_proof(server,page)?
+            assert !data(addr,"list_processes",obj([]))?.encode().contains(proof)
+            let _ = browser_launch_proof(server, other)?
+            let rx = std.bytes.Bytes.new()
+            let hello = mycelium.protocol.Hello { role: "web", process_id: .Some("second"), title: "Preview" }
+            {
+                let fd = connect_game(control,origin,.BrowserHello {hello:hello.clone(),proof:proof.clone()})?
+                defer std.sys.Net.close_quiet(move fd)
+                assert game_read(fd,mut rx)? is .Refused(_)
+            }
+            hello.process_id = .Some("first")
+            {
+                let fd = connect_game(control,origin,.BrowserHello {hello:hello.clone(),proof:abandoned})?
+                defer std.sys.Net.close_quiet(move fd)
+                rx.clear()
+                assert game_read(fd,mut rx)? is .Refused(_)
+            }
+            for _ in 0..2 {
+                let fd = connect_game(control,origin,.BrowserHello {hello:hello.clone(),proof:proof.clone()})?
+                defer std.sys.Net.close_quiet(move fd)
+                rx.clear()
+                assert game_read(fd,mut rx)? is .Welcome
+                assert game_read(fd,mut rx)? is .Content(_)
+            }
+        }
+    }
+}
+
+test "browser instructions queue only explicit, current human revisions and preserve agent replies" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/.mycelium")?
+        let undo: Option<Undo> = .None
+        let (created, send) = browser_notes(root, mut undo, .Create(mycelium.protocol.DirectorAnnotation {
+            id:"foreign", revision:12, status:.Resolved, author:"agent", kind:.Instruction, text:"Repaint the door",
+            replies:[mycelium.protocol.AnnotationReply { author:"agent", text:"Injected" }],
+            screenshot_path:.Some("native.png"), tape_path:.Some("native.tape.ron"),
+            pins:[mycelium.protocol.DirectorPin {name:"@door", thumbnail_path:.Some("native-thumb.png")}],
+        }))
+        let .Some((id,revision)) = send else { fail problem("missing dispatch") }
+        assert created is .BrowserAnnotations {submitted:true,result:.Ok(_)}
+        let note = annotation(load_notes(root)?, id)?
+        assert id != "foreign" && note.revision == revision && note.status == .Queued && note.author == "human"
+        assert note.replies.is_empty() && note.screenshot_path.is_none() && note.tape_path.is_none()
+        assert note.pins[0].name == "@door" && note.pins[0].thumbnail_path.is_none()
+        let retried = browser_notes(root, mut undo, .Retry {id:id.clone(),revision})
+        assert retried.1 == send && annotation(load_notes(root)?, id)? == note
+        let store = load_notes(root)?
+        note.replies.push(mycelium.protocol.AnnotationReply {author:"agent",text:"What colour?"})
+        note.status = .NeedsInput
+        let latest = store.replace_annotation(id,revision,move note)?
+        save_notes(root,store)?
+        let refreshed = browser_notes(root, mut undo, .Refresh)
+        assert refreshed.1.is_none()
+        assert refreshed.0 is .BrowserAnnotations {submitted:false,result:.Ok(records)} && records[0] == latest
+        let actions: Vec<mycelium.protocol.BrowserAnnotationRequest> = [
+            .Undo, .Retry {id:id.clone(),revision}, .Retry {id:id.clone(),revision:latest.revision},
+            .Reply {id:id.clone(),revision,text:"Stale"}, .Reply {id:id.clone(),revision:latest.revision,text:"  "},
+            .Reply {id:id.clone(),revision:latest.revision,text:"\u{00a0}\u{2003}"},
+            .Update {id:id.clone(),revision:latest.revision,kind:.Note,text:"Rewritten"},
+        ]
+        for action in actions {
+            let refused = browser_notes(root,mut undo,action)
+            assert refused.1.is_none() && refused.0 is .BrowserAnnotations {submitted:true,result:.Err(_)}
+        }
+        assert annotation(load_notes(root)?, id)? == latest
+        let reply = browser_notes(root,mut undo,.Reply {id:id.clone(),revision:latest.revision,text:"Blue"})
+        let saved = annotation(load_notes(root)?,id)?
+        assert reply.1 == .Some((id.clone(),saved.revision)) && saved.status == .Queued
+        assert saved.replies.len() == 2 && saved.replies[1].author == "human" && saved.replies[1].text == "Blue"
+        let resolved = browser_notes(root,mut undo,.Resolve {id:id.clone(),revision:saved.revision})
+        assert resolved.1.is_none() && annotation(load_notes(root)?,id)?.status == .Resolved
+        let restored = browser_notes(root,mut undo,.Undo)
+        assert restored.1.is_none() && annotation(load_notes(root)?,id)?.status == .Queued
+    }
+}
+
+test "browser reference edits cannot send work and undo preserves anchors" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/.mycelium")?
+        let undo: Option<Undo> = .None
+        let created = browser_notes(root,mut undo,.Create(mycelium.protocol.DirectorAnnotation {
+            text:"South",status:.Queued,zone:.Some(mycelium.protocol.DirectorZone {name:"@bay"}),
+        }))
+        assert created.1.is_none()
+        let note = load_notes(root)?.records()[0].clone()
+        assert note.kind == .Note && note.status == .Saved
+        let actions: Vec<mycelium.protocol.BrowserAnnotationRequest> = [
+            .Retry {id:note.id.clone(),revision:note.revision},
+            .Reply {id:note.id.clone(),revision:note.revision,text:"Edit"},
+            .Update {id:note.id.clone(),revision:note.revision,kind:.Instruction,text:"Do this"},
+        ]
+        for action in actions {
+            let rejected = browser_notes(root,mut undo,action)
+            assert rejected.1.is_none() && rejected.0 is .BrowserAnnotations {result:.Err(_),..}
+        }
+        let edited = browser_notes(root,mut undo,.Update {id:note.id.clone(),revision:note.revision,kind:.Rule,text:"Keep south"})
+        let rule = annotation(load_notes(root)?,note.id)?
+        assert edited.1.is_none() && rule.kind == .Rule && rule.text == "Keep south" && rule.zone == note.zone
+        let deleted = browser_notes(root,mut undo,.Delete {id:rule.id.clone(),revision:rule.revision})
+        assert deleted.1.is_none() && load_notes(root)?.records().len == 0
+        let restored = browser_notes(root,mut undo,.Undo)
+        let found = annotation(load_notes(root)?,note.id)?
+        assert restored.1.is_none() && found.zone == note.zone && found.kind == .Rule && found.revision > rule.revision
+    }
+}

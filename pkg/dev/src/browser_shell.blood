@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+// Markup and controls belong only to the supervised page. All text from the
+// checkout (including replies and validation failures) is displayed as text.
+const WEB_DIRECTOR_STYLE: str = r#"
+<style>
+#mycelium-director,#director-launch {
+  color-scheme:dark; color:#f4f8fc; background:#101b28; border:1px solid #43586d;
+  border-radius:12px; font:14px/1.45 system-ui,sans-serif; box-sizing:border-box;
+}
+#director-launch {position:fixed;bottom:12px;right:12px;max-width:calc(100vw - 24px);z-index:1}
+@media (pointer:fine) {
+  #director-launch:not(:focus,:hover,[data-message]) {clip-path:inset(50%);pointer-events:none}
+}
+#mycelium-director {
+  position:fixed; margin:auto 12px auto auto; padding:16px; width:min(28rem,100vw - 24px);
+  max-width:none; max-height:calc(100dvh - 24px); overflow:auto; overscroll-behavior:contain;
+}
+#mycelium-director::backdrop {background:#02070f44}
+#mycelium-director [hidden] {display:none}
+#mycelium-director .row {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+#mycelium-director h1,#mycelium-director h2 {font-size:1rem;margin:0 auto 0 0}
+#mycelium-director h1 {font-size:1.25rem}
+#mycelium-director p {margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+#mycelium-director p:empty {display:none}
+#mycelium-director button,#director-launch {
+  background:#213347;color:#eff6ff;padding:7px 11px;min-height:36px;
+  border:1px solid #617489;border-radius:7px;font:inherit;cursor:pointer;
+}
+#director-launch {font:14px/1.45 system-ui,sans-serif}
+#mycelium-director button:hover,#director-launch:hover {border-color:#54eeca}
+#mycelium-director button:disabled {opacity:.55;cursor:default}
+#mycelium-director button.primary {color:#041d1a;background:#54eeca;border-color:#54eeca;font-weight:600}
+#mycelium-director :focus-visible,#director-launch:focus-visible {outline:3px solid #9dcbff;outline-offset:2px}
+#mycelium-director textarea {
+  display:block;box-sizing:border-box;width:100%;background:#070f18;color:inherit;
+  font:16px/1.4 system-ui,sans-serif;padding:10px;border:1px solid #65788c;
+  border-radius:7px;resize:vertical;margin:6px 0 10px;
+}
+#mycelium-director section {margin-top:14px;border-top:1px solid #354858;padding-top:14px}
+#mycelium-director ol {list-style:none;padding:0;margin:0}
+#mycelium-director small,#mycelium-director strong,#director-agent {display:block;color:#79f2d6;font-size:.83rem}
+#mycelium-director small {margin-bottom:2px}
+#mycelium-director .entry {display:block;width:100%;text-align:left;margin:8px 0 0;overflow-wrap:anywhere}
+#mycelium-director .entry span,#mycelium-director #director-active:not(:empty) {display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#mycelium-director [aria-current] {border-color:#54eeca}
+#director-thread {max-height:26dvh;overflow:auto}
+#director-error,#director-build {color:#ffcd9c}
+@media (pointer:coarse) {#mycelium-director button,#director-launch {min-height:44px}}
+</style>
+"#
+
+const WEB_DIRECTOR_HTML: str = r#"
+<button hidden id="director-launch" aria-haspopup="dialog" aria-keyshortcuts="Tab">Director</button>
+<dialog id="mycelium-director" aria-labelledby="director-heading">
+  <div class="row">
+    <h1 id="director-heading">Director</h1>
+    <button id="director-close">Close</button>
+  </div>
+  <p id="director-agent" role="status"></p>
+  <p id="director-active"></p>
+  <p id="director-build"></p>
+  <p id="director-error" role="alert"></p>
+  <p id="director-status" role="status"></p>
+  <button hidden id="director-reconnect">Reconnect</button>
+  <section id="director-detail" hidden>
+    <div class="row">
+      <h2 id="director-title"></h2>
+      <button id="director-resolve">Resolve</button>
+      <button id="director-retry">Retry</button>
+      <button id="director-delete">Delete</button>
+    </div>
+    <ol id="director-thread" role="list" aria-label="Conversation" tabindex="0"></ol>
+  </section>
+  <section>
+    <div class="row">
+      <label for="director-draft" id="director-label">New annotation</label>
+      <button hidden id="director-cancel">Cancel</button>
+    </div>
+    <textarea id="director-draft" rows="3" autocomplete="off" autofocus></textarea>
+    <div class="row">
+      <button id="director-send" class="primary">Send</button>
+      <button id="director-note">Save note</button>
+      <button id="director-rule">Save rule</button>
+    </div>
+  </section>
+  <section>
+    <div class="row">
+      <h2>Inbox</h2>
+      <button id="director-undo" disabled>Undo</button>
+      <button id="director-refresh">Refresh</button>
+    </div>
+    <p id="director-empty">No annotations</p>
+    <ol id="director-inbox" role="list" aria-label="Annotations"></ol>
+  </section>
+</dialog>
+"#
+
+// Claim the document proof before the first asynchronous asset download. Bind
+// reloads to the complete launch URL, including role, control endpoint and ID.
+const WEB_CONTROL: str = r#"
+const launch = (() => {
+  const meta = document.getElementById("mycelium-browser-launch");
+  meta?.remove();
+  const page = new URL(location.href);
+  const key = "mycelium-launch:" + page.href;
+  let proof = meta?.content;
+  try {
+    if (proof) sessionStorage.setItem(key, proof);
+    else proof = sessionStorage.getItem(key);
+  } catch { /* Storage can be disabled. This navigation still works. */ }
+  return {url:page.searchParams.get("control"), id:page.searchParams.get("process"), proof, key};
+})();
+
+function devControl(game, stop, listen, releaseInputs) {
+  const {url,id,proof,key} = launch;
+  const el = name => document.getElementById("director-" + name);
+  const panel = document.getElementById("mycelium-director");
+  const button = el("launch"), draft = el("draft"), status = el("status"), error = el("error");
+  const tick = () => game.mycelium_step(0) >>> 0;
+  let ws, connected = false, pending, reload = false, timer;
+  let records = [], selected, undo = false;
+  const editText = note => note && note.kind !== "instruction" ? note.text : "";
+  const dirty = () => draft.value !== editText(selected);
+  function whenSaved() {
+    if (reload && !pending && !dirty()) {
+      reload = false;
+      stop();
+      location.reload();
+    }
+  }
+  function controls() {
+    const reply = selected?.kind === "instruction";
+    const busy = !!pending || !connected;
+    const changed = dirty();
+    el("cancel").hidden = !selected && !changed;
+    el("send").hidden = !!selected && !reply;
+    el("send").textContent = reply ? "Reply" : "Send";
+    el("label").textContent = reply ? "Reply to agent" : selected ? "Edit " + selected.kind : "New annotation";
+    for (const name of ["note","rule"]) el(name).hidden = reply;
+    for (const name of ["note","rule","send"]) el(name).disabled = busy || !draft.value.trim();
+    el("retry").hidden = !reply || selected.status !== "queued";
+    el("resolve").hidden = !reply || selected.status === "resolved";
+    for (const name of ["delete","retry","resolve"]) el(name).disabled = busy || changed;
+    el("undo").disabled = busy || changed || !undo;
+    el("refresh").disabled = busy;
+    el("cancel").disabled = !!pending;
+    el("empty").hidden = records.length !== 0;
+  }
+  function request(action, values = {}) {
+    if (!connected || pending || ws.readyState !== WebSocket.OPEN) return;
+    if (action !== "refresh") {
+      pending = {action,text:draft.value,instruction:values.note?.kind === "instruction"};
+      error.textContent = "";
+      status.textContent = "Saving…";
+    }
+    ws.send(JSON.stringify({type:"browser_annotations", request:{action,...values}}));
+    controls();
+  }
+  function refresh() {
+    if (panel.open && !document.hidden) request("refresh");
+  }
+  function open() {
+    if (panel.open) return;
+    if (document.pointerLockElement) document.exitPointerLock();
+    panel.showModal();
+    releaseInputs();
+    refresh();
+    timer = setInterval(refresh,1000);
+  }
+  button.hidden = false;
+  listen(button,"click",open);
+  listen(el("close"),"click",() => panel.close());
+  listen(panel,"close",() => { clearInterval(timer); releaseInputs(); });
+  listen(globalThis,"keydown",event => {
+    if (!panel.open && event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      if (!event.repeat) open();
+    }
+  });
+  const labels = {instruction:"Instruction",note:"Note",rule:"Rule",
+    saved:"Saved",queued:"Queued",working:"Working",needs_input:"Needs input",ready:"Ready to review",resolved:"Resolved"};
+  const title = note => labels[note.kind] + " · " + labels[note.status];
+  function text(tag, value) {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    return node;
+  }
+  function conversation() {
+    const thread = el("thread");
+    el("detail").hidden = !selected;
+    thread.replaceChildren();
+    if (!selected) return;
+    el("title").textContent = title(selected);
+    for (const message of [selected,...(selected.replies ?? [])]) {
+      const row = document.createElement("li");
+      row.append(text("strong",message.author),text("p",message.text));
+      thread.append(row);
+    }
+    thread.scrollTop = thread.scrollHeight;
+  }
+  function inbox() {
+    const list = el("inbox");
+    const focused = document.activeElement?.dataset?.note;
+    let replacement;
+    list.replaceChildren();
+    const newest = records.slice().reverse();
+    newest.sort((a,b) => Number(b.status === "needs_input") - Number(a.status === "needs_input"));
+    for (const note of newest) {
+      const row = document.createElement("li");
+      const entry = document.createElement("button");
+      entry.className = "entry";
+      entry.dataset.note = note.id;
+      if (selected?.id === note.id) entry.setAttribute("aria-current","true");
+      const anchors = [...(note.pins ?? []),note.zone,note.clip].filter(Boolean).map(item => item.name);
+      entry.append(text("small",[title(note),...anchors].join(" · ")),text("span",note.text));
+      if (note.replies?.length) entry.append(text("span",note.replies.at(-1).text));
+      if (focused === note.id) replacement = entry;
+      entry.onclick = () => {
+        if (pending) return;
+        if (dirty()) {
+          error.textContent = "Save or cancel your draft first.";
+          draft.focus();
+          return;
+        }
+        choose(note);
+      };
+      row.append(entry);
+      list.append(row);
+    }
+    if (focused) (replacement ?? draft).focus({preventScroll:true});
+  }
+  function choose(note) {
+    selected = note;
+    draft.value = editText(note);
+    status.textContent = error.textContent = "";
+    conversation();
+    inbox();
+    controls();
+    if (panel.open) draft.focus();
+    whenSaved();
+  }
+  function update(message) {
+    const saved = message.submitted && pending;
+    if (saved) pending = undefined;
+    if (message.result.Err !== undefined) {
+      error.textContent = message.result.Err;
+      if (saved) status.textContent = "";
+      controls();
+      return;
+    }
+    const next = message.result.Ok;
+    const changed = records.length !== next.length || next.some((n,i) =>
+      n.id !== records[i].id || n.revision !== records[i].revision);
+    records = next;
+    if (saved) {
+      if (saved.action !== "retry") undo = saved.action !== "undo";
+      if (draft.value === saved.text && saved.action !== "retry") choose(undefined);
+      const feedback = {delete:"Deleted",undo:"Undone",resolve:"Resolved",retry:"Queued",reply:"Queued"};
+      status.textContent = saved.instruction ? "Queued" : feedback[saved.action] ?? "Saved";
+    }
+    if (changed && selected) {
+      const latest = records.find(n => n.id === selected.id);
+      if (!dirty() && !pending) {
+        selected = latest;
+        draft.value = editText(selected);
+        conversation();
+      } else if (!latest || latest.revision !== selected.revision) {
+        // Keep the original revision as well as the draft. A concurrent edit
+        // must not silently change which version the user is submitting.
+        error.textContent = "This annotation changed. Copy your draft and reopen it.";
+      }
+    }
+    if (changed) inbox();
+    controls();
+    whenSaved();
+  }
+  function submit(kind) {
+    const text = draft.value.trim();
+    if (!text || pending) return;
+    if (!selected) request("create",{note:{kind,text,tick:tick()}});
+    else if (selected.kind === "instruction") request("reply",{id:selected.id,revision:selected.revision,text});
+    else request("update",{id:selected.id,revision:selected.revision,kind,text});
+  }
+  listen(draft,"input",() => { controls(); whenSaved(); });
+  listen(draft,"keydown",event => {
+    if (event.isComposing) return;
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      if (!event.repeat) submit(selected?.kind ?? "instruction");
+    } else if ((event.ctrlKey || event.metaKey) && event.code === "KeyS") {
+      event.preventDefault();
+      if (!event.repeat && selected?.kind !== "instruction") submit(event.shiftKey ? "rule" : "note");
+    }
+  });
+  listen(el("send"),"click",() => submit("instruction"));
+  for (const kind of ["note","rule"]) listen(el(kind),"click",() => submit(kind));
+  for (const action of ["resolve","retry","delete"]) {
+    listen(el(action),"click",() => request(action,{id:selected.id,revision:selected.revision}));
+  }
+  listen(el("cancel"),"click",() => choose(undefined));
+  listen(el("undo"),"click",() => request("undo"));
+  listen(panel,"keydown",event => {
+    if ((event.target !== draft || !draft.value) && !event.shiftKey && (event.ctrlKey || event.metaKey) && event.code === "KeyZ" && !el("undo").disabled) {
+      event.preventDefault();
+      if (!event.repeat) request("undo");
+    }
+  });
+  listen(el("refresh"),"click",refresh);
+
+  function badge(message) {
+    button.textContent = message || "Director";
+    button.toggleAttribute("data-message",!!message);
+  }
+  function offline(message, canRetry) {
+    connected = undo = false;
+    el("agent").textContent = "Agent offline";
+    el("active").textContent = "";
+    status.textContent = "";
+    error.textContent = pending ? "Disconnected. Check the inbox before resending." : message;
+    pending = undefined;
+    el("reconnect").hidden = !canRetry;
+    badge("Director disconnected");
+    controls();
+  }
+  function receive(event) {
+    const message = JSON.parse(event.data);
+    switch (message.type) {
+      case "welcome":
+        connected = true;
+        el("agent").textContent = "Agent offline";
+        badge("");
+        error.textContent = "";
+        controls();
+        refresh();
+        break;
+      case "heartbeat_ping":
+        ws.send(JSON.stringify({type:"heartbeat_pong", seq:message.seq, tick:tick()}));
+        break;
+      case "request":
+        ws.send(JSON.stringify({type:"response",id:message.id,outcome:{status:"not_implemented"}}));
+        break;
+      case "agent_status": {
+        const agent = message.status;
+        const names = {offline:"Agent offline",connected:"Agent connected",busy:"Agent busy",needs_input:"Needs input"};
+        el("agent").textContent = names[agent.connection] + (agent.queued ? " · " + agent.queued + " queued" : "");
+        el("active").textContent = agent.active ?? "";
+        badge(agent.connection === "needs_input" ? "Needs input" : el("build").textContent);
+        refresh();
+        break;
+      }
+      case "browser_annotations": update(message); break;
+      case "director_delivery":
+        if (message.error) error.textContent = message.error;
+        else status.textContent = "Delivered";
+        refresh();
+        break;
+      case "build_diagnostics":
+        el("build").textContent = message.error_count ? "Build failed" : "";
+        badge(el("build").textContent);
+        break;
+      case "shutdown": case "refused":
+        try { sessionStorage.removeItem(key); } catch {}
+        ws.onclose = null;
+        ws.close();
+        if (message.type === "shutdown") stop();
+        else offline("Launch a fresh preview with myce dev --web.",false);
+        break;
+      case "restart": case "files_changed": case "swap_logic":
+        reload = true;
+        el("build").textContent = "Update ready. Save or cancel your draft to reload.";
+        badge("Update ready");
+        whenSaved();
+        break;
+    }
+  }
+  function connect() {
+    el("reconnect").hidden = true;
+    ws = new WebSocket(url);
+    ws.onopen = () => ws.send(JSON.stringify({...greeting,hello:{...greeting.hello,process_id:id},proof}));
+    ws.onmessage = receive;
+    ws.onclose = () => offline("Disconnected.",true);
+  }
+  controls();
+  listen(el("reconnect"),"click",connect);
+  if (url && id && proof) connect();
+  else offline("Launch a fresh preview with myce dev --web.",false);
+  return {
+    get active() { return panel.open; },
+    close() {
+      clearInterval(timer);
+      if (ws) {
+        ws.onclose = ws.onmessage = ws.onopen = null;
+        ws.close();
+      }
+      if (panel.open) panel.close();
+      button.hidden = true;
+    }
+  };
+}
+"#

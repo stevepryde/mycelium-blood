@@ -19,11 +19,11 @@ fn triangle_data() -> Vec<u8> {
     bin.resize_u8(156,0)
     bin
 }
-fn test_glb(data: [u8]) -> Vec<u8> {
+fn test_glb(data: [u8], document: str = triangle_json()) -> Vec<u8> {
     let b: Vec<u8> = b"glTF"
     for v in [2u32,0,0] { b.push_u32_le(v) }
     b.push_str("JSON")
-    b.push_str(triangle_json())
+    b.push_str(document)
     while b.len()%4 != 0 { b.push(32) }
     b.put_u32_le(12,(b.len()-20).to_u32())
     b.push_u32_le(data.len.to_u32())
@@ -50,6 +50,8 @@ test "asset watcher publishes compiled models and preserves valid bytes across f
         let index = asset_index(root)?
         assert index.assets.len() == 1
         let a = index.assets[0]
+        let sent = payloads(root,[path.clone()],snapshot(root)?)?
+        assert std.enc.base64_decode_vec(sent[0].bytes_base64 ?? fail problem("missing GLB"),.Standard)? == bytes
         let compiled = std.sys.Fs.read("$root/${a.cache_path}")?
         assert compiled != bytes && std.f32.from_bits(std.bytes.load_u32_le(compiled,124)) == 1.0
         let metadata = json(a.metadata_json)?
@@ -76,6 +78,8 @@ test "asset watcher publishes compiled models and preserves valid bytes across f
             assert !failed.last_build_ok && failed.diagnostics[0].file == .Some(path.clone())
             assert failed.diagnostics[0].severity == .Error
             assert asset_index(root)?.assets[0].cache_path == a.cache_path && std.sys.Fs.read(cached)? == compiled
+            let retained = payloads(root,[path.clone()],snapshot(root)?)?
+            assert std.enc.base64_decode_vec(retained[0].bytes_base64 ?? fail problem("lost GLB"),.Standard)? == bytes
         }
         let _ = h.register_external_process("demo","standalone")?
         let session = h.attach(game_hello(),false,"")?
@@ -119,6 +123,16 @@ test "asset model dependencies invalidate cached geometry and cannot escape via 
         h.sync_from_watcher()
         let next = asset_index(root)?.assets[0].clone()
         assert next.source_hash != first.assets[0].source_hash && next.cache_path != first.assets[0].cache_path
+        let sent = payloads(root,["assets/prop.gltf"],snapshot(root)?)?
+        let bytes = std.enc.base64_decode_vec(sent[0].bytes_base64 ?? fail problem("missing glTF"),.Standard)?
+        let model = gltf.parse(bytes)?
+        let uri = model.document.buffers[0].uri ?? fail problem("missing buffer")
+        let .Some(bin) = gltf.decode_data_uri(uri,SOURCE_LIMIT)? else { fail problem("external buffer") }
+        assert gltf.read_vec3_f32(model.document,0,[bin])?[1] == [4.0,0.0,0.0]
+        std.sys.Fs.write_atomic("$root/${next.runtime_path}","damaged")?
+        assert (try payloads(root,["assets/prop.gltf"],snapshot(root)?)).is_err()
+        let _ = AssetDaemon.ingest_all(root)?
+        assert std.sys.Fs.read("$root/${next.runtime_path}")? == bytes
         let changes = h.take_outgoing("demo",session.1)?
         assert changes.any({ m => m is .FilesChanged(paths) && paths.contains("assets/prop.gltf") && !paths.contains("assets/mesh.bin") })
         std.sys.Fs.write_atomic("$root/assets/mesh.bin","bad")?
@@ -137,6 +151,74 @@ test "asset model dependencies invalidate cached geometry and cannot escape via 
         }
         let denied = AssetDaemon.ingest_all(root)?
         assert denied.diagnostics.len() == 3
+    }
+}
+
+test "asset model bundles preserve GLB binary chunks and embed external material images" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/assets")?
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        let file = "assets/crate.glb"
+        let doc = triangle_json().replace("\"buffers\":",r#""images":[{"uri":"base%20color.png"}],"textures":[{"source":0}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],"buffers":"#)
+            .replace("\"attributes\":","\"material\":0,\"attributes\":")
+        std.sys.Fs.write_atomic("$root/$file",test_glb(triangle_data(),doc))?
+        let png = image.png_encode(image.Image {w:1,h:1,pixels:[0,0,255,255]})?
+        std.sys.Fs.write_atomic("$root/assets/base color.png",png)?
+        let archive = release_content(root,false)?.pack(root)?
+        let reader = mycelium.schema.BundleReader.from_bytes(archive)?
+        let model = gltf.parse(reader.get(file) ?? fail problem("missing GLB"))?
+        assert model.blob == .Some(triangle_data())
+        let uri = model.document.images[0].uri ?? fail problem("missing image")
+        assert gltf.decode_data_uri(uri,SOURCE_LIMIT)? == .Some(png)
+    }
+}
+
+fn brick_model(png: [u8]) -> Vec<u8> {
+    let data = triangle_data()
+    data.push_bytes(png)
+    while data.len()%4 != 0 { data.push(0) }
+    let doc = triangle_json().replace(r#""buffers":[{"byteLength":156}]"#,"\"buffers\":[{\"byteLength\":${data.len()}}]")
+        .replace("\"bufferViews\":[","\"bufferViews\":[{\"buffer\":0,\"byteOffset\":156,\"byteLength\":${png.len}},")
+        .replace("\"bufferView\":0","\"bufferView\":1")
+        .replace("\"meshes\":",r#""images":[{"name":"brick_directx_normal.png","mimeType":"image/png","bufferView":0}],
+            "textures":[{"source":0}],"materials":[{"normalTexture":{"index":0,"scale":0.5},
+            "pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},{"normalTexture":{"index":0}}],"meshes":"#)
+        .replace("\"attributes\":","\"material\":0,\"attributes\":")
+    test_glb(data,doc)
+}
+
+test "asset model DirectX normal uses a corrected image without recoloring the shared base texture" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/assets")?
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        let file = "assets/brick.glb"
+        let png = image.png_encode(image.Image {w:1,h:1,pixels:[128,40,255,255]})?
+        std.sys.Fs.write_atomic("$root/$file",brick_model(png))?
+        let archive = release_content(root,false)?.pack(root)?
+        let reader = mycelium.schema.BundleReader.from_bytes(archive)?
+        let model = gltf.parse(reader.get(file) ?? fail problem("missing brick GLB"))?
+        let doc = model.document
+        let base = doc.materials[0].base_color_texture ?? fail problem("missing base color")
+        let image_index = doc.textures[base.index].source ?? fail problem("missing color image")
+        let v = doc.buffer_views[doc.images[image_index].buffer_view ?? fail problem("missing color view")]
+        let blob = model.blob ?? fail problem("missing binary chunk")
+        assert std.bytes.eq(blob[v.byte_offset..v.byte_offset+v.byte_length],png)
+        for mat in doc.materials {
+            let slot = mat.normal_texture ?? fail problem("missing normal")
+            let index = doc.textures[slot.info.index].source ?? fail problem("missing normal image")
+            let uri = doc.images[index].uri ?? fail problem("missing normal pixels")
+            let .Some(data) = gltf.decode_data_uri(uri,SOURCE_LIMIT)? else { fail problem("unresolved normal") }
+            assert image.decode(data,image.Caps {})?.pixels == [128,215,255,255]
+        }
+        let d = AssetDaemon.ingest_all(root)?
+        assert d.changed.is_empty() && d.diagnostics.len() == 1 && d.diagnostics[0].severity == .Warning
     }
 }
 
@@ -303,22 +385,25 @@ test "asset box filtered PNG levels, explicit sRGB warning and RGBE convolution"
         tagged.push(0)
         tagged.push_u32_be(std.hash.crc32(tagged[37..42]))
         tagged.push_bytes(png[33..png.len()])
+        std.sys.Fs.write_atomic("$root/assets/rock_arm.png",png)?
         std.sys.Fs.write_atomic("$root/assets/rock_normal.png",tagged)?
         let hdr: Vec<u8> = b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n"
         hdr.push_bytes([128u8,64,32,129])
         std.sys.Fs.write_atomic("$root/assets/sky.hdr",hdr)?
         let d = AssetDaemon.ingest_all(root)?
-        assert d.assets.len() == 2 && d.diagnostics[0].code == "texture.color_space"
-        let tex = std.sys.Fs.read("$root/${d.assets[0].cache_path}")?
-        assert std.bytes.load_u32_le(tex,8) == 4
-        let at = 12u64
-        for side in [8u64,4,2,1] {
-            assert std.bytes.load_u32_le(tex,at).to_u64() == side && std.bytes.load_u32_le(tex,at+4).to_u64() == side
-            if side < 8 { assert tex[at+8] == 100 && tex[at+11] == 255 }
-            at += side*side*4+8
+        assert d.assets.len() == 3 && d.diagnostics[0].code == "texture.color_space"
+        for map in d.assets[..2] {
+            let tex = std.sys.Fs.read("$root/${map.cache_path}")?
+            let reader = ktx2.Reader.new(tex)?
+            assert reader.level_count() == 4 && reader.header().format.vk_code() == 37
+            assert reader.dfd_basic() is .Some(dfd) && !dfd.is_srgb()
+            for i in 1..4 {
+                let level = reader.level_data(i,256)?
+                let side = 8u64 >> i
+                assert level.len() == 4*side*side && level[0] == 100 && level[3] == 255
+            }
         }
-        assert at == tex.len()
-        let env = std.sys.Fs.read("$root/${d.assets[1].cache_path}")?
+        let env = std.sys.Fs.read("$root/${d.assets[2].cache_path}")?
         assert env.len() == 12+6*12*(256+64+16+4+1)
         for i in 0..(env.len()-12)/12 {
             assert std.f32.from_bits(std.bytes.load_u32_le(env,12+12*i)) == 1.0

@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+test "FilesChanged admits published KTX2 and WAV through SGL despite a second bad save" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/assets")?
+        std.sys.Fs.make_dir_all("$root/$ASSET_CACHE")?
+        // One linear RGBA texel and two alternating 48 kHz mono PCM samples.
+        let ktx = std.enc.base64_decode_vec("q0tUWCAyMLsNChoKJQAAAAEAAAABAAAAAQAAAAAAAAAAAAAAAQAAAAEAAAAAAAAAaAAAAFwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADEAAAAAAAAAAQAAAAAAAAABAAAAAAAAABcAAAAAAAAAAIAWAABAQEAAAAAAAQAAAAAAAAAAAAHAAAAAAAAAAAA/wAAAAgABwEAAAAAAAAAAP8AAAAQAAcCAAAAAAAAAAD/AAAAGAAHDwAAAAAAAAAA/wAAAIC/7v8=",.Standard)?
+        let wave = std.enc.base64_decode_vec("UklGRigAAABXQVZFZm10IBAAAAABAAEAgLsAAAB3AQACABAAZGF0YQQAAAAAQADA",.Standard)?
+        let image = "assets/floor.png"
+        let audio = "assets/bounce.ogg"
+        let texture = mycelium.schema.AssetId.from_path(image)
+        let clip = mycelium.schema.AssetId.from_path(audio)
+        let raster = "$ASSET_CACHE/e08f6de47ee72096163c7a54ed893adfb6fe26579dc994b66ff6fff7b3c285fc.ktx2"
+        let sound = "$ASSET_CACHE/b4cca6d650ca782b223c99e4b840fc66e3511cac1a21fd85958fa95d8f960ea7.wav"
+        std.sys.Fs.write_atomic("$root/$raster",ktx)?
+        std.sys.Fs.write_atomic("$root/$sound",wave)?
+        let rows = CachedAssets { assets:[
+            CachedAsset { rel_path:image.clone(),cache_path:raster.clone(),
+                source_hash:"9c3180729ba262e34001ec2ca839ac445d37a5408a251a3b7ccfc6335897e5c0",
+                artifact_hash:"81f98514234e098c664efd87bd1cc1dfdc49618d3dcb4756ad81eaf174b63ade" },
+            CachedAsset { rel_path:audio.clone(),cache_path:sound.clone(),
+                source_hash:"7ee710a54843bee6c798d48b3c7e3477ac1c0495d85daf5d382e6023670abeda",
+                artifact_hash:"4171c453a0e7452b0428ad3966f904b8d6b1644310cec6ad1ff4698fd3e4a7b2" },
+        ] }
+        std.sys.Fs.write_atomic("$root/$ASSET_CACHE/index.json",std.json.encode(rows))?
+        std.sys.Fs.write_atomic("$root/$image","PNG")?
+        std.sys.Fs.write_atomic("$root/$audio","OggS")?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.tools.root = root.clone()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        host_message(mut s,.FilesChanged([image.clone(),audio.clone()]))
+        let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let sprite = Vec.zeroed_u8(mycelium.api.Sprite2d.ROW_SIZE)
+        mycelium.api.Sprite2d {texture,screen_space:true}.write_bytes(mut sprite)
+        let transform = Vec.zeroed_u8(mycelium.api.Transform2d.ROW_SIZE)
+        mycelium.api.Transform2d {}.write_bytes(mut transform)
+        assert s.session.sim.world.resolve_id("sprite2d") is .Some(cid) && s.session.sim.world.insert_raw(id,cid,sprite)
+        assert s.session.sim.world.resolve_id("transform2d") is .Some(cid) && s.session.sim.world.insert_raw(id,cid,transform)
+        cycle(mut s,[])?
+        // A raw/truncated raster fails the sprite upload. The decoded
+        // KTX2 contributes exactly one RGBA texel to this empty scene.
+        let status = s.session.bridge.render_status()
+        assert status.failed_uploads == 0 && status.upload_bytes == 4
+        assert s.session.audio.preload(s.session.assets,clip)
+        let revision = s.session.assets.revision(clip)
+        let tex_revision = s.session.assets.revision(texture)
+        // A missing artifact is not a deletion. A new invalid source has
+        // no prior revision and must stay absent.
+        std.sys.Fs.remove("$root/$sound")?
+        std.sys.Fs.write_atomic("$root/$raster","damaged")?
+        std.sys.Fs.write_atomic("$root/assets/new.jpg","bad")?
+        host_message(mut s,.FilesChanged([image.clone(),audio.clone(),"assets/new.jpg"]))
+        assert s.session.assets.revision(clip) == revision && s.session.assets.revision(texture) == tex_revision
+        assert s.session.assets.resolve_bytes(mycelium.schema.AssetId.from_path("assets/new.jpg")).is_none()
+        assert s.outgoing.any({ m => m is .Diagnostic(w) && w.file == .Some("assets/new.jpg") })
+        std.sys.Fs.remove("$root/$audio")?
+        std.sys.Fs.write_atomic("$root/$ASSET_CACHE/index.json","{")?
+        host_message(mut s,.FilesChanged([audio.clone()]))
+        assert s.session.assets.revision(clip) == revision
+        std.sys.Fs.write_atomic("$root/$ASSET_CACHE/index.json",r#"{"assets":[]}"#)?
+        host_message(mut s,.FilesChanged([audio.clone()]))
+        assert s.session.assets.resolve_bytes(clip).is_none()
+    }
+}
+
+test "FilesChanged cache rejects redirected model paths even when the payload matches the digest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/$ASSET_CACHE")?
+        let path = "assets/prop.gltf"
+        let source = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36,
+            "uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+            "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#
+        let hash = std.enc.hex_str(std.hash.blake3(source))
+        let canonical = "$ASSET_CACHE/$hash.gltf"
+        let alias = "$ASSET_CACHE/other.gltf"
+        std.sys.Fs.write_atomic("$root/$alias",source)?
+        std.sys.Fs.symlink("$root/$alias","$root/$canonical")?
+        for file in [alias,canonical.clone()] {
+            let row = CachedAsset {rel_path:path.clone(),source_hash:hash.clone(),cache_path:"",artifact_hash:"",
+                runtime_path:file.clone(),runtime_hash:hash.clone()}
+            std.sys.Fs.write_atomic("$root/$ASSET_CACHE/index.json",std.json.encode(CachedAssets {assets:[move row]}))?
+            assert (try LiveAssetCache.load(root).runtime_bytes(root,path)) is .Err(e) && e.kind == .Invalid
+        }
+        std.sys.Fs.remove("$root/$canonical")?
+        std.sys.Fs.write_atomic("$root/$canonical",source)?
+        let sealed = LiveAssetCache.load(root).runtime_bytes(root,path)?
+        let model = sgl.r3d.load_slice(sealed)?
+        assert model.meshes[0].vertices.any({ v => v.position[1] == 1.0 })
+    }
+}
+
+test "FilesChanged cache on dev startup mounts the previous imported MP3 after a failed edit and skips never-imported assets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let dir = ".mycelium/cache/assets"
+        std.sys.Fs.make_dir_all("$root/$dir")?
+        std.sys.Fs.make_dir_all("$root/assets/sfx")?
+        let path = "assets/sfx/bounce.mp3"
+        let file = "$dir/634d5bd952a69fcb8f02bdc736347dbe94e4d1771b38882769d3d229f67ed626.wav"
+        let wave = std.enc.base64_decode_vec("UklGRigAAABXQVZFZm10IBAAAAABAAEAgLsAAAB3AQACABAAZGF0YQQAAAAAQADA",.Standard)?
+        std.sys.Fs.write_atomic("$root/$file",wave)?
+        let index = "{\"assets\":[{\"rel_path\":\"$path\",\"kind\":\"Audio\",\"cache_path\":\"$file\","
+        index.push(r#""source_hash":"6c5f43a534209ea2f94f847f5ceae939d291dfe4c1c45274bbe2a666b1408914","#)
+        index.push(r#""artifact_hash":"4171c453a0e7452b0428ad3966f904b8d6b1644310cec6ad1ff4698fd3e4a7b2","byte_len":48}]}"#)
+        std.sys.Fs.write_atomic("$root/$dir/index.json",index)?
+        std.sys.Fs.write_atomic("$root/$path","ID3")?
+        let missing = ["assets/empty.ogg","assets/stone.JPEG","assets/bad.glb"]
+        for p in missing { std.sys.Fs.write_atomic("$root/$p","truncated")? }
+        let assets = mycelium.render.AssetSource.new()
+        let cache = LiveAssetCache.load(root)
+        for p in missing {
+            assert cache.install(root,p,mut assets) is .Some(msg) && msg.contains(p)
+            assert assets.resolve_bytes(mycelium.schema.AssetId.from_path(p)).is_none()
+        }
+        assert cache.install(root,path,mut assets).is_none()
+        let bytes = assets.resolve_bytes(mycelium.schema.AssetId.from_path(path)) ?? fail std.sys.io(.NotFound,path)
+        assert sgl.audio.decode_wav(bytes) is .Some(pcm) && pcm.samples[0] > 0.49 && pcm.samples[1] < -0.49
+    }
+}

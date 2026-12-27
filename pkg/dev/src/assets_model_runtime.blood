@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn model_path(path: str, hash: str) -> str {
+    let ext = if std.text.ascii_lower_str(path).ends_with(".glb") { "glb" } else { "gltf" }
+    "$CACHE/$hash.$ext"
+}
+fn valid_model_path(path: str, file: str, hash: str) -> bool {
+    hash.len() == 64 && std.enc.is_lower_hex(hash) && file == model_path(path,hash)
+}
+
+// MMD1 supplies collision spans. A separate client copy survives failed
+// source edits and is byte-identical when the asset needs no conversion.
+fn model_payload(path: str, file: str, hash: str) -> (str,str) fails { Error } {
+    if !valid_model_path(path,file,hash) { fail problem("missing runtime model for $path") }
+    (file.clone(),hash.clone())
+}
+
+// Rewrite only direct buffers[].uri and images[].uri tokens. All other JSON,
+// including animation channels, extension data and extras, stays byte-exact.
+fn embed_uris(src: [u8], uris: std.BTreeMap<str,str>, mut out: Vec<u8>) fails { Error, std.json.Bad } {
+    let json = std.json.Pull.new(src)
+    let start = 0u64
+    json.enter_object()?
+    while json.next_field_key()? is .Some(key) {
+        if !std.json.key_eq(key,"buffers") && !std.json.key_eq(key,"images") { json.skip_value()?; continue }
+        json.enter_array()?
+        while json.next_elem_kind()?.is_some() {
+            json.enter_object()?
+            while json.next_field_key()? is .Some(name) {
+                if !std.json.key_eq(name,"uri") { json.skip_value()?; continue }
+                let at = json.offset()
+                let uri = json.read_str()?
+                let .Some(value) = uris.get_view(uri) else { continue }
+                if out.len()+at-start+value.len()+2 > SOURCE_LIMIT { fail problem("runtime model exceeds cache limit") }
+                out.push_bytes(src[start..at])
+                out.push(34)
+                out.push_str(value)
+                out.push(34)
+                start = json.offset()
+            }
+        }
+    }
+    out.push_bytes(src[start..])
+}
+
+fn runtime_model(bytes: [u8], binary: bool, uris: std.BTreeMap<str,str>, normals: NormalMaps)
+    -> Vec<u8> fails { Error } {
+    // gltf.parse has already checked the GLB header and chunk boundaries.
+    let start = if binary { 20u64 } else { 0u64 }
+    let end = if binary { start+std.bytes.load_u32_le(bytes,12).to_u64() } else { bytes.len }
+    let out = bytes[..start].to_vec()
+    let corrected = if normals.slots.is_empty() { "" } else { normals.apply(bytes[start..end])? }
+    let src: [u8] = if corrected.is_empty() { bytes[start..end] } else { corrected }
+    try {
+        if uris.is_empty() { out.push_bytes(src) } else { embed_uris(src,uris,mut out)? }
+    } catch {
+        std.json.Bad { .. } => fail problem("invalid glTF resources"),
+        _ => ?,
+    }
+    if binary {
+        while out.len()%4 != 0 { out.push(32) }
+        out.put_u32_le(12,(out.len()-start).to_u32())
+        out.push_bytes(bytes[end..])
+        out.put_u32_le(8,out.len().to_u32())
+    }
+    if out.len() > SOURCE_LIMIT { fail problem("runtime model exceeds cache limit") }
+    move out
+}
+
+fn cache_model(root: str, bytes: [u8], binary: bool, uris: std.BTreeMap<str,str>, normals: NormalMaps, mut e: Entry)
+    needs { std.sys.Fs } fails { Error } {
+    let passthrough = normals.slots.is_empty() && e.dependencies.is_empty()
+    let runtime = if passthrough { Vec.new<u8>() } else { runtime_model(bytes,binary,uris,normals)? }
+    let out: [u8] = if passthrough { bytes } else { runtime.view_of() }
+    e.runtime_hash = if passthrough { e.input_hash.clone() } else { asset_hash(out) }
+    e.runtime_path = model_path(e.rel_path,e.runtime_hash)
+    try { std.sys.Fs.write_atomic("$root/${e.runtime_path}",out)? } catch { err => fail io(err) }
+}

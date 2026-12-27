@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+// SGL's external texture path only accepts RGBA8, which loses scene-linear HDR.
+// Use its RGBA16Float bake for both authored shaders and the four built-in patterns.
+// The animation clock is the component's quantized phase, independent of wall time.
+const EMISSION_PATTERNS:str = r#"struct RayEmissionParams { a: vec4f, b: vec4f, pattern: f32 }
+fn ray_emission(uv: vec2f, ctx: RayEmissionContext, p: RayEmissionParams) -> vec3f {
+    let t = p.a.w;
+    let pulse = 0.5 + 0.5 * cos(t * 4.0);
+    var blend = pulse;
+    if p.pattern == 1.0 {
+        let band = fract(uv.y - t * 0.4) - 0.5;
+        blend = exp(-90.0 * band * band) * (0.75 + 0.25 * sin(uv.y * 100.0));
+    } else if p.pattern == 2.0 {
+        let d = uv.x - 0.5 + 0.016 * sin(10.0 * uv.y + 3.0 * t);
+        blend = exp(-abs(d) * 28.0) * (0.75 + 0.25 * pulse);
+    } else if p.pattern == 3.0 {
+        let stripe = (uv.x + uv.y) * 5.0 + t;
+        if stripe - trunc(stripe) >= 0.5 { blend = 1.0 - pulse; }
+    }
+    return mix(p.b.rgb, p.a.rgb, blend) * p.b.w;
+}"#
+
+@derive(Copy,Eq)
+struct EmissionRequest { shader:ShaderVersion, size:[u32;2] }
+@derive(Copy)
+struct Bake { id:sgl.r3d.RayEmissionId, bytes:u64 }
+@derive(Copy)
+struct EmissionSlot {
+    owner:mycelium.schema.EntityId, attempted:Option<EmissionRequest> = .None,
+    live:Option<Bake> = .None, rejected:bool = false, used:bool = false,
+}
+@derive(Copy)
+struct EmissionBinding { material:sgl.r3d.MaterialId, id:sgl.r3d.RayEmissionId, used:bool = false }
+struct Emissions {
+    slots:Vec<EmissionSlot> = [], bound:Vec<EmissionBinding> = [],
+    wanted:Vec<u64> = [], targets:Vec<sgl.r3d.MaterialId> = [],
+    retired:Vec<sgl.r3d.RayEmissionId> = [],
+}
+fn EmissionRequest.compile(request:EmissionRequest,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource)
+    -> Bake needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let id = if request.shader.key.is_none() { s.add_ray_emission_shader(EMISSION_PATTERNS,request.size)? }
+        else { s.add_ray_emission_shader(wgsl(a,request.shader.key)?,request.size)? }
+    errdefer { let _ = try s.remove_ray_emission_shader(id) }
+    let size = s.ray_emission_parameters_layout(id)?.size
+    if size > 64 { fail .Shader(.ParamsTooLarge {size,max:64}) }
+    Bake {id,bytes:size.to_u64()}
+}
+fn Bake.update(b:Bake,mut s:sgl.r3d.Scene,v:mycelium.api.RayEmission3d) fails { sgl.r3d.SceneError } {
+    let data = [0u8;64]
+    if v.shader.is_none() {
+        let tick = std.num.clamp(std.f32.floor(v.phase*30.0),std.i32.MIN.to_f32(),std.i32.MAX.to_f32())
+        let params = [math.Vec4.new(v.color_a.x,v.color_a.y,v.color_a.z,tick/30.0),
+            math.Vec4.new(v.color_b.x,v.color_b.y,v.color_b.z,v.intensity),
+            math.Vec4.new(v.pattern.to_f32(),0.0,0.0,0.0)]
+        shader_params(params,mut data[0..48])
+    } else {
+        shader_params(v.shader_params,mut data)
+    }
+    // SGL compares the exact parameter bytes before marking a bake dirty.
+    s.set_ray_emission_parameters(b.id,data[0..b.bytes])?
+}
+fn Emissions.resolve(mut e:Emissions,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,
+    row:Placed<mycelium.api.RayEmission3d>,mut diagnostics:Vec<ShaderDiagnostic>,mut status:RenderStatus)
+    -> Option<sgl.r3d.RayEmissionId> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let v = row.value
+    let size = if v.shader.is_none() { [64u32;2] }
+        else { [std.num.clamp(v.shader_width,1,512),std.num.clamp(v.shader_height,1,512)] }
+    let revision = if v.shader.is_none() { 0u64 } else { a.revision(v.shader) }
+    let request = EmissionRequest {shader:ShaderVersion {key:v.shader,revision},size}
+    let i = for j in 0..e.slots.len() { if e.slots[j].owner == row.id { break j } } else { e.slots.len() }
+    if i == e.slots.len() { e.slots.push(EmissionSlot {owner:row.id}) }
+    e.slots[i].used = true
+    if e.slots[i].attempted != .Some(request) {
+        e.slots[i].attempted = .Some(request)
+        match try request.compile(mut s,a) {
+            .Err(error) => {
+                diagnostics.push(ShaderDiagnostic {asset:v.shader,error:move error})
+                e.slots[i].rejected = true
+            }
+            .Ok(candidate) => {
+                if e.slots[i].live is .Some(old) { e.retired.push(old.id) }
+                e.slots[i].live = .Some(candidate)
+                e.slots[i].rejected = false
+            }
+        }
+    }
+    if e.slots[i].rejected { status.reject_asset(v.shader,.Shader) }
+    let .Some(bake) = e.slots[i].live else { return .None }
+    if !e.slots[i].rejected { bake.update(mut s,v)? }
+    .Some(bake.id)
+}
+
+fn Emissions.target(mut e:Emissions,id:sgl.r3d.MaterialId) {
+    if e.bound.any({ b => b.used && b.material == id }) || e.targets.contains(id) { return }
+    e.targets.push(id)
+}
+fn Emissions.select(mut e:Emissions,o:Objects,v:mycelium.api.RayEmission3d) {
+    e.targets.clear()
+    for m in o.models {
+        if !m.used || m.emission.is_some() || (!v.target_asset.is_none() && v.target_asset != m.key) ||
+            (!v.target_shader.is_none() && v.target_shader != m.shader) { continue }
+        for id in m.ids.materials {
+            // A dedicated variant may still be queued behind the upload budget.
+            if !m.dedicated && o.kits.items.any({ k => k.id == id && k.shared }) { continue }
+            e.target(id)
+        }
+    }
+    if v.target_shader.is_none() {
+        for k in o.kits.items {
+            if k.key != v.target_asset { continue }
+            if !k.shared && o.models.any({ m => m.emission.is_some() && m.ids.materials.contains(k.id) }) { continue }
+            e.target(k.id)
+        }
+    }
+}
+fn Emissions.bind(mut e:Emissions,mut s:sgl.r3d.Scene,id:sgl.r3d.RayEmissionId) fails { sgl.r3d.SceneError } {
+    for mat in e.targets {
+        let i = for j in 0..e.bound.len() { if e.bound[j].material == mat { break j } } else { e.bound.len() }
+        if i == e.bound.len() || e.bound[i].id != id { s.set_procedural_ray_emission(mat,.Some(id))? }
+        let binding = EmissionBinding {material:mat,id,used:true}
+        if i == e.bound.len() { e.bound.push(binding) } else { e.bound[i] = binding }
+    }
+}
+fn Emissions.retire(mut e:Emissions,mut s:sgl.r3d.Scene) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    // SGL already detaches emission on material removal. Skip stale generational handles.
+    for b in e.bound {
+        if !b.used && (try s.material(b.material)).is_ok() { s.set_procedural_ray_emission(b.material,.None)? }
+    }
+    e.bound.retain({ b => b.used })
+    for item in e.slots {
+        if !item.used && item.live is .Some(old) { e.retired.push(old.id) }
+    }
+    e.slots.retain({ item => item.used })
+    for id in e.retired { s.remove_ray_emission_shader(id)? }
+    e.retired.clear()
+}
+fn RenderBridge.sync_emissions(mut b:RenderBridge,f:Presentation,a:mycelium.render.AssetSource)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    b.emissions.wanted.clear()
+    for i in 0..f.emissions.len() {
+        let v = f.emissions[i].value
+        if v.active && (!v.target_asset.is_none() || !v.target_shader.is_none()) { b.emissions.wanted.push(i) }
+    }
+    // The lowest entity ID with a valid program claims each matching material.
+    b.emissions.wanted.sort_by { x,y => f.emissions[x].id.raw().cmp(f.emissions[y].id.raw()) }
+    for item in mut b.emissions.slots { item.used = false }
+    for binding in mut b.emissions.bound { binding.used = false }
+    for i in 0..b.emissions.wanted.len() {
+        let row = f.emissions[b.emissions.wanted[i]]
+        b.emissions.select(b.objects,row.value)
+        if b.emissions.targets.is_empty() { continue }
+        if b.emissions.resolve(mut b.scene,a,row,mut b.objects.diagnostics,mut b.status)? is .Some(id) {
+            b.emissions.bind(mut b.scene,id)?
+        }
+    }
+    b.emissions.retire(mut b.scene)?
+}

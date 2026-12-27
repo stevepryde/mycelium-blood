@@ -21,6 +21,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fa
 "#)?
         let server = start_host(root, mycelium.protocol.EngineConfig { mcp_port: 0 })?
         defer RunningHost.close(move server)?
+        server.host.launch_thread = .None
         let a = server.host.start_process("client")?
         let b = server.host.start_process("client")?
         assert a.id == "client-1" && b.id == "client-2"
@@ -96,10 +97,12 @@ test "a heartbeat followed by a crash restores the slot checkpoint and exit zero
         child_fixture(t.path())?
         let h = Host.new(t.path(), mycelium.protocol.EngineConfig { watchdog_ms: 7600 }, "", "")?
         defer Host.release(move h)
+        h.launch_thread = .None
         let child = h.start_process("client", "demo")?
         let hello = game_hello()
         hello.pid = child.pid
-        let session = h.attach(hello, false, "")?
+        let first_ticket = h.test_ticket("demo")
+        let session = h.attach(hello, false, first_ticket)?
         h.watchdog_step(true)
         let batch = h.take_outgoing("demo", session.1)?
         let .HeartbeatPing(seq) = batch[1] else { fail problem("missing heartbeat") }
@@ -117,7 +120,8 @@ test "a heartbeat followed by a crash restores the slot checkpoint and exit zero
         let recovered = h.list_processes()[0]
         assert recovered.watchdog_restarts == 1 && recovered.exit_status is .Some(code) && code != "exit 0"
         hello.pid = recovered.pid
-        let second = h.attach(hello, false, "")?
+        assert (try h.attach(hello, false, first_ticket)).is_err()
+        let second = h.attach(hello, false, h.test_ticket("demo"))?
         h.watchdog_step(true)
         let next = h.take_outgoing("demo", second.1)?
         let .HeartbeatPing(ping) = next[1] else { fail problem("missing recovery heartbeat") }
@@ -137,6 +141,7 @@ test "supervised sockets reject missing and wrong PIDs without replacing the gam
         defer std.r#test.TempDir.close(move t)?
         child_fixture(t.path())?
         let server = start_host(t.path(), mycelium.protocol.EngineConfig { mcp_port: 0, watchdog_ms: 7600 })?
+        server.host.launch_thread = .None
         defer RunningHost.close(move server)?
         scope {
             let task = fork { server.run() }
@@ -147,7 +152,7 @@ test "supervised sockets reject missing and wrong PIDs without replacing the gam
                 let addr = server.session.control_addr
                 let hello = game_hello()
                 hello.pid = child.pid
-                let fd = connect_game(addr, "", .Hello(hello.clone()))?
+                let fd = connect_game(addr, "", .BrowserHello { hello: hello.clone(), proof: server.host.test_ticket("demo") })?
                 defer std.sys.Net.close_quiet(move fd)
                 let rx = std.bytes.Bytes.new()
                 assert game_read(fd, mut rx)? is .Welcome
@@ -183,6 +188,7 @@ test "a wedged native process reports its stack when sampling is available" {
         child_fixture(t.path())?
         let h = Host.new(t.path(), mycelium.protocol.EngineConfig {}, "", "")?
         defer Host.release(move h)
+        h.launch_thread = .None
         h.set_watchdog_timeout(20)
         let child = h.start_process("client", "demo")?
         let start = now_ms()

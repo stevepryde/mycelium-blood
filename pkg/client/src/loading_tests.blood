@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client
+
+test "loading identifies the remaining failed preload after each repair" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = Session.new(gpu(),config())?
+        defer s.release()
+        let _ = actor(mut s)?
+        let clip = mycelium.schema.AssetId.from_path("assets/late.mp3")
+        let kit = mycelium.schema.AssetId.from_path("floor.mat.ron")
+        for entry in [mycelium.api.PreloadAsset3d.material(kit),mycelium.api.PreloadAsset3d.audio(clip)] {
+            let id = s.sim.world.spawn(mycelium.schema.EntityFlags.NONE)
+            let row = Vec.zeroed_u8(mycelium.api.PreloadAsset3d.ROW_SIZE)
+            entry.write_bytes(mut row)
+            insert(mut s.sim.world,id,"preload_asset3d",row)
+        }
+        s.assets.put_path("assets/floor.mat.ron",std.slice.to_vec<u8>("(wetness:Some((porosity:0.4)))"))
+        assert encode(mut s,0.5)? == .LoadingGate && s.status().render.failed_uploads == 2
+        assert s.status().render.failed_asset == clip && s.status().render.failed_kind == .Audio
+        s.assets.put_path("assets/late.mp3",mycelium.render.encode_wav_pcm16([0.5f32;128],48000))
+        assert encode(mut s,0.5)? == .LoadingGate && s.status().render.failed_uploads == 1
+        let remaining = s.status().render
+        assert remaining.failed_kind == .Material && s.assets.asset_path(remaining.failed_asset) is .Some(path) && path == "assets/floor.mat.ron"
+        s.assets.put_path("assets/floor.mat.ron",std.slice.to_vec<u8>("(wetness:Some((level:0.7,porosity:0.4)))"))
+        assert encode(mut s,0.5)? == .LoadingGate && !s.is_loading() && s.status().render.failed_asset.is_none()
+        assert s.status().tick == 0 && encode(mut s,0.02)? == .Rendered && s.status().tick == 1 && s.settle_frame(true)
+    }
+}
+
+test "scene changes stop catch-up and present progress on a separate surface before the first cue" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer s.release()
+        let _ = actor(mut s)?
+        s.audio_preloads_per_frame = 2
+        let last = mycelium.schema.AssetId.NONE
+        for i in 0..5 {
+            let id = s.sim.world.spawn(mycelium.schema.EntityFlags.NONE)
+            let key = mycelium.schema.AssetId {value:101+i}
+            let row = Vec.zeroed_u8(mycelium.api.PreloadAsset3d.ROW_SIZE)
+            mycelium.api.PreloadAsset3d.audio(key).write_bytes(mut row)
+            insert(mut s.sim.world,id,"preload_asset3d",row)
+            if i == 4 { last = key; s.assets.put(key,[1,2,3]) }
+            else { s.assets.put(key,mycelium.render.encode_wav_pcm16([0.5f32;1024],48000)) }
+        }
+        let triggered = s.encode_frame([],.None,[],frame(0.25),{ _,_,_,_,mut q => q.request_scene_load() })?
+        assert triggered == .LoadingGate && s.status().tick == 1 && s.is_loading()
+        let target = sgl.r3d.ViewTarget {view_id:93,size:[320,180],format:.Bgra8Unorm}
+        let prior = sgl.gpu_mock.Record.passes()
+        assert s.draw_loading(2,target)
+        let pass = sgl.gpu_mock.Pass {}
+        sgl.gpu_mock.Record.pass(prior,mut pass)
+        assert pass.view_id == 93 && pass.load == 0
+        sgl.gpu_mock.Record.pass(sgl.gpu_mock.Record.passes()-1,mut pass)
+        assert pass.view_id == 93 && pass.load == 1 && pass.draws > 0 && !s.settle_frame(true)
+        assert encode(mut s,0.5)? == .LoadingGate && s.status().render.pending == 3
+        assert encode(mut s,0.5)? == .LoadingGate && s.status().render.pending == 1
+        assert encode(mut s,0.5)? == .LoadingGate && s.status().render.failed_uploads == 1 && s.is_loading()
+        s.assets.put(last,mycelium.render.encode_wav_pcm16([-0.25f32;1024],48000))
+        assert encode(mut s,0.5)? == .LoadingGate && !s.is_loading() && s.status().tick == 1
+        let pcm = [0.0f32;1024]
+        let events = [mycelium.api.PlaySoundEvent {clip:last}]
+        let before = std.perf.heap_allocs()
+        s.audio.sync(s.assets,mycelium.render.Listener3d {},32.0,[],events,0.016)
+        s.mix_offline(mut pcm)
+        assert pcm[1023] == -0.25 && std.perf.heap_allocs() == before
+        assert encode(mut s,1.0/120.0)? == .Rendered && s.status().tick == 1 && s.settle_frame(true)
+        assert encode(mut s,1.0/120.0)? == .Rendered && s.status().tick == 2 && s.settle_frame(true)
+    }
+}
+
+test "standalone setup retries the first input on rollback, warms spawned assets and holds its cue until play" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let c = config()
+        c.setup_tick = true
+        let s = Session.new(gpu(),c)?
+        defer s.release()
+        let actor_id = actor(mut s)?
+        let asset = mycelium.schema.AssetId {value:1}
+        s.assets.put(asset,mycelium.render.encode_wav_pcm16([0.5f32;128],48000))
+        let model = mycelium.schema.AssetId {value:2}
+        // A kit-backed registration defers GPU admission to the actual preload.
+        let part = triangle(0)
+        part.material_key = mycelium.schema.AssetId.from_path("floor.mat.ron")
+        s.assets.put(part.material_key,std.slice.to_vec<u8>("(roughness:0.8)"))
+        s.bridge.register_mesh(model,part)?
+        let taps = [Event.Key {token:.Space,down:true,repeat:false},Event.Key {token:.Space,down:false,repeat:false}]
+        let jump = mycelium.schema.fnv1a_64("jump")
+        let rollback = try s.encode_frame(taps,.None,[],frame(1.0),{ _,_,_,mut v,mut q =>
+            assert v.action_held(0,jump)
+            q.request_scene_load()
+            v.abort_system()
+        })
+        assert rollback is .Err(.InvalidState) && s.status().tick == 0 && s.is_loading()
+        // A trapped system stays disabled until the next logic generation.
+        let fixed = s.sim.world.manifest()
+        let _ = s.sim.apply_module_manifest(fixed)?
+        s.audio_preloads_per_frame = 0
+        let setup = s.encode_frame([],.None,[],frame(0.0),{ _,_,_,v,mut q =>
+            assert v.action_held(0,jump)
+            let .Some(cid) = v.component_id("preload_asset3d") else { assert false; return }
+            for entry in [mycelium.api.PreloadAsset3d.audio(asset),mycelium.api.PreloadAsset3d.model(model)] {
+                let id = q.spawn(mycelium.schema.EntityFlags.NONE)
+                let row = [0u8;24]
+                entry.write_bytes(mut row)
+                q.insert(id,cid,row)
+            }
+            cue(mut q)
+        })?
+        assert setup == .LoadingGate
+        assert s.status().tick == 1
+        assert s.status().render.pending == 1
+        assert s.is_loading() && s.status().render.upload_bytes > 0
+        let pcm = [0.0f32;128]
+        s.mix_offline(mut pcm)
+        assert !pcm.any({ sample => sample != 0.0 })
+        s.audio_preloads_per_frame = 1
+        assert encode(mut s,1.0)? == .LoadingGate && !s.is_loading() && s.status().tick == 1
+        s.mix_offline(mut pcm)
+        assert !pcm.any({ sample => sample != 0.0 })
+        // Materializing the declared model must work after closing the upload budget.
+        s.bridge.budget.max_upload_bytes_per_frame = 0
+        let row = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+        mycelium.api.Mesh3d {asset:model}.write_bytes(mut row)
+        insert(mut s.sim.world,actor_id,"mesh3d",row)
+        assert encode(mut s,1.0/120.0)? == .Rendered && s.settle_frame(true)
+        assert s.status().tick == 1 && s.bridge.instance(actor_id).is_some() && s.status().render.pending == 0
+        s.mix_offline(mut pcm)
+        assert pcm[0] > 0.0 && pcm[127] > 0.0
+        assert s.encode_frame([],.None,[],frame(1.0/120.0),{ _,_,_,v,_ => assert !v.action_held(0,jump) })? == .Rendered
+        assert s.status().tick == 2 && s.settle_frame(true)
+        s.mix_offline(mut pcm)
+        assert !pcm.any({ sample => sample != 0.0 })
+    }
+}
+
+test "a requesting tick draws only the game HUD before chunk admission and cuts the first submitted scene" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = start()?
+        defer s.release()
+        let _ = actor(mut s)?
+        assert encode(mut s,0.0)? == .Rendered && s.settle_frame(true)
+        assert encode(mut s,0.0)? == .Rendered && s.status().render.primary.history_valid && s.settle_frame(true)
+        let chunks = [triangle(0)]
+        let calls = sgl.gpu_mock.Record.passes()
+        let next = s.encode_frame([],.None,chunks,frame(0.25),{ _,_,_,v,mut q =>
+            let .Some(tid) = v.component_id("transform2d") else { assert false; return }
+            let .Some(sid) = v.component_id("sprite2d") else { assert false; return }
+            for screen in [true,false] {
+                let id = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+                let transform = [0u8;24]
+                mycelium.api.Transform2d {position:math.Vec2.new(12.0,18.0)}.write_bytes(mut transform)
+                q.insert(id,tid,transform)
+                let sprite = [0u8;40]
+                mycelium.api.Sprite2d {screen_space:screen}.write_bytes(mut sprite)
+                q.insert(id,sid,sprite)
+            }
+            q.request_scene_load()
+        })?
+        assert next == .LoadingGate && s.is_loading() && sgl.gpu_mock.Record.passes() == calls
+        assert s.status().tick == 1 && s.status().render.chunks == 0
+        let target = frame(0.0).target
+        for i in 0..2 {
+            if i == 1 {
+                assert s.encode_frame([],.None,chunks,frame(1.0),{ _,_,_,_,_ => assert false })? == .LoadingGate
+                assert s.status().render.chunks == 1 && !s.is_loading()
+            }
+            assert s.draw_loading(2,target)
+            let pass = sgl.gpu_mock.Pass {}
+            let index = sgl.gpu_mock.Record.passes()-1
+            sgl.gpu_mock.Record.pass(index,mut pass)
+            let draw = sgl.gpu_mock.Draw {}
+            sgl.gpu_mock.Record.draw(index,0,mut draw)
+            // The fallback bar draws two quads. The game HUD has one screen quad.
+            assert pass.load == 1 && pass.draws == 1 && draw.instances == 1 && !s.settle_frame(true)
+        }
+        for submitted in [false,true] {
+            assert encode(mut s,0.0)? == .Rendered && !s.status().render.primary.history_valid
+            assert s.settle_frame(submitted)
+        }
+        assert encode(mut s,0.0)? == .Rendered && s.status().render.primary.history_valid && s.settle_frame(true)
+    }
+}

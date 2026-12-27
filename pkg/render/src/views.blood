@@ -9,9 +9,24 @@ pub struct AgentView {
     pub camera:Camera3d, pub target:sgl.r3d.ViewTarget, pub active:bool = true,
 }
 pub struct Frame {
+    pub audio:mycelium.render.AudioPreloads = mycelium.render.AudioPreloads {},
     pub encoder:u64, pub target:sgl.r3d.ViewTarget, pub director:Option<Camera3d> = .None,
     pub picking:bool = false, pub loading_gate:bool = false, pub camera2d:Camera2d = Camera2d {},
+    pub hover:Option<Pick> = .None,
     pub elapsed_seconds:f64 = 0.0, pub frame_time_ms:f32 = 16.666666,
+}
+// The pick belongs to the last submitted frame. A world instance can have
+// been replaced since, while the source slot can now name a different object.
+priv fn RenderBridge.highlight(mut b:RenderBridge,hit:Pick) -> Option<sgl.r3d.Outline> fails { sgl.r3d.SceneError } {
+    let instance = hit.instance
+    if hit.entity is .Some(id) && b.instance(id) is .Some(current) { instance = current }
+    else if (try b.scene.instance(instance)).is_err() { return .None }
+    let selection = if b.hover is .Some((old,key)) {
+        if old != instance { b.scene.set_selection(key,[instance])? }
+        key
+    } else { b.scene.add_selection([instance])? }
+    b.hover = .Some((instance,selection))
+    .Some(sgl.r3d.Outline {selection,width:2.0,visible_color:[0.45,0.76,1.0,1.0],hidden_color:[0.45,0.76,1.0,0.25]})
 }
 fn lens(c:Camera3d,origin:mycelium.schema.ChunkCoord,size:f32,viewport:[u32;2]) -> sgl.r3d.Camera {
     let eye = relative(c.pose,origin,size)
@@ -30,16 +45,16 @@ fn new_view(renderer:sgl.r3d.Renderer, target:sgl.r3d.ViewTarget, settings:sgl.r
     sgl.r3d.ViewFrame.new(move v,sgl.r3d.FrameInput.new(move camera),settings,.External(sgl.r3d.PostOutput.texture(target)))
 }
 fn configure(mut v:sgl.r3d.ViewFrame, target:sgl.r3d.ViewTarget, camera:Camera3d, origin:mycelium.schema.ChunkCoord,
-    f:Presentation, frame:Frame, settings:sgl.r3d.Settings, cut:bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    size:f32, lighting:ProbeLighting, frame:Frame, settings:sgl.r3d.Settings, cut:bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     v.view.set_output_format(target.format)?
     v.view.resize(target.size,1.0,settings)?
     if cut { v.view.reset_history() }
-    let input = sgl.r3d.FrameInput.new(lens(camera,origin,f.size,target.size))
+    let input = sgl.r3d.FrameInput.new(lens(camera,origin,size,target.size))
     input.camera_cut = cut
     input.visibility_mask = camera.lens.visibility_mask
     input.elapsed_seconds = frame.elapsed_seconds
     input.frame_time_ms = frame.frame_time_ms
-    illuminate(mut input,f.environment,f.sun)
+    illuminate(mut input,lighting,origin.y.to_f32()*size)
     v.input = move input
     v.settings = settings
     v.output = .External(sgl.r3d.PostOutput.texture(target))
@@ -58,11 +73,11 @@ fn RenderBridge.configure_views(mut b:RenderBridge,f:Presentation,frame:Frame,ag
     if (primary.lens.camera_cut && b.cut_tick != .Some(f.tick)) || b.director != is_director { b.cut = true }
     b.director = is_director
     if primary.lens.camera_cut { b.cut_tick = .Some(f.tick) }
-    configure(mut b.views[0],target,primary,b.render_origin_chunk,f,frame,settings,b.cut)?
-    if b.sky is .Some(id) {
-        let sky = sgl.r3d.Sky.default()
-        sky.layer = .Some(sgl.r3d.SkyLayer {id,parameters:[0u8;96]})
-        b.views[0].input.environment = .Sky(move sky)
+    let lighting = b.resolve_lighting(f,settings)
+    configure(mut b.views[0],target,primary,b.render_origin_chunk,f.size,lighting,frame,settings,b.cut)?
+    if is_director && frame.hover is .Some(hit) {
+        let outline = b.highlight(hit)?
+        b.views[0].input.outline = outline
     }
     let secondary = settings
     secondary.antialiasing = .Smaa
@@ -83,7 +98,8 @@ fn RenderBridge.configure_views(mut b:RenderBridge,f:Presentation,frame:Frame,ag
             b.agent_views[i-1].cut_frame = .Some(b.status.frame)
         }
         if agent.camera.lens.camera_cut { b.agent_views[i-1].cut_tick = .Some(f.tick) }
-        configure(mut b.views[i],agent.target,agent.camera,b.render_origin_chunk,f,frame,secondary,b.agent_views[i-1].cut_frame == .Some(b.status.frame))?
+        configure(mut b.views[i],agent.target,agent.camera,b.render_origin_chunk,f.size,lighting,frame,secondary,
+            b.agent_views[i-1].cut_frame == .Some(b.status.frame))?
         i += 1
     }
     while b.views.len() > i {
