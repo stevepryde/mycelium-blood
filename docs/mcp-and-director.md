@@ -203,6 +203,8 @@ Choose **Select clip**, then drag a range. **Save clip** creates a session bookm
 
 Run `myce dev --web` or use `myce dev --web --no-open` and open the exact printed URL directly in a top-level tab. The host supplies the launch proof once in the page. The tab keeps it in session storage for reloads. Keep the URL private. Use **Reconnect** after a socket interruption. If the proof is missing or refused, return to the connected tab or rerun `myce dev --web` once it disconnects.
 
+For [multiplayer](README.md#local-multiplayer), configure the browser role before launch. The match continues while the panel is open. You can fly, inspect and annotate. Pause, local history, live tuning and teleport are unavailable in a connected match.
+
 Press **Tab** or choose **Director** to open the [shared inbox](../pkg/dev/src/browser_shell.blood). Local play pauses and gameplay input is released. Use the same send, save and newline shortcuts as native. Select a record to edit or reply. **Copy thread** includes replies, the annotation ID and tick.
 
 - **Fly** moves independently with **WASD**, **Q/E**, **Shift** to boost, right-drag or arrows to look, and the wheel to change speed. **Done** holds that view while you work. **Player view** restores the gameplay camera. **Pause game** keeps a local game paused after closing the panel.

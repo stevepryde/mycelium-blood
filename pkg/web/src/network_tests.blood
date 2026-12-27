@@ -27,7 +27,7 @@ test "each browser connection sends a fresh hello before receiving a welcome" {
 }
 
 // Forward a browser hello and the server's admission packets over a memory link.
-fn join_browser(mut s:Session,mut server:mycelium.net.NetServer,source:u64,split:bool)
+fn join_browser(mut s:Session,mut server:mycelium.net.NetServer,source:u64,split:bool,server_ticks:u64 = 1)
     fails { sgl.net.EnvelopeError,sgl.net.SendError } {
     let (client,endpoint) = sgl.net.memory_duplex()
     defer client.release()
@@ -38,18 +38,51 @@ fn join_browser(mut s:Session,mut server:mycelium.net.NetServer,source:u64,split
     let hello = sgl.net.decode_envelope([77,89,67],out[..n.to_u64()])?
     client.send(hello.delivery,hello.payload,20)?
     client.flush(20)
-    server.poll_source(source,mut endpoint,20)
-    server.step({ _,_,_,_,_ => })
-    server.flush_source(source,mut endpoint,20)
-    for event in move client.poll(20) {
-        if move event is .Message {delivery,payload} {
-            let wire = sgl.net.encode_envelope([77,89,67],sgl.net.Envelope {delivery,payload})?
-            assert s.receive(wire) == 0
-            // When spawn lags welcome, prediction must recover the tap from history.
-            if split && s.client.welcome.is_none() {
-                s.advance(20.0,{ _,_,_,_,_ => assert false })
-                assert s.client.welcome.is_some() && s.client.avatar().is_none()
+    for i in 0..server_ticks {
+        let now = 20*(i+1)
+        server.poll_source(source,mut endpoint,now)
+        server.step({ _,_,_,_,_ => })
+        server.flush_source(source,mut endpoint,now)
+        for event in move client.poll(now) {
+            if move event is .Message {delivery,payload} {
+                let wire = sgl.net.encode_envelope([77,89,67],sgl.net.Envelope {delivery,payload})?
+                assert s.receive(wire) == 0
+                // When spawn lags welcome, prediction must recover the tap from history.
+                if split && s.client.welcome.is_none() {
+                    s.advance(20.0,{ _,_,_,_,_ => assert false })
+                    assert s.client.welcome.is_some() && s.client.avatar().is_none()
+                }
             }
+        }
+    }
+}
+
+test "browser joins a populated world when three server ticks arrive before the next frame" {
+    provide { sgl.gpu.Driver,sgl.audio.Driver } {
+        let bundle = mycelium.schema.pack_bundle([])?
+        let .Some(s) = move Session.new(bundle,1,50,32.0,mycelium.schema.InputConfig {},mycelium.schema.default_action_bindings()) else { assert false; return }
+        defer s.release()
+        let server = mycelium.net.NetServer.new(1,50,32.0,mycelium.net.NetConfig {})
+        defer server.release()
+        let transform = server.sim.world.resolve_id("world_transform3d").get()?
+        let row = [0u8;52]
+        let actors = Vec.new<mycelium.schema.EntityId>()
+        for i in 0..163u64 {
+            let actor = server.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            let local = mycelium.api.Transform3d.from_xyz(i.to_f32()/8.0,0.0,0.0)
+            mycelium.api.WorldTransform3d {local}.write_bytes(mut row)
+            assert server.sim.world.insert_raw(actor,transform,row)
+            actors.push(actor)
+        }
+        assert s.connect("Player",mycelium.api.ModuleManifest {}) == 0
+        s.advance(20.0,{ _,_,_,_,_ => })
+        // Drain each server flush into the browser socket, then poll it just once.
+        join_browser(mut s,mut server,0,false,3)?
+        s.advance(20.0,{ _,_,_,_,_ => })
+        assert !s.failed() && s.client.avatar().is_some()
+        for actor in actors {
+            let local = s.client.local_entity(actor).get()?
+            assert s.client.sim.hierarchy.world_pos(local).get()? == server.sim.hierarchy.world_pos(actor).get()?
         }
     }
 }

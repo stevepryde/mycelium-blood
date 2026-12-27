@@ -80,6 +80,8 @@ Run `myce gen` and `myce check` in the game root. `myce gen` refreshes registrat
 
 For a supervised client, start the exported server first, then `myce dev --host-only` and `start_process` with `{"role":"client","name":"client_one"}`. To launch the server role through the host instead, first run `myce export server` and include `"--bundle","export/server/game.bundle"` in the server role’s `args` alongside its port. Select each process explicitly. The process name identifies a supervised instance. Player names go in shell arguments.
 
+For a supervised browser, set the `web` role’s `args` in `engine.ron` to `["--connect","127.0.0.1:8801","--name","Ada"]` before starting the host. Run `myce dev --web`. The supervisor includes the address and the player name in the [Director launch URL](mcp-and-director.md#browser-director). Open it unchanged. An empty argument list starts local play.
+
 For exported builds, run the server executable with `--port 8801` and the native client with `--connect 127.0.0.1:8801 --name Ada`. Append `?connect=127.0.0.1:8801&name=Ada` to the served web URL (merge with existing query parameters). `?name=` alone sets the name parameter without requesting a connection. The web client accepts `ws://` or `wss://` addresses. Game traffic uses a separate port from MCP.
 
 ## Working rules

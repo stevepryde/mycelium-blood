@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.web
 
+// Match the SGL browser host's queue limits for one delivery to Wasm.
+const MAX_SOCKET_EVENTS: u64 = 4096
+const MAX_SOCKET_BYTES: u64 = 4 * 1024 * 1024
+
 struct Bridge { events: Vec<sgl.net.BrowserEvent> = [], frames: Vec<Vec<u8>> = [], queued: u64 = 0 }
 impl sgl.net.BrowserSocket for Bridge {
     fn open(mut b: Bridge, _url: str, _protocol: str) -> bool { true }
@@ -46,7 +50,7 @@ pub fn Session.connect(mut s:Session,name:[u8],game:mycelium.api.ModuleManifest)
 }
 
 pub fn Session.receive(mut s:Session,data:[u8]) -> i32 {
-    if !s.connected || s.io.socket.events.len() >= 4096 { return -1 }
+    if !s.connected || s.io.socket.events.len() >= MAX_SOCKET_EVENTS { return -1 }
     s.io.socket.events.push(.Binary(std.slice.to_vec(data)))
     0
 }
@@ -148,5 +152,10 @@ pub fn Session.advance(mut s:Session,dt:f64,
 fn open_socket() -> Option<sgl.net.BrowserWebSocketClient<Bridge>> {
     let socket = sgl.net.BrowserWebSocketConfig { url:"", identity:sgl.net.WebSocketIdentity {
         magic:[77,89,67], subprotocol:"mycelium.v2" } }
+    // SGL queues the whole bridge before delivering messages. Budget one
+    // host batch per poll plus a fragmented message started in an earlier poll.
+    let .Reliable(lane) = sgl.net.RELIABLE_ORDERED else { return .None }
+    socket.reliable.lanes[lane.index()].inbound_messages = MAX_SOCKET_EVENTS
+    socket.reliable.lanes[lane.index()].inbound_bytes = MAX_SOCKET_BYTES + socket.reliable.max_message_bytes
     .Some(sgl.net.BrowserWebSocketClient.connect(Bridge {},socket) ?? return .None)
 }
