@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+fn visual_scene() -> Simulation {
+    let s = Simulation.new(824,60,.Standalone,32.0)
+    let manifest = mycelium.api.ModuleManifest { procgen_stages:[mycelium.api.ProcGenDescriptor {slug:"rock"}] }
+    assert (try s.apply_module_manifest(manifest)).is_ok()
+    s.configure_visuals(0,0)
+    move s
+}
+fn rock(index:u64,ctx:mycelium.api.ChunkGenCtx,seed:u64,mut out:mycelium.api.ChunkGenOutput) -> bool {
+    let rng = sgl.core.Rng.from_seed(seed)
+    let mesh = mycelium.api.ChunkVisualMesh {
+        material_key:mycelium.schema.AssetId.from_path("assets/rock.mat.ron"),
+        positions:[math.Vec3.ZERO,math.Vec3.Z,math.Vec3.X.scale(rng.f32())],
+        normals:Vec.filled<math.Vec3>(3,math.Vec3.Y), uvs:[math.Vec2.ZERO,math.Vec2.Y,math.Vec2.X], indices:[0,1,2],
+    }
+    out.meshes.push(mycelium.api.ProcMeshData {tag:"ledge",mesh})
+    true
+}
+fn visual_digest(s:Simulation) -> sgl.core.Digest {
+    let h = sgl.core.StateHasher.new()
+    for m in s.visual_meshes {
+        h.write(m.chunk)
+        h.u32(m.lineage.value)
+        h.u64(m.material_key.value)
+        for p in m.positions { h.u32(p.x.to_bits()); h.u32(p.y.to_bits()); h.u32(p.z.to_bits()) }
+        for i in m.indices { h.u32(i) }
+    }
+    h.finish()
+}
+
+@budget(max_heap_allocs:0)
+fn warm_chunk(mut s:Simulation,c:mycelium.schema.ChunkCoord,subject:Option<mycelium.schema.ChunkCoord> = .None) -> bool {
+    s.stream_visuals(c,rock,VISUAL_JOBS_PER_FRAME,subject)
+}
+test "visual chunks share a budget across overlapping eye and subject radii and retarget from a fixed eye" {
+    let s = visual_scene()
+    defer Simulation.release(move s)
+    s.configure_visuals(0,1)
+    let capture = s.fork()
+    defer Simulation.release(move capture)
+    let eye = mycelium.schema.ChunkCoord.ZERO
+    let east = mycelium.schema.ChunkCoord.new(1,0,0)
+    let far = mycelium.schema.ChunkCoord.new(10,2,0)
+    assert s.stream_visuals(eye,rock,2,.Some(east))
+    assert s.visual_meshes.len() == 2 && s.visual_pending() == 10
+    assert s.streamer.state(eye) == .Resident && s.streamer.state(east) == .Resident
+    assert s.stream_visuals(eye,rock,10,.Some(east)) && s.visual_pending() == 0
+    assert capture.stream_visuals(eye,rock,std.u64.MAX,.Some(east))
+    assert visual_digest(s) == visual_digest(capture)
+    let allocations = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    for _ in 0..16 { assert warm_chunk(mut s,eye,.Some(east)) }
+    assert std.perf.heap_allocs() == allocations && std.perf.buffer_copies() == copies
+    assert s.stream_visuals(eye,rock,1,.Some(far)) && s.visual_pending() == 8
+    assert s.streamer.state(far) == .Resident && s.streamer.state(eye) == .Resident
+    assert s.stream_visuals(eye,rock) && s.streamer.state(far) == .Unloaded && s.visual_pending() == 0
+}
+test "visual chunks resume nearest first and match a full capture after the queue drains" {
+    let s = visual_scene()
+    defer Simulation.release(move s)
+    s.configure_visuals(0,2)
+    let capture = s.fork()
+    defer Simulation.release(move capture)
+    let c = mycelium.schema.ChunkCoord.ZERO
+    let digest = s.world.state_digest()
+    assert s.stream_visuals(c,{ _,_,_,_ => false },0) && s.visual_pending() == 25
+    assert s.stream_visuals(c,rock,5) && s.visual_pending() == 20
+    assert s.visual_meshes.len() == 5 && s.visual_meshes[0].chunk == c
+    for mesh in s.visual_meshes {
+        assert mesh.chunk.x.abs() + mesh.chunk.z.abs() <= 1
+    }
+    assert s.stream_visuals(c,rock,VISUAL_JOBS_PER_FRAME) && s.visual_pending() == 4
+    assert s.stream_visuals(c,rock,VISUAL_JOBS_PER_FRAME) && s.visual_pending() == 0
+    assert capture.stream_visuals(c,rock)
+    assert visual_digest(s) == visual_digest(capture) && s.world.state_digest() == digest
+}
+test "visual chunks reject oversized requests and retire unfinished jobs on camera jumps" {
+    let s = visual_scene()
+    defer Simulation.release(move s)
+    let c = mycelium.schema.ChunkCoord.ZERO
+    s.configure_visuals(0,128)
+    assert !s.stream_visuals(c,rock,1) && s.visual_pending() == 0 && s.visual_meshes.is_empty()
+    s.configure_visuals(0,127)
+    assert s.stream_visuals(c,rock,1) && s.visual_pending() == 65024
+    let old = s.visual_meshes[0].lineage
+    let far = mycelium.schema.ChunkCoord.new(500,0,-400)
+    s.configure_visuals(0,1)
+    assert s.stream_visuals(far,rock,1) && s.visual_pending() == 8
+    assert s.visual_meshes.len() == 1 && s.visual_meshes[0].chunk == far
+    assert s.streamer.state(c) == .Unloaded && s.lineage.origin(old).is_none()
+}
+test "visual chunks follow camera travel without mutating gameplay or retaining evicted origins" {
+    let s = visual_scene()
+    defer Simulation.release(move s)
+    let before = s.world.state_digest()
+    let c = mycelium.schema.ChunkCoord.new(-30000,3,490)
+    assert s.stream_visuals(c,rock)
+    assert s.visual_meshes.len() == 1
+    let m = s.visual_meshes[0]
+    assert m.chunk == c && m.material_key == mycelium.schema.AssetId.from_path("assets/rock.mat.ron")
+    assert m.tangents.len() == 3 && m.tangents[0].x == 1.0
+    let id = m.lineage
+    let generation = m.generation
+    let revision = s.visual_revision
+    let digest = visual_digest(s)
+    assert s.lineage.origin(id) is .Some(.ProcGen {chunk,rule_tag,..}) && chunk == c && rule_tag == "ledge"
+    let allocations = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    for _ in 0..16 { assert warm_chunk(mut s,c) }
+    assert std.perf.heap_allocs() == allocations && std.perf.buffer_copies() == copies
+    assert s.visual_revision == revision
+    let fork = s.fork()
+    defer Simulation.release(move fork)
+    assert s.stream_visuals(mycelium.schema.ChunkCoord.new(-29999,3,490),rock)
+    assert s.visual_meshes.len() == 2 && s.streamer.state(c) == .Resident
+    assert s.stream_visuals(mycelium.schema.ChunkCoord.ZERO,rock)
+    assert s.streamer.state(c) == .Unloaded && s.lineage.origin(id).is_none()
+    assert s.visual_meshes.len() == 1 && s.world.state_digest() == before
+    assert fork.visual_revision == revision && visual_digest(fork) == digest && fork.lineage.origin(id).is_some()
+    assert fork.stream_visuals(c,{ _,_,_,_ => false })
+    assert s.stream_visuals(c,rock)
+    assert s.visual_meshes[0].generation > generation && visual_digest(s) == digest
+}
+
+test "visual chunk stamp dispatch preserves the seed stream and admits only changed geometry" {
+    let s = visual_scene()
+    defer Simulation.release(move s)
+    let c = mycelium.schema.ChunkCoord.ZERO
+    let east = mycelium.schema.ChunkCoord.new(1,0,0)
+    s.configure_visuals(0,1)
+    let text = r#"(slug:"kit",stamps:[
+        (key:"ledge",shape:Box3d(center:(1,1,1),half_extents:(1,1,1)),op:RunGenerator(stage_slug:"rock")),
+        (key:"lift",shape:Sphere(center:(16,0,16),radius:4),op:AddHeight(delta_y:2))])"#
+    let _ = s.regions.load_region_ron("kit.region.ron",text,32.0)?
+    assert s.stream_visuals(c,rock)
+    assert s.visual_meshes.len() == 11
+    let neighbor = s.streamer.generation(east)
+    let base = s.visual_meshes[0].positions[2].x
+    let stamped = s.visual_meshes[1].positions[2].x
+    assert base != stamped && s.lineage.origin(s.visual_meshes[1].lineage) is .Some(.RegionStamp {stamp_key,..}) && stamp_key == "ledge"
+    assert s.visual_meshes[2].positions[144].y == 2.0
+    let changed = s.regions.load_region_ron("kit.region.ron",text.replace("delta_y:2","delta_y:6"),32.0)?
+    s.invalidate_visual_chunks(changed)
+    let calls = 0u64
+    assert s.stream_visuals(c,{ index,ctx,seed,mut out =>
+        calls += 1
+        rock(index,ctx,seed,mut out)
+    })
+    assert calls == 2 && s.streamer.generation(east) == neighbor
+    assert s.visual_meshes.len() == 11 && s.visual_meshes[10].positions[144].y == 6.0
+    assert s.visual_meshes[9].positions[2].x == stamped
+}
+test "visual chunk failures preserve the last good generation and reload recovers" {
+    let s = visual_scene()
+    defer Simulation.release(move s)
+    let c = mycelium.schema.ChunkCoord.ZERO
+    assert s.stream_visuals(c,rock)
+    let digest = visual_digest(s)
+    let revision = s.visual_revision
+    s.invalidate_visuals()
+    assert !s.stream_visuals(c,{ index,ctx,seed,mut out =>
+        let _ = rock(index,ctx,seed,mut out)
+        out.meshes[0].mesh.indices[1] = 99
+        true
+    })
+    assert !s.stream_visuals(c,rock)
+    assert s.visual_failure() == .Some(c) && s.visual_pending() == 1
+    assert visual_digest(s) == digest && s.visual_revision == revision
+    s.invalidate_visuals()
+    assert !s.stream_visuals(c,{ _,_,_,_ => false })
+    s.invalidate_visuals()
+    assert s.visual_failure() == .Some(c)
+    assert s.stream_visuals(c,rock,1) && s.visual_revision > revision
+    assert s.visual_failure().is_none() && s.visual_pending() == 0
+    let _ = s.apply_module_manifest(mycelium.api.ModuleManifest {})?
+    assert s.stream_visuals(c,{ _,_,_,_ => false })
+    assert s.visual_meshes.is_empty() && s.streamer.state(c) == .Unloaded
+}
+test "terrain-only chunks respect existing prefab admission and unload when the stamp goes away" {
+    let s = Simulation.new(1,60,.Standalone,32.0)
+    defer Simulation.release(move s)
+    let c = mycelium.schema.ChunkCoord.ZERO
+    let symbols = s.world.symbols()
+    s.prefabs.load_prefab_ron("hut",r#"(slug:"hut")"#,s.descriptors,mut symbols)?
+    let text = r#"(slug:"town",stamps:[
+        (key:"home",shape:Sphere(center:(4,1,4),radius:1),op:SpawnPrefab(prefab:"hut"))])"#
+    let _ = s.regions.load_region_ron("town",text,32.0)?
+    s.regions.admit_stamped_prefabs(c,mut s.prefabs,mut s.world,mut s.lineage)?
+    let digest = s.world.state_digest()
+    assert s.stream_visuals(c,{ _,_,_,_ => false }) && s.streamer.state(c) == .Unloaded
+    let hill = r#"(slug:"hill",stamps:[
+        (key:"lift",shape:Sphere(center:(4,1,4),radius:2),op:Flatten(target_y:3))])"#
+    let changed = s.regions.load_region_ron("hill",hill,32.0)?
+    s.invalidate_visual_chunks(changed)
+    assert s.stream_visuals(c,{ _,_,_,_ => false })
+    assert s.visual_meshes.len() == 1 && s.visual_meshes[0].positions[36].y == 3.0
+    let removed = s.regions.load_region_ron("hill",r#"(slug:"hill",stamps:[])"#,32.0)?
+    s.invalidate_visual_chunks(removed)
+    assert s.stream_visuals(c,{ _,_,_,_ => false }) && s.visual_meshes.is_empty()
+    assert s.world.state_digest() == digest && s.prefabs.instances().len() == 1
+}

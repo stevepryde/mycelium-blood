@@ -35,8 +35,10 @@ fn Surfaces.add(mut s: Surfaces, m: mycelium.api.ChunkVisualMesh) fails { sgl.ph
 fn generated(slug: str, chunk: mycelium.schema.ChunkCoord, tag: str, seed: u64) -> OriginKind {
     .ProcGen { stage_slug: slug.clone(), chunk, rule_tag: tag.clone(), instance_seed: seed }
 }
-fn run_stage<T: mycelium.api.LogicModule>(mut out: EvaluatedChunk, mut surfaces: Surfaces, mut lineage: LineageTable,
-    module: T, index: u64, slug: str, world_seed: u64, size: f32, stamp: Option<view IndexedStamp>) fails { sgl.physics.SurfaceError, LineageOverflow } {
+fn run_stage(mut out: EvaluatedChunk, mut surfaces: Surfaces, mut lineage: LineageTable,
+    generate: (u64, mycelium.api.ChunkGenCtx, u64, mut mycelium.api.ChunkGenOutput) -> bool,
+    index: u64, slug: str, world_seed: u64, size: f32, stamp: Option<view IndexedStamp>)
+    fails { sgl.physics.SurfaceError, LineageOverflow, StageFailed } {
     let chunk = out.chunk
     let seed = derive_chunk_stage_seed(world_seed,slug,chunk)
     let stamp_id: Option<mycelium.schema.LineageId> = .None
@@ -47,9 +49,9 @@ fn run_stage<T: mycelium.api.LogicModule>(mut out: EvaluatedChunk, mut surfaces:
         seed = sgl.core.derive_stream_seed(world_seed,std.bytes.load_u64_le(key.finish().bytes,0),a,b)
         stamp_id = .Some(lineage.register(stamp_origin(s,slug))?)
     }
-    let ctx = mycelium.api.ChunkGenCtx { world_seed, chunk, chunk_size: size, rng: sgl.core.Rng.from_seed(seed) }
+    let ctx = mycelium.api.ChunkGenCtx.seeded(world_seed,chunk,size,seed)
     let data = mycelium.api.ChunkGenOutput {}
-    module.generate(index,mut ctx,mut data)
+    if !generate(index,ctx,seed,mut data) { fail StageFailed {} }
     let n = data.height_grid_resolution.to_u64()
     if n > 0 || !data.height_samples.is_empty() {
         if n < 2 || n*n != data.height_samples.len() { fail .Grid }
@@ -92,8 +94,12 @@ fn run_stage<T: mycelium.api.LogicModule>(mut out: EvaluatedChunk, mut surfaces:
         mesh.lineage = if stamp_id is .Some(value) { value } else { lineage.register(generated(slug,chunk,m.tag,seed))? }
         mesh.chunk = chunk
         mesh.generation = out.generation
-        if mesh.indices.len()%3 != 0 || mesh.indices.any({ i => i.to_u64() >= mesh.positions.len() }) { fail .Indices }
-        if mesh.positions.any({ p => !p.is_finite() }) { fail .NotFinite }
+        if mesh.indices.is_empty() || mesh.indices.len()%3 != 0 || mesh.indices.any({ i => i.to_u64() >= mesh.positions.len() }) { fail .Indices }
+        for n_vertices in [mesh.normals.len(),mesh.uvs.len(),mesh.colors.len()] {
+            if n_vertices != 0 && n_vertices != mesh.positions.len() { fail .Indices }
+        }
+        if mesh.positions.any({ p => !p.is_finite() }) || mesh.normals.any({ n => !n.is_finite() }) ||
+            mesh.uvs.any({ uv => !uv.is_finite() }) { fail .NotFinite }
         if stamp is .Some(s) {
             retain_triangles(mut mesh,s.stamp.shape,size)
             if mesh.indices.is_empty() { continue }
@@ -188,11 +194,31 @@ fn finish_terrain(mut out: EvaluatedChunk, size: f32) fails { sgl.physics.Surfac
 /// The module supplies both the stage descriptors and their declaration-index dispatch.
 pub fn evaluate_chunk<T: mycelium.api.LogicModule>(world_seed: u64, chunk: mycelium.schema.ChunkCoord, chunk_size: f32, generation: u64,
     stages: T, regions: RegionRegistry, mut lineage: LineageTable) -> EvaluatedChunk fails { sgl.physics.SurfaceError, LineageOverflow } {
+    let manifest = stages.manifest()
+    try {
+        evaluate_chunk_with(world_seed,chunk,chunk_size,generation,manifest.procgen_stages,regions,mut lineage,
+            { index,ctx,_,mut data =>
+                let state = ctx
+                stages.generate(index,mut state,mut data)
+                true
+            })?
+    } catch {
+        StageFailed {} => fail .Grid,
+        _ => ?,
+    }
+}
+
+@derive(Copy)
+pub struct StageFailed {}
+
+/// Host dispatch receives the exact RNG seed, including the stamp-specific domain.
+pub fn evaluate_chunk_with(world_seed: u64, chunk: mycelium.schema.ChunkCoord, chunk_size: f32, generation: u64,
+    descriptors: [mycelium.api.ProcGenDescriptor], regions: RegionRegistry, mut lineage: LineageTable,
+    generate: (u64, mycelium.api.ChunkGenCtx, u64, mut mycelium.api.ChunkGenOutput) -> bool)
+    -> EvaluatedChunk fails { sgl.physics.SurfaceError, LineageOverflow, StageFailed } {
     if !chunk_size.is_finite() || chunk_size <= 0.0 { fail .Grid }
     let count = lineage.len()
     errdefer lineage.rollback(count)
-    let manifest = stages.manifest()
-    let descriptors = manifest.procgen_stages
     let order = Vec.with_capacity<u64>(descriptors.len())
     for i in 0..descriptors.len() { order.push(i) }
     order.sort_by { i,j =>
@@ -203,7 +229,7 @@ pub fn evaluate_chunk<T: mycelium.api.LogicModule>(world_seed: u64, chunk: mycel
     let out = EvaluatedChunk { chunk, generation }
     let surfaces = Surfaces {}
     for i in order {
-        run_stage(mut out,mut surfaces,mut lineage,stages,i,descriptors[i].slug,world_seed,chunk_size,.None)?
+        run_stage(mut out,mut surfaces,mut lineage,generate,i,descriptors[i].slug,world_seed,chunk_size,.None)?
     }
     for s in regions.stamps_for_chunk(chunk) {
         match s.stamp.op {
@@ -225,15 +251,31 @@ pub fn evaluate_chunk<T: mycelium.api.LogicModule>(world_seed: u64, chunk: mycel
             },
             .RunGenerator(slug) => {
                 for i in order {
-                    if descriptors[i].slug == slug { run_stage(mut out,mut surfaces,mut lineage,stages,i,slug,world_seed,chunk_size,.Some(s))? }
+                    if descriptors[i].slug == slug { run_stage(mut out,mut surfaces,mut lineage,generate,i,slug,world_seed,chunk_size,.Some(s))? }
                 }
             },
             _ => terrain_stamp(mut out,s,chunk_size,mut lineage)?,
         }
     }
     finish_terrain(mut out,chunk_size)?
+    // Assign after clipping and stamping. Sibling parts may share both origin and material.
+    for i in 0..out.visual_meshes.len() { out.visual_meshes[i].part_index = i }
     if !surfaces.indices.is_empty() {
         out.static_mesh = .Some(sgl.physics.TriangleSet.new(surfaces.positions,surfaces.indices,surfaces.ids)?)
     }
     out
+}
+
+/// Without a base stage, only terrain edits can synthesize geometry, and
+/// terrain_stamp initializes an empty height grid only on the ground layer.
+fn RegionRegistry.has_visual_terrain(r:RegionRegistry,c:mycelium.schema.ChunkCoord) -> bool {
+    if c.y != 0 { return false }
+    let .Some(refs) = r.index.get_view(c) else { return false }
+    for pair in refs.view_of() {
+        match r.regions[pair.0].stamps[pair.1].op {
+            .SpawnPrefab { .. } | .ClearScatter(_) | .OverrideDensity { .. } | .RunGenerator(_) => {},
+            _ => return true,
+        }
+    }
+    false
 }

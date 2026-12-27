@@ -71,3 +71,5 @@ Durable architectural decisions for Mycelium Engine for Blood (ported from [myce
   *Why:* A hot reload, an inbox refresh or a second client opening a project must never send work on its own. Replies must return to the thread that asked the question.
 - **D-42** Import MP3 and Ogg through FFmpeg into the same PCM artifacts used by WAV. Resolve material maps and bake validated KTX2 mip chains at import. Frozen captures carry only the referenced asset graph, including explicit preload and kit dependencies.
   *Why:* Native games, web exports and capture workers need the same bytes without runtime access to an importer or the source checkout.
+- **D-43** A simulation owns a bounded visual stream. The camera and an optional shot subject share a nearest-first queue. A visual generation can replace geometry and its origin records without spawning entities or rebuilding authoritative colliders.
+  *Why* A fork, history preview or agent camera can travel independently of the player. Equal generation counters in two snapshots can describe different surfaces, so a generated part also carries a digest of its immutable rendering data.

@@ -105,9 +105,39 @@ pub fn RegionRegistry.reload_region_ron(mut r: RegionRegistry,file: str,text: st
     mut prefabs: PrefabRegistry,mut world: mycelium.ecs.World,mut lineage: LineageTable) -> Vec<mycelium.schema.ChunkCoord> fails { Error } {
     let next = r.clone()
     let changed = next.load_region_ron(file,text,chunk_size)?
+    r.apply_regions(move next,changed,chunk_size,mut prefabs,mut world,mut lineage)?
+    changed
+}
+
+/// Remove the file's stamps and free its slug atomically. Rebuild the affected
+/// cell lists from the old registry, retaining the order of surviving entries.
+pub fn RegionRegistry.remove_region(mut r:RegionRegistry,file:str,mut prefabs:PrefabRegistry,
+    mut world:mycelium.ecs.World,mut lineage:LineageTable) -> Vec<mycelium.schema.ChunkCoord> fails { Error } {
+    let index = for i in 0..r.regions.len() {
+        if r.regions[i].file == file { break i }
+    } else { return [] }
+    let next = r.clone()
+    next.regions.retain({ area => area.file != file })
+    let changed = Vec.new<mycelium.schema.ChunkCoord>()
+    for c in r.index.keys_view() {
+        let .Some(refs) = next.index.remove(c) else { continue }
+        let count = refs.len()
+        refs.retain({ pair => pair.0 != index })
+        if refs.len() < count { changed.push(c) }
+        for i in 0..refs.len() {
+            let (slot,stamp) = refs[i]
+            if slot > index { refs[i] = (slot-1,stamp) }
+        }
+        if !refs.is_empty() { next.index.insert(c,move refs) }
+    }
+    changed.sort()
+    r.apply_regions(move next,changed,world.chunk_size(),mut prefabs,mut world,mut lineage)?
+    changed
+}
+fn RegionRegistry.apply_regions(mut r:RegionRegistry,move next:RegionRegistry,changed:[mycelium.schema.ChunkCoord],
+    chunk_size:f32,mut prefabs:PrefabRegistry,mut world:mycelium.ecs.World,mut lineage:LineageTable) fails { Error } {
     let resident = Vec.new<mycelium.schema.ChunkCoord>()
     for c in changed { if r.admitted.contains(c) { resident.push(c) } }
     if !resident.is_empty() { reconcile(next,resident,chunk_size,mut prefabs,mut world,mut lineage)? }
     r = move next
-    changed
 }

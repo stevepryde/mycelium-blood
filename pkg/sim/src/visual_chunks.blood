@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+/// Match the default number of chunk uploads per live frame (REN-4).
+pub const VISUAL_JOBS_PER_FRAME: u64 = 16
+
+struct VisualChunks {
+    stages: Vec<mycelium.api.ProcGenDescriptor> = [],
+    anchors: Option<(mycelium.schema.ChunkCoord,mycelium.schema.ChunkCoord)> = .None,
+    persistent_origins: u64 = 0,
+    failure: Option<mycelium.schema.ChunkCoord> = .None,
+}
+
+pub fn Simulation.visual_pending(s:Simulation) -> u64 { s.streamer.queued_count() }
+pub fn Simulation.visual_failure(s:Simulation) -> Option<mycelium.schema.ChunkCoord> { s.visuals.failure }
+
+pub fn Simulation.configure_visuals(mut s:Simulation,sim_radius:u32,render_radius:u32) {
+    s.streamer.configure_radii(sim_radius,render_radius)
+    s.visuals.anchors = .None
+}
+
+pub fn Simulation.invalidate_visuals(mut s:Simulation) {
+    s.streamer.invalidate_all()
+    s.visuals.anchors = .None
+}
+
+pub fn Simulation.invalidate_visual_chunks(mut s:Simulation,coords:[mycelium.schema.ChunkCoord]) {
+    if coords.is_empty() { return }
+    s.streamer.invalidate_chunks(coords)
+    s.visuals.anchors = .None
+}
+
+/// Stream only presentation data. The authoritative prefab and collider
+/// lifetimes are independent of where the Director camera travels.
+/// A successful pass may leave jobs for the next frame. Isolated captures
+/// drain the entire queue by omitting max_jobs. A directed camera and its
+/// subject share a queue, so overlapping chunks cost only one job.
+pub fn Simulation.stream_visuals(mut s:Simulation,anchor:mycelium.schema.ChunkCoord,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    max_jobs:u64 = std.u64.MAX,subject:Option<mycelium.schema.ChunkCoord> = .None) -> bool {
+    let rebind = s.visuals.persistent_origins != s.lineage.len()
+    let anchors = (anchor,subject ?? anchor)
+    let same = s.visuals.anchors == .Some(anchors)
+    let blocked = same && s.visuals.failure.is_some()
+    if same && !rebind && (blocked || s.visual_pending() == 0) { return !blocked }
+    if !same {
+        if !s.streamer.update_visual_anchor(anchor,s.regions,!s.visuals.stages.is_empty(),subject) { return false }
+        if s.visual_pending() == 0 { s.visuals.failure = .None }
+        // A deferred retry must not latch the previous failure on this anchor.
+        s.visuals.anchors = if max_jobs == 0 && s.visuals.failure.is_some() { .None } else { .Some(anchors) }
+    }
+    s.visuals.persistent_origins = s.lineage.len()
+    let before = s.visual_meshes.len()
+    let incoming = Vec.new<mycelium.world.OriginKind>()
+    let scratch = Vec.new<u8>()
+    let remaining = if blocked { 0u64 } else { max_jobs }
+    while remaining > 0 {
+        let .Some(job) = s.streamer.pop_next_queued() else { break }
+        remaining -= 1
+        if !s.streamer.mark_generating(job) { return false }
+        // A failed dispatch never publishes the partial chunk. Keep the
+        // previous generation visible and allow retries after a reload.
+        let local = mycelium.world.LineageTable.new()
+        let result = mycelium.world.evaluate_chunk_with(s.seed,job.chunk,s.world.chunk_size(),job.generation,
+            s.visuals.stages,s.regions,mut local,generate) ?? {
+            s.streamer.invalidate_chunks([job.chunk])
+            s.visuals.failure = .Some(job.chunk)
+            break
+        }
+        if !s.streamer.mark_meshing(job) || !s.streamer.mark_admitting(job) || !s.streamer.admit_chunk(job) { return false }
+        s.visuals.failure = .None
+        for mesh in move result.visual_meshes {
+            let .Some(origin) = local.origin(mesh.lineage) else { return false }
+            mesh.identify_surface(mut scratch)
+            incoming.push(origin.to_owned())
+            s.visual_meshes.push(move mesh)
+        }
+    }
+    let streamer = s.streamer
+    s.visual_meshes.retain({ m =>
+        streamer.state(m.chunk) != .Unloaded && (streamer.state(m.chunk) != .Resident || streamer.generation(m.chunk) == m.generation)
+    })
+    let changed = !incoming.is_empty() || before != s.visual_meshes.len()
+    if changed || (rebind && !s.visual_meshes.is_empty()) {
+        let remapped = s.lineage.bind_visuals(mut s.visual_meshes.view_of_mut(),move incoming) ?? return false
+        if changed || remapped { s.visual_revision += 1 }
+    }
+    s.visuals.failure.is_none()
+}

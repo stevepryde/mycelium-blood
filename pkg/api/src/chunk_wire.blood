@@ -22,7 +22,11 @@ fn ChunkWriter.xyzw(mut w:ChunkWriter,v:math.Vec4) {
 }
 fn ChunkWriter.mesh(mut w:ChunkWriter,m:ChunkVisualMesh) {
     w.small(m.chunk.x.to_u32()); w.small(m.chunk.y.to_u32()); w.small(m.chunk.z.to_u32())
-    w.word(m.generation); w.small(m.lineage.value); w.word(m.material_key.value)
+    w.word(m.generation); w.small(m.lineage.value)
+    w.surface(m)
+}
+fn ChunkWriter.surface(mut w:ChunkWriter,m:ChunkVisualMesh) {
+    w.word(m.material_key.value)
     w.word(m.positions.len())
     for v in m.positions { w.xyz(v) }
     w.word(m.normals.len())
@@ -39,6 +43,19 @@ fn ChunkWriter.mesh(mut w:ChunkWriter,m:ChunkVisualMesh) {
     w.small(m.roughness.to_bits()); w.small(m.metallic.to_bits())
     w.small(m.uv_scale.x.to_bits()); w.small(m.uv_scale.y.to_bits()); w.small(m.alpha_cutoff.to_bits())
     w.flag(m.double_sided); w.flag(m.alpha_masked); w.flag(m.emits_into_gi); w.flag(m.ray_displacement)
+}
+fn surface_revision(data:[u8]) -> u64 {
+    std.bytes.load_u64_le(sgl.core.Digest.hash_bytes(data).bytes,0)
+}
+/// Fingerprint the final, immutable surface once, before lineage rebinding.
+/// The host reuses one packing buffer across all meshes in a generation pass.
+pub fn ChunkVisualMesh.identify_surface(mut m:ChunkVisualMesh,mut scratch:Vec<u8>) {
+    let w = ChunkWriter {data:std.mem.replace(mut scratch,Vec.new<u8>())}
+    w.data.clear()
+    w.data.reserve(m.estimated_byte_size()+128)
+    w.surface(m)
+    m.content_revision = surface_revision(w.data)
+    scratch = move w.data
 }
 fn ChunkWriter.collider(mut w:ChunkWriter,c:sgl.physics.Collider<math.Vec3>) {
     w.word(c.id)
@@ -79,4 +96,165 @@ pub fn ChunkGenOutput.encode(out:ChunkGenOutput) -> Vec<u8> {
     for c in out.static_colliders { w.collider(c) }
     w.flag(out.nav_from_meshes)
     w.data
+}
+
+/// The clip worker needs the host-assigned part index. HOT-1 stage output
+/// precedes evaluation, so only standalone meshes carry this suffix.
+pub fn ChunkVisualMesh.encode(m:ChunkVisualMesh) -> Vec<u8> {
+    let w = ChunkWriter {}
+    w.mesh(m)
+    w.word(m.part_index)
+    w.data
+}
+
+// Divide before comparing so even a forged u64 length cannot wrap the byte size.
+fn chunk_count(mut b:std.bytes.Reader,width:u64) -> Option<u64> {
+    let n = b.u64_le()?
+    if n > b.remaining()/width { return .None }
+    .Some(n)
+}
+fn chunk_text(mut b:std.bytes.Reader) -> Option<str> {
+    let n = b.u64_le()?
+    let text = std.bytes.to_str(b.take(n)?) ?? return .None
+    .Some(move text)
+}
+fn chunk_float(mut b:std.bytes.Reader) -> Option<f32> {
+    let v = std.f32.from_bits(b.u32_le()?)
+    if !v.is_finite() { return .None }
+    .Some(v)
+}
+fn chunk_xy(mut b:std.bytes.Reader) -> Option<math.Vec2> {
+    let v = get_vec2(b.take(8)?,0)
+    if !v.is_finite() { return .None }
+    .Some(v)
+}
+fn chunk_xyz(mut b:std.bytes.Reader) -> Option<math.Vec3> {
+    let v = get_vec3(b.take(12)?,0)
+    if !v.is_finite() { return .None }
+    .Some(v)
+}
+fn chunk_xyzw(mut b:std.bytes.Reader) -> Option<math.Vec4> {
+    let v = get_vec4(b.take(16)?,0)
+    if !v.is_finite() { return .None }
+    .Some(v)
+}
+fn chunk_mesh(mut b:std.bytes.Reader) -> Option<ChunkVisualMesh> {
+    let m = ChunkVisualMesh {
+        chunk:get_chunk(b.take(12)?,0), generation:b.u64_le()?,
+        lineage:mycelium.schema.LineageId { value:b.u32_le()? }, material_key:get_asset(b.take(8)?,0),
+    }
+    let positions = chunk_count(mut b,12)?
+    m.positions.reserve(positions)
+    for _ in 0..positions { m.positions.push(chunk_xyz(mut b)?) }
+    let normals = chunk_count(mut b,12)?
+    m.normals.reserve(normals)
+    for _ in 0..normals { m.normals.push(chunk_xyz(mut b)?) }
+    let uvs = chunk_count(mut b,8)?
+    m.uvs.reserve(uvs)
+    for _ in 0..uvs { m.uvs.push(chunk_xy(mut b)?) }
+    let tangents = chunk_count(mut b,16)?
+    m.tangents.reserve(tangents)
+    for _ in 0..tangents { m.tangents.push(chunk_xyzw(mut b)?) }
+    let colors = chunk_count(mut b,4)?
+    m.colors.reserve(colors)
+    for _ in 0..colors {
+        let c = b.take(4)?
+        m.colors.push([c[0],c[1],c[2],c[3]])
+    }
+    let indices = chunk_count(mut b,4)?
+    m.indices.reserve(indices)
+    for _ in 0..indices { m.indices.push(b.u32_le()?) }
+    m.base_color = chunk_xyzw(mut b)?
+    m.emissive = chunk_xyz(mut b)?
+    m.roughness = chunk_float(mut b)?
+    m.metallic = chunk_float(mut b)?
+    m.uv_scale = chunk_xy(mut b)?
+    m.alpha_cutoff = chunk_float(mut b)?
+    m.double_sided = b.bool()?
+    m.alpha_masked = b.bool()?
+    m.emits_into_gi = b.bool()?
+    m.ray_displacement = b.bool()?
+    .Some(move m)
+}
+pub fn ChunkVisualMesh.decode(data:[u8]) -> Option<ChunkVisualMesh> {
+    let b = std.bytes.Reader.new(data)
+    let m = chunk_mesh(mut b)?
+    m.part_index = b.u64_le()?
+    if !b.is_empty() { return .None }
+    // Exclude the coordinate, generation and lineage prefix and part index suffix.
+    m.content_revision = surface_revision(data[24..data.len()-8])
+    .Some(move m)
+}
+
+fn chunk_nonnegative(mut b:std.bytes.Reader) -> Option<f32> {
+    let v = chunk_float(mut b)?
+    if v < 0.0 { return .None }
+    .Some(v)
+}
+fn chunk_shape(mut b:std.bytes.Reader) -> Option<sgl.physics.Shape<math.Vec3>> {
+    match b.u8()? {
+        0 => {
+            let h = chunk_xyz(mut b)?
+            if h.x < 0.0 || h.y < 0.0 || h.z < 0.0 { return .None }
+            .Some(.Box(h))
+        },
+        1 => .Some(.Ball(chunk_nonnegative(mut b)?)),
+        2 => .Some(.Capsule { half_axis:chunk_xyz(mut b)?, radius:chunk_nonnegative(mut b)? }),
+        3 => {
+            // SGL hulls store up to sixteen already-rotated support points.
+            let n = b.u64_le()?
+            let points = [math.Vec3.ZERO;16]
+            if n == 0 || n > points.len() { return .None }
+            for i in 0..n { points[i] = chunk_xyz(mut b)? }
+            .Some(.Convex(sgl.physics.Convex.hull(points[..n],math.Quat.IDENTITY)))
+        },
+        _ => .None,
+    }
+}
+fn chunk_collider(mut b:std.bytes.Reader) -> Option<sgl.physics.Collider<math.Vec3>> {
+    let id = b.u64_le()?
+    let shape = chunk_shape(mut b)?
+    let c = sgl.physics.Collider.new(id,shape,chunk_xyz(mut b)?)
+    c.kind = match b.u8()? { 0 => .Solid, 1 => .OneWay, 2 => .Sensor, _ => return .None }
+    if c.kind == .OneWay && !(shape is .Box(_)) { return .None }
+    c.layers = b.u32_le()?
+    if b.bool()? {
+        if c.kind == .OneWay || !(shape is .Box(_)) { return .None }
+        // Cut.new requires a nonzero 3D normal parallel to a coordinate plane.
+        let n = chunk_xyz(mut b)?
+        if n == math.Vec3.ZERO || (n.x != 0.0 && n.y != 0.0 && n.z != 0.0) { return .None }
+        c.cut = .Some(sgl.physics.Cut.new(n,chunk_float(mut b)?))
+    }
+    c.velocity = chunk_xyz(mut b)?
+    c.push = match b.u8()? { 0 => .Rigid, 1 => .Soft(chunk_nonnegative(mut b)?), _ => return .None }
+    .Some(c)
+}
+
+/// Decode one complete HOT-1 stage result. Variable-size records are appended
+/// only after the reader has consumed their payload.
+pub fn ChunkGenOutput.decode(data:[u8]) -> Option<ChunkGenOutput> {
+    let b = std.bytes.Reader.new(data)
+    let out = ChunkGenOutput { height_grid_resolution:b.u32_le()? }
+    let samples = chunk_count(mut b,6)?
+    out.height_samples.reserve(samples)
+    for _ in 0..samples {
+        out.height_samples.push(TerrainSample { height:chunk_float(mut b)?, material_id:b.u16_le()? })
+    }
+    for _ in 0..chunk_count(mut b,68)? {
+        let tag = chunk_text(mut b)?
+        let prefab_or_asset = chunk_text(mut b)?
+        let local_position = chunk_xyz(mut b)?
+        let q = chunk_xyzw(mut b)?
+        out.scatter.push(ScatterPlacement { tag,prefab_or_asset,local_position,
+            rotation:math.Quat.from_xyzw(q.x,q.y,q.z,q.w),scale:chunk_xyz(mut b)?,
+            instance_seed:b.u64_le()?,lod_group:b.u32_le()? })
+    }
+    for _ in 0..chunk_count(mut b,142)? {
+        out.meshes.push(ProcMeshData { tag:chunk_text(mut b)?,mesh:chunk_mesh(mut b)?,
+            walkable_collider:b.bool()?,nav_walkable:b.bool()? })
+    }
+    for _ in 0..chunk_count(mut b,44)? { out.static_colliders.push(chunk_collider(mut b)?) }
+    out.nav_from_meshes = b.bool()?
+    if !b.is_empty() { return .None }
+    .Some(move out)
 }

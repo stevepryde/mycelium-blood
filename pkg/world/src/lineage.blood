@@ -16,6 +16,8 @@ pub struct LineageRemap {
     priv insertion: u64, priv entry: u64,
 }
 pub struct LineageTable {
+    // Camera travel must neither renumber gameplay IDs nor retain every visited chunk.
+    priv visuals: Map<u32,LineageRecord> = Map.new<u32,LineageRecord>(),
     priv changes: Vec<LineageRemap> = [],
     priv slots: Map<u32,u64> = Map.new<u32,u64>(),
     priv entries: Vec<LineageRecord> = [LineageRecord { id: mycelium.schema.LineageId.DYNAMIC, origin: .Dynamic }],
@@ -58,8 +60,8 @@ fn next_slot(value: u32) -> u32 { if value == std.u32.MAX { 1 } else { value+1 }
 pub fn LineageTable.id_for(t: LineageTable,origin: OriginKind) -> Option<mycelium.schema.LineageId> {
     if origin is .Dynamic { return .Some(mycelium.schema.LineageId.DYNAMIC) }
     let value = home_slot(canonical(origin))
-    while t.slots.lookup(value) is .Some(i) {
-        if t.entries[i].origin == origin { return .Some(t.entries[i].id) }
+    while t.get(mycelium.schema.LineageId { value }) is .Some(rec) {
+        if rec.origin == origin { return .Some(rec.id) }
         value = next_slot(value)
     }
     .None
@@ -141,7 +143,8 @@ pub fn LineageTable.register_canonical_batch(mut t: LineageTable,origins: [Origi
 }
 pub fn LineageTable.get(t: LineageTable, id: mycelium.schema.LineageId) -> Option<view LineageRecord> {
     if id.value == 0 { return t.entries.get_view(0) }
-    t.entries.get_view(t.slots.lookup(id.value)?)
+    if t.slots.lookup(id.value) is .Some(index) { return t.entries.get_view(index) }
+    t.visuals.get_view(id.value)
 }
 pub fn LineageTable.origin(t: LineageTable, id: mycelium.schema.LineageId) -> Option<view OriginKind> {
     let r = t.get(id)?
@@ -164,4 +167,32 @@ fn LineageTable.rollback(mut t: LineageTable, count: u64) {
         t.entries.truncate(insertion)
     }
 }
-pub fn LineageTable.clear(mut t: LineageTable) { t.rollback(1) }
+pub fn LineageTable.clear(mut t: LineageTable) { t.rollback(1); t.visuals.clear() }
+
+/// Keep only resident mesh origins. Persistent records have first claim on
+/// their slots. Ordering the remaining requests makes collisions independent
+/// of the direction of camera travel.
+pub fn LineageTable.bind_visuals(mut t:LineageTable,mut meshes:[mycelium.api.ChunkVisualMesh],move incoming:Vec<OriginKind>) -> Option<bool> {
+    let remapped = false
+    let origins = Vec.with_capacity<OriginKind>(meshes.len())
+    for i in 0..meshes.len()-incoming.len() {
+        let old = t.visuals.get_view(meshes[i].lineage.value)?
+        origins.push(old.origin.clone())
+    }
+    for origin in move incoming { origins.push(move origin) }
+    let order = Vec.with_capacity<u64>(meshes.len())
+    for i in 0..meshes.len() { order.push(i) }
+    order.sort_by { a,b => origins[a].cmp(origins[b]) }
+    t.visuals.clear()
+    for i in order {
+        let value = home_slot(canonical(origins[i]))
+        while t.get(mycelium.schema.LineageId { value }) is .Some(rec) && rec.origin != origins[i] {
+            value = next_slot(value)
+        }
+        let id = mycelium.schema.LineageId { value }
+        if meshes[i].lineage != id { remapped = true }
+        meshes[i].lineage = id
+        t.visuals.insert(value,LineageRecord { id,origin:origins[i].clone() })
+    }
+    .Some(remapped)
+}

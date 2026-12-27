@@ -10,15 +10,17 @@
   - Parented children store local `Transform3d` relative to their parent; `mycelium.world` maintains a dirty-flagged hierarchical world transform cache with zero steady-state allocation (`ARCH-4`).
 - **WORLD-2 — Chunk Streaming Lifecycle.** Around active streaming anchors (player/Director camera, connected players on a server, active `AgentView` anchors), chunks transition deterministically:
   `Unloaded -> Queued -> Generating -> MeshingAndNavBaking -> Admitting -> Resident -> Evicting -> Unloaded`.
-  - Configurable `sim_radius`, `render_radius >= sim_radius`, and `hysteresis = +1` chunk.
+  - The project chooses `0 <= sim_radius <= render_radius <= 127` and retains one extra chunk of hysteresis. The default radii are three and five. Limit each visual anchor to 65,536 desired cells before enumeration, including any vertical extent.
+  - Visual streaming orders jobs by distance with a coordinate tie-break. Share one queue across the camera and its optional subject. Budget 16 jobs per live frame. Isolated stills and video frames drain their queue before rendering. Keep the previous geometry when a generator fails and retry when the anchor, logic or affected region changes.
+  - A region reload invalidates the union of old and new stamp extents. Removing a region also retires its stamped instances and frees its slug. Recompute visual lineage independently of persistent gameplay lineage.
   - Evicting a chunk persists only dirty dynamic entity deltas (`Layer 2`) to `ChunkDeltaStore`; unmodified procedural/stamped state is discarded and regenerated deterministically on re-entry.
 
 ## Deterministic Three-Layer Chunk Stack (`ProcGen ⊕ Stamps ⊕ Entities`)
 
-- **PG-1 — Layer 0: Base Procedural Generators (`game_logic`).** Registered `ProcGenStage` functions take `(ChunkGenCtx, ChunkCoord)` — seeded exclusively via `sgl.core` stream-seed derivation — and produce deterministic chunk buffers on background `std.tasks` workers:
+- **PG-1 — Layer 0: Base Procedural Generators (`game_logic`).** Registered `ProcGenStage` functions take `(ChunkGenCtx, ChunkCoord)` — seeded exclusively via `sgl.core` stream-seed derivation — and produce deterministic chunk buffers. Live cameras use bounded passes on the presentation owner. Frozen experiments use their own snapshots and generation on `std.tasks` workers. Outputs include
   - `TerrainField`: heightmap grid (`HeightSample { y: f32, material_id: u16 }`) and/or 3D SDF/voxel density block.
   - `BiomeScatter`: deterministic Poisson/grid instance placements with seeded transforms and LOD group IDs.
-  - `ProcMeshes`: procedural geometry buffers with per-submesh `material_key` PBR kits (`.mat.ron` or texture-stem kits with packed ORM and OpenGL green-up normals), automatic `mikktspace` tangent generation, and multi-submesh batching by `MaterialId`.
+  - `ProcMeshes`: procedural geometry buffers with per-submesh `material_key` PBR kits (`.mat.ron` or texture-stem kits with packed ORM and OpenGL green-up normals), automatic `mikktspace` tangent generation, and multi-submesh batching by `MaterialId`. Assign stable part indices after clipping and terrain synthesis. A host-only surface revision distinguishes different edits in forks that share the same local generation number. Terrain material IDs stay separate from vertex colors.
   - `StaticColliders`: chunk-local authored solids registered with generator lineage for physics and navmesh baking.
 - **PG-2 — Layer 1: Spatial Region Modifiers & Splines (`world/regions/*.region.ron`).** Localized edits live in feature-named `.region.ron` files spatially indexed by world AABB (`ChunkRange`):
   - **Shapes:** `Box3d`, `Sphere`, `Cylinder`, `Polygon2dExtruded`, `CatmullRomSpline3d`.

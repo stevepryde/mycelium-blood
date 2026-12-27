@@ -14,7 +14,7 @@ The [scaffold](../pkg/myce/src/scaffold.blood) writes one RON record. These are 
 | --- | --- |
 | `title`, `mcp_port` | Game directory name and 7801 (or creation port). |
 | `chunk_size`, `tick_hz`, `world_seed` | 32 (16, 32, 64 or 128), 60 (positive u32), 1 (u64). |
-| `sim_radius`, `render_radius` | 3 and 5 chunks. Require `render_radius >= sim_radius >= 0`. |
+| `sim_radius`, `render_radius` | 3 and 5 chunks. Require `0 <= sim_radius <= render_radius <= 127`. Each horizontal ring covers up to 65,025 chunks before hysteresis. |
 | `watchdog_ms` | 5000 in generated games. Parser fallback 500. |
 | `canvas`, `clear_color` | Positive `(1280,720)` and RGB `(0.06,0.08,0.12)`. |
 | `input` | `(mouse_sensitivity:0.0022, gamepad_look_speed:2.6, stick_deadzone:0.15, trigger_threshold:0.35, invert_y:false, capture_cursor_on_start:false)` |
@@ -111,10 +111,12 @@ Use the [compilable example](gameplay-api.md) in `pkg/game_logic/src/game.blood`
 
 Fill [ChunkGenOutput](../pkg/api/src/procgen.blood) in chunk-local space.
 
-- For terrain set `height_grid_resolution` to N ≥ 2 and push exactly N² `TerrainSample { height: f32, material_id: u16 }` values into `height_samples`, X varying fastest across Z rows. Share border samples between neighbors. Leave resolution zero and samples empty for no terrain.
-- `meshes` holds `ProcMeshData` with `tag`, `mesh: mycelium.api.ChunkVisualMesh`, `walkable_collider=false` and `nav_walkable=true`. Supply finite `positions` and valid triangle `indices`. The evaluator assigns chunk, generation and lineage, regenerates tangents and adds walkable colliders to the chunk triangle set.
+- For terrain set `height_grid_resolution` to N ≥ 2 and push exactly N² `TerrainSample { height: f32, material_id: u16 }` values into `height_samples`, X varying fastest across Z rows. Share border samples between neighbors. Terrain material IDs stay in the terrain grid. Use `ChunkVisualMesh.colors` for authored vertex tint. Leave resolution zero and samples empty for no terrain.
+- `meshes` holds `ProcMeshData` with `tag`, `mesh: mycelium.api.ChunkVisualMesh`, `walkable_collider=false` and `nav_walkable=true`. Supply finite `positions` and valid triangle `indices`. The evaluator assigns chunk, generation, part index and lineage, regenerates tangents and adds walkable colliders to the chunk triangle set.
 - `scatter` holds `ScatterPlacement` with `tag`, `prefab_or_asset`, `local_position` and deterministic `instance_seed`. Optional `rotation`, `scale` and `lod_group` default to identity, one and 0. Stable tags let stamps filter placements.
 - `static_colliders` holds `sgl.physics.Collider<math.Vec3>` values. `nav_from_meshes` defaults false. Keep collision data partitioned by chunk.
+
+`Simulation.stream_visuals` evaluates the nearest queued chunks first. A directed view can include both the eye and a distant subject. The two rings share one queue. The visual stream keeps its own generated meshes and origins, so moving a camera cannot move gameplay entities or change the simulation digest. When providing meshes directly to the renderer, assign each sibling a distinct `part_index` within its chunk generation.
 
 ## Ingest media and shaders
 
