@@ -78,10 +78,23 @@ pub fn RenderBridge.remove_ray_emission(mut b:RenderBridge,id:sgl.r3d.RayEmissio
     }
     b.scene.remove_ray_emission_shader(id)?
 }
+// Prepared indices are packed u32 bytes. Raster bounds still apply to
+// skinned, morphed and transparent surfaces that cannot produce ray geometry.
+fn ray_eligible(s:sgl.r3d.Scene,p:sgl.r3d.PreparedModel,meta:Metadata) -> bool fails { sgl.r3d.SceneError } {
+    if meta.displacement <= 0.0 || meta.count != 0 || p.joints != 0 || p.weights != 0 { return false }
+    let bytes = 0u64
+    for mesh in p.meshes {
+        if s.material(mesh.material)?.values.blended() { return false }
+        bytes += mesh.indices.len()
+    }
+    bytes >= 12 && bytes%12 == 0
+}
 fn shaded_model(mut s:sgl.r3d.Scene,asset:sgl.r3d.Asset,key:mycelium.schema.AssetId,shader:mycelium.schema.AssetId,
-    assets:mycelium.render.AssetSource,displacement:f32) -> Model needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let id = s.add_shader(wgsl(assets,shader)?,[])?
-    errdefer { let _ = try s.remove_shader(id) }
+    assets:mycelium.render.AssetSource,meta:Metadata,inputs:Inputs) -> Model needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let program:Option<sgl.r3d.ShaderId> = if shader.is_none() { .None } else {
+        .Some(s.add_shader(wgsl(assets,shader)?,inputs.resolve(meta)?)?)
+    }
+    errdefer { if program is .Some(id) { let _ = try s.remove_shader(id) } }
     let textures = Vec.new<sgl.r3d.TextureId>()
     errdefer { for i in 0..textures.len() { let _ = try s.remove_texture(textures[i]) } }
     for image in asset.images {
@@ -91,7 +104,7 @@ fn shaded_model(mut s:sgl.r3d.Scene,asset:sgl.r3d.Asset,key:mycelium.schema.Asse
     errdefer { for i in 0..materials.len() { let _ = try s.remove_material(materials[i]) } }
     for mat in asset.materials {
         let surface = sgl.r3d.SurfaceMaterial.authored(mat)
-        surface.shader = .Some(sgl.r3d.MaterialShader {shader:id,displacement_bound:displacement})
+        meta.apply(mut surface,program)
         materials.push(s.add_material(mat,surface,textures)?)
     }
     let meshes = Vec.new<sgl.r3d.ModelMesh>()
@@ -100,7 +113,7 @@ fn shaded_model(mut s:sgl.r3d.Scene,asset:sgl.r3d.Asset,key:mycelium.schema.Asse
         meshes.push(sgl.r3d.ModelMesh {vertices:m.vertices.clone(),indices:m.indices.clone(),material:materials[m.material],deformation:m.deformation.clone()})
     }
     let prepared = sgl.r3d.PreparedModel.new(move meshes)?
-    let model = if displacement > 0.0 { s.add_model(sgl.r3d.PreparedModel.with_ray_displacement(move prepared)?)? }
+    let model = if ray_eligible(s,prepared,meta)? { s.add_model(sgl.r3d.PreparedModel.with_ray_displacement(move prepared)?)? }
         else { s.add_model(move prepared)? }
-    Model {key,shader,program:.Some(id),textures:move textures,ids:sgl.r3d.AssetIds {materials:move materials,model,instanced:[]}}
+    Model {key,shader,meta,authored:asset.materials.clone(),program,textures:move textures,ids:sgl.r3d.AssetIds {materials:move materials,model,instanced:[]}}
 }

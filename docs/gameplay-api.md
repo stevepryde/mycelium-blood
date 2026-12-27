@@ -176,7 +176,7 @@ pub trait CommandQueue {
 
 ## Built-in registry
 
-Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/api.blood) covers 19 components, two independent tuner slots and three events. Use `describe_schemas` to see the active fields, offsets and defaults.
+Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/api.blood) covers 30 components, two independent tuner slots and three events. Use `describe_schemas` to see the active fields, offsets and defaults.
 
 | `mycelium.api` component | Slug | Authoring convention |
 | --- | --- | --- |
@@ -190,6 +190,17 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `NavLink3d` | `nav_link3d` | `start_chunk` / `start_local` to `end_chunk` / `end_local`, `bidirectional` and `cost_multiplier`. |
 | `Camera3d` | `camera3d` | Pose plus `active`, `priority`, `fov_y_degrees`, `near`, `far` or `orthographic` and `ortho_height`. Mark discontinuities with `camera_cut`. |
 | `Mesh3d` | `mesh3d` | `asset` and `shader` are `AssetId` values. Update `shader_data` (Vec4) for per-instance shader values. `primitive_kind` is a u32 defaulting to 0. The [renderer](../pkg/render/src/instances.blood) selects registered or loaded geometry by `asset` and has no numeric primitive dispatch. |
+| `WaterField3d` | `water_field3d` | Center the square field on the entity. Set positive `extent`, `depth`, `displacement_bound` and a grid `resolution` of at least 2. Toggle `foam` independently. Increment `reset_revision` to reset waves. |
+| `WaterObstacle3d` | `water_obstacle3d` | World-axis `half_extents` around the entity. Only active boxes intersecting the basin block cells. |
+| `PlanarReflector3d` | `planar_reflector3d` | Local `normal` defaults to +Y. Set `clip_margin`, `target_asset` and/or `target_shader`. Empty targets select reflective shaders. |
+| `WaterCaustics3d` | `water_caustics3d` | Set `target_material` to the floor kit or receiver mesh, match field extent, and set the depth interval, IOR and attenuation. |
+| `WaterMedium3d` | `water_medium3d` | Identify the surface by `surface_asset` and `surface_shader`. The volume extends down by `depth`. Set `half_extents_xz`, `extinction`, `in_scattering`, `use_water_field` and `use_ocean`. |
+| `Ocean3d` | `ocean3d` | Set `shader` for the centered patch. Drive `seconds` in simulation time. Height, wind, extent, foam, IOR and transmission describe the sea. Disable via `active` or `GraphicsSettings3d.ocean = .Off`. |
+| `Decal3d` | `decal3d` | Set `base_color_map`, optional `normal_map` and `metallic_roughness_map`, projection size, tint, mix and fades. |
+| `Glow3d` | `glow3d` | Use `GlowShape3d.Billboard.tag()`, `.TaperedPlume` or `.Line`. The first two use width and height in `extent_or_tail.xy`. Lines use a local tail vector. |
+| `ParticleBurst3d` | `particle_burst3d` | Change `serial` for each burst of `count` particles. Use a positive count and nonnegative spread. Set velocity, size, color, gravity and lifetime. |
+| `AnimationState3d` | `animation_state3d` | Two ordered `AnimationLayer3d` values per rigged mesh. Use `play_clip_name(mut commands,"idle",true)` or `play_clip(symbol,true)`, then `state.step(dt)` each tick. |
+| `BonePose3d` | `bone_pose3d` | Bit i in `mask` selects local GLB node i in `rotations` (0–31). `weight` blends the override after the clips. |
 | `DirectionalLight3d` | `directional_light3d` | Orient via pose. Set `color`, `illuminance`, `shadow_distance` and `shadow_cascades`. |
 | `PointSpotLight3d` | `light3d` | `shape` 0 point, 1 spot, 2 rectangle. Use `intensity`, `range`, `inner_angle_deg` / `outer_angle_deg` or `rect_size`. |
 | `HdrEffect3d` | `hdr_effect3d` | One visible effect. Set `shader` and `enabled`. The first 16 parameter bytes receive `params` (Vec4). |
@@ -207,3 +218,22 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `PlaySoundEvent` | `play_sound` | One-shot `clip`, `chunk`, `local_position`, `volume`, `range`, `spatial` and `replicated` |
 
 Field definitions live in [spatial components](../pkg/api/src/builtins.blood), [rendering](../pkg/api/src/builtins_render.blood), [media and events](../pkg/api/src/builtins_media.blood), [environment](../pkg/api/src/environment.blood) and [graphics](../pkg/api/src/graphics.blood).
+
+## Water, shaders and procedural models
+
+Use one active field, ocean, caustics receiver and optical volume per presentation. For each wave event write up to eight `impulses` as `(x, z, radius, height)` in metres from the field’s minimum X/Z corner, set `impulse_count` and increment `impulse_serial`. Pausing preserves the pending event. Ocean wind speed must be 1–100 and extent 16–4096 metres.
+
+A material WGSL file may start with a single RON comment. Resource order is shader input order. An ocean shader uses `resources: ["ocean"]`.
+
+```wgsl
+// mycelium: (displacement_bound: 0.45, reflective_blend: true, transmission: 0.92, ior: 1.333, resources: ["water_field", "water_shore"])
+```
+
+Use `bridge.register_model(key, parts)?` for multiple `ChunkVisualMesh` parts in one local coordinate space, or `register_mesh(key, mesh)?` for one. Use `unregister_mesh(key)?` before reusing the key. Each part and each streamed chunk can point its `material_key` at a bundled `.mat.ron` file via `AssetId.from_path`. A missing or malformed kit, or a missing or corrupt texture, falls back to the mesh’s scalar material. Check `RenderStatus.material_fallbacks` for newly rejected revisions. Authored `emits_into_gi` and `uv_scale` override the mesh values only when present. Texture paths are bundle-relative.
+
+```ron
+(base_color: (1, 1, 1, 1), emissive_color: (0, 0, 0), emissive_strength: 1,
+ roughness_factor: 0.8, metallic_factor: 0, alpha_cutoff: 0.5,
+ alpha_masked: false, double_sided: false, uv_scale: (2, 2),
+ albedo_texture: Some("assets/stone.png"), normal_texture: None, orm_texture: None)
+```

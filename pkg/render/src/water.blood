@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+struct WaterState {
+    body:Option<sgl.r3d.WaterBodyId> = .None, entity:Option<mycelium.schema.EntityId> = .None,
+    reset:u32 = 0, serial:Option<u32> = .None, mask:Vec<bool> = [], scratch:Vec<bool> = [],
+    elapsed:f64 = 0.0, pending_steps:u64 = 0,
+    impulses:Vec<sgl.r3d.WaterImpulse> = [], ocean:Option<sgl.r3d.OceanId> = .None,
+    patch:Option<Patch> = .None, planes:Vec<Plane> = [],
+}
+fn Metadata.uses(m:Metadata,ocean:bool) -> bool {
+    for i in 0..m.count { if (m.inputs[i] == .Ocean) == ocean { return true } }
+    false
+}
+// Inputs have fixed arity in SGL. Dropping a resource requires retiring its
+// programs, including the previous-frame snapshots held by vertex shaders.
+fn RenderBridge.drop_users(mut b:RenderBridge,ocean:bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.water.patch is .Some(p) && p.meta.uses(ocean) { b.remove_patch()? }
+    let i = b.objects.models.len()
+    while i > 0 {
+        i -= 1
+        if !b.objects.models[i].meta.uses(ocean) { continue }
+        let model = b.objects.models[i].ids.model
+        for j in 0..b.objects.slots.len() {
+            if b.objects.slots[j] is .Some(obj) && obj.model == model {
+                b.scene.remove_instance(obj.instance)?
+                b.sources.rows[obj.row] = .None
+                let _ = b.objects.reverse.remove(obj.instance)
+                b.objects.slots[j] = .None
+            }
+        }
+        b.objects.retire_model(mut b.scene,i)?
+    }
+}
+fn WaterState.rasterize(mut w:WaterState,f:Presentation,center:math.Vec3,origin:mycelium.schema.ChunkCoord,v:mycelium.api.WaterField3d) {
+    let n = v.resolution.to_u64()
+    if w.scratch.len() != n*n { w.scratch = Vec.filled(n*n,false) }
+    else { std.slice.fill(mut w.scratch.view_of_mut(),false) }
+    let scale = n.to_f32()/v.extent
+    for item in f.obstacles {
+        if !item.value.active { continue }
+        let p = relative(item.pose,origin,f.size).sub(center)
+        let radius = item.value.half_extents
+        if p.y-radius.y > v.displacement_bound || p.y+radius.y < -v.depth { continue }
+        let lo = p.sub(radius).add(math.Vec3.splat(0.5*v.extent)).scale(scale)
+        let hi = p.add(radius).add(math.Vec3.splat(0.5*v.extent)).scale(scale)
+        let x0 = std.num.clamp(std.f32.floor(lo.x),0.0,n.to_f32()).to_u64()
+        let z0 = std.num.clamp(std.f32.floor(lo.z),0.0,n.to_f32()).to_u64()
+        let x1 = std.num.clamp(std.f32.ceil(hi.x),0.0,n.to_f32()).to_u64()
+        let z1 = std.num.clamp(std.f32.ceil(hi.z),0.0,n.to_f32()).to_u64()
+        for z in z0..z1 { for x in x0..x1 { w.scratch[z*n+x] = true } }
+    }
+}
+fn RenderBridge.sync_water(mut b:RenderBridge,f:Presentation,dt:f32) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let .Some(item) = f.water else {
+        if b.water.body is .Some(id) {
+            b.scene.set_water_medium(.None)?
+            b.scene.set_water_caustics(.None)?
+            b.drop_users(false)?
+            b.scene.remove_water_body(id)?
+            b.water.body = .None
+            b.water.entity = .None
+            b.objects.inputs.field = .None
+            b.objects.inputs.shore = .None
+        }
+        return
+    }
+    let v = item.value
+    let center = relative(item.pose,b.render_origin_chunk,f.size)
+    let origin = center.sub(math.Vec3.new(v.extent*0.5,0.0,v.extent*0.5))
+    if v.resolution < 2 || v.resolution > 8192 || v.extent <= 0.0 { fail .InvalidWaterMedium }
+    b.water.rasterize(f,center,b.render_origin_chunk,v)
+    let previous = b.water.body
+    let rebuild = previous.is_none() || b.water.entity != .Some(item.id) || b.water.reset != v.reset_revision
+    if previous is .Some(id) {
+        let basin = b.scene.water_body(id)?.basin
+        rebuild = rebuild || basin.resolution != v.resolution || basin.extent != v.extent || basin.depth != v.depth ||
+            basin.displacement_bound != v.displacement_bound || basin.origin.x != origin.x || basin.origin.z != origin.z
+    }
+    if rebuild {
+        let basin = sgl.r3d.WaterBasin {origin,extent:v.extent,resolution:v.resolution,depth:v.depth,
+            displacement_bound:v.displacement_bound,foam:v.foam}
+        let next = b.scene.add_water_field(basin,b.water.scratch)?
+        b.objects.inputs.field = .Some(b.scene.water_surface_input(next)?)
+        b.objects.inputs.shore = b.scene.water_shore_input(next)?
+        if previous is .Some(id) {
+            b.scene.set_water_medium(.None)?
+            b.scene.set_water_caustics(.None)?
+            for m in b.objects.models {
+                if m.meta.uses(false) && m.program is .Some(program) {
+                    b.scene.set_shader_resources(program,b.objects.inputs.resolve(m.meta)?)?
+                }
+            }
+            match try b.scene.remove_water_body(id) {
+                .Ok(_) => {}
+                .Err(.ShaderResourceInUse) => { b.drop_users(false)?; b.scene.remove_water_body(id)? }
+                .Err(e) => fail move e
+            }
+        }
+        std.mem.swap(mut b.water.mask,mut b.water.scratch)
+        b.water.elapsed = 0.0
+        b.water.pending_steps = 0
+        b.water.impulses.clear()
+        b.water.body = .Some(next)
+        if b.water.entity != .Some(item.id) { b.water.serial = .None }
+        b.water.entity = .Some(item.id)
+        b.water.reset = v.reset_revision
+    }
+    let id = b.water.body ?? fail .UnknownWaterBody
+    if !rebuild && b.water.mask != b.water.scratch {
+        b.scene.set_water_obstacles(id,b.water.scratch)?
+        std.mem.swap(mut b.water.mask,mut b.water.scratch)
+    }
+    if b.scene.water_body(id)?.basin.foam != v.foam { b.scene.set_water_foam(id,v.foam)? }
+    if dt <= 0.0 { return }
+    if b.water.serial != .Some(v.impulse_serial) {
+        for i in 0..std.num.min(v.impulse_count,8).to_u64() {
+            let p = v.impulses[i]
+            if p.is_finite() && p.z > 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.x <= v.extent && p.y <= v.extent {
+                b.water.impulses.push(sgl.r3d.WaterImpulse {center:[p.x,p.y],radius:p.z,height:p.w})
+            }
+        }
+    }
+    b.water.serial = .Some(v.impulse_serial)
+    // Keep fractional time here. SGL accepts 12 impulses per fixed tick and
+    // holds up to 64 steps until submission, including across discards.
+    let tick = std.num.min(0.01f32,0.5*(v.extent/v.resolution.to_f32())/std.f32.sqrt(9.81*v.depth))
+    b.water.elapsed += dt.to_f64()
+    let consumed = 0u64
+    for _ in 0..8 {
+        if b.water.pending_steps >= 64 || b.water.elapsed < tick.to_f64() { break }
+        let end = std.num.min(consumed+12,b.water.impulses.len())
+        let accepted = b.scene.advance_water(id,tick,b.water.impulses[consumed..end])?
+        b.water.elapsed -= accepted.to_f64()
+        b.water.pending_steps += 1
+        consumed = end
+    }
+    if consumed > 0 {
+        let left = b.water.impulses.len()-consumed
+        for i in 0..left { b.water.impulses[i] = b.water.impulses[i+consumed] }
+        b.water.impulses.truncate(left)
+    }
+}
+
+@derive(Copy)
+struct Plane { entity:mycelium.schema.EntityId, id:sgl.r3d.PlanarReflectorId, used:bool = false }
+fn RenderBridge.sync_planes(mut b:RenderBridge,f:Presentation) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for plane in mut b.water.planes { plane.used = false }
+    for row in f.reflectors {
+        if !row.value.active { continue }
+        let desc = sgl.r3d.PlanarReflector {origin:relative(row.pose,b.render_origin_chunk,f.size),
+            normal:row.pose.local.rotation.mul_vec3(row.value.normal),clip_margin:.Some(row.value.clip_margin)}
+        let found = for p in mut b.water.planes {
+            if p.entity == row.id { b.scene.set_planar_reflector(p.id,desc)?; p.used = true; break true }
+        } else { false }
+        if !found { b.water.planes.push(Plane {entity:row.id,id:b.scene.add_planar_reflector(desc)?,used:true}) }
+    }
+    for m in b.objects.models {
+        // A deferred dedicated upload can leave the old shared model live.
+        // Only variants with owned materials may acquire a plane.
+        let plane:Option<sgl.r3d.PlanarReflectorId> = if m.dedicated || m.program.is_some() {
+            b.water.target(f,m.key,m.shader,m.meta.reflective)
+        } else { .None }
+        for i in 0..m.ids.materials.len() {
+            let id = m.ids.materials[i]
+            let surface = b.scene.material(id)?.values.clone()
+            if surface.planar_reflector == plane { continue }
+            surface.planar_reflector = plane
+            if i < m.authored.len() { b.scene.set_material(id,m.authored[i],surface,m.textures)? }
+            else {
+                let found = for kit in b.objects.kits.items {
+                    if kit.id == id { b.scene.set_material(id,kit.authored,surface,kit.images)?; break true }
+                } else { false }
+                if !found { b.scene.set_material(id,sgl.r3d.AssetMaterial.default(),surface,[])? }
+            }
+        }
+    }
+    if b.water.patch is .Some(p) {
+        let plane = b.water.target(f,mycelium.schema.AssetId.NONE,p.shader,true)
+        let id = p.ids.materials[0]
+        let v = b.scene.material(id)?.values.clone()
+        if v.planar_reflector != plane {
+            v.planar_reflector = plane
+            b.scene.set_material(id,sgl.r3d.AssetMaterial.default(),v,[])?
+        }
+    }
+    let i = b.water.planes.len()
+    while i > 0 {
+        i -= 1
+        if !b.water.planes[i].used {
+            b.scene.remove_planar_reflector(b.water.planes[i].id)?
+            if (try b.water.planes.swap_remove(i)).is_err() { fail .InvalidFrame }
+        }
+    }
+}
+fn WaterState.target(w:WaterState,f:Presentation,key:mycelium.schema.AssetId,shader:mycelium.schema.AssetId,reflective:bool)
+    -> Option<sgl.r3d.PlanarReflectorId> {
+    for row in f.reflectors {
+        let t = row.value
+        if !t.active || (!t.target_asset.is_none() && t.target_asset != key) ||
+            (!t.target_shader.is_none() && t.target_shader != shader) { continue }
+        if !reflective && t.target_asset.is_none() && t.target_shader.is_none() { continue }
+        for p in w.planes { if p.entity == row.id { return .Some(p.id) } }
+    }
+    .None
+}
+fn RenderBridge.eligible_receiver(b:RenderBridge,id:sgl.r3d.MaterialId) -> bool {
+    let .Ok(material) = try b.scene.material(id) else { return false }
+    let v = material.values
+    !v.unlit && !v.blended() && v.shader.is_none()
+}
+fn RenderBridge.receiver(b:RenderBridge,key:mycelium.schema.AssetId) -> Option<sgl.r3d.MaterialId> {
+    if key.is_none() { return .None }
+    for k in b.objects.kits.items { if k.key == key && b.eligible_receiver(k.id) { return .Some(k.id) } }
+    for m in b.objects.models {
+        if m.used && m.key == key {
+            for id in m.ids.materials { if b.eligible_receiver(id) { return .Some(id) } }
+        }
+    }
+    .None
+}
+fn RenderBridge.sync_optics(mut b:RenderBridge,f:Presentation) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if f.caustics is .Some(row) && row.value.active && b.water.body is .Some(field) &&
+        b.receiver(row.value.target_material) is .Some(receiver) {
+        let v = row.value
+        let origin = relative(row.pose,b.render_origin_chunk,f.size).sub(math.Vec3.new(v.extent*0.5,0.0,v.extent*0.5))
+        let min_depth = std.num.max(v.min_depth,b.scene.water_body(field)?.basin.displacement_bound+0.0001)
+        let depths = [min_depth,v.max_depth]
+        if !(b.scene.water.caustics is .Some(old) && old.receiver == receiver && old.field == field &&
+            old.extent == v.extent && old.origin == origin && old.depths == depths && old.ior == v.ior &&
+            old.attenuation_color == rgb(v.attenuation_color) && old.attenuation_distance == v.attenuation_distance) {
+            match try b.scene.set_water_caustics(.Some(sgl.r3d.WaterCaustics {field,receiver,origin,extent:v.extent,
+                depths,ior:v.ior,attenuation_color:rgb(v.attenuation_color),attenuation_distance:v.attenuation_distance})) {
+                .Ok(_) => {}
+                .Err(.InvalidWaterMedium) => { b.scene.set_water_caustics(.None)? }
+                .Err(e) => fail move e
+            }
+        }
+    } else if b.scene.water.caustics.is_some() { b.scene.set_water_caustics(.None)? }
+    let medium = b.medium(f)?
+    match try b.scene.set_water_medium(medium) {
+        .Ok(_) => {}
+        .Err(.InvalidWaterMedium) => { b.scene.set_water_medium(.None)? }
+        .Err(e) => fail move e
+    }
+}
+fn RenderBridge.medium(b:RenderBridge,f:Presentation) -> Option<sgl.r3d.WaterMedium> fails { sgl.r3d.SceneError } {
+    let .Some(row) = f.medium else { return .None }
+    let v = row.value
+    let surface = for m in b.objects.models {
+        if m.key == v.surface_asset && m.shader == v.surface_shader && !m.ids.materials.is_empty() { break m.ids.materials[0] }
+    } else {
+        if v.use_ocean && b.water.patch is .Some(p) && (v.surface_shader.is_none() || p.shader == v.surface_shader) {
+            p.ids.materials[0]
+        } else { return .None }
+    }
+    let center = relative(row.pose,b.render_origin_chunk,f.size)
+    let half = v.half_extents_xz
+    let bound = 0.0f32
+    if v.use_water_field {
+        let .Some(id) = b.water.body else { return .None }
+        let basin = b.scene.water_body(id)?.basin
+        bound += basin.displacement_bound
+        half = half.max(math.Vec2.splat(basin.extent*0.5))
+    }
+    if v.use_ocean {
+        let .Some(sea) = f.ocean else { return .None }
+        if b.water.ocean.is_none() { return .None }
+        bound += sea.value.height*2.0
+    }
+    if v.depth <= 0.0 { return .None }
+    let depth = std.num.max(v.depth,bound+0.001)
+    let bounds = [center.sub(math.Vec3.new(half.x,depth,half.y)),center.add(math.Vec3.new(half.x,0.0,half.y))]
+    .Some(sgl.r3d.WaterMedium {surface,bounds,extinction:v.extinction,in_scattering:v.in_scattering,
+        field:if v.use_water_field { b.water.body } else { .None },ocean:if v.use_ocean { b.water.ocean } else { .None }})
+}

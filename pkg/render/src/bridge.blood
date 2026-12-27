@@ -4,12 +4,14 @@ namespace mycelium.render.gpu
 pub struct RenderStatus {
     pub timed_frame:u64 = 0, pub gpu_ms:Option<f64> = .None,
     pub frame:u64 = 0, pub chunks:u64 = 0, pub admitted:u64 = 0, pub evicted:u64 = 0,
-    pub pending:u64 = 0, pub failed_uploads:u64 = 0, pub upload_bytes:u64 = 0,
+    pub material_fallbacks:u64 = 0, pub pending:u64 = 0, pub failed_uploads:u64 = 0, pub upload_bytes:u64 = 0,
     pub instances:u64 = 0, pub instance_edits:u64 = 0, pub views:u64 = 0,
     pub loading_gate:bool = false, pub pipelines:u64 = 0,
     pub primary:sgl.r3d.FrameStats = sgl.r3d.FrameStats {}, pub rays:sgl.r3d.RayTracingStats = sgl.r3d.RayTracingStats {},
 }
 pub linear struct RenderBridge {
+    priv water:WaterState = WaterState {},
+    priv fx:Effects = Effects {},
     priv scene:sgl.r3d.Scene, priv renderer:sgl.r3d.Renderer, priv views:Vec<sgl.r3d.ViewFrame>,
     priv agent_views:Vec<AgentSlot> = [],
     priv overlay:sgl.r2d.Renderer, priv canvas:Canvas = Canvas {},
@@ -67,8 +69,17 @@ pub fn RenderBridge.prepare(mut b:RenderBridge,f:Presentation,assets:mycelium.re
     }
     b.sync_probes(f)
     b.objects.sweep(mut b.scene,mut b.sources,f.actors)?
-    b.stream.update(mut b.scene,mut b.sources,chunks,camera.pose,b.render_origin_chunk,f.size,b.budget,mut b.status)?
+    let dt = if f.paused || frame.loading_gate { 0.0f32 } else { std.num.max(frame.frame_time_ms*0.001,0.0) }
+    b.sync_water(f,dt)?
+    b.sync_ocean(f,assets)?
+    b.stream.update(mut b.scene,mut b.sources,mut b.objects.kits,assets,chunks,camera.pose,b.render_origin_chunk,f.size,b.budget,mut b.status)?
     b.objects.update(mut b.scene,mut b.sources,f,assets,b.budget,mut b.status)?
+    b.objects.animate(mut b.scene,f)?
+    b.sync_planes(f)?
+    b.sync_optics(f)?
+    b.fx.decals(mut b.scene,assets,f,b.render_origin_chunk,b.budget,mut b.status)?
+    b.fx.glow_batches(mut b.scene,f,b.render_origin_chunk,camera,agents.any({ v => v.active }))?
+    b.fx.particles(mut b.scene,f,b.render_origin_chunk,dt,mut b.status)?
     sync_lights(mut b.lights,mut b.scene,f,mut b.cookies,assets,b.budget,mut b.status)?
     b.sync_effect(assets,f.hdr_effect)?
     b.configure_views(f,frame,agents)?
@@ -108,6 +119,7 @@ pub fn RenderBridge.finish_frame(mut b:RenderBridge) -> bool needs { sgl.gpu.Dri
     defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
     if !b.recording || !b.renderer.finish_frame(mut b.scene,mut views) { return false }
     b.recording = false
+    b.water.pending_steps = 0
     b.cut = false
     b.status.frame += 1
     b.status.rays = b.scene.ray_tracing_stats()

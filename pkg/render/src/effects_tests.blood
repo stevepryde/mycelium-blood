@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+fn animated_triangle() -> Vec<u8> {
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":68}],
+        "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":12},
+            {"buffer":0,"byteOffset":48,"byteLength":12},{"buffer":0,"byteOffset":60,"byteLength":8}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"},
+            {"bufferView":2,"componentType":5121,"normalized":true,"count":3,"type":"VEC4"},
+            {"bufferView":3,"componentType":5126,"count":2,"type":"SCALAR"},
+            {"bufferView":0,"componentType":5126,"count":2,"type":"VEC3"}],
+        "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0,"skin":0,"children":[1]},{"name":"arm"}],
+        "skins":[{"joints":[1]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}]}],
+        "animations":[{"name":"reach","samplers":[{"input":3,"output":4}],
+            "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}]}"#
+    let bytes:Vec<u8> = b"glTF"
+    for word in [2u32,0,0] { bytes.push_u32_le(word) }
+    bytes.push_bytes(b"JSON")
+    bytes.push_bytes(json)
+    while bytes.len()%4 != 0 { bytes.push(32) }
+    bytes.put_u32_le(12,(bytes.len()-20).to_u32())
+    bytes.push_u32_le(68)
+    bytes.push_u32_le(0x004e4942)
+    for v in [0.0f32,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0] { bytes.push_u32_le(v.to_bits()) }
+    for word in [0u32,0,0,255,255,255,0,0x3f800000] { bytes.push_u32_le(word) }
+    bytes.put_u32_le(8,bytes.len().to_u32())
+    move bytes
+}
+test "ECS clip layers and masked local rotations deform a skinned triangle without allocating on warm frames" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let asset = mycelium.schema.AssetId {value:17}
+        a.put(asset,animated_triangle())
+        let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+        let shader = mycelium.schema.AssetId {value:19}
+        let source = "// mycelium: (displacement_bound:0.25)\n$SURFACE"
+        a.put(shader,std.slice.to_vec<u8>(source))
+        validated(source)
+        mycelium.api.Mesh3d {asset,shader}.write_bytes(mut mesh)
+        insert(mut sim.world,id,"mesh3d",mesh)
+        let clip = sim.world.intern_symbol("reach")
+        let state = mycelium.api.AnimationState3d.play_clip(clip,false)
+        state.layers[1] = mycelium.api.AnimationLayer3d {clip,time:1.0,weight:0.5,looping:false}
+        state.step(0.5)
+        let data = Vec.zeroed_u8(mycelium.api.AnimationState3d.ROW_SIZE)
+        state.write_bytes(mut data)
+        insert(mut sim.world,id,"animation_state3d",data)
+        f.extract(mut sim,false)
+        b.prepare(f,a,[],test_frame(),[])?
+        let instance = b.instance(id) ?? fail sgl.r3d.SceneError.UnknownInstance
+        assert b.status.failed_uploads == 0 && b.scene.ray_displacement(instance)? == .Rest
+        assert b.scene.material(b.objects.models[0].ids.materials[0])?.values.shader is .Some(mat) && mat.displacement_bound == 0.25
+        assert b.scene.instance(instance)?.local_bounds[1].x == 1.75
+        let pose = mycelium.api.BonePose3d {mask:2,weight:0.5}
+        pose.rotations[1] = math.Quat.from_xyzw(0.0,0.0,1.0,0.0)
+        let row = Vec.zeroed_u8(mycelium.api.BonePose3d.ROW_SIZE)
+        pose.write_bytes(mut row)
+        insert(mut sim.world,id,"bone_pose3d",row)
+        let image = mycelium.schema.AssetId {value:18}
+        a.put(image,png()?)
+        let decal = Vec.zeroed_u8(mycelium.api.Decal3d.ROW_SIZE)
+        mycelium.api.Decal3d {base_color_map:image}.write_bytes(mut decal)
+        insert(mut sim.world,id,"decal3d",decal)
+        let glow = Vec.zeroed_u8(mycelium.api.Glow3d.ROW_SIZE)
+        mycelium.api.Glow3d {shape:1}.write_bytes(mut glow)
+        insert(mut sim.world,id,"glow3d",glow)
+        let field = Vec.zeroed_u8(mycelium.api.WaterField3d.ROW_SIZE)
+        mycelium.api.WaterField3d {resolution:16,extent:4.0}.write_bytes(mut field)
+        insert(mut sim.world,id,"water_field3d",field)
+        let chunks = [triangle(0)]
+        let frame = test_frame()
+        for i in 0..20 {
+            f.extract(mut sim,false)
+            if i < 19 { f.motions[0].state.layers[0].time = i.to_f32()*0.01 }
+            b.render_frame(f,a,chunks,frame,[])?
+            assert b.scene.transient.batches[0].vertices.len() == 6
+            assert b.finish_frame()
+        }
+        assert b.scene.instance(instance)?.local_bounds[0].x < -0.24 && b.scene.instance(instance)?.local_bounds[1].x < 0.76
+        assert b.fx.images.len() == 1 && b.water.body.is_some()
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        for i in 0..20 {
+            f.extract(mut sim,false)
+            f.motions[0].state.layers[0].time = i.to_f32()*0.01
+            b.render_frame(f,a,chunks,frame,[])?
+            assert b.finish_frame()
+        }
+        let delta = std.perf.heap_allocs()-heap
+        assert delta == 0
+        assert sgl.gpu_mock.Record.resources() == gpu
+        assert b.scene.instance(instance)?.local_bounds[1].x < 0.61
+        f.actors[0].motion = .None
+        b.prepare(f,a,chunks,frame,[])?
+        assert b.scene.instance(instance)?.local_bounds[1].x == 1.0
+    }
+}
+test "decal images follow budget and revisions while particle serials survive origin shifts and idle retirement" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let other = mycelium.schema.EntityId.new(2,1).get()?
+        let asset = mycelium.schema.AssetId {value:17}
+        a.put(asset,png()?)
+        let pose = mycelium.api.WorldTransform3d {}
+        let value = mycelium.api.Decal3d {base_color_map:asset,normal_map:asset}
+        f.decals.push(Placed {id,pose,value})
+        f.decals.push(Placed {id:other,pose,value})
+        f.glows.push(Placed {id,pose,value:mycelium.api.Glow3d {shape:2}})
+        f.bursts.push(Placed {id,pose,value:mycelium.api.ParticleBurst3d {count:7,serial:3,lifetime:0.05}})
+        b.budget.max_upload_bytes_per_frame = 0
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && b.status.pending == 2 && b.fx.images.is_empty()
+        let pool = b.fx.pools[0].id
+        assert b.scene.particle_pool(pool)?.params.seed == 7
+        b.budget = UploadBudget {}
+        f.primary.pose.chunk.x = 3
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.scene.transient.batches[0].vertices[0].kind is .Line {..}
+        assert b.finish_frame() && b.fx.images.len() == 1
+        assert b.scene.particle_pool(pool)?.params.seed == 7
+        let .Some(stamp) = b.fx.stamps[slot(id)] else { assert false; return }
+        let decal = stamp.id
+        let first = b.scene.decal(decal)?.base_color
+        assert b.scene.decal(decal)?.position.x == -96.0
+        a.put(asset,png()?)
+        f.decals[0].pose.local.position.x = 1.0
+        f.bursts[0].value.serial += 1
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 14
+        assert b.scene.decal(decal)?.position.x == -95.0 && b.scene.decal(decal)?.base_color != first
+        assert (try b.scene.estimate_decal_image_upload_bytes(first,false)).is_err()
+        f.decals.clear()
+        f.glows.clear()
+        for _ in 0..6 {
+            b.render_frame(f,a,[],test_frame(),[])?
+            assert b.finish_frame()
+        }
+        assert b.fx.pools.is_empty() && b.fx.images.is_empty() && b.scene.transient.batches.is_empty()
+        assert (try b.scene.decal(decal)) is .Err(.UnknownDecal)
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "invalid bursts recover and large simultaneous and pending events survive discard" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let other = mycelium.schema.EntityId.new(2,1).get()?
+        let pose = mycelium.api.WorldTransform3d {}
+        let value = mycelium.api.ParticleBurst3d {count:8,spread:-0.5,serial:1}
+        f.bursts.push(Placed {id,pose,value})
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && b.status.failed_uploads == 1
+        f.bursts.clear()
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && b.status.failed_uploads == 0
+        value.spread = 0.5
+        f.bursts.push(Placed {id,pose,value})
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && b.scene.particle_pool(b.fx.pools[0].id)?.params.seed == 8
+        f.bursts[0].value.serial += 1
+        f.bursts[0].value.count = 8192
+        value.count = 4096
+        f.bursts.push(Placed {id:other,pose,value})
+        b.render_frame(f,a,[],test_frame(),[])?
+        let total = 0u64
+        for pool in b.fx.pools { total += b.scene.particle_pool(pool.id)?.params.count.to_u64() }
+        assert total == 12288 && b.discard_frame()
+        f.bursts.clear()
+        value.serial += 1
+        value.count = 11
+        f.bursts.push(Placed {id:other,pose,value})
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.discard_frame()
+        f.bursts.clear()
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame()
+        b.render_frame(f,a,[],test_frame(),[])?
+        total = 0
+        for pool in b.fx.pools { total += b.scene.particle_pool(pool.id)?.params.count.to_u64() }
+        assert total == 11 && b.finish_frame()
+    }
+}
+test "rejected decal replacements retire stale images and retry on revision change" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let asset = mycelium.schema.AssetId {value:91}
+        f.decals.push(Placed {id,pose:mycelium.api.WorldTransform3d {},value:mycelium.api.Decal3d {base_color_map:asset}})
+        for i in 0..2 {
+            a.put(asset,png()?)
+            b.prepare(f,a,[],test_frame(),[])?
+            let .Some(stamp) = b.fx.stamps[slot(id)] else { assert false; return }
+            let old = stamp.id
+            if i == 0 { a.put(asset,b"corrupt") } else { f.decals[0].value.size.x = -1.0 }
+            b.prepare(f,a,[],test_frame(),[])?
+            assert (try b.scene.decal(old)) is .Err(.UnknownDecal) && b.fx.images.is_empty()
+        }
+    }
+}
+
+test "perpendicular views use view-facing additive sprites and retire them when the agent closes" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let pose = mycelium.api.WorldTransform3d {}
+        pose.local.position.z = -3.0
+        f.glows.push(Placed {id,pose,value:mycelium.api.Glow3d {}})
+        let camera = Camera3d {}
+        camera.pose.local.position = math.Vec3.new(3.0,0.0,-3.0)
+        camera.pose.local.rotation = math.Quat.from_rotation_y(1.5707963)
+        let agents = [AgentView {camera,target:sgl.r3d.ViewTarget {view_id:52,size:[64;2],format:.Rgba8Unorm}}]
+        b.render_frame(f,a,[],test_frame(),agents)?
+        assert b.finish_frame()
+        let batch = b.fx.cards[0].batch
+        assert b.scene.sprite_batch(batch)?.batch.facing is .Camera
+        assert b.scene.sprite_batch(batch)?.sprites[0].position == pose.local.position
+        b.render_frame(f,a,[],test_frame(),[])?
+        assert b.finish_frame() && (try b.scene.sprite_batch(batch)).is_err()
+    }
+}
+
+test "particle capacity is reclaimed only after GPU simulation retires prior lifetime" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        let pose = mycelium.api.WorldTransform3d {}
+        let burst = mycelium.api.ParticleBurst3d {count:4096,serial:1,lifetime:0.05}
+        f.bursts.push(Placed {id,pose,value:burst})
+        let frame = test_frame()
+        frame.frame_time_ms = 10.0
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.fx.pools.len() == 1 && b.fx.pools[0].live == 4096
+        frame.frame_time_ms = 30.0
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.fx.pools.len() == 1 && b.fx.pools[0].live == 4096
+        // Third frame advances by 25 ms: prior 4096 slots are still occupied on the GPU before
+        // this step runs, so a new 4096-particle burst must not be emitted into the full pool.
+        f.bursts[0].value.serial = 2
+        frame.frame_time_ms = 25.0
+        b.render_frame(f,a,[],frame,[])?
+        assert b.finish_frame() && b.fx.pools.len() == 2
+        assert b.fx.pools[0].live == 0 && b.fx.pools[1].live == 4096
+    }
+}

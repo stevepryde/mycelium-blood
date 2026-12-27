@@ -6,31 +6,53 @@ pub struct Source { pub entity:mycelium.schema.EntityId, pub lineage:mycelium.sc
 pub struct ShaderDiagnostic { pub asset:mycelium.schema.AssetId, pub error:sgl.r3d.SceneError }
 pub fn RenderBridge.shader_diagnostics(b:RenderBridge) -> [ShaderDiagnostic] { b.objects.diagnostics.view_of() }
 struct Model {
+    preloaded:bool = false, dedicated:bool = false,
     asset_revision:u64 = 0, shader_revision:u64 = 0, emission:Option<sgl.r3d.RayEmissionId> = .None,
-    registered:Option<mycelium.api.ChunkVisualMesh> = .None,
+    meta:Metadata = Metadata {}, rig:Option<sgl.r3d.Rig> = .None,
+    authored:Vec<sgl.r3d.AssetMaterial> = [],
     shader:mycelium.schema.AssetId = mycelium.schema.AssetId.NONE, program:Option<sgl.r3d.ShaderId> = .None,
     textures:Vec<sgl.r3d.TextureId> = [],
     key:mycelium.schema.AssetId, ids:sgl.r3d.AssetIds, used:bool = false,
 }
+struct Registration { key:mycelium.schema.AssetId, parts:Vec<mycelium.api.ChunkVisualMesh> }
 struct Object {
+    restore_rest:bool = false, animation:Option<Animation> = .None,
     model:sgl.r3d.ModelId, emission:Option<sgl.r3d.RayEmissionId> = .None,
     actor:Actor, row:u64, instance:sgl.r3d.InstanceId, seen:bool = false,
     joints:Vec<math.Mat4> = [], weights:Vec<f32> = [],
 }
 struct Objects {
+    headers:Map<mycelium.schema.AssetId,Header> = Map.new<mycelium.schema.AssetId,Header>(),
+    registered:Vec<Registration> = [], kits:Kits = Kits {}, inputs:Inputs = Inputs {},
     diagnostics:Vec<ShaderDiagnostic> = [],
     displacement:Map<mycelium.schema.AssetId,f32> = Map.new<mycelium.schema.AssetId,f32>(),
     models:Vec<Model> = [], slots:Vec<Option<Object>> = [],
     reverse:Map<sgl.r3d.InstanceId,Source> = Map.new<sgl.r3d.InstanceId,Source>(),
 }
+struct Header { revision:u64, meta:Metadata }
+fn Objects.header(mut o:Objects,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId,revision:u64)
+    -> Metadata fails { sgl.r3d.SceneError } {
+    if key.is_none() { return Metadata {} }
+    let meta = if o.headers.get_view(key) is .Some(h) && h.revision == revision { h.meta } else {
+        let value = metadata(wgsl(assets,key)?)?
+        o.headers.insert(key,Header {revision,meta:value})
+        value
+    }
+    meta.displacement = o.displacement.lookup(key) ?? meta.displacement
+    meta
+}
 fn Objects.model(mut o:Objects,mut s:sgl.r3d.Scene,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId,
-    asset_rev:u64,shader:mycelium.schema.AssetId,shader_rev:u64,emission:Option<sgl.r3d.RayEmissionId>)
+    meta:Metadata,dedicated:bool,asset_rev:u64,shader:mycelium.schema.AssetId,shader_rev:u64,emission:Option<sgl.r3d.RayEmissionId>)
     -> Option<sgl.r3d.ModelId> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     for m in mut o.models {
         if m.key != key || m.asset_revision != asset_rev || m.shader != shader || m.emission != emission { continue }
+        if m.meta != meta || (dedicated && !m.dedicated) { continue }
+        let stale = for id in m.ids.materials { if !o.kits.current(id,assets) { break true } } else { false }
+        if stale { continue }
         if m.shader_revision != shader_rev {
             let .Some(program) = m.program else { fail .UnknownShader }
-            s.replace_shader(program,wgsl(assets,shader)?)?
+            let source = wgsl(assets,shader)?
+            s.replace_shader(program,source)?
             m.shader_revision = shader_rev
         }
         return .Some(m.ids.model)
@@ -60,23 +82,23 @@ fn Objects.sweep(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, actors:[
             }
         }
     }
-    o.collect(mut s,actors)?
+    o.collect(mut s)?
 }
-fn Objects.collect(mut o:Objects,mut s:sgl.r3d.Scene,actors:[Actor]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+fn Objects.collect(mut o:Objects,mut s:sgl.r3d.Scene) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     for m in mut o.models {
-        m.used = m.registered.is_some() && actors.any({ actor => actor.mesh.asset == m.key })
+        m.used = false
     }
     for cell in o.slots {
         if cell is .Some(obj) {
             for m in mut o.models {
-                if m.ids.model == obj.model || (m.registered.is_some() && m.key == obj.actor.mesh.asset) { m.used = true }
+                if m.ids.model == obj.model { m.used = true; m.preloaded = false }
             }
         }
     }
     let i = o.models.len()
     while i > 0 {
         i -= 1
-        if !o.models[i].used {
+        if !o.models[i].used && !o.models[i].preloaded {
             o.retire_model(mut s,i)?
         }
     }
@@ -94,21 +116,28 @@ fn placement(a:Actor, size:f32) -> sgl.r3d.WorldPlacement {
         visible:mesh.visible && !mesh.shadow_only,capture_visible:mesh.visible,
         casts_shadows:mesh.casts_shadow,material_override:.Some(material)}
 }
-fn Objects.stage(o:Objects,mut s:sgl.r3d.Scene,mesh:mycelium.api.Mesh3d,assets:mycelium.render.AssetSource,
-    budget:UploadBudget,mut status:RenderStatus) -> Option<Model> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+fn Objects.stage(mut o:Objects,mut s:sgl.r3d.Scene,mesh:mycelium.api.Mesh3d,assets:mycelium.render.AssetSource,
+    meta:Metadata,unique:bool,budget:UploadBudget,mut status:RenderStatus) -> Option<Model> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let key = mesh.asset
-    for m in o.models {
-        if m.key == key && m.registered is .Some(source) {
-            let cost = mesh_cost(source)
-            if !budget.admits(status.upload_bytes,cost) { return .None }
-            let margin = o.displacement.lookup(mesh.shader) ?? 0.0
-            let program:Option<sgl.r3d.ShaderId> = .None
-            if mesh.shader != mycelium.schema.AssetId.NONE { program = .Some(s.add_shader(wgsl(assets,mesh.shader)?,[])?) }
-            errdefer { if program is .Some(id) { let _ = try s.remove_shader(id) } }
-            let ids = upload_variant(mut s,source,program,margin)?
-            status.upload_bytes += cost
-            return .Some(Model {key,shader:mesh.shader,program,ids:move ids})
+    for m in o.registered {
+        if m.key != key { continue }
+        let cost = 0u64
+        for source in m.parts { cost += mesh_cost(source) }
+        if !budget.admits(status.upload_bytes,cost) { return .None }
+        let textures = o.kits.stage_maps(assets,m.parts,mut status)
+        defer o.kits.staged.clear()
+        if !budget.admits(status.upload_bytes,cost+textures) { return .None }
+        let before = s.frame_upload_bytes()
+        errdefer { status.upload_bytes += cost+(s.frame_upload_bytes()-before) }
+        let program:Option<sgl.r3d.ShaderId> = .None
+        if !mesh.shader.is_none() {
+            let source = wgsl(assets,mesh.shader)?
+            program = .Some(s.add_shader(source,o.inputs.resolve(meta)?)?)
         }
+        errdefer { if program is .Some(id) { let _ = try s.remove_shader(id) } }
+        let ids = upload_parts(mut s,mut o.kits,assets,m.parts,program,meta,unique)?
+        status.upload_bytes += cost+(s.frame_upload_bytes()-before)
+        return .Some(Model {key,shader:mesh.shader,program,meta,ids:move ids})
     }
     let .Some(bytes) = assets.resolve_bytes(key) else { fail .MissingMesh }
     let .Ok(asset) = try sgl.r3d.load_slice(bytes) else { fail .MissingMesh }
@@ -116,11 +145,12 @@ fn Objects.stage(o:Objects,mut s:sgl.r3d.Scene,mesh:mycelium.api.Mesh3d,assets:m
     if !budget.admits(status.upload_bytes,cost) { return .None }
     let before = s.frame_upload_bytes()
     errdefer { status.upload_bytes += s.frame_upload_bytes()-before }
-    let model = if mesh.shader == mycelium.schema.AssetId.NONE {
+    let model = if mesh.shader.is_none() && !unique {
         Model {key,ids:s.add_asset(asset)?}
     } else {
-        shaded_model(mut s,asset,key,mesh.shader,assets,o.displacement.lookup(mesh.shader) ?? 0.0)?
+        shaded_model(mut s,asset,key,mesh.shader,assets,meta,o.inputs)?
     }
+    model.rig = .Some(move asset.rig)
     status.upload_bytes += cost
     .Some(move model)
 }
@@ -140,6 +170,10 @@ fn Objects.update_retained(mut o:Objects,mut s:sgl.r3d.Scene,mut table:Sources,a
             return
         }
         obj.model = id
+        obj.restore_rest = obj.restore_rest || obj.animation.is_some()
+        obj.animation = .None
+        obj.joints.clear()
+        obj.weights.clear()
         swapped = true
         status.instance_edits += 1
     }
@@ -166,20 +200,33 @@ fn Objects.update_retained(mut o:Objects,mut s:sgl.r3d.Scene,mut table:Sources,a
     obj.actor = move next
 }
 fn Objects.update(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, f:Presentation, assets:mycelium.render.AssetSource, budget:UploadBudget, mut status:RenderStatus) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    for a in f.actors {
+    for actor in f.actors {
+        let a = actor.clone()
         let i = slot(a.id)
         let emission:Option<sgl.r3d.RayEmissionId> = if o.slots[i] is .Some(obj) { obj.emission } else { .None }
         let shader = a.mesh.shader
         let asset_rev = assets.revision(a.mesh.asset)
         let shader_rev = if shader == mycelium.schema.AssetId.NONE { 0u64 } else { assets.revision(shader) }
-        let selected = try { o.model(mut s,assets,a.mesh.asset,asset_rev,shader,shader_rev,emission)? } catch { e => {
+        let dedicated = shader.is_none() && f.reflectors.any({ r => r.value.active && r.value.target_asset == a.mesh.asset &&
+            r.value.target_shader.is_none() })
+        let meta = try { o.header(assets,shader,shader_rev)? } catch { error => {
+            o.diagnostics.push(ShaderDiagnostic {asset:shader,error:move error})
+            status.failed_uploads += 1
+            o.update_retained(mut s,mut table,a,f.size,.None,mut status)?
+            continue
+        } }
+        if (o.inputs.field.is_none() && meta.uses(false)) || (o.inputs.ocean.is_none() && meta.uses(true)) {
+            o.update_retained(mut s,mut table,a,f.size,.None,mut status)?
+            continue
+        }
+        let selected = try { o.model(mut s,assets,a.mesh.asset,meta,dedicated,asset_rev,shader,shader_rev,emission)? } catch { e => {
             o.diagnostics.push(ShaderDiagnostic {asset:shader,error:move e})
             status.failed_uploads += 1
             o.update_retained(mut s,mut table,a,f.size,.None,mut status)?
             continue
         } }
         if selected.is_none() {
-            match try o.stage(mut s,a.mesh,assets,budget,mut status) {
+            match try o.stage(mut s,a.mesh,assets,meta,dedicated || emission.is_some(),budget,mut status) {
                 .Err(e) => {
                     if shader != mycelium.schema.AssetId.NONE { o.diagnostics.push(ShaderDiagnostic {asset:shader,error:move e}) }
                     status.failed_uploads += 1
@@ -189,6 +236,7 @@ fn Objects.update(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, f:Prese
                     m.asset_revision = asset_rev
                     m.shader_revision = shader_rev
                     m.emission = emission
+                    m.dedicated = dedicated
                     selected = .Some(m.ids.model)
                     o.models.push(move m)
                     if emission.is_some() {
@@ -196,6 +244,9 @@ fn Objects.update(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, f:Prese
                     }
                 }
             }
+        }
+        if meta.auto_ray && meta.displacement > 0.0 && selected is .Some(id) && s.models.get_view(id)?.ray_displacement {
+            a.mesh.gpu_ray_displacement = true
         }
         // Model changes clear ray displacement. Stage a separate instance when
         // enabling it could fail, so the old displaced model survives rejection.
@@ -213,7 +264,7 @@ fn Objects.update(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, f:Prese
             status.failed_uploads += 1
             continue
         }
-        if o.slots[i] is .Some(old) && old.actor.mesh.asset == a.mesh.asset &&
+        if o.slots[i] is .Some(old) && old.actor.mesh.asset == a.mesh.asset && old.animation.is_none() &&
             (!old.joints.is_empty() || !old.weights.is_empty()) &&
             (try s.set_instance_deformation(instance,old.joints,old.weights)).is_err() {
             s.remove_instance(instance)?
@@ -224,7 +275,7 @@ fn Objects.update(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, f:Prese
         let row = table.add(Pick {instance,entity:.Some(a.id),lineage:a.lineage})
         let next = Object {actor:a.clone(),instance,row,model,emission}
         if o.slots[i].take() is .Some(old) {
-            if old.actor.mesh.asset == a.mesh.asset {
+            if old.actor.mesh.asset == a.mesh.asset && old.animation.is_none() {
                 next.joints = move old.joints
                 next.weights = move old.weights
             }
@@ -235,7 +286,7 @@ fn Objects.update(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, f:Prese
         o.slots[i] = .Some(move next)
         o.reverse.insert(instance,Source {entity:a.id,lineage:a.lineage})
     }
-    o.collect(mut s,f.actors)?
+    o.collect(mut s)?
     status.instances = o.reverse.len()+status.chunks
 }
 pub fn RenderBridge.instance(b:RenderBridge,id:mycelium.schema.EntityId) -> Option<sgl.r3d.InstanceId> {
@@ -245,9 +296,16 @@ pub fn RenderBridge.instance(b:RenderBridge,id:mycelium.schema.EntityId) -> Opti
 }
 pub fn RenderBridge.source(b:RenderBridge,id:sgl.r3d.InstanceId) -> Option<Source> { b.objects.reverse.lookup(id) }
 pub fn RenderBridge.register_mesh(mut b:RenderBridge,key:mycelium.schema.AssetId,m:mycelium.api.ChunkVisualMesh) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    if b.recording || b.objects.models.any({ m => m.key == key && m.shader == mycelium.schema.AssetId.NONE && m.emission.is_none() }) { fail .InvalidFrame }
-    let ids = upload_mesh(mut b.scene,m)?
-    b.objects.models.push(Model {key,ids:move ids,registered:.Some(m.clone())})
+    b.register_model(key,[m.clone()])?
+}
+pub fn RenderBridge.register_model(mut b:RenderBridge,key:mycelium.schema.AssetId,parts:[mycelium.api.ChunkVisualMesh]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.recording || b.objects.registered.any({ r => r.key == key }) || b.objects.models.any({ m => m.key == key }) { fail .InvalidFrame }
+    if parts.is_empty() || parts.any({ p => p.positions.is_empty() || p.indices.is_empty() }) { fail .MissingMesh }
+    if parts.all({ part => part.material_key.is_none() }) {
+        let ids = upload_parts(mut b.scene,mut b.objects.kits,mycelium.render.AssetSource.new(),parts,.None,Metadata {},false)?
+        b.objects.models.push(Model {key,ids:move ids,preloaded:true})
+    }
+    b.objects.registered.push(Registration {key,parts:parts.to_vec()})
 }
 pub fn RenderBridge.deform(mut b:RenderBridge,id:mycelium.schema.EntityId,joints:[math.Mat4],weights:[f32]) fails { sgl.r3d.SceneError } {
     if b.recording { fail .InvalidFrame }
@@ -256,8 +314,11 @@ pub fn RenderBridge.deform(mut b:RenderBridge,id:mycelium.schema.EntityId,joints
     let .Some(o) = b.objects.slots[i].take() else { fail .UnknownInstance }
     defer b.objects.slots[i] = .Some(move o)
     if o.actor.id != id { fail .UnknownInstance }
+    o.deform(mut b.scene,joints,weights)?
+}
+fn Object.deform(mut o:Object,mut scene:sgl.r3d.Scene,joints:[math.Mat4],weights:[f32]) fails { sgl.r3d.SceneError } {
     if o.joints.view_of() == joints && o.weights.view_of() == weights { return }
-    b.scene.set_instance_deformation(o.instance,joints,weights)?
+    scene.set_instance_deformation(o.instance,joints,weights)?
     o.joints.clear()
     o.weights.clear()
     o.joints.reserve(joints.len())
@@ -268,12 +329,15 @@ pub fn RenderBridge.deform(mut b:RenderBridge,id:mycelium.schema.EntityId,joints
 
 /// Register the authored maximum displacement before admitting a shader variant.
 pub fn RenderBridge.displacement_bound(mut b:RenderBridge,shader:mycelium.schema.AssetId,metres:f32) {
+    b.register_displacement_bound(shader,metres)
+}
+pub fn RenderBridge.register_displacement_bound(mut b:RenderBridge,shader:mycelium.schema.AssetId,metres:f32) {
     b.objects.displacement.insert(shader,metres)
 }
 
 
 fn Objects.retire_model(mut o:Objects,mut s:sgl.r3d.Scene,i:u64) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    retire(mut s,o.models[i].ids)?
+    retire(mut s,mut o.kits,o.models[i].ids)?
     for texture in o.models[i].textures { s.remove_texture(texture)? }
     if o.models[i].program is .Some(shader) { s.remove_shader(shader)? }
     if (try o.models.swap_remove(i)) is .Err(_) { fail .InvalidFrame }
@@ -287,7 +351,10 @@ pub fn RenderBridge.remove_displacement_bound(mut b:RenderBridge,shader:mycelium
 pub fn RenderBridge.unregister_mesh(mut b:RenderBridge,key:mycelium.schema.AssetId)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     if b.recording { fail .InvalidFrame }
-    if !b.objects.models.any({ m => m.key == key && m.registered.is_some() }) { return }
+    let index = for i in 0..b.objects.registered.len() {
+        if b.objects.registered[i].key == key { break i }
+    } else { return }
+    if (try b.objects.registered.swap_remove(index)).is_err() { fail .InvalidFrame }
     for i in 0..b.objects.slots.len() {
         if b.objects.slots[i] is .Some(obj) && obj.actor.mesh.asset == key {
             let instance = obj.instance

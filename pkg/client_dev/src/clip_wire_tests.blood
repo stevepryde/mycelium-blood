@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+test "clip worker reconstructs effects, animated actors and changing asset dependencies" {
+    let packet = Packet {}
+    let a = mycelium.render.AssetSource.new()
+    let remote = mycelium.render.AssetSource.new()
+    let f = mycelium.render.gpu.Presentation.new()
+    let dst = mycelium.render.gpu.Presentation.new()
+    let request = mycelium.director.ViewRequest {camera:mycelium.render.gpu.Camera3d {},width:48,height:32}
+    let id = mycelium.schema.EntityId.new(3,4).get()?
+    let pose = mycelium.api.WorldTransform3d {}
+    pose.chunk.x = 19
+    let shader = mycelium.schema.AssetId {value:42}
+    let image = mycelium.schema.AssetId {value:43}
+    a.put(shader,b"ocean")
+    a.put(image,b"pixels")
+    f.water = .Some(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.WaterField3d {impulse_serial:17}})
+    f.ocean = .Some(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.Ocean3d {shader,seconds:2.5}})
+    f.caustics = .Some(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.WaterCaustics3d {ior:1.4}})
+    f.medium = .Some(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.WaterMedium3d {use_ocean:true}})
+    f.obstacles.push(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.WaterObstacle3d {}})
+    f.reflectors.push(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.PlanarReflector3d {clip_margin:0.25}})
+    f.decals.push(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.Decal3d {base_color_map:image}})
+    f.glows.push(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.Glow3d {shape:2}})
+    f.bursts.push(mycelium.render.gpu.Placed {id,pose,value:mycelium.api.ParticleBurst3d {serial:71,count:17}})
+    f.actors.push(mycelium.render.gpu.Actor {id,pose,mesh:mycelium.api.Mesh3d {},motion:.Some(0)})
+    f.clip_names = "reachturn"
+    let motion = mycelium.render.gpu.Motion {clips:[[0,5],[5,9]]}
+    motion.state.layers[1].time = 1.5
+    motion.bones.mask = 0x80000000
+    motion.bones.rotations[31].x = 0.5
+    f.motions.push(motion)
+    packet.encode(f,request,a,1000.0/30.0,true)
+    let first = decode_frame(packet.bytes[8..],mut dst,mut remote).get()?
+    assert first.size == [48,32] && first.reset && (first.frame_time_ms - 1000.0/30.0).abs() < 0.001
+    assert dst.water is .Some(w) && w.value.impulse_serial == 17 && w.pose.chunk.x == 19
+    assert dst.ocean is .Some(o) && o.value.seconds == 2.5 && remote.resolve_bytes(o.value.shader).is_some()
+    assert dst.caustics is .Some(c) && c.value.ior == 1.4
+    assert dst.medium is .Some(m) && m.value.use_ocean
+    assert dst.obstacles[0].id == id && dst.reflectors[0].value.clip_margin == 0.25
+    assert remote.resolve_bytes(dst.decals[0].value.base_color_map).is_some()
+    assert dst.glows[0].value.shape == 2 && dst.bursts[0].value.serial == 71
+    let index = dst.actors[0].motion.get()?
+    let span = dst.motions[index].clips[1]
+    assert dst.clip_names[span[0]..span[1]] == "turn" && dst.motions[index].state.layers[1].time == 1.5
+    assert dst.motions[index].bones.mask == 0x80000000 && dst.motions[index].bones.rotations[31].x == 0.5
+    a.remove(image)
+    f.paused = true
+    f.water = .None
+    f.bursts.clear()
+    packet.encode(f,request,a,1000.0/120.0,false)
+    let second = decode_frame(packet.bytes[8..],mut dst,mut remote).get()?
+    assert second.size == [48,32] && !second.reset && (second.frame_time_ms - 1000.0/120.0).abs() < 0.001
+    assert dst.paused && dst.water.is_none() && dst.bursts.is_empty()
+    assert remote.resolve_bytes(image).is_none() && remote.resolve_bytes(shader).is_some()
+}

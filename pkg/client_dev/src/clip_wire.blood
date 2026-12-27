@@ -18,12 +18,40 @@ fn Packet.asset(mut p:Packet,a:mycelium.render.AssetSource,id:mycelium.schema.As
         p.bytes.push_bytes(data)
     } else { p.bytes.push_u64_le(0) }
 }
-fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.director.ViewRequest,a:mycelium.render.AssetSource) {
+fn write_placed<T:std.Copy>(mut bytes:Vec<u8>,item:mycelium.render.gpu.Placed<T>,write:(T,mut [u8]) -> ()) {
+    bytes.push_u64_le(item.id.raw())
+    let start = bytes.len()
+    let middle = start+mycelium.api.WorldTransform3d.ROW_SIZE
+    bytes.resize_u8(middle+std.mem.size_of<T>(),0)
+    item.pose.write_bytes(mut bytes[start..middle])
+    write(item.value,mut bytes[middle..])
+}
+fn read_placed<T:std.Copy>(mut b:std.bytes.Reader,read:[u8] -> T) -> Option<mycelium.render.gpu.Placed<T>> {
+    let id = mycelium.schema.EntityId.from_raw(b.u64_le()?)?
+    let pose = mycelium.api.WorldTransform3d.read_bytes(b.take(mycelium.api.WorldTransform3d.ROW_SIZE)?)
+    .Some(mycelium.render.gpu.Placed {id,pose,value:read(b.take(std.mem.size_of<T>())?)})
+}
+@derive(Copy, Eq)
+pub struct DecodedFrame { pub size:[u32;2], pub frame_time_ms:f32 = 16.666666, pub reset:bool = false }
+
+fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.director.ViewRequest,a:mycelium.render.AssetSource,
+    frame_time_ms:f32 = 16.666666,reset:bool = false) {
     p.bytes.clear()
     p.bytes.push_u64_le(0)
     p.bytes.push_u32_le(r.width)
     p.bytes.push_u32_le(r.height)
+    p.bytes.push_u32_le(frame_time_ms.to_bits())
+    p.bytes.push(if reset { 1 } else { 0 })
     for actor in f.actors { p.asset(a,actor.mesh.asset); p.asset(a,actor.mesh.shader) }
+    for item in f.reflectors { p.asset(a,item.value.target_asset); p.asset(a,item.value.target_shader) }
+    if f.caustics is .Some(c) { p.asset(a,c.value.target_material) }
+    if f.medium is .Some(m) { p.asset(a,m.value.surface_asset); p.asset(a,m.value.surface_shader) }
+    if f.ocean is .Some(o) { p.asset(a,o.value.shader) }
+    for d in f.decals {
+        p.asset(a,d.value.base_color_map)
+        p.asset(a,d.value.normal_map)
+        p.asset(a,d.value.metallic_roughness_map)
+    }
     for lamp in f.lights { p.asset(a,lamp.light.cookie) }
     for sprite in f.sprites { p.asset(a,sprite.sprite.texture) }
     for text in f.texts { p.asset(a,text.style.font) }
@@ -55,6 +83,7 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
     for actor in f.actors {
         p.bytes.push_u64_le(actor.id.raw())
         p.bytes.push_u32_le(actor.lineage.value)
+        p.bytes.push_u64_le(actor.motion ?? std.u64.MAX)
         p.bytes.push(match actor.mobility { .Static => 0,.Moving => 1,.MovingStructure => 2 })
         actor.pose.write_bytes(mut row[..mycelium.api.WorldTransform3d.ROW_SIZE])
         p.bytes.push_bytes(row[..mycelium.api.WorldTransform3d.ROW_SIZE])
@@ -92,13 +121,45 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
         p.bytes.push_u64_le(text.start)
         p.bytes.push_u64_le(text.end)
     }
+    p.bytes.push(if f.paused { 1 } else { 0 })
+    p.bytes.push_u64_le(f.clip_names.len())
+    p.bytes.push_bytes(f.clip_names)
+    p.bytes.push_u64_le(f.motions.len())
+    for motion in f.motions {
+        motion.state.write_bytes(mut row[..mycelium.api.AnimationState3d.ROW_SIZE])
+        p.bytes.push_bytes(row[..mycelium.api.AnimationState3d.ROW_SIZE])
+        for span in motion.clips { p.bytes.push_u64_le(span[0]); p.bytes.push_u64_le(span[1]) }
+        let start = p.bytes.len()
+        p.bytes.resize_u8(start+mycelium.api.BonePose3d.ROW_SIZE,0)
+        motion.bones.write_bytes(mut p.bytes[start..])
+    }
+    p.bytes.push(if f.water.is_some() { 1 } else { 0 })
+    if f.water is .Some(item) { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push(if f.caustics.is_some() { 1 } else { 0 })
+    if f.caustics is .Some(item) { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push(if f.medium.is_some() { 1 } else { 0 })
+    if f.medium is .Some(item) { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push(if f.ocean.is_some() { 1 } else { 0 })
+    if f.ocean is .Some(item) { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push_u64_le(f.obstacles.len())
+    for item in f.obstacles { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push_u64_le(f.reflectors.len())
+    for item in f.reflectors { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push_u64_le(f.decals.len())
+    for item in f.decals { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push_u64_le(f.glows.len())
+    for item in f.glows { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
+    p.bytes.push_u64_le(f.bursts.len())
+    for item in f.bursts { write_placed(mut p.bytes,item,{ v,mut dst => v.write_bytes(mut dst) }) }
     let size = p.bytes.len()-8
     p.bytes.put_u64_le(0,size)
 }
 
-pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycelium.render.AssetSource) -> Option<[u32;2]> {
+pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycelium.render.AssetSource) -> Option<DecodedFrame> {
     let b = std.bytes.Reader.new(data)
     let size = [b.u32_le()?,b.u32_le()?]
+    let frame_time_ms = std.f32.from_bits(b.u32_le()?)
+    let reset = b.u8()? == 1
     loop {
         let id = mycelium.schema.AssetId {value:b.u64_le()?}
         if id == mycelium.schema.AssetId.NONE { break }
@@ -120,9 +181,11 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
     for _ in 0..b.u64_le()? {
         let id = mycelium.schema.EntityId.from_raw(b.u64_le()?)?
         let lineage = mycelium.schema.LineageId {value:b.u32_le()?}
+        let index = b.u64_le()?
+        let motion:Option<u64> = if index == std.u64.MAX { .None } else { .Some(index) }
         let mobility:sgl.r3d.Mobility = match b.u8()? { 0 => .Static,1 => .Moving,2 => .MovingStructure,_ => return .None }
         let pose = mycelium.api.WorldTransform3d.read_bytes(b.take(mycelium.api.WorldTransform3d.ROW_SIZE)?)
-        f.actors.push(mycelium.render.gpu.Actor {id,lineage,mobility,pose,mesh:mycelium.api.Mesh3d.read_bytes(b.take(mycelium.api.Mesh3d.ROW_SIZE)?)})
+        f.actors.push(mycelium.render.gpu.Actor {id,lineage,motion,mobility,pose,mesh:mycelium.api.Mesh3d.read_bytes(b.take(mycelium.api.Mesh3d.ROW_SIZE)?)})
     }
     f.lights.clear()
     for _ in 0..b.u64_le()? {
@@ -145,5 +208,30 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
         let style = mycelium.api.Text2d.read_bytes(b.take(mycelium.api.Text2d.ROW_SIZE)?)
         f.texts.push(mycelium.render.gpu.Text {pose,style,start:b.u64_le()?,end:b.u64_le()?})
     }
-    .Some(size)
+    f.paused = b.u8()? == 1
+    std.text.clear(mut f.clip_names)
+    let names = b.u64_le()?
+    if (try std.text.push_utf8(mut f.clip_names,b.take(names)?)).is_err() { return .None }
+    f.motions.clear()
+    for _ in 0..b.u64_le()? {
+        let state = mycelium.api.AnimationState3d.read_bytes(b.take(mycelium.api.AnimationState3d.ROW_SIZE)?)
+        let clips = [[b.u64_le()?,b.u64_le()?],[b.u64_le()?,b.u64_le()?]]
+        let bones = mycelium.api.BonePose3d.read_bytes(b.take(mycelium.api.BonePose3d.ROW_SIZE)?)
+        f.motions.push(mycelium.render.gpu.Motion {state,clips,bones})
+    }
+    f.water = if b.u8()? == 1 { .Some(read_placed<mycelium.api.WaterField3d>(mut b,{ src => mycelium.api.WaterField3d.read_bytes(src) })?) } else { .None }
+    f.caustics = if b.u8()? == 1 { .Some(read_placed<mycelium.api.WaterCaustics3d>(mut b,{ src => mycelium.api.WaterCaustics3d.read_bytes(src) })?) } else { .None }
+    f.medium = if b.u8()? == 1 { .Some(read_placed<mycelium.api.WaterMedium3d>(mut b,{ src => mycelium.api.WaterMedium3d.read_bytes(src) })?) } else { .None }
+    f.ocean = if b.u8()? == 1 { .Some(read_placed<mycelium.api.Ocean3d>(mut b,{ src => mycelium.api.Ocean3d.read_bytes(src) })?) } else { .None }
+    f.obstacles.clear()
+    for _ in 0..b.u64_le()? { f.obstacles.push(read_placed<mycelium.api.WaterObstacle3d>(mut b,{ src => mycelium.api.WaterObstacle3d.read_bytes(src) })?) }
+    f.reflectors.clear()
+    for _ in 0..b.u64_le()? { f.reflectors.push(read_placed<mycelium.api.PlanarReflector3d>(mut b,{ src => mycelium.api.PlanarReflector3d.read_bytes(src) })?) }
+    f.decals.clear()
+    for _ in 0..b.u64_le()? { f.decals.push(read_placed<mycelium.api.Decal3d>(mut b,{ src => mycelium.api.Decal3d.read_bytes(src) })?) }
+    f.glows.clear()
+    for _ in 0..b.u64_le()? { f.glows.push(read_placed<mycelium.api.Glow3d>(mut b,{ src => mycelium.api.Glow3d.read_bytes(src) })?) }
+    f.bursts.clear()
+    for _ in 0..b.u64_le()? { f.bursts.push(read_placed<mycelium.api.ParticleBurst3d>(mut b,{ src => mycelium.api.ParticleBurst3d.read_bytes(src) })?) }
+    .Some(DecodedFrame {size,frame_time_ms,reset})
 }

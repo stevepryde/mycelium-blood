@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+@derive(Copy)
+struct DecalImage { key:mycelium.schema.AssetId, revision:u64, id:sgl.r3d.DecalImageId, used:bool = false }
+struct Stamp {
+    entity:mycelium.schema.EntityId, id:sgl.r3d.DecalId, pose:mycelium.api.WorldTransform3d,
+    value:mycelium.api.Decal3d, images:[Option<sgl.r3d.DecalImageId>;3], seen:bool = true,
+}
+@derive(Copy)
+struct Fired { entity:mycelium.schema.EntityId, serial:u32, seen:bool = true }
+@derive(Copy)
+struct Cohort { count:u32, expires:f32 }
+struct Pool {
+    live:u32 = 0, staged:u32 = 0, age:f32 = 0.0, cohorts:Vec<Cohort> = [],
+    events:Vec<Fired> = [],
+    id:sgl.r3d.ParticlePoolId, bursts:Vec<sgl.r3d.ParticleBurst> = [],
+}
+struct Effects {
+    rejected:Map<mycelium.schema.AssetId,u64> = Map.new<mycelium.schema.AssetId,u64>(),
+    stamps:Vec<Option<Stamp>> = [], images:Vec<DecalImage> = [],
+    waiting:Vec<Placed<mycelium.api.ParticleBurst3d>> = [],
+    cards:Vec<GlowCard> = [], glows:Vec<sgl.r3d.GlowBatch> = [], fired:Vec<Option<Fired>> = [], pools:Vec<Pool> = [],
+}
+fn Effects.image(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId)
+    -> sgl.r3d.DecalImageId fails { sgl.r3d.SceneError } {
+    let revision = a.revision(key)
+    for img in e.images { if img.key == key && img.revision == revision { return img.id } }
+    if e.rejected.lookup(key) == .Some(revision) { fail .MissingDecodedImage }
+    errdefer e.rejected.insert(key,revision)
+    let bytes = a.resolve_bytes(key) ?? fail .MissingDecodedImage
+    let .Ok(pixels) = try image.decode(bytes,image.Caps.default()) else { fail .MissingDecodedImage }
+    let id = s.add_decal_image(.Rgba8(move pixels))?
+    e.images.push(DecalImage {key,revision,id})
+    id
+}
+fn Effects.stamp(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,row:Placed<mycelium.api.Decal3d>,
+    origin:mycelium.schema.ChunkCoord,size:f32,budget:UploadBudget,mut status:RenderStatus)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let i = slot(row.id)
+    let v = row.value
+    if !v.visible || v.base_color_map.is_none() { return }
+    if !v.size.is_finite() || v.size.x <= 0.0 || v.size.y <= 0.0 || v.size.z <= 0.0 ||
+        !relative(row.pose,origin,size).is_finite() || !row.pose.local.rotation.is_finite() ||
+        !(row.pose.local.rotation.length_sq() > 0.0) { fail .InvalidDecal }
+    if i >= e.stamps.len() {
+        e.stamps.reserve(i+1-e.stamps.len())
+        while i >= e.stamps.len() { e.stamps.push(.None) }
+    }
+    if e.stamps[i].take() is .Some(old) {
+        if old.entity == row.id { e.stamps[i] = .Some(move old) }
+        else { s.remove_decal(old.id)? }
+    }
+    let ids = [Option<sgl.r3d.DecalImageId>.None;3]
+    let bytes = 0u64
+    let keys = [v.base_color_map,v.normal_map,v.metallic_roughness_map]
+    for j in 0..3 {
+        if keys[j].is_none() { continue }
+        let id = e.image(mut s,a,keys[j])?
+        ids[j] = .Some(id)
+        if j != 2 || ids[1] != ids[2] { bytes += s.estimate_decal_image_upload_bytes(id,j != 0)? }
+    }
+    if !budget.admits(status.upload_bytes,bytes) {
+        status.pending += 1
+        if e.stamps[i].take() is .Some(old) { old.seen = true; e.stamps[i] = .Some(move old) }
+        return
+    }
+    let base = ids[0] ?? fail .InvalidDecal
+    let decal = sgl.r3d.Decal {position:relative(row.pose,origin,size),rotation:row.pose.local.rotation,
+        size:v.size,base_color:base,normal:ids[1],metallic_roughness:ids[2],color:rgba(v.color),
+        base_color_mix:v.base_color_mix,upper_fade:v.upper_fade,lower_fade:v.lower_fade,normal_fade:v.normal_fade}
+    let id = if e.stamps[i] is .Some(old) {
+        if old.pose != row.pose || old.value != v || old.images != ids { s.set_decal(old.id,decal)? }
+        old.id
+    } else { s.add_decal(decal)? }
+    e.stamps[i] = .Some(Stamp {entity:row.id,id,pose:row.pose,value:v,images:ids})
+    status.upload_bytes += bytes
+}
+fn Effects.decals(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,f:Presentation,
+    origin:mycelium.schema.ChunkCoord,budget:UploadBudget,mut status:RenderStatus)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for row in f.decals {
+        if (try e.stamp(mut s,a,row,origin,f.size,budget,mut status)).is_err() { status.failed_uploads += 1 }
+    }
+    for cell in mut e.stamps {
+        let .Some(stamp) = cell.take() else { continue }
+        if !stamp.seen { s.remove_decal(stamp.id)?; continue }
+        for id in stamp.images {
+            if id is .Some(key) { for img in mut e.images { if img.id == key { img.used = true; break } } }
+        }
+        stamp.seen = false
+        cell = .Some(move stamp)
+    }
+    let i = e.images.len()
+    while i > 0 {
+        i -= 1
+        if e.images[i].used { e.images[i].used = false; continue }
+        s.remove_decal_image(e.images[i].id)?
+        if (try e.images.swap_remove(i)).is_err() { fail .InvalidFrame }
+    }
+}
+// Transient glow vertices are shared by every view. For simultaneous
+// cameras use SGL's additive sprites, whose vertex shader derives the
+// right/up axes from each view independently. Lines already do that.
+@derive(Copy)
+struct GlowCard {
+    batch:sgl.r3d.SpriteBatchId, image:sgl.r3d.SpriteImageId,
+    plume:bool, profile:sgl.r3d.GlowProfile,
+}
+fn glow_image(plume:bool,profile:sgl.r3d.GlowProfile) -> sgl.r3d.Image {
+    if !plume { return .Rgba8(image.Image {w:1,h:1,pixels:[255,255,255,255]}) }
+    let pixels = Vec.filled(128*128*4,255u8)
+    for y in 0..128 {
+        let t = 1.0f32-(y.to_f32()+0.5)/128.0
+        let fade = std.f32.pow(1.0-t,profile.taper)
+        for x in 0..128 {
+            let u = (x.to_f32()+0.5)/128.0
+            let wave = std.f32.sin(u*profile.ripple_frequency[0]+t*profile.ripple_frequency[1])
+            let alpha = fade*std.num.clamp(1.0+(wave-1.0)*profile.ripple_amplitude,0.0,1.0)
+            pixels[(y*128+x)*4+3] = std.num.clamp(alpha*255.0,0.0,255.0).to_u8()
+        }
+    }
+    .Rgba8(image.Image {w:128,h:128,pixels:move pixels})
+}
+fn Effects.trim_cards(mut e:Effects,mut s:sgl.r3d.Scene,n:u64) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    while e.cards.len() > n {
+        let .Ok(card) = try e.cards.pop() else { fail .InvalidFrame }
+        s.remove_sprite_batch(card.batch)?
+        s.remove_sprite_image(card.image)?
+    }
+}
+fn Effects.card(mut e:Effects,mut s:sgl.r3d.Scene,i:u64,v:mycelium.api.Glow3d,p:math.Vec3,axis:math.Vec3)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let plume = v.shape == mycelium.api.GlowShape3d.TaperedPlume.tag()
+    let profile = sgl.r3d.GlowProfile {taper:v.taper,ripple_frequency:[v.ripple_frequency.x,v.ripple_frequency.y],
+        ripple_amplitude:v.ripple_amplitude}
+    if i < e.cards.len() && (plume != e.cards[i].plume || (plume && e.cards[i].profile != profile)) {
+        e.trim_cards(mut s,i)?
+    }
+    if i == e.cards.len() {
+        let image = s.add_sprite_image(glow_image(plume,profile))?
+        errdefer { let _ = try s.remove_sprite_image(image) }
+        let batch = sgl.r3d.SpriteBatch.new(image)
+        batch.blend = .Additive
+        batch.soft_distance = v.soft_distance
+        if plume { batch.facing = .Axis(axis) }
+        e.cards.push(GlowCard {image,plume,profile,batch:s.add_sprite_batch(batch)?})
+    }
+    let id = e.cards[i].batch
+    let batch = s.sprite_batch(id)?.batch
+    let facing:sgl.r3d.SpriteFacing = if plume { .Axis(axis) } else { .Camera }
+    if batch.soft_distance != v.soft_distance || batch.facing != facing {
+        batch.soft_distance = v.soft_distance
+        batch.facing = facing
+        s.set_sprite_batch(id,batch)?
+    }
+    let sprite = sgl.r3d.Sprite.new(p,math.Vec2.new(v.extent_or_tail.x,v.extent_or_tail.y))
+    sprite.tint = rgba(v.color)
+    if sprite.tint[3] > 1.0 { sprite.tint = rgba(v.color.scale(v.color.w)); sprite.tint[3] = 1.0 }
+    if plume { sprite.pivot.y = 0.0 }
+    s.set_sprites(id,[sprite])?
+}
+fn Effects.glow_batches(mut e:Effects,mut s:sgl.r3d.Scene,f:Presentation,origin:mycelium.schema.ChunkCoord,camera:Camera3d,multi:bool)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if f.glows.is_empty() {
+        e.trim_cards(mut s,0)?
+        if !e.glows.is_empty() { s.update_effects([])? }
+        return
+    }
+    if e.glows.is_empty() { e.glows.push(sgl.r3d.GlowBatch.new([])) }
+    e.glows[0].vertices.clear()
+    let cards = 0u64
+    for row in f.glows {
+        let v = row.value
+        if !v.visible { continue }
+        let p = relative(row.pose,origin,f.size)
+        let axis = row.pose.local.rotation.mul_vec3(math.Vec3.Z).neg()
+        if multi && v.shape != mycelium.api.GlowShape3d.Line.tag() {
+            e.card(mut s,cards,v,p,axis)?
+            cards += 1
+            continue
+        }
+        let extent = v.extent_or_tail
+        let billboard = camera.pose.local.rotation
+        let right = billboard.mul_vec3(math.Vec3.X)
+        let side = axis.cross(relative(camera.pose,origin,f.size).sub(p)).try_normalize() ?? right
+        for corner in [0u32,1,2,2,1,3] {
+            let u = (corner & 1).to_f32()
+            let t = (corner >> 1).to_f32()
+            let kind = sgl.r3d.GlowKind.Uniform
+            let pos = p
+            if v.shape == mycelium.api.GlowShape3d.Line.tag() {
+                let end = p.add(row.pose.local.rotation.mul_vec3(extent))
+                if t > 0.0 { pos = end }
+                kind = .Line {other:rgb(if t > 0.0 { p } else { end }),offset:(u-0.5)*(1.0-2.0*t)}
+            } else if v.shape == mycelium.api.GlowShape3d.TaperedPlume.tag() {
+                pos = p.add(axis.scale(extent.y*t)).add(side.scale((u-0.5)*extent.x))
+                kind = .Tapered {profile:sgl.r3d.GlowProfile {taper:v.taper,ripple_frequency:[v.ripple_frequency.x,v.ripple_frequency.y],
+                    ripple_amplitude:v.ripple_amplitude}}
+            } else {
+                pos = p.add(billboard.mul_vec3(math.Vec3.new((u-0.5)*extent.x,(t-0.5)*extent.y,0.0)))
+            }
+            e.glows[0].vertices.push(sgl.r3d.Glow {position:rgb(pos),uv:[u,t],kind,color:rgba(v.color),soft_distance:v.soft_distance})
+        }
+    }
+    e.trim_cards(mut s,cards)?
+    if e.glows[0].vertices.is_empty() { s.update_effects([])? } else { s.update_effects(e.glows)? }
+}
+fn Effects.pool(mut e:Effects,mut s:sgl.r3d.Scene,v:mycelium.api.ParticleBurst3d,pos:math.Vec3)
+    -> Option<u64> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let pending = false
+    for i in 0..e.pools.len() {
+        let pool = e.pools[i]
+        let state = s.particle_pool(pool.id)?
+        let desc = state.desc
+        let local = pos.sub(desc.bounds[0])
+        if desc.color != rgba(v.color) || desc.gravity != v.gravity || desc.size != v.size || desc.lifetime != v.lifetime ||
+            !local.is_finite() || local.max(math.Vec3.ZERO) != local || local.min(desc.bounds[1].sub(desc.bounds[0])) != local { continue }
+        if state.pending { pending = true; continue }
+        if desc.capacity-pool.live-pool.staged >= v.count { return .Some(i) }
+    }
+    if pending { return .None }
+    let radius = math.Vec3.splat(1024.0)
+    let desc = sgl.r3d.ParticlePool.new(std.num.max(4096u32,v.count),[pos.sub(radius),pos.add(radius)])
+    desc.gravity = v.gravity
+    desc.color = rgba(v.color)
+    desc.lifetime = v.lifetime
+    desc.size = v.size
+    e.pools.push(Pool {id:s.add_particle_pool(desc)?})
+    .Some(e.pools.len()-1)
+}
+fn Pool.age_particles(mut p:Pool,dt:f32) fails { sgl.r3d.SceneError } {
+    p.age += dt
+    let i = p.cohorts.len()
+    while i > 0 {
+        i -= 1
+        if p.cohorts[i].expires > p.age { continue }
+        p.live -= p.cohorts[i].count
+        if (try p.cohorts.swap_remove(i)).is_err() { fail .InvalidFrame }
+    }
+}
+fn Effects.particles(mut e:Effects,mut s:sgl.r3d.Scene,f:Presentation,origin:mycelium.schema.ChunkCoord,dt:f32,
+    mut status:RenderStatus) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if dt <= 0.0 { return }
+    for row in f.bursts {
+        let v = row.value
+        let i = slot(row.id)
+        if i >= e.fired.len() {
+            e.fired.reserve(i+1-e.fired.len())
+            while i >= e.fired.len() { e.fired.push(.None) }
+        }
+        if e.fired[i] is .Some(old) && old.entity == row.id && old.serial == v.serial {
+            e.fired[i] = .Some(Fired {entity:row.id,serial:v.serial})
+            continue
+        }
+        if v.count == 0 || !relative(row.pose,origin,f.size).is_finite() || !v.velocity.is_finite() ||
+            !v.spread.is_finite() || v.spread < 0.0 { status.failed_uploads += 1; continue }
+        if e.waiting.any({ w => w.id == row.id && w.value.serial == v.serial }) { continue }
+        if e.waiting.len() >= 4096 { status.failed_uploads += 1; continue }
+        e.waiting.push(row)
+    }
+    // Store world poses while pending so a rebase cannot move a queued burst.
+    let kept = 0u64
+    for j in 0..e.waiting.len() {
+        let row = e.waiting[j]
+        let v = row.value
+        // Keep successive serials ordered even if they need different pools.
+        if e.waiting[..kept].any({ w => w.id == row.id }) ||
+            e.pools.any({ pool => pool.events.any({ event => event.entity == row.id }) }) {
+            e.waiting[kept] = row
+            kept += 1
+            continue
+        }
+        let position = relative(row.pose,origin,f.size)
+        let .Ok(target) = try e.pool(mut s,v,position) else { status.failed_uploads += 1; continue }
+        let .Some(index) = target else { e.waiting[kept] = row; kept += 1; continue }
+        e.pools[index].bursts.push(sgl.r3d.ParticleBurst {count:v.count,position,velocity:v.velocity,spread:v.spread})
+        e.pools[index].events.push(Fired {entity:row.id,serial:v.serial})
+        e.pools[index].staged += v.count
+    }
+    e.waiting.truncate(kept)
+    for cell in mut e.fired {
+        if cell.take() is .Some(old) && old.seen { let next = old; next.seen = false; cell = .Some(next) }
+    }
+    let i = e.pools.len()
+    while i > 0 {
+        i -= 1
+        let id = e.pools[i].id
+        if s.particle_pool(id)?.pending { continue }
+        if e.pools[i].live == 0 && e.pools[i].staged == 0 {
+            s.remove_particle_pool(id)?
+            if (try e.pools.swap_remove(i)).is_err() { fail .InvalidFrame }
+            continue
+        }
+        defer {
+            e.pools[i].bursts.clear()
+            e.pools[i].events.clear()
+            e.pools[i].staged = 0
+        }
+        if (try s.step_particle_pool(id,dt,e.pools[i].bursts)).is_err() { status.failed_uploads += 1; continue }
+        // Reclaim expired capacity only after this step simulates past their lifetime on the GPU.
+        e.pools[i].age_particles(dt)?
+        if e.pools[i].staged > 0 {
+            let count = e.pools[i].staged
+            let expires = e.pools[i].age+s.particle_pool(id)?.desc.lifetime
+            e.pools[i].cohorts.push(Cohort {count,expires})
+            e.pools[i].live += count
+            for event in e.pools[i].events { e.fired[slot(event.entity)] = .Some(event) }
+        }
+    }
+}

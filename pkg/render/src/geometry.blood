@@ -7,10 +7,7 @@ fn rgba(v:math.Vec4) -> [f32;4] { [v.x,v.y,v.z,v.w] }
 fn mesh_cost(m:mycelium.api.ChunkVisualMesh) -> u64 {
     m.positions.len()*std.mem.size_of<sgl.r3d.Vertex>() + m.indices.len()*4
 }
-fn upload_mesh(mut s:sgl.r3d.Scene,m:mycelium.api.ChunkVisualMesh) -> sgl.r3d.AssetIds needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    upload_variant(mut s,m,.None,0.0)?
-}
-fn upload_variant(mut s:sgl.r3d.Scene,m:mycelium.api.ChunkVisualMesh,shader:Option<sgl.r3d.ShaderId>,margin:f32) -> sgl.r3d.AssetIds needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+fn part(m:mycelium.api.ChunkVisualMesh,material:sgl.r3d.MaterialId,scale:math.Vec2) -> sgl.r3d.ModelMesh fails { sgl.r3d.SceneError } {
     let n = m.positions.len()
     if n == 0 || m.indices.is_empty() { fail .MissingMesh }
     for len in [m.normals.len(),m.uvs.len(),m.tangents.len(),m.colors.len()] {
@@ -22,40 +19,41 @@ fn upload_variant(mut s:sgl.r3d.Scene,m:mycelium.api.ChunkVisualMesh,shader:Opti
         let v = sgl.r3d.Vertex {position:rgb(m.positions[i]),normal:[0.0,1.0,0.0],tangent:[1.0,0.0,0.0,1.0],
             uv:[0.0;2],uv1:[0.0;2],color:[1.0;4]}
         if !m.normals.is_empty() { v.normal = rgb(m.normals[i]) }
-        if !m.uvs.is_empty() { let uv = m.uvs[i].mul(m.uv_scale); v.uv = [uv.x,uv.y] }
+        if !m.uvs.is_empty() { let uv = m.uvs[i].mul(scale); v.uv = [uv.x,uv.y] }
         if !m.tangents.is_empty() { v.tangent = rgba(m.tangents[i]) }
         if !m.colors.is_empty() { for j in 0..4 { v.color[j] = m.colors[i][j].to_f32()/255.0 } }
         vertices.push(move v)
     }
-    let surface = sgl.r3d.SurfaceMaterial.default()
-    if shader is .Some(id) { surface.shader = .Some(sgl.r3d.MaterialShader {shader:id,displacement_bound:margin}) }
-    surface.base = rgba(m.base_color)
-    surface.emission = rgb(m.emissive)
-    surface.metallic = m.metallic
-    surface.roughness = m.roughness
-    surface.double_sided = m.double_sided
-    surface.emits_into_gi = m.emits_into_gi
-    if m.alpha_masked { surface.alpha = .Mask {cutoff:m.alpha_cutoff} }
-    let material = s.add_material(sgl.r3d.AssetMaterial.default(),surface,[])?
-    errdefer { let _ = try s.remove_material(material) }
-    let meshes = Vec.new<sgl.r3d.ModelMesh>()
-    meshes.push(sgl.r3d.ModelMesh {vertices:move vertices,indices:m.indices.clone(),material,deformation:sgl.r3d.MeshDeformation.default()})
-    let prepared = sgl.r3d.PreparedModel.new(move meshes)?
-    let model = if m.ray_displacement { s.add_model(sgl.r3d.PreparedModel.with_ray_displacement(move prepared)?)? }
-        else { s.add_model(move prepared)? }
-    sgl.r3d.AssetIds { model,materials:[material],instanced:[] }
+    sgl.r3d.ModelMesh {vertices:move vertices,indices:m.indices.clone(),material,deformation:sgl.r3d.MeshDeformation.default()}
 }
-fn retire(mut s:sgl.r3d.Scene, ids:sgl.r3d.AssetIds) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+fn upload_parts(mut s:sgl.r3d.Scene,mut kits:Kits,assets:mycelium.render.AssetSource,parts:[mycelium.api.ChunkVisualMesh],
+    program:Option<sgl.r3d.ShaderId>,meta:Metadata,unique:bool) -> sgl.r3d.AssetIds needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let meshes = Vec.new<sgl.r3d.ModelMesh>()
+    let materials = Vec.new<sgl.r3d.MaterialId>()
+    errdefer { for i in 0..materials.len() { let _ = try kits.release_material(mut s,materials[i]) } }
+    let ray = false
+    for m in parts {
+        let (id,uv) = kits.acquire(mut s,assets,m,program,meta,unique)?
+        materials.push(id)
+        meshes.push(part(m,id,uv)?)
+        ray = ray || m.ray_displacement
+    }
+    let prepared = sgl.r3d.PreparedModel.new(move meshes)?
+    let model = if ray || ray_eligible(s,prepared,meta)? { s.add_model(sgl.r3d.PreparedModel.with_ray_displacement(move prepared)?)? }
+        else { s.add_model(move prepared)? }
+    sgl.r3d.AssetIds {model,materials:move materials,instanced:[]}
+}
+fn retire(mut s:sgl.r3d.Scene,mut kits:Kits, ids:sgl.r3d.AssetIds) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     for id in ids.instanced { s.remove_model(id)? }
     s.remove_model(ids.model)?
-    for mat in ids.materials { s.remove_material(mat)? }
+    for mat in ids.materials { kits.release_material(mut s,mat)? }
 }
 struct Resident {
     chunk:mycelium.schema.ChunkCoord, generation:u64, lineage:mycelium.schema.LineageId, material:mycelium.schema.AssetId,
     row:u64 = 0, instance:sgl.r3d.InstanceId, ids:sgl.r3d.AssetIds, keep:bool = false,
 }
 @derive(Copy)
-struct Candidate { index:u64, distance:f32, retry:u64 }
+struct Candidate { replace:Option<sgl.r3d.InstanceId> = .None, index:u64, distance:f32, retry:u64 }
 @derive(Copy)
 struct Failure {
     chunk:mycelium.schema.ChunkCoord, generation:u64, lineage:mycelium.schema.LineageId, material:mycelium.schema.AssetId,
@@ -71,9 +69,10 @@ fn UploadBudget.admits(b:UploadBudget,used:u64,cost:u64) -> bool {
     let limit = b.max_upload_bytes_per_frame
     cost == 0 || (limit != 0 && (used == 0 || (used <= limit && cost <= limit-used)))
 }
-fn upload_chunk(mut scene:sgl.r3d.Scene, m:mycelium.api.ChunkVisualMesh, origin:mycelium.schema.ChunkCoord, size:f32) -> Resident needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let ids = upload_mesh(mut scene,m)?
-    errdefer { let _ = try retire(mut scene,ids) }
+fn upload_chunk(mut scene:sgl.r3d.Scene,mut kits:Kits,assets:mycelium.render.AssetSource,parts:[mycelium.api.ChunkVisualMesh], origin:mycelium.schema.ChunkCoord, size:f32) -> Resident needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let m = parts[0]
+    let ids = upload_parts(mut scene,mut kits,assets,parts,.None,Metadata {},false)?
+    errdefer { let _ = try retire(mut scene,mut kits,ids) }
     let state = sgl.r3d.InstanceState.new(ids.model)
     let pos = mycelium.api.WorldPos3d {chunk:m.chunk}
     state.pose = math.Mat4.from_translation(pos.relative_to(origin,size))
@@ -91,7 +90,7 @@ pub fn RenderBridge.chunk_ray_positions(mut b:RenderBridge,m:mycelium.api.ChunkV
     }
     fail .UnknownInstance
 }
-fn Stream.update(mut stream:Stream, mut scene:sgl.r3d.Scene, mut table:Sources, chunks:[mycelium.api.ChunkVisualMesh], camera:mycelium.api.WorldTransform3d,
+fn Stream.update(mut stream:Stream, mut scene:sgl.r3d.Scene, mut table:Sources, mut kits:Kits, assets:mycelium.render.AssetSource, chunks:[mycelium.api.ChunkVisualMesh], camera:mycelium.api.WorldTransform3d,
     origin:mycelium.schema.ChunkCoord, size:f32, budget:UploadBudget, mut status:RenderStatus) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     stream.queue.clear()
     let j = stream.failures.len()
@@ -105,7 +104,7 @@ fn Stream.update(mut stream:Stream, mut scene:sgl.r3d.Scene, mut table:Sources, 
     for i in 0..chunks.len() {
         let m = chunks[i]
         let found = for c in mut stream.residents {
-            if !c.keep && c.matches(m) {
+            if !c.keep && c.matches(m) && kits.current(c.ids.materials[0],assets) {
                 c.keep = true
                 break true
             }
@@ -119,13 +118,24 @@ fn Stream.update(mut stream:Stream, mut scene:sgl.r3d.Scene, mut table:Sources, 
             stream.queue.push(Candidate {index:i,distance:delta.length_sq(),retry})
         }
     }
+    // Reserve a stale resident for each replacement before evicting departures.
+    for q in mut stream.queue {
+        let m = chunks[q.index]
+        for c in mut stream.residents {
+            if !c.keep && c.chunk == m.chunk && c.lineage == m.lineage {
+                c.keep = true
+                q.replace = .Some(c.instance)
+                break
+            }
+        }
+    }
     let i = stream.residents.len()
     while i > 0 {
         i -= 1
         if !stream.residents[i].keep {
             scene.remove_instance(stream.residents[i].instance)?
             table.rows[stream.residents[i].row] = .None
-            retire(mut scene,stream.residents[i].ids)?
+            retire(mut scene,mut kits,stream.residents[i].ids)?
             if (try stream.residents.swap_remove(i)) is .Err(_) { fail .InvalidFrame }
             status.evicted += 1
         }
@@ -138,18 +148,34 @@ fn Stream.update(mut stream:Stream, mut scene:sgl.r3d.Scene, mut table:Sources, 
         if status.admitted >= budget.max_chunk_uploads_per_frame { break }
         let bytes = mesh_cost(chunks[q.index])
         if !budget.admits(status.upload_bytes,bytes) { continue }
+        let textures = kits.stage_maps(assets,chunks[q.index..q.index+1],mut status)
+        defer kits.staged.clear()
+        if !budget.admits(status.upload_bytes,bytes+textures) { continue }
         // Untried generations go first. Rotate one failed generation per frame.
         if q.retry != 0 {
             if (try stream.failures.remove(q.retry-1)).is_err() { fail .InvalidFrame }
         }
-        match try upload_chunk(mut scene,chunks[q.index],origin,size) {
+        let before = scene.frame_upload_bytes()
+        match try upload_chunk(mut scene,mut kits,assets,chunks[q.index..q.index+1],origin,size) {
             .Ok(c) => {
-                status.upload_bytes += bytes
+                status.upload_bytes += bytes+(scene.frame_upload_bytes()-before)
                 c.row = table.add(Pick {instance:c.instance,entity:.None,lineage:c.lineage})
+                if q.replace is .Some(old) {
+                    for j in 0..stream.residents.len() {
+                        if stream.residents[j].instance != old { continue }
+                        scene.remove_instance(old)?
+                        table.rows[stream.residents[j].row] = .None
+                        retire(mut scene,mut kits,stream.residents[j].ids)?
+                        if (try stream.residents.swap_remove(j)).is_err() { fail .InvalidFrame }
+                        status.evicted += 1
+                        break
+                    }
+                }
                 stream.residents.push(move c)
                 status.admitted += 1
             }
             .Err(_) => {
+                status.upload_bytes += bytes+(scene.frame_upload_bytes()-before)
                 let m = chunks[q.index]
                 stream.failures.push(Failure {chunk:m.chunk,generation:m.generation,lineage:m.lineage,material:m.material_key})
                 status.failed_uploads += 1
@@ -158,5 +184,5 @@ fn Stream.update(mut stream:Stream, mut scene:sgl.r3d.Scene, mut table:Sources, 
         if q.retry != 0 || status.failed_uploads >= 8 { break }
     }
     status.chunks = stream.residents.len()
-    status.pending = stream.queue.len()-status.admitted
+    status.pending += stream.queue.len()-status.admitted
 }

@@ -3,7 +3,7 @@ namespace mycelium.render.gpu
 
 /// Pose and joint storage survive clip changes on the same rig.
 pub struct Animation {
-    pub pose:sgl.r3d.Pose, priv springs:sgl.r3d.SpringBones, priv joints:sgl.r3d.JointMatrices = sgl.r3d.JointMatrices.new(),
+    pub pose:sgl.r3d.Pose, priv layer:sgl.r3d.Pose = sgl.r3d.Pose.default(), priv springs:sgl.r3d.SpringBones, priv joints:sgl.r3d.JointMatrices = sgl.r3d.JointMatrices.new(),
 }
 pub fn Animation.new(rig:sgl.r3d.Rig) -> Animation fails { sgl.r3d.SpringBonesError } {
     Animation {pose:sgl.r3d.Pose.rest(rig),springs:sgl.r3d.SpringBones.from_rig(rig,[])?}
@@ -24,4 +24,58 @@ pub fn RenderBridge.ray_positions(mut b:RenderBridge,id:mycelium.schema.EntityId
     if b.recording { fail .InvalidFrame }
     let .Some(instance) = b.instance(id) else { fail .UnknownInstance }
     b.scene.set_instance_ray_positions(instance,points)?
+}
+
+fn Animation.evaluate(mut anim:Animation,rig:sgl.r3d.Rig,m:Motion,names:str) fails { sgl.r3d.SceneError } {
+    anim.pose.set_rest(rig)
+    for i in 0..2 {
+        let layer = m.state.layers[i]
+        let span = m.clips[i]
+        if span[0] >= span[1] || span[1] > names.len() || layer.weight <= 0.0 { continue }
+        for clip in rig.clips {
+            if clip.name is .Some(name) && name == names[span[0]..span[1]] {
+                anim.layer.sample(rig,clip,layer.time,if layer.looping { .Loop } else { .Clamp })
+                anim.pose.blend(anim.layer,layer.weight)
+                break
+            }
+        }
+    }
+    let bones = m.bones
+    if bones.mask != 0 {
+        let weight = std.num.clamp(bones.weight,0.0,1.0)
+        for i in 0..std.num.min(32u64,anim.pose.nodes.len()) {
+            if (bones.mask & (1u32<<i.to_u32())) == 0 { continue }
+            let rotation = anim.pose.nodes[i].rotation
+            anim.pose.nodes[i].rotation = rotation.slerp(bones.rotations[i].normalize_or_identity(),weight)
+        }
+    }
+    if (try anim.pose.joint_matrices(rig,mut anim.joints)).is_err() { fail .InvalidFrame }
+}
+fn Objects.animate(mut o:Objects,mut s:sgl.r3d.Scene,f:Presentation) fails { sgl.r3d.SceneError } {
+    for cell in mut o.slots {
+        let .Some(obj) = cell.take() else { continue }
+        defer cell = .Some(move obj)
+        if obj.actor.motion.is_none() && obj.animation.is_none() && !obj.restore_rest { continue }
+        // SGL reuses compatible palettes on a model swap. Empty palettes are
+        // invalid for deforming meshes, so evaluate the new rig from rest once.
+        obj.restore_rest = false
+        for model in o.models {
+            if model.ids.model != obj.model { continue }
+            let .Some(rig) = model.rig else { break }
+            if rig.joints.is_empty() && rig.morph_weights.is_empty() { break }
+            let anim = if obj.animation.take() is .Some(previous) { move previous } else {
+                let .Ok(created) = try Animation.new(rig) else { fail .InvalidFrame }
+                move created
+            }
+            if obj.actor.motion is .Some(index) && index < f.motions.len() {
+                anim.evaluate(rig,f.motions[index],f.clip_names)?
+                obj.deform(mut s,anim.joints.matrices(),anim.pose.morph_weights)?
+                obj.animation = .Some(move anim)
+            } else {
+                anim.evaluate(rig,Motion {},"")?
+                obj.deform(mut s,anim.joints.matrices(),anim.pose.morph_weights)?
+            }
+            break
+        }
+    }
 }

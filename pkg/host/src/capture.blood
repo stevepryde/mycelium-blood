@@ -38,8 +38,11 @@ fn Offscreen.open(size:[u32;2],clip:bool) -> Offscreen
     Offscreen {stream:(0,0,0),raw,device,target,timed,bridge:move bridge,staging:move staging}
 }
 
+pub fn Capture.reset(mut c:Capture) needs { sgl.host.Native,sgl.gpu.Driver } {
+    if c.slot.take() is .Some(s) { s.release() }
+}
 pub fn Capture.submit(mut c:Capture,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
-    camera:mycelium.render.gpu.Camera3d,size:[u32;2],clip:bool)
+    camera:mycelium.render.gpu.Camera3d,size:[u32;2],clip:bool,frame_time_ms:f32 = 16.666666)
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
     let s = if c.slot.take() is .Some(prior) { move prior } else { Offscreen.open(size,clip)? }
     defer {
@@ -51,17 +54,17 @@ pub fn Capture.submit(mut c:Capture,scene:mycelium.render.gpu.Presentation,asset
         release_target(s.target)
         s.target = next
     }
-    s.draw(scene,assets,camera,clip)?
+    s.draw(scene,assets,camera,clip,frame_time_ms)?
 }
 
 fn Offscreen.draw(mut s:Offscreen,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
-    camera:mycelium.render.gpu.Camera3d,clip:bool)
+    camera:mycelium.render.gpu.Camera3d,clip:bool,frame_time_ms:f32)
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
     let enc = Device.Capture(s.raw).encoder()?
     let submitted = false
     defer { if !submitted { sgl.host.Gpu.encoder_drop(enc) } }
     let target = s.target
-    let frame = mycelium.render.gpu.Frame {encoder:enc,target,director:.Some(camera.clone()),picking:!clip}
+    let frame = mycelium.render.gpu.Frame {encoder:enc,target,director:.Some(camera.clone()),picking:!clip,frame_time_ms}
     // Each pass must remove at least one outstanding upload from this frozen scene.
     let previous = std.u64.MAX
     loop {
@@ -71,6 +74,7 @@ fn Offscreen.draw(mut s:Offscreen,scene:mycelium.render.gpu.Presentation,assets:
         if status.pending == 0 { break }
         if status.pending >= previous || status.upload_bytes == 0 { fail std.sys.io(.Invalid,"capture asset loading stalled") }
         previous = status.pending
+        frame.frame_time_ms = 0.0
     }
     let slot = 0u32
     if s.timed {

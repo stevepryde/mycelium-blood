@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+struct Patch {
+    entity:mycelium.schema.EntityId, pose:mycelium.api.WorldTransform3d, extent:f32,
+    authored_bound:f32, shader:mycelium.schema.AssetId, revision:u64, program:sgl.r3d.ShaderId, meta:Metadata,
+    ids:sgl.r3d.AssetIds, instance:sgl.r3d.InstanceId, row:u64,
+}
+fn RenderBridge.remove_patch(mut b:RenderBridge) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let .Some(p) = b.water.patch.take() else { return }
+    b.scene.remove_instance(p.instance)?
+    b.sources.rows[p.row] = .None
+    retire(mut b.scene,mut b.objects.kits,p.ids)?
+    b.scene.remove_shader(p.program)?
+}
+fn ocean_grid(extent:f32) -> mycelium.api.ChunkVisualMesh {
+    let mesh = mycelium.api.ChunkVisualMesh {double_sided:true,roughness:0.15}
+    let side = 128u32
+    let step = extent/side.to_f32()
+    mesh.positions.reserve(129*129)
+    mesh.uvs.reserve(129*129)
+    mesh.indices.reserve(128*128*6)
+    for z in 0..129 {
+        for x in 0..129 {
+            mesh.positions.push(math.Vec3.new((x.to_f32()-64.0)*step,0.0,(z.to_f32()-64.0)*step))
+            mesh.uvs.push(math.Vec2.new(step,0.0))
+            if x == 128 || z == 128 { continue }
+            let i = z.to_u32()*(side+1)+x.to_u32()
+            for index in [i,i+129,i+1,i+1,i+129,i+130] { mesh.indices.push(index) }
+        }
+    }
+    move mesh
+}
+fn RenderBridge.patch_bound(b:RenderBridge,f:Presentation,v:mycelium.api.Ocean3d,authored:f32) -> f32 {
+    let required = 2.0*v.height
+    if f.medium is .Some(m) && m.value.use_ocean && m.value.use_water_field {
+        if f.water is .Some(w) { required += w.value.displacement_bound }
+    }
+    std.num.max(b.objects.displacement.lookup(v.shader) ?? authored,required)
+}
+fn RenderBridge.stage_patch(mut b:RenderBridge,a:mycelium.render.AssetSource,f:Presentation,row:Placed<mycelium.api.Ocean3d>,size:f32)
+    -> Patch needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let v = row.value
+    let source = wgsl(a,v.shader)?
+    let meta = metadata(source)?
+    if meta.count == 0 { meta.inputs[0] = .Ocean; meta.count = 1 }
+    meta.reflective = true
+    meta.ior = .Some(v.ior)
+    meta.transmission = .Some(v.transmission)
+    let authored_bound = meta.displacement
+    meta.displacement = b.patch_bound(f,v,authored_bound)
+    let program = b.scene.add_shader(source,b.objects.inputs.resolve(meta)?)?
+    errdefer { let _ = try b.scene.remove_shader(program) }
+    let parts = [ocean_grid(v.extent)]
+    let ids = upload_parts(mut b.scene,mut b.objects.kits,a,parts,.Some(program),meta,true)?
+    errdefer { let _ = try retire(mut b.scene,mut b.objects.kits,ids) }
+    let state = sgl.r3d.InstanceState.new(ids.model)
+    state.pose = math.Mat4.from_translation(relative(row.pose,b.render_origin_chunk,size))
+    let instance = b.scene.add_instance(state,.Moving)?
+    b.status.upload_bytes += mesh_cost(parts[0])
+    let index = b.sources.add(Pick {instance,entity:.Some(row.id),lineage:mycelium.schema.LineageId.DYNAMIC})
+    Patch {entity:row.id,authored_bound,pose:row.pose,extent:v.extent,shader:v.shader,revision:a.revision(v.shader),
+        program,meta,ids:move ids,instance,row:index}
+}
+fn RenderBridge.sync_ocean(mut b:RenderBridge,f:Presentation,a:mycelium.render.AssetSource)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let settings = f.graphics ?? b.settings
+    if settings.ocean == .Off || !(f.ocean is .Some(item) && item.value.active) {
+        if b.water.ocean is .Some(id) {
+            b.scene.set_water_medium(.None)?
+            b.remove_patch()?
+            b.drop_users(true)?
+            b.scene.remove_ocean(id)?
+            b.water.ocean = .None
+            b.objects.inputs.ocean = .None
+        }
+        return
+    }
+    let .Some(row) = f.ocean else { return }
+    let v = row.value
+    let sea = sgl.r3d.Ocean {height:v.height,wind:v.wind,extent:v.extent,foam:v.foam,seconds:v.seconds.to_f64()}
+    if b.water.ocean is .Some(id) {
+        if b.scene.water.medium is .Some(m) && m.ocean.is_some() { b.scene.set_water_medium(.None)? }
+        b.scene.set_ocean(id,sea)?
+    } else {
+        let id = b.scene.add_ocean(sea)?
+        b.water.ocean = .Some(id)
+        b.objects.inputs.ocean = .Some(id.id)
+    }
+    if v.shader.is_none() { b.remove_patch()?; return }
+    if b.water.patch is .Some(p) && p.entity == row.id && p.shader == v.shader && p.revision == a.revision(v.shader) &&
+        p.meta.displacement == b.patch_bound(f,v,p.authored_bound) && p.extent == v.extent && p.meta.ior == .Some(v.ior) && p.meta.transmission == .Some(v.transmission) {
+        if p.pose != row.pose {
+            let state = sgl.r3d.InstanceState.new(p.ids.model)
+            state.pose = math.Mat4.from_translation(relative(row.pose,b.render_origin_chunk,f.size))
+            b.scene.set_instance(p.instance,state)?
+            if b.water.patch.take() is .Some(current) { current.pose = row.pose; b.water.patch = .Some(move current) }
+        }
+        return
+    }
+    if b.budget.max_upload_bytes_per_frame == 0 { b.status.pending += 1; return }
+    match try b.stage_patch(a,f,row,f.size) {
+        .Err(error) => { b.objects.diagnostics.push(ShaderDiagnostic {asset:v.shader,error:move error}); b.status.failed_uploads += 1 }
+        .Ok(next) => { b.remove_patch()?; b.water.patch = .Some(move next) }
+    }
+}
