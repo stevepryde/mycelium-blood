@@ -41,8 +41,22 @@ fn Offscreen.open(size:[u32;2],clip:bool) -> Offscreen
 pub fn Capture.reset(mut c:Capture) needs { sgl.host.Native,sgl.gpu.Driver } {
     if c.slot.take() is .Some(s) { s.release() }
 }
+pub fn Capture.configure(mut c:Capture,size:[u32;2],clip:bool,
+    setup:(mut mycelium.render.gpu.RenderBridge) -> Result<(),std.sys.IoError>)
+    needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
+    let s = if c.slot.take() is .Some(prior) { move prior } else { Offscreen.open(size,clip)? }
+    let result = setup(mut s.bridge)
+    let old = std.mem.replace(mut c.slot,.Some(move s))
+    if move old is .Some(previous) { previous.release() }
+    if result is .Err(e) { fail e }
+}
 pub fn Capture.submit(mut c:Capture,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
     camera:mycelium.render.gpu.Camera3d,size:[u32;2],clip:bool,frame_time_ms:f32 = 16.666666)
+    needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
+    c.submit_chunks(scene,assets,[],camera,size,clip,frame_time_ms)?
+}
+pub fn Capture.submit_chunks(mut c:Capture,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
+    chunks:[mycelium.api.ChunkVisualMesh],camera:mycelium.render.gpu.Camera3d,size:[u32;2],clip:bool,frame_time_ms:f32 = 16.666666)
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
     let s = if c.slot.take() is .Some(prior) { move prior } else { Offscreen.open(size,clip)? }
     defer {
@@ -54,11 +68,11 @@ pub fn Capture.submit(mut c:Capture,scene:mycelium.render.gpu.Presentation,asset
         release_target(s.target)
         s.target = next
     }
-    s.draw(scene,assets,camera,clip,frame_time_ms)?
+    s.draw(scene,assets,camera,clip,frame_time_ms,chunks)?
 }
 
 fn Offscreen.draw(mut s:Offscreen,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
-    camera:mycelium.render.gpu.Camera3d,clip:bool,frame_time_ms:f32)
+    camera:mycelium.render.gpu.Camera3d,clip:bool,frame_time_ms:f32,chunks:[mycelium.api.ChunkVisualMesh])
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
     let enc = Device.Capture(s.raw).encoder()?
     let submitted = false
@@ -68,7 +82,7 @@ fn Offscreen.draw(mut s:Offscreen,scene:mycelium.render.gpu.Presentation,assets:
     // Each pass must remove at least one outstanding upload from this frozen scene.
     let previous = std.u64.MAX
     loop {
-        s.bridge.prepare(scene,assets,[],frame,[]) ?? fail std.sys.io(.Invalid,"capture preparation failed")
+        s.bridge.prepare(scene,assets,chunks,frame,[]) ?? fail std.sys.io(.Invalid,"capture preparation failed")
         let status = s.bridge.render_status()
         if status.failed_uploads != 0 { fail std.sys.io(.Invalid,"capture asset upload failed") }
         if status.pending == 0 { break }
