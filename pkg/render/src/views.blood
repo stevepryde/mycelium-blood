@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
-linear struct AgentSlot {
-    cut_frame:Option<u64> = .None, cut_tick:Option<u64> = .None, spare:Vec<sgl.r3d.ViewFrame> = [],
-}
-fn AgentSlot.release(move slot:AgentSlot) needs { sgl.gpu.Driver } {
-    let AgentSlot {spare,..} = move slot
-    sgl.r3d.release_views(move spare)
+@derive(Copy)
+struct AgentSlot {
+    cut_frame:Option<u64> = .None, cut_tick:Option<u64> = .None,
 }
 pub struct AgentView {
     pub camera:Camera3d, pub target:sgl.r3d.ViewTarget, pub active:bool = true,
@@ -34,6 +31,7 @@ fn new_view(renderer:sgl.r3d.Renderer, target:sgl.r3d.ViewTarget, settings:sgl.r
 }
 fn configure(mut v:sgl.r3d.ViewFrame, target:sgl.r3d.ViewTarget, camera:Camera3d, origin:mycelium.schema.ChunkCoord,
     f:Presentation, frame:Frame, settings:sgl.r3d.Settings, cut:bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    v.view.set_output_format(target.format)?
     v.view.resize(target.size,1.0,settings)?
     if cut { v.view.reset_history() }
     let input = sgl.r3d.FrameInput.new(lens(camera,origin,f.size,target.size))
@@ -56,17 +54,11 @@ fn RenderBridge.configure_views(mut b:RenderBridge,f:Presentation,frame:Frame,ag
     let composed = target
     if !f.sprites.is_empty() {
         b.overlay.set_target_size(target.size[0],target.size[1])
-        composed.format = sgl.r2d.SCENE_FORMAT
         composed.texture = b.overlay.scene_texture()
         composed.view_id = b.overlay.scene_view()
     }
     let effect = b.views[0].input.hdr_effect.take()
     defer b.views[0].input.hdr_effect = move effect
-    if b.views[0].output is .External(old) && old.target.format != composed.format {
-        if b.alternate.is_empty() { b.alternate.push(new_view(b.renderer,composed,settings)?) }
-        std.mem.swap(mut b.views[0],mut b.alternate[0])
-        b.views[0].view.reset_history()
-    }
     let is_director = frame.director.is_some()
     if !primary.lens.camera_cut { b.cut_tick = .None }
     if (primary.lens.camera_cut && b.cut_tick != .Some(f.tick)) || b.director != is_director { b.cut = true }
@@ -90,14 +82,8 @@ fn RenderBridge.configure_views(mut b:RenderBridge,f:Presentation,frame:Frame,ag
             b.views.push(new_view(b.renderer,agent.target,secondary)?)
             b.agent_views.push(AgentSlot {})
         }
-        let changed = b.views[i].output is .External(old) && old.target.view_id != agent.target.view_id
-        if b.views[i].output is .External(old) && old.target.format != agent.target.format {
-            if b.agent_views[i-1].spare.is_empty() {
-                b.agent_views[i-1].spare.push(new_view(b.renderer,agent.target,secondary)?)
-            }
-            std.mem.swap(mut b.views[i],mut b.agent_views[i-1].spare[0])
-            b.agent_views[i-1].cut_frame = .Some(b.status.frame)
-        }
+        let changed = b.views[i].output is .External(old) && old.target.format == agent.target.format &&
+            old.target.view_id != agent.target.view_id
         if !agent.camera.lens.camera_cut { b.agent_views[i-1].cut_tick = .None }
         if changed || (agent.camera.lens.camera_cut && b.agent_views[i-1].cut_tick != .Some(f.tick)) {
             b.agent_views[i-1].cut_frame = .Some(b.status.frame)
@@ -109,9 +95,8 @@ fn RenderBridge.configure_views(mut b:RenderBridge,f:Presentation,frame:Frame,ag
     while b.views.len() > i {
         let .Ok(v) = try b.views.pop() else { fail .InvalidFrame }
         sgl.r3d.ViewFrame.release(move v)
-        let .Ok(slot) = try b.agent_views.pop() else { fail .InvalidFrame }
-        AgentSlot.release(move slot)
     }
+    b.agent_views.truncate(i-1)
     b.status.views = i
 }
 pub fn RenderBridge.diagnostic_target(b:RenderBridge,index:u64,kind:sgl.r3d.DiagnosticTarget) -> Option<sgl.r3d.ViewTarget> {

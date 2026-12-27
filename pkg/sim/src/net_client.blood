@@ -10,6 +10,7 @@ pub linear struct NetClient {
     pub correction: sgl.core.Correction<math.Vec3> = sgl.core.Correction.new(std.time.nanos(100000000)),
     priv announced: Option<(u64,[u8;32])> = .None, priv retry_at_ms: Option<u64> = .None, priv last_now_ms: u64 = 0,
     priv hello: ClientHello, priv replicas: Replicas = Replicas {}, priv history: Vec<Prediction> = [],
+    priv acks: Vec<(u64,u64)> = [],
     priv packet: Vec<u8> = [], priv scratch: Vec<u8> = [], priv send_hello: bool = false,
     priv confirmed: u64 = 0, priv intents: Vec<mycelium.schema.Descriptor> = [],
 }
@@ -242,20 +243,24 @@ pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient,
     run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
     c.last_now_ms = now_ms
     c.correction.advance(c.sim.clock.fixed_step())
-    for event in io.poll(now_ms) {
+    c.acks.clear()
+    io.poll_each(now_ms) { event =>
         match event {
             .Connected => { c.welcome = .None; c.announced = .None; c.rejected = .None; c.retry_at_ms = .None; c.send_hello = true },
             .Message { delivery,payload } => {
                 if c.receive(delivery,payload,run) is .Some(tick) {
-                    c.packet.clear()
-                    c.packet.push(ACK)
-                    c.packet.push_u64_le(c.hello.logic_generation)
-                    c.packet.push_u64_le(tick)
-                    if (try io.send(fast_lane(),c.packet,now_ms)).is_err() { continue }
+                    c.acks.push((c.hello.logic_generation,tick))
                 }
             },
             _ => { c.welcome = .None; c.retry_at_ms = .None; c.send_hello = false },
         }
+    }
+    for (generation,tick) in c.acks {
+        c.packet.clear()
+        c.packet.push(ACK)
+        c.packet.push_u64_le(generation)
+        c.packet.push_u64_le(tick)
+        if (try io.send(fast_lane(),c.packet,now_ms)) is .Err(.Disconnected) { c.welcome = .None; break }
     }
     if c.welcome.is_none() && c.retry_at_ms is .Some(at) && now_ms >= at {
         c.retry_at_ms = .None

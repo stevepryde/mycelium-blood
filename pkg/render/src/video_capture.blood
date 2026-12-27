@@ -86,41 +86,14 @@ fn timestamp(frame:u64,fps:u32) -> str {
     "t=${hundredths/100}.${hundredths/10%10}${hundredths%10}s"
 }
 
-fn abort_writer(move writer:Option<sgl.capture.VideoWriter>) needs { std.sys.Process } {
+fn abort_writer(move writer:Option<sgl.capture.VideoWriter>) needs { std.sys.Fs,std.sys.Process } {
     if move writer is .Some(w) { sgl.capture.VideoWriter.abort(move w) }
-}
-fn remove_spool(move spool:Option<std.sys.AtomicFile>) needs { std.sys.Fs } {
-    if move spool is .Some(f) { std.sys.AtomicFile.abort(move f) }
 }
 fn send_frame(mut writer:Option<sgl.capture.VideoWriter>,rgba:[u8]) needs { std.sys.Process } fails { CaptureError } {
     let .Some(w) = move writer else { writer = .None; fail .InvalidFrame }
     let result = try w.write_frame(rgba)
     writer = .Some(move w)
     if result is .Err(e) { fail .Video(e.clone()) }
-}
-
-// AtomicFile supplies exclusive sibling paths and abort removes only our
-// own temporary files. No full-clip pixel buffer or second simulation pass.
-fn mux(spool:std.sys.AtomicFile,pcm:[f32],video:sgl.capture.VideoConfig,program:str,frames:u64,bytes:u64)
-    -> u64 needs { std.sys.Fs,std.sys.Process } fails { CaptureError } {
-    let wav = try { std.sys.AtomicFile.create("${video.path}.wav",384)? } catch { e => fail .Io(e) }
-    defer std.sys.AtomicFile.abort(move wav)
-    let data = encode_wav_pcm16(pcm,SAMPLE_RATE)
-    if data.is_empty() { fail .InvalidConfig }
-    try { wav.write_all(data)? } catch { e => fail .Io(e) }
-    let fd = try { std.sys.Fs.open_os(spool.temp_path(),.Read)? } catch { e => fail .Io(e) }
-    defer std.sys.Fs.close_quiet(move fd)
-    let path = wav.temp_path().to_str_lossy()
-    let writer = try { sgl.capture.VideoWriter.open_with_program(video,program,.Some(move path))? } catch { e => fail .Video(e) }
-    let rgba = std.bytes.Bytes.with_capacity(bytes)
-    for i in 0..frames {
-        errdefer sgl.capture.VideoWriter.abort(move writer)
-        rgba.clear()
-        let n = try { std.sys.Fs.read_at(fd,i*bytes,bytes,mut rgba)? } catch { e => fail .Io(e) }
-        if n != bytes { fail .InvalidFrame }
-        try { writer.write_frame(rgba)? } catch { e => fail .Video(e) }
-    }
-    try { sgl.capture.VideoWriter.finish(move writer)? } catch { e => fail .Video(e) }
 }
 
 /// The renderer fills the entire reusable RGBA8 slice or fails. When it
@@ -152,15 +125,8 @@ pub fn capture_clip(mut sim:mycelium.sim.Simulation,mut audio:AudioBridge,assets
         tiles.push(Vec.zeroed_u8(bytes))
         labels.push(timestamp(if keep == 1 { 0 } else { i*(count-1)/(keep-1) },config.fps))
     }
-    let spool:Option<std.sys.AtomicFile> = if config.include_audio {
-        let file = try { std.sys.AtomicFile.create("${video.path}.rgba",384)? } catch { e => fail .Io(e) }
-        .Some(move file)
-    } else { .None }
-    defer remove_spool(move spool)
-    let writer:Option<sgl.capture.VideoWriter> = if config.include_audio { .None } else {
-        let w = try { sgl.capture.VideoWriter.open_with_program(video,config.ffmpeg_program,.None)? } catch { e => fail .Video(e) }
-        .Some(move w)
-    }
+    let opened = try { sgl.capture.VideoWriter.open_with_program(video,config.ffmpeg_program,.None)? } catch { e => fail .Video(e) }
+    let writer:Option<sgl.capture.VideoWriter> = .Some(move opened)
     defer abort_writer(move writer)
     let bounce = AudioBounce.for_clip(config.tick_hz,config.total_ticks)?
     let presentation = mycelium.render.gpu.Presentation.new()
@@ -189,9 +155,7 @@ pub fn capture_clip(mut sim:mycelium.sim.Simulation,mut audio:AudioBridge,assets
                 sample.frame = frame
                 telemetry.push(sample)
             }
-            if spool is .Some(file) {
-                try { file.write_all(rgba)? } catch { e => fail .Io(e) }
-            } else { send_frame(mut writer,rgba)? }
+            send_frame(mut writer,rgba)?
             if tile < keep && (keep == 1 || frame == tile*(count-1)/(keep-1)) {
                 tiles[tile].copy_from_slice(0,rgba,0,bytes)
                 tile += 1
@@ -199,8 +163,14 @@ pub fn capture_clip(mut sim:mycelium.sim.Simulation,mut audio:AudioBridge,assets
             frame += 1
         }
     }
-    let frames = if spool is .Some(file) {
-        mux(file,bounce.stereo,video,config.ffmpeg_program,frame,bytes)?
+    let frames = if config.include_audio {
+        let wav = try { std.sys.AtomicFile.create("${video.path}.wav",384)? } catch { e => fail .Io(e) }
+        defer std.sys.AtomicFile.abort(move wav)
+        let data = encode_wav_pcm16(bounce.stereo,SAMPLE_RATE)
+        if data.is_empty() { fail .InvalidConfig }
+        try { wav.write_all(data)? } catch { e => fail .Io(e) }
+        let .Some(w) = writer.take() else { fail .InvalidFrame }
+        try { sgl.capture.VideoWriter.finish_with_audio(move w,wav.temp_path().to_str_lossy())? } catch { e => fail .Video(e) }
     } else {
         let .Some(w) = writer.take() else { fail .InvalidFrame }
         try { sgl.capture.VideoWriter.finish(move w)? } catch { e => fail .Video(e) }

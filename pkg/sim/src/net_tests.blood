@@ -217,42 +217,34 @@ test "network predicted stair climb and seam crossing under loss jitter and reor
     assert other.remote_position(id,400,0.0) is .Some(.Held(_))
 }
 
-// Exercise the same packet handlers with borrowed payloads. The pinned
-// SGL memory pipe owns copies of every queued payload and poll result.
-fn core_tick(mut s: NetServer, mut c: NetClient, pose: mycelium.schema.ComponentId) {
-    c.prepare_input(PlayerInputFrame {})
-    c.predict(c.local_tick,false,{ _,_,_,_,_ => })
-    assert s.receive(0,sgl.net.SOLO_CONNECTION,fast_lane(),c.packet)
-    let id = s.peers[0].avatar
-    let pos = math.Vec3.new(s.sim.world.tick().to_f32()/16.0,2.0,5.0)
-    set_pose(mut s.sim.world,id,mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d { position: pos } })
-    s.step({ _,_,_,_,_ => })
-    let tick = s.sim.world.tick()
-    s.peers[0].encoder.interest.update(s.tracker,mycelium.schema.ChunkCoord.ZERO,s.config.aoi,tick)
-    s.peers[0].encoder.delta(s.tracker,tick,0,id,pose,16.0,1168)
-    let ack = c.receive(fast_lane(),s.peers[0].encoder.packet,{ _,_,_,_,_ => })
-    assert ack == .Some(tick)
-    s.peers[0].encoder.acknowledge(tick)
+fn duplex_tick(mut s: NetServer, mut c: NetClient, mut server: sgl.net.ServerIoMux, mut client: sgl.net.MemoryClientIo, now: u64) {
+    c.poll_and_step(mut client,now,PlayerInputFrame {},{ _,_,_,_,_ => })
+    if s.players() > 0 {
+        let pos = math.Vec3.new(s.sim.world.tick().to_f32()/16.0,2.0,5.0)
+        set_pose(mut s.sim.world,s.peers[0].avatar,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d {position:pos}})
+    }
+    s.poll_and_step(mut server,now,{ _,_,_,_,_ => })
 }
 @budget(max_heap_allocs: 0)
-fn warmed_net(mut s: NetServer, mut c: NetClient, pose: mycelium.schema.ComponentId) {
-    for _ in 0..30 { core_tick(mut s,mut c,pose) }
+fn warmed_net(mut s: NetServer, mut c: NetClient, mut server: sgl.net.ServerIoMux, mut client: sgl.net.MemoryClientIo) {
+    for t in 20..50 { duplex_tick(mut s,mut c,mut server,mut client,t) }
 }
-test "network warmed input prediction AOI delta decode and replay reuse storage" {
-    let (client,server) = sgl.net.memory_duplex()
+test "network memory duplex and server mux reuse storage across warmed ticks" {
+    let (client,endpoint) = sgl.net.memory_duplex()
     defer client.release()
-    defer server.release()
+    let server = sgl.net.ServerIoMux.new()
+    server.push(sgl.net.ServerSource.memory(move endpoint))
+    defer sgl.net.ServerIoMux.release(move server)
     let s = NetServer.new(1,60,16.0,NetConfig {})
     let c = NetClient.new(1,60,16.0,ClientHello {})
     defer NetServer.release(move s)
     defer NetClient.release(move c)
-    for t in 0..20 { memory_tick(mut s,mut c,mut server,mut client,t) }
-    let .Some(pose) = s.sim.world.resolve_id("world_transform3d") else { assert false; return }
-    for _ in 0..20 { core_tick(mut s,mut c,pose) }
+    for t in 0..20 { duplex_tick(mut s,mut c,mut server,mut client,t) }
     let before = std.perf.heap_allocs()
-    warmed_net(mut s,mut c,pose)
+    warmed_net(mut s,mut c,mut server,mut client)
     assert std.perf.heap_allocs() == before
-    assert c.avatar() is .Some(id) && pose_of(c.sim.world,id).local.position.x == 69.0/16.0
+    assert c.confirmed == 49 && s.players() == 1 && s.invalid_packets == 0
+    assert c.avatar() is .Some(id) && pose_of(c.sim.world,id).local.position.x == 48.0/16.0
 }
 
 test "network declared intents arrive once under the authenticated player and aim remains canonical" {
@@ -285,4 +277,33 @@ test "network declared intents arrive once under the authenticated player and ai
         })
     }
     assert seen == 1 && aimed
+}
+
+fn reject_truncated(mut s: NetServer, mut server: sgl.net.ServerIoMux, mut client: sgl.net.MemoryClientIo, now: u64) fails { sgl.net.SendError } {
+    let count = 1 + now%2
+    for _ in 0..count { client.send(sgl.net.RELIABLE_ORDERED,[HELLO],now)? }
+    client.flush(now)
+    s.poll_and_step(mut server,now,{ _,_,_,_,_ => })
+    let rejected = 0u64
+    client.poll_each(now) { event =>
+        if event is .Message { delivery,payload } {
+            assert delivery == sgl.net.RELIABLE_ORDERED && payload.len() == 2 && payload[0] == REJECT && payload[1] == 6
+            rejected += 1
+        }
+    }
+    assert rejected == count
+}
+test "warmed memory mux rejects repeated truncated hellos without allocation" {
+    let (client,endpoint) = sgl.net.memory_duplex()
+    defer client.release()
+    let server = sgl.net.ServerIoMux.new()
+    server.push(sgl.net.ServerSource.memory(move endpoint))
+    defer sgl.net.ServerIoMux.release(move server)
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    defer NetServer.release(move s)
+    for t in 0..20 { reject_truncated(mut s,mut server,mut client,t)? }
+    let before = std.perf.heap_allocs()
+    for t in 20..50 { reject_truncated(mut s,mut server,mut client,t)? }
+    assert std.perf.heap_allocs() == before
+    assert s.players() == 0
 }

@@ -8,27 +8,23 @@ struct Slot { buffer: u64 = 0, state: Stage = .Free }
 /// The host maps after submitting and signals completion from its map callback.
 /// Recycle only after unmap (or cancellation of an unsubmitted encoder).
 pub linear struct StagingRing {
-    priv stride:u32, pub pitch: u32, pub bytes: u64, pub size: [u32;2],
-    priv slots: [Slot;3] = [Slot {};3], priv next: u64 = 0,
+    priv device:u64, priv format:sgl.gpu.TextureFormat, pub pitch:u32, pub bytes:u64, pub size:[u32;2],
+    priv slots:[Slot;3] = [Slot {};3], priv next:u64 = 0,
+    // Maps complete out of order. Each independently recyclable slot owns its SGL buffer.
+    priv buffers:Vec<sgl.r3d.ReadbackRing> = [],
 }
-pub fn StagingRing.new(device: u64, size: [u32;2], stride: u32) -> StagingRing needs { sgl.gpu.Driver } fails { sgl.r3d.ReadbackError } {
-    let row = size[0].to_u64()*stride.to_u64()
-    if row == 0 || row > 0xffffff00 || size[1] == 0 { fail .InvalidExtent }
-    let pitch = ((row+255)/256*256).to_u32()
+pub fn StagingRing.new(device:u64,size:[u32;2],format:sgl.gpu.TextureFormat) -> StagingRing needs { sgl.gpu.Driver } fails { sgl.r3d.ReadbackError } {
+    let pitch = sgl.r3d.row_pitch(size[0],format)?
+    if size[1] == 0 { fail .InvalidExtent }
     let bytes = pitch.to_u64()*size[1].to_u64()
     if bytes > sgl.gpu.Driver.limit(device,1) { fail .DeviceLimit }
-    let ring = StagingRing { pitch, bytes, size, stride }
-    errdefer StagingRing.release(move ring)
-    for s in mut ring.slots {
-        // WebGPU MAP_READ = 1. SGL exposes only the COPY_DST bit by name.
-        s.buffer = sgl.gpu.Driver.buffer(device,bytes,sgl.gpu.BUF_COPY_DST | 1)
-        if s.buffer == 0 { fail .Allocation }
-    }
+    let ring = StagingRing {device,format,pitch,bytes,size}
+    for _ in 0..3 { ring.buffers.push(sgl.r3d.ReadbackRing.new(1)) }
     move ring
 }
 pub fn StagingRing.release(move r: StagingRing) needs { sgl.gpu.Driver } {
-    let StagingRing { slots,.. } = move r
-    for s in slots { if s.buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,s.buffer) } }
+    let StagingRing {buffers,..} = move r
+    for buffer in move buffers { sgl.r3d.ReadbackRing.release(move buffer) }
 }
 pub fn StagingRing.acquire_slot(mut r: StagingRing) -> Option<u64> {
     for offset in 0..3 {
@@ -41,10 +37,12 @@ pub fn StagingRing.acquire_slot(mut r: StagingRing) -> Option<u64> {
     }
     .None
 }
-pub fn StagingRing.encode_copy(mut r: StagingRing, i: u64, encoder: u64, src_texture: u64) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.ReadbackError } {
-    if i >= 3 || !(r.slots[i].state is .Reserved) || encoder == 0 || src_texture == 0 { fail .InvalidTexture }
-    let b = r.slots[i].buffer
-    sgl.gpu.Driver.copy_texture_to_buffer(encoder,src_texture,0,0,0,0,r.size[0],r.size[1],b,0,r.pitch,r.size[1])
+pub fn StagingRing.encode_copy(mut r: StagingRing, i: u64, encoder: u64, source: sgl.r3d.ViewTarget) -> u64 needs { sgl.gpu.Driver } fails { sgl.r3d.ReadbackError } {
+    if i >= 3 || !(r.slots[i].state is .Reserved) { fail .InvalidTexture }
+    if source.format != r.format { fail .FormatMismatch }
+    if source.size != r.size { fail .DimensionMismatch }
+    let (b,_,_) = r.buffers[i].encode(r.device,encoder,source)?
+    r.slots[i].buffer = b
     r.slots[i].state = .Encoded
     b
 }
@@ -70,11 +68,11 @@ pub fn StagingRing.idle(r: StagingRing) -> bool {
     true
 }
 /// Resize between submissions after all pending maps have been recycled.
-/// Allocation failure leaves the old ring usable.
-pub fn StagingRing.resize(mut r:StagingRing,device:u64,size:[u32;2],stride:u32) needs { sgl.gpu.Driver } fails { sgl.r3d.ReadbackError } {
-    if size == r.size && stride == r.stride { return }
+/// SGL allocates each buffer on the first copy at the new size.
+pub fn StagingRing.resize(mut r:StagingRing,device:u64,size:[u32;2],format:sgl.gpu.TextureFormat) needs { sgl.gpu.Driver } fails { sgl.r3d.ReadbackError } {
+    if device == r.device && size == r.size && format == r.format { return }
     if !r.idle() { fail .InvalidTexture }
-    let replacement = StagingRing.new(device,size,stride)?
+    let replacement = StagingRing.new(device,size,format)?
     let old = std.mem.replace(mut r,move replacement)
     StagingRing.release(move old)
 }

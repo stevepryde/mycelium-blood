@@ -1,67 +1,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
-// WebGPU may omit the trailing padding on the last row.
-fn check_rows(data:[u8],width:u32,height:u32,pitch:u32,stride:u64) fails { ImageError } {
-    let row = width.to_u64()*stride
-    if row == 0 || height == 0 { fail .InvalidDimensions }
-    if pitch.to_u64() < row || data.len() < (height-1).to_u64()*pitch.to_u64()+row { fail .InvalidBuffer }
+fn check_pitch(width:u32,height:u32,pitch:u32,format:sgl.gpu.TextureFormat) fails { ImageError } {
+    if height == 0 { fail .InvalidDimensions }
+    let expected = try { sgl.r3d.row_pitch(width,format)? } catch { _ => fail .InvalidDimensions }
+    if pitch != expected { fail .InvalidBuffer }
 }
-
 pub fn unpack_source_ids(padded:[u8],width:u32,height:u32,pitch:u32,mut out:Vec<u32>) fails { ImageError } {
-    check_rows(padded,width,height,pitch,8)?
-    out.clear()
-    out.reserve(width.to_u64()*height.to_u64())
-    for y in 0..height.to_u64() {
-        let row = y*pitch.to_u64()
-        for x in 0..width.to_u64() { out.push(std.bytes.load_u32_le(padded,row+x*8)) }
-    }
+    check_pitch(width,height,pitch,.Rg32Uint)?
+    try { sgl.r3d.decode_diagnostic_source_ids(padded,[width,height],mut out)? } catch { _ => fail .InvalidBuffer }
+    // Picking resolves the object word of each (object, primitive) pair.
+    let count = out.len()/2
+    for i in 0..count { out[i] = out[2*i] }
+    out.truncate(count)
 }
-
 pub fn unpack_depth32f_linear(padded:[u8],width:u32,height:u32,pitch:u32,camera:Camera3d,mut out:Vec<f32>) fails { ImageError } {
-    check_rows(padded,width,height,pitch,4)?
-    out.clear()
-    out.reserve(width.to_u64()*height.to_u64())
-    let near = camera.lens.near
-    let far = camera.lens.far
-    for y in 0..height.to_u64() {
-        let row = y*pitch.to_u64()
-        for x in 0..width.to_u64() {
-            let z = std.f32.from_bits(std.bytes.load_u32_le(padded,row+x*4))
-            if camera.lens.orthographic { out.push((1.0-z)*far+z*near) }
-            else { out.push(if z > 0.0 { near/z } else { std.f32.INFINITY }) }
-        }
-    }
+    check_pitch(width,height,pitch,.Depth32Float)?
+    let lens = camera.lens
+    try { sgl.r3d.decode_diagnostic_depth(padded,[width,height],lens.near,lens.far,lens.orthographic,mut out)? }
+        catch { _ => fail .InvalidBuffer }
 }
-
-// Matches sgl.r3d Gbuffer.slang / Octahedral.slang: signed octahedral base
-// normal in Rgba16Float RG (channels 0..2).
-fn octahedral_decode(vx:f32,vy:f32) -> math.Vec3 {
-    if !vx.is_finite() || !vy.is_finite() { return math.Vec3.ZERO }
-    let z = 1.0 - vx.abs() - vy.abs()
-    let t = std.num.clamp(-z,0.0f32,1.0f32)
-    let x = vx + if vx >= 0.0 { -t } else { t }
-    let y = vy + if vy >= 0.0 { -t } else { t }
-    let v = math.Vec3.new(x,y,z)
-    let len = v.length()
-    if len > 0.0 { v.scale(1.0/len) } else { math.Vec3.ZERO }
-}
-
 pub fn unpack_normals_rgba16f(padded:[u8],width:u32,height:u32,pitch:u32,mut out:Vec<f32>) fails { ImageError } {
-    check_rows(padded,width,height,pitch,8)?
-    out.clear()
-    out.reserve(width.to_u64()*height.to_u64()*3)
-    for y in 0..height.to_u64() {
-        let row = y*pitch.to_u64()
-        for x in 0..width.to_u64() {
-            let vx = std.f16.from_bits(std.bytes.load_u16_le(padded,row+x*8)).to_f32()
-            let vy = std.f16.from_bits(std.bytes.load_u16_le(padded,row+x*8+2)).to_f32()
-            let n = octahedral_decode(vx,vy)
-            out.push(n.x)
-            out.push(n.y)
-            out.push(n.z)
-        }
-    }
+    check_pitch(width,height,pitch,.Rgba16Float)?
+    try { sgl.r3d.decode_diagnostic_normals(padded,[width,height],mut out)? } catch { _ => fail .InvalidBuffer }
 }
 
 /// Each stream has its own staging ring and row pitch. Reuse scratch across picks.

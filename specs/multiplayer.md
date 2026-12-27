@@ -25,11 +25,11 @@ Mycelium runs one deterministic Blood gameplay simulation across three process r
 
 The network host uses reliable lane 0 for admission, intents, generation notices, spawns, despawns and oversized baselines. Lane 1 carries inputs, deltas and explicit ACKs. Each delta names the generation and reliable sequence it depends on. ACKs cover only entities included in that packet. The client retains 128 predicted ticks and repeats up to eight unacknowledged frames with up to eight actions each. Hosts use `NetClient.local_entity` to resolve server IDs into the client ECS.
 
-`NetServer.poll_and_step` accepts any `ServerIo`, including a populated `ServerIoMux`. Blood 0.0.22 seals linear enum constructors, and the pinned SGL revision does not expose constructors for `ServerSource`. For separately scoped endpoints, call `poll_source` for each stable source ID, `step` once, then `flush_source` for each matching endpoint. Reserve source zero for `poll_and_step`.
+`NetServer.poll_and_step` accepts any `ServerIo`, including a populated `ServerIoMux`. Build the mux with SGL’s public `ServerSource` constructors. For separately scoped endpoints, call `poll_source` for each stable source ID, `step` once, then `flush_source` for each matching endpoint. Reserve source zero for `poll_and_step`.
 
 After applying the local module manifest, notify the session with `set_logic_generation`. A schema change suspends replication until a matching hello arrives on the same connection. The server retains the avatar and starts a fresh baseline.
 
-The allocation guard covers simulation, prediction, reconciliation and borrowed packet processing. The pinned SGL memory transport allocates payload copies and owned poll results. End-to-end allocation-free transport requires reusable SGL buffers.
+The allocation guard covers warmed simulation, prediction, reconciliation, replication and both ends of a memory duplex through `ServerIoMux`. Borrow events with `poll_each` and send responses after polling.
 
 ## Acceptance
 

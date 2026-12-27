@@ -79,10 +79,10 @@ test "stereo one-shots and emitters are invariant under chunk translation" {
     assert near == far && near[0] != 0.0 && near[1] != near[0]
 }
 @budget(max_heap_allocs: 0)
-fn copies(mut ring:StagingRing,texture:u64) needs { sgl.gpu.Driver } fails { sgl.r3d.ReadbackError } {
+fn copies(mut ring:StagingRing,source:sgl.r3d.ViewTarget) needs { sgl.gpu.Driver } fails { sgl.r3d.ReadbackError } {
     for i in 0..10 {
         let .Some(index) = ring.acquire_slot() else { fail .InvalidTexture }
-        let handle = ring.encode_copy(index,i+1,texture)?
+        let handle = ring.encode_copy(index,i+1,source)?
         assert ring.poll_completed().is_none()
         ring.mapped(handle,true)
         let .Some((slot_id,buffer)) = ring.poll_completed() else { fail .InvalidTexture }
@@ -94,15 +94,16 @@ test "staging uses padded rows, stalls only when full and reuses all three buffe
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(1048576)
         let tex = sgl.gpu.Driver.texture(1,65,4,1,1,1,sgl.gpu.TEX_COPY_SRC)
-        let ring = StagingRing.new(1,[65,4],4)?
+        let ring = StagingRing.new(1,[65,4],.Rgba8Unorm)?
         errdefer StagingRing.release(move ring)
         for _ in 0..3 { assert ring.acquire_slot().is_some() }
         assert ring.acquire_slot().is_none()
         for i in 0..3 { ring.recycle_slot(i) }
+        copies(mut ring,sgl.r3d.ViewTarget {texture:tex,size:[65,4],format:.Rgba8Unorm})?
         let count = sgl.gpu_mock.Record.created()
         let heap = std.perf.heap_allocs()
-        ring.resize(1,[65,4],4)?
-        copies(mut ring,tex)?
+        ring.resize(1,[65,4],.Rgba8Unorm)?
+        copies(mut ring,sgl.r3d.ViewTarget {texture:tex,size:[65,4],format:.Rgba8Unorm})?
         assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.created() == count
         let row = sgl.gpu_mock.CopyRegion {}
         sgl.gpu_mock.Record.copy_region(0,mut row)
@@ -112,8 +113,11 @@ test "staging uses padded rows, stalls only when full and reuses all three buffe
         assert first != row.dst
         sgl.gpu_mock.Record.copy_region(3,mut row)
         assert first == row.dst
-        ring.resize(1,[129,4],4)?
-        assert ring.pitch == 768 && sgl.gpu_mock.Record.created() == count+3
+        ring.resize(1,[129,4],.Rgba8Unorm)?
+        let wide = sgl.gpu.Driver.texture(1,129,4,1,1,1,sgl.gpu.TEX_COPY_SRC)
+        copies(mut ring,sgl.r3d.ViewTarget {texture:wide,size:[129,4],format:.Rgba8Unorm})?
+        assert ring.pitch == 768 && sgl.gpu_mock.Record.created() == count+4
+        sgl.gpu.Driver.release(sgl.gpu.TEXTURE,wide)
         StagingRing.release(move ring)
         sgl.gpu.Driver.release(sgl.gpu.TEXTURE,tex)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
@@ -142,4 +146,19 @@ test "active spatial one-shot sounds identical across a listener chunk crossing"
     crossing(false,mut near)?
     crossing(true,mut across)?
     assert near == across && near[1] != 0.0 && near[0] != near[1]
+}
+
+test "staging rejects a 520-byte HDR row before recording a copy into an RGBA8 ring" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(1048576)
+        let src = sgl.r3d.ViewTarget {size:[65,4],format:.Rgba16Float}
+        src.texture = sgl.gpu.Driver.texture(1,65,4,1,src.format.code(),1,sgl.gpu.TEX_COPY_SRC)
+        defer sgl.gpu.Driver.release(sgl.gpu.TEXTURE,src.texture)
+        let ring = StagingRing.new(1,[65,4],.Rgba8Unorm)?
+        defer StagingRing.release(move ring)
+        let i = ring.acquire_slot().get()?
+        assert (try ring.encode_copy(i,1,src)) is .Err(.FormatMismatch)
+        assert sgl.gpu_mock.Record.copies() == 0
+        ring.recycle_slot(i)
+    }
 }

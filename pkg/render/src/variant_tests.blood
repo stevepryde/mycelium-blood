@@ -102,7 +102,7 @@ test "live GLB surface edits commit on success and preserve the last variant on 
         let .Some(second) = b.instance(id) else { assert false; return }
         let working = b.scene.instance(second)?.model
         assert b.scene.instance(second)?.local_bounds == posed
-        assert working != before && b.source(first).is_none()
+        assert working == before && second == first && b.status.upload_bytes == 0 && b.status.failed_uploads == 0
         for shader in [key,mycelium.schema.AssetId {value:3}] {
             a.put(shader,b"fn broken(")
             f.actors[0].mesh.shader = shader
@@ -237,11 +237,11 @@ test "a textured GLB defers both mip chains before any texture write" {
         b.prepare(f,a,[],test_frame(),[])?
         assert b.status.pending == 1 && b.status.upload_bytes == 0 && b.instance(f.actors[0].id).is_none()
         assert sgl.gpu_mock.Record.uploads() == uploads
-        b.budget.max_upload_bytes_per_frame = 11000
+        b.budget.max_upload_bytes_per_frame = 12000
         b.prepare(f,a,[],test_frame(),[])?
         assert b.instance(f.actors[0].id).is_some() && b.status.pending == 0
         assert sgl.gpu_mock.Record.upload_bytes()-bytes == 10920
-        assert b.status.upload_bytes == sgl.gpu_mock.Record.upload_bytes()-bytes
+        assert b.status.upload_bytes == sgl.gpu_mock.Record.upload_bytes()-bytes+3*72+3*4
         RenderBridge.release(move b)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -315,11 +315,12 @@ test "rejected material displacement still charges uploaded GLB texture writes a
             mesh:mycelium.api.Mesh3d {asset:key,shader},
         })
         f.sprites.push(Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {}})
-        b.budget.max_upload_bytes_per_frame = 10920
+        // The staging budget covers geometry too. Only the texture writes survive a failed admission.
+        b.budget.max_upload_bytes_per_frame = 10920+3*72+3*4
         validated(SURFACE)
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.status.failed_uploads == 1 && b.status.upload_bytes == 10920
-        assert b.status.pending == 1 && b.canvas.draws.screen.is_empty()
+        assert b.status.failed_uploads == 1 && b.status.upload_bytes == 10920+4
+        assert b.status.pending == 0 && b.canvas.draws.screen.len() == 1
         RenderBridge.release(move b)
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -340,6 +341,7 @@ test "GLB revisions swap live geometry only after admission and reuse the warmed
         let first = b.instance(id) ?? fail sgl.r3d.SceneError.UnknownInstance
         let before = b.scene.instance(first)?.model
         assert b.scene.instance(first)?.local_bounds[1].x == 10.0
+        b.deform(id,[],[0.5])?
         assets.put(key,b"broken")
         b.render_frame(f,assets,[],test_frame(),[])?
         assert b.finish_frame() && b.status.failed_uploads == 1 && b.instance(id) == .Some(first)
@@ -355,8 +357,8 @@ test "GLB revisions swap live geometry only after admission and reuse the warmed
         b.render_frame(f,assets,[],test_frame(),[])?
         assert b.finish_frame() && b.status.failed_uploads == 0
         let after = b.instance(id) ?? fail sgl.r3d.SceneError.UnknownInstance
-        assert b.scene.instance(after)?.model != before && b.scene.instance(after)?.local_bounds[1].x == 14.0
-        assert (try b.scene.instance(first)).is_err() && b.source(first).is_none() && b.objects.models.len() == 1
+        assert b.scene.instance(after)?.model != before && b.scene.instance(after)?.local_bounds[1].x == 21.0
+        assert after == first && b.source(first) is .Some(src) && src.entity == id && b.objects.models.len() == 1
         for _ in 0..4 {
             b.render_frame(f,assets,[],test_frame(),[])?
             assert b.finish_frame()

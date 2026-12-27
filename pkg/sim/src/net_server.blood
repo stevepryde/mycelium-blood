@@ -14,7 +14,9 @@ struct Peer {
     queue: sgl.core.InputQueue<PlayerInputFrame>, encoder: Encoder, generation: u64,
     awaiting_hello: bool = false, announce: bool = false,
 }
+struct Reply { conn: sgl.net.ConnectionId, packet: Vec<u8> = [] }
 pub linear struct NetServer {
+    priv replies: Vec<Reply> = [],
     pub sim: Simulation, priv config: NetConfig, priv tracker: AoiTracker = AoiTracker {},
     priv actions: Vec<u64>,
     priv inputs: Vec<PlayerInputFrame> = Vec.with_capacity(8), priv peers: Vec<Peer> = [], priv packet: Vec<u8> = [], pub invalid_packets: u64 = 0,
@@ -195,21 +197,30 @@ fn Peer.publish<I: ?Discard + sgl.net.ServerIo>(mut p: Peer, mut io: I, now: u64
         p.encoder.interest.active[i].ack = tick
     }
 }
-// Blood seals linear enum constructors outside their home package. For
-// independently scoped handles, poll each stable source before stepping
-// once, then publish back through the same source IDs.
+// Poll separately scoped endpoints before stepping once and flushing each source.
 pub fn NetServer.poll_source<I: ?Discard + sgl.net.ServerIo>(mut s: NetServer, source: u64, mut io: I, now_ms: u64) {
-    for event in io.poll(now_ms) {
+    let count = 0u64
+    io.poll_each(now_ms) { event =>
         match event {
             .Connected { .. } => (),
             .Disconnected { conn, .. } => s.drop_peer(source,conn),
             .Message { conn, delivery, payload } => {
                 if !s.receive(source,conn,delivery,payload) { s.invalid_packets += 1 }
-                if !s.packet.is_empty() && (try io.send(conn,sgl.net.RELIABLE_ORDERED,s.packet,now_ms)).is_err() {
-                    s.drop_peer(source,conn)
-                    io.disconnect(conn,now_ms)
+                // Only admission produces a reliable reply. The endpoint is borrowed until polling ends.
+                if !s.packet.is_empty() {
+                    if count == s.replies.len() { s.replies.push(Reply { conn }) }
+                    else { s.replies[count].conn = conn }
+                    std.mem.swap(mut s.packet,mut s.replies[count].packet)
+                    count += 1
                 }
             },
+        }
+    }
+    for i in 0..count {
+        let conn = s.replies[i].conn
+        if (try io.send(conn,sgl.net.RELIABLE_ORDERED,s.replies[i].packet,now_ms)).is_err() {
+            s.drop_peer(source,conn)
+            io.disconnect(conn,now_ms)
         }
     }
 }

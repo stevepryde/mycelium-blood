@@ -11,15 +11,13 @@ pub struct RenderStatus {
 }
 pub linear struct RenderBridge {
     priv scene:sgl.r3d.Scene, priv renderer:sgl.r3d.Renderer, priv views:Vec<sgl.r3d.ViewFrame>,
-    priv alternate:Vec<sgl.r3d.ViewFrame> = [], priv agent_views:Vec<AgentSlot> = [],
+    priv agent_views:Vec<AgentSlot> = [],
     priv overlay:sgl.r2d.Renderer, priv canvas:Canvas = Canvas {},
     priv settings:mycelium.api.GraphicsSettings3d, priv format:sgl.gpu.TextureFormat,
     priv cut:bool = false, priv cut_tick:Option<u64> = .None, priv director:bool = false,
     priv sky:Option<sgl.r3d.SkyLayerId> = .None,
     priv lighting:Option<ProbeLighting> = .None, priv cookies:Vec<Cookie> = [],
-    priv lighting_epoch:u64 = 0, priv refresh_probe:Option<sgl.r3d.LiveSpecularProbeId> = .None,
-    priv publishing:bool = false,
-    priv probes:Vec<ProbeSlot> = [], priv lights:Vec<Option<LampSlot>> = [],
+    priv lights:Vec<Option<LampSlot>> = [], priv probes:Vec<ProbeSlot> = [],
     /// Streams are opened lazily. The host must unmap outstanding reads before release.
     pub captures:Vec<mycelium.render.StagingRing> = [],
     priv sources:Sources = Sources.new(),
@@ -29,11 +27,9 @@ pub linear struct RenderBridge {
 }
 pub fn RenderBridge.render_status(b:RenderBridge) -> view RenderStatus { b.status }
 pub fn RenderBridge.release(move b:RenderBridge) needs { sgl.gpu.Driver } {
-    let RenderBridge {scene,renderer,views,alternate,agent_views,overlay,captures,..} = move b
+    let RenderBridge {scene,renderer,views,overlay,captures,..} = move b
     let _ = renderer.discard_frame(mut scene,mut views)
     for ring in move captures { mycelium.render.StagingRing.release(move ring) }
-    for slot in move agent_views { AgentSlot.release(move slot) }
-    sgl.r3d.release_views(move alternate)
     sgl.r3d.release_views(move views)
     sgl.r2d.Renderer.release(move overlay)
     sgl.r3d.Renderer.release(move renderer)
@@ -49,7 +45,7 @@ pub fn RenderBridge.new(gpu:sgl.r3d.UploadContext,format:sgl.gpu.TextureFormat,s
     let views = Vec.new<sgl.r3d.ViewFrame>()
     errdefer sgl.r3d.release_views(move views)
     views.push(new_view(renderer,sgl.r3d.ViewTarget {size,format},graphics(settings))?)
-    let overlay = try { sgl.r2d.Renderer.try_new(gpu.device,gpu.queue,size[0],size[1],format)? }
+    let overlay = try { sgl.r2d.Renderer.try_with_scene_format(gpu.device,gpu.queue,size[0],size[1],format,.Gamma,format)? }
         catch { _ => fail .GpuAllocation }
     RenderBridge {scene:move scene,renderer:move renderer,views:move views,overlay:move overlay,format,settings}
 }
@@ -62,17 +58,16 @@ pub fn RenderBridge.prepare(mut b:RenderBridge,f:Presentation,assets:mycelium.re
     let previous = b.render_origin_chunk
     shift(mut b.scene,mut b.render_origin_chunk,camera.pose.chunk,f.size)?
     if previous != b.render_origin_chunk {
-        b.refresh_probe = .None
-        b.invalidate_probes()
-        for cell in mut b.lights {
-            if cell.take() is .Some(l) { l.needs_rebase = true; cell = .Some(move l) }
+        // A probe first added far away may have lost its local offset in the scene's f32 center.
+        for probe in b.probes {
+            b.scene.set_live_specular_probe(probe.id,probe_desc(probe.p,b.render_origin_chunk,f.size))?
         }
     }
-    b.sync_probes(f)?
+    b.sync_probes(f)
     b.objects.sweep(mut b.scene,mut b.sources,f.actors)?
     b.stream.update(mut b.scene,mut b.sources,chunks,camera.pose,b.render_origin_chunk,f.size,b.budget,mut b.status)?
     b.objects.update(mut b.scene,mut b.sources,f,assets,b.budget,mut b.status)?
-    sync_lights(mut b.lights,mut b.scene,f,b.render_origin_chunk,mut b.cookies,assets,b.budget,mut b.status)?
+    sync_lights(mut b.lights,mut b.scene,f,mut b.cookies,assets,b.budget,mut b.status)?
     b.configure_views(f,frame,agents)?
     b.canvas.prepare(mut b.overlay,assets,f.sprites,frame.camera2d,frame.target.size,b.budget,mut b.status)?
     if frame.loading_gate {
@@ -89,17 +84,7 @@ pub fn RenderBridge.render_frame(mut b:RenderBridge,f:Presentation,assets:myceli
     defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
     b.renderer.render(mut b.scene,frame.encoder,mut views)?
     errdefer { let _ = b.renderer.discard_frame(mut b.scene,mut views) }
-    for probe in mut b.probes {
-        let id = probe.id
-        if b.refresh_probe is .Some(active) && active != id { continue }
-        if b.refresh_probe.is_none() && !b.scene.probe_needs_refresh(id)? { continue }
-        let step = b.renderer.refresh_specular_probe(b.scene,frame.encoder,views[0].input,views[0].settings,id,.FacePerCall)?
-        if step is .Waiting { continue }
-        if b.refresh_probe.is_none() { probe.flight_epoch = b.lighting_epoch }
-        b.refresh_probe = .Some(id)
-        b.publishing = step is .Published
-        break
-    }
+    let _ = b.renderer.refresh_next_dirty_probe(b.scene,frame.encoder,views[0].input,views[0].settings,.FacePerCall)?
     b.recording = true
     if !f.sprites.is_empty() && views[0].output is .External(out) && out.encodes_srgb {
         b.overlay.encode_screen(b.renderer.gpu.queue,frame.encoder,mut b.canvas.draws)
@@ -112,14 +97,6 @@ pub fn RenderBridge.finish_frame(mut b:RenderBridge) -> bool needs { sgl.gpu.Dri
     defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
     if !b.recording || !b.renderer.finish_frame(mut b.scene,mut views) { return false }
     b.recording = false
-    if b.publishing {
-        // SGL clears dirty on publication, even if lighting changed after face zero.
-        for probe in mut b.probes {
-            if b.refresh_probe == .Some(probe.id) { probe.dirty_epoch = probe.flight_epoch; break }
-        }
-        b.refresh_probe = .None
-        b.publishing = false
-    }
     b.cut = false
     b.status.frame += 1
     b.status.rays = b.scene.ray_tracing_stats()
@@ -130,6 +107,5 @@ pub fn RenderBridge.discard_frame(mut b:RenderBridge) -> bool needs { sgl.gpu.Dr
     defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
     if !b.recording || !b.renderer.discard_frame(mut b.scene,mut views) { return false }
     b.recording = false
-    b.publishing = false
     true
 }
