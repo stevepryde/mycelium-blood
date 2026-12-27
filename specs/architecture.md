@@ -1,6 +1,6 @@
 # Architecture
 
-Mycelium Engine for Blood is a modular Blood `0.0.22` game engine workspace and out-of-process MCP development supervisor built on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents build and verify large 3D and 2D games in typed Blood, RON data, and WGSL shaders while the game runs (`D-1`, `D-3`), and export standalone native, browser (`wasm32` + WebGPU), and headless server executables (`D-25`, `D-27`).
+Mycelium Engine for Blood is a modular Blood `0.0.25` game engine workspace and out-of-process MCP development supervisor built on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents build and verify large 3D and 2D games in typed Blood, RON data, and WGSL shaders while the game runs (`D-1`, `D-3`), and export standalone native, browser (`wasm32` + WebGPU), and headless server executables (`D-25`, `D-27`).
 
 ## Package DAG
 
@@ -80,7 +80,7 @@ Dependencies flow strictly downward. Cycles, upward imports, and GPU/FFI/network
 - **ARCH-3 — Incremental reload latency budget.** On reference Apple Silicon hardware (M-series), modifying one function in a 25k-LoC `game_logic` package under `--dev --emit dylib` must recompile, link, migrate schemas, and swap into the running process in `<450 ms` wall-clock time without dropping the window or resetting GPU resources.
 - **ARCH-4 — Zero steady-state per-frame & per-tick allocations (`D-21`).** Once warmed up at a resolution, active chunk count, and entity high-water mark, render loops (`mycelium.render`, `mycelium.director`, `mycelium.client*`) and simulation ticks (`mycelium.ecs`, `mycelium.world`, `mycelium.sim`) must perform **zero CPU heap allocations** and **zero GPU buffer/texture/view/bind-group creations**. Preallocate, pool, and cache resources on their owners, clear and reuse scratch vectors/buffers, and grow capacity only when enlarging a pool, resizing, admitting new chunks, or reconfiguring. Verify with Blood's `@budget(max_heap_allocs: 0)`, `std.perf.heap_allocs()` / `buffer_copies()`, and `sgl.gpu_mock` GPU creation assertions.
 - **ARCH-5 — Fixed-step determinism.** Authoritative simulation steps via `sgl.core.FixedClock` using integer tick counters and `sgl.core` seeded RNG (`derive_stream_seed`), decoupled from frame rate, GPU, and wall-clock time. Identical seeds, content, and player input streams must produce identical 32-byte `BLAKE3` world digests (`sgl.core.StateHasher`) across native desktop, headless server, and `wasm32-unknown-unknown`.
-- **ARCH-6 — Package-enforced role separation.** Because Blood `0.0.22` separates targets by package rather than Cargo feature flags, Mycelium exposes three distinct facade packages:
+- **ARCH-6 — Package-enforced role separation.** Because Blood `0.0.25` separates targets by package rather than Cargo feature flags, Mycelium exposes three distinct facade packages:
   - `mycelium.engine`: headless simulation + `mycelium.net` server loop (zero `sgl.gpu`, `sgl.host`, or windowing).
   - `mycelium.client`: release presentation shared by standalone and network hosts (`mycelium.sim` + `mycelium.render`; zero dev/Director/loader packages).
   - `mycelium.client_dev`: development client adding `mycelium.director`, `mycelium.protocol`, and native `mycelium.loader`.
