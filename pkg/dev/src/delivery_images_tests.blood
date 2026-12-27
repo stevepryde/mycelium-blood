@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+// The two clients share a destination. Use the supervisor's real queue,
+// on-disk snapshots and completion path, with no external process.
+priv fn image_clients() -> State {
+    let s = State {watchdog_ms:5000}
+    for role in ["web","client"] {
+        s.processes.push(Process {
+            info:ProcessInfo {id:role.clone(),role:role.clone(),connected:true,data_dir:""},
+            external:true,browser:role == "web",thread:"paint",started_at:0,
+        })
+    }
+    move s
+}
+priv fn pending_image(root:str,mut s:State) -> mycelium.protocol.DirectorAnnotation needs {std.sys.Fs} fails {Error} {
+    std.sys.Fs.make_dir_all("$root/.mycelium") ?? fail problem("missing project directory")
+    let note = mycelium.protocol.DirectorAnnotation {
+        id:"director-24372-16",kind:.Instruction,text:"Move the gate",tick:16,revision:1,author:"human",status:.Queued,
+        pins:[mycelium.protocol.DirectorPin {name:"@gate"}],
+    }
+    save_image_record(root,note)?
+    s.enqueue(root,0,note.id,note.revision)?
+    note.screenshot_path = .Some(".mycelium/annotations/director-24372-16/view.png")
+    note.pins[0].thumbnail_path = .Some(".mycelium/annotations/director-24372-16/pin_0.png")
+    move note
+}
+priv fn save_image_record(root:str,note:mycelium.protocol.DirectorAnnotation) needs {std.sys.Fs} fails {Error} {
+    let text = mycelium.protocol.encode_annotations_json([note.clone()]) ?? fail problem("invalid test record")
+    std.sys.Fs.write_atomic("$root/world.annotations.json",text) ?? fail problem("cannot write test record")
+}
+test "Director image completion supplies the current prompt once after a browser retry" {
+    provide {std.sys.Host} {
+        for notified in [true,false] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let s = image_clients()
+            let root = t.path()
+            let note = pending_image(root,mut s)?
+            assert s.select_job(root,"paint",.Some(Target {connection:.Busy,run:"other",request:""}))?.is_none()
+            save_image_record(root,note)?
+            if notified { s.enqueue(root,1,note.id,note.revision)? }
+            let .Some((job,prompt)) = s.select_job(root,"paint",.Some(Target {connection:.Connected,run:"",request:""}))? else { assert false; return }
+            assert prompt.contains("view.png") && prompt.contains("pin_0.png")
+            let result = try finish_instruction(root,job,TurnResult {status:.Ready,reply:"Moved."})
+            s.finish_job(0,job,result)
+            assert s.deliveries.is_empty()
+            let saved = annotation(load_notes(root)?,note.id)?
+            assert saved.status == .Ready && saved.replies.len() == 1 && saved.replies[0].text == "Moved."
+            assert saved.pins[0].thumbnail_path.is_some() && saved.screenshot_path.is_some()
+        }
+    }
+}
+test "Director image completion during an active send retains the reply and question destination" {
+    provide {std.sys.Host} {
+        // A closed native window can finish its images after disconnecting.
+        // The browser may be the only client left to append the human reply.
+        for (ask,notified) in [(false,false),(true,true),(true,false)] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let root = t.path()
+            let s = image_clients()
+            let note = pending_image(root,mut s)?
+            let .Some((job,_)) = s.select_job(root,"paint",.Some(Target {connection:.Connected,run:"",request:""}))? else { assert false; return }
+            save_image_record(root,note)?
+            if ask {
+                if notified { s.enqueue(root,1,note.id,note.revision)? }
+                note.replies.push(mycelium.protocol.AnnotationReply {author:"human",text:"Keep the posts"})
+                note.revision += 1
+                save_image_record(root,note)?
+                s.enqueue(root,0,note.id,note.revision)?
+            }
+            let result = try finish_instruction(root,s.deliveries[0],TurnResult {
+                status:if ask { .NeedsInput } else { .Ready },reply:if ask { "How far?" } else { "Moved." },run:"turn",request:"distance",
+            })
+            s.finish_job(0,job,result)
+            let saved = annotation(load_notes(root)?,note.id)?
+            assert s.deliveries.is_empty() && saved.screenshot_path.is_some()
+            if !ask {
+                assert saved.status == .Ready && saved.replies.len() == 1 && (try s.enqueue(root,0,note.id,saved.revision)).is_err()
+                continue
+            }
+            assert saved.status == .NeedsInput && saved.replies.len() == 2
+            assert saved.replies[0].text == "Keep the posts" && saved.replies[1].text == "How far?"
+            saved.replies.push(mycelium.protocol.AnnotationReply {author:"human",text:"Four metres"})
+            saved.revision += 1
+            saved.status = .Queued
+            save_image_record(root,saved)?
+            s.enqueue(root,1,saved.id,saved.revision)?
+            let target = Target {connection:.NeedsInput,run:"turn",request:"distance"}
+            let .Some((_,answer)) = s.select_job(root,"paint",.Some(target))? else { assert false; return }
+            assert answer == "Four metres"
+        }
+    }
+}
+test "Director image completion cannot hide edits or unexpected attachment paths" {
+    provide {std.sys.Host} {
+        for change in ["text","anchor","revision","path"] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let root = t.path()
+            let s = image_clients()
+            let note = pending_image(root,mut s)?
+            let job = s.deliveries[0].clone()
+            match change {
+                "text" => note.text = "Delete the gate",
+                "anchor" => note.pins[0].name = "@door",
+                "revision" => note.revision += 1,
+                _ => note.pins[0].thumbnail_path = .Some(".mycelium/annotations/director-24372-16/pin_1.png"),
+            }
+            save_image_record(root,note)?
+            assert s.select_job(root,"paint",.Some(Target {connection:.Connected,run:"",request:""}))?.is_none()
+            let _ = finish_instruction(root,job,TurnResult {status:.Ready,reply:"Moved."})?
+            assert annotation(load_notes(root)?,note.id)? == note
+        }
+    }
+}

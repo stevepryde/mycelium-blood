@@ -19,6 +19,28 @@ priv fn ControlClient.flush(mut c: ControlClient) needs { std.sys.Net } fails { 
         c.tx.consume(n)
     }
 }
+/// Close after the last Director messages. Drain in-flight replies until the
+/// supervisor acknowledges the window close, even if all writes fit at once.
+pub fn ControlClient.finish_writes(mut c:ControlClient) needs { std.sys.Net,std.sys.Clock,std.sys.Random } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    c.send(8,[0x03,0xe8])? // WebSocket normal closure (1000)
+    while std.sys.Clock.now()-start < 250000000 {
+        c.flush()?
+        match http.ws_decode_frame(c.rx,67108864) {
+            .Incomplete => { if !c.receive()? { std.sys.Clock.sleep(std.time.millis(1)) } },
+            .Frame { frame,consumed } => {
+                c.rx.consume(consumed)
+                if frame.masked { fail std.sys.io(.Invalid,"masked server message") }
+                if frame.opcode == 8 {
+                    if c.tx.len() == 0 && std.bytes.eq(frame.payload,[0x03,0xe8]) { return }
+                    fail std.sys.io(.Invalid,"unexpected control close")
+                }
+            },
+            _ => fail std.sys.io(.Invalid,"invalid control frame"),
+        }
+    }
+    fail std.sys.io(.TimedOut,"closing Director connection")
+}
 priv fn ControlClient.send(mut c: ControlClient, code: u8, data: [u8])
     needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
     if c.tx.len()+data.len() > 67108864 { fail std.sys.io(.Invalid,"control backlog") }

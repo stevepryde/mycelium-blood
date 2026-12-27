@@ -89,7 +89,11 @@ fn Process.failure(mut p: Process, status: Option<std.sys.Exit>, now: u64, timeo
         p.info.exit_status = .Some(text.clone())
         fault.reason = "child exited ($text)"
         fault.clean = exit == .Code(0)
-        if fault.clean || (p.last_pong_at.is_none() && p.recovered_at.is_none()) { return .Some(fault) }
+        if fault.clean || p.window_closed_at.is_some() || (p.last_pong_at.is_none() && p.recovered_at.is_none()) { return .Some(fault) }
+    } else if p.window_closed_at is .Some(closed) {
+        if now - closed < SHUTDOWN_GRACE_MS { return .None }
+        fault.reason = "child did not exit after window close"
+        return .Some(fault)
     } else {
         let live = p.last_pong_at ?? p.started_at
         if now <= live || now - live <= timeout { return .None }
@@ -114,12 +118,13 @@ fn Host.watchdog_step(h: Host, ping: bool) needs { std.sys.Fs, std.sys.Process, 
             let out = Vec.new<Fault>()
             s.sequence += 1
             for p in mut s.processes {
-                if p.info.state != "running" { continue }
+                if p.info.state != "running" && p.window_closed_at.is_none() { continue }
                 if ping && p.info.connected {
                     p.queue.push(.HeartbeatPing(s.sequence))
                 }
                 if p.browser { continue }
                 if p.failure(exited.get_cloned(p.info.id), now, s.watchdog_ms) is .Some(fault) {
+                    p.info.state = "stopping"
                     out.push(fault.clone())
                 }
             }

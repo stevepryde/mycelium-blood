@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.dev
 
+const SHUTDOWN_GRACE_MS: u64 = 15000
+
 pub struct ProcessInfo {
     pub id: str,
     pub role: str,
@@ -42,6 +44,7 @@ struct Process {
     undo: Option<Undo> = .None,
     epoch: u64 = 0,
     started_at: u64,
+    window_closed_at: Option<u64> = .None,
     last_pong_at: Option<u64> = .None,
     last_ping: u64 = 0,
     last_pong: u64 = 0,
@@ -230,6 +233,7 @@ fn Host.launch(h: Host, id: str, role: str, mode: Launch, headless:bool = false,
     check_id(id)?
     let .Some(cfg) = h.config.roles.get_view(role) else { fail problem("unknown role $role") }
     for p in h.list_processes() {
+        if p.id == id && p.state == "stopping" { fail problem("process is stopping") }
         if p.id == id && p.state == "running" {
             if p.role != role { fail problem("process id already used") }
             return p.clone()
@@ -284,6 +288,7 @@ fn Host.build_and_launch(h: Host, id: str, role: str, headless:bool, thread: str
     check_id(id)?
     let .Some(cfg) = h.config.roles.get_view(role) else { fail problem("unknown role $role") }
     for info in h.list_processes() {
+        if info.id == id && info.state == "stopping" { fail problem("process is stopping") }
         if info.id == id && info.state == "running" { fail problem("process already running") }
     }
     if cfg.browser {
@@ -330,7 +335,7 @@ pub fn Host.start_process(h: Host, role: str, name: str = "", headless:bool = fa
         let id = if name.is_empty() { role.clone() } else { name.clone() }
         if name.is_empty() && role == "client" {
             let used = std.BTreeSet.new<str>()
-            for p in h.list_processes() { if p.state == "running" { let _ = used.insert(p.id.clone()) } }
+            for p in h.list_processes() { if p.state != "stopped" { let _ = used.insert(p.id.clone()) } }
             let n = 1u64
             while used.contains("client-$n") { n += 1 }
             id = "client-$n"
@@ -363,7 +368,7 @@ fn Host.grace(h: Host, targets: [str]) needs { std.sys.Clock } {
     let start = now_ms()
     // A client closes its control socket before Metal serializes its
     // pipeline archive. Only allow extra time after that acknowledgement.
-    while now_ms() - start < 15000 {
+    while now_ms() - start < SHUTDOWN_GRACE_MS {
         let exited = h.poll_children()
         let still_alive = h.children.with { children =>
             let ids = std.BTreeSet.new<str>()
@@ -377,6 +382,8 @@ fn Host.grace(h: Host, targets: [str]) needs { std.sys.Clock } {
                 let key = s.processes[i].info.id
                 if exited.get_cloned(key) is .Some(exit) {
                     s.processes[i].info.exit_status = .Some(exit_text(exit))
+                } else if s.processes[i].window_closed_at is .Some(closed) {
+                    if now_ms() - closed < SHUTDOWN_GRACE_MS { pending = true }
                 } else if initial || (managed && !s.processes[i].info.connected) {
                     if s.processes[i].info.connected || still_alive.contains(key) { pending = true }
                 }
@@ -402,6 +409,7 @@ fn Host.stop(h: Host, process: str) -> (ProcessInfo, bool) needs { std.sys.Proce
         let i = s.index(process)?
         s.processes[i].disconnect()
         s.processes[i].info.state = "stopped"
+        s.processes[i].window_closed_at = .None
         s.processes[i].info.pid = .None
         (s.processes[i].info.clone(), s.processes[i].external)
     }
@@ -434,7 +442,7 @@ pub fn Host.stop_all(h: Host) needs { std.sys.Clock, std.sys.Process } {
     h.lifecycle.with { mut guard =>
         let _ = guard
         let ids = Vec.new<str>()
-        for p in h.list_processes() { if p.state == "running" { ids.push(p.id.clone()) } }
+        for p in h.list_processes() { if p.state != "stopped" { ids.push(p.id.clone()) } }
         h.grace(ids)
         for id in ids { if (try h.stop(id)) is .Err(e) { h.fault(id, e.message) } }
     }

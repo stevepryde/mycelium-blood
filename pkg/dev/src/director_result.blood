@@ -94,12 +94,40 @@ struct TurnResult {
     request: str = "",
 }
 
+// A browser may retry a native send while its first capture is pending.
+// Only the native writer's one-way additions count as the same snapshot.
+// In particular, a changed pin, a replacement path, or MCP progress must
+// still pass the ordinary full-record comparison.
+fn same_submission(current: mycelium.protocol.DirectorAnnotation, saved: mycelium.protocol.DirectorAnnotation) -> bool {
+    if current == saved { return true }
+    if saved.kind != .Instruction || saved.author != "human" || saved.status != .Queued ||
+        saved.revision != 1 || current.revision != saved.revision || !saved.replies.is_empty() ||
+        saved.screenshot_path.is_some() || saved.pins.any({ pin => pin.thumbnail_path.is_some() }) { return false }
+    let parts = saved.id.split("-")
+    if parts.len() != 3 { return false }
+    let stamp = std.num.parse_u64(parts[1]) ?? return false
+    if saved.id != "director-$stamp-${saved.tick}" { return false }
+    let dir = ".mycelium/annotations/${saved.id}"
+    let original = current.clone()
+    if original.screenshot_path == .Some("$dir/view.png") { original.screenshot_path = .None }
+    for i in 0..original.pins.len() {
+        if original.pins[i].thumbnail_path != .Some("$dir/pin_$i.png") { break }
+        original.pins[i].thumbnail_path = .None
+    }
+    original == saved
+}
+
 // Record the destination before spawning. A paused approval, interrupted
 // waiter or supervisor restart can precede the agent's first MCP update.
-fn prepare_instruction(root: str, job: Delivery) -> str needs { std.sys.Fs } fails { Error } {
+fn prepare_instruction(root: str, mut job: Delivery) -> str needs { std.sys.Fs } fails { Error } {
     let prompt = instruction_prompt(job)?
+    let latest = annotation(load_notes(root)?,job.note.id)?
+    if latest != job.note {
+        if !same_submission(latest,job.note) { fail problem("Queued instruction changed.") }
+        job.note = move latest
+        prompt = instruction_prompt(job)?
+    }
     if prompt.len() > 1048576 { fail problem("Director instruction is too large.") }
-    if annotation(load_notes(root)?, job.note.id)? != job.note { fail problem("Queued instruction changed.") }
     let marker = job.question ?? Question {id:job.note.id.clone(),replies:job.note.replies.len()}
     save_question(root,job.thread,marker,true)?
     prompt
@@ -141,7 +169,9 @@ fn human_followup(current: mycelium.protocol.DirectorAnnotation, sent: mycelium.
     before.status = sent.status
     before.revision = sent.revision
     before.replies.truncate(sent.replies.len())
-    before == sent
+    // A closing native client can finish images after its last control
+    // message. Keep the question route across that same-revision update.
+    same_submission(before,sent)
 }
 
 fn finish_instruction(root: str, job: Delivery, result: TurnResult) -> Option<Question> needs { std.sys.Fs } fails { Error } {
@@ -157,7 +187,7 @@ fn finish_instruction(root: str, job: Delivery, result: TurnResult) -> Option<Qu
                 } else { retire_question(root,job.note.id)? }
             }
             let asking = result.status == .NeedsInput
-            if current != expected && !(asking && human_followup(current, expected)) { return .None }
+            if !same_submission(current,expected) && !(asking && human_followup(current, expected)) { return .None }
             if expected.status != .Working && expected.status != .Queued && !(asking && shown) { return .None }
             let next = current.clone()
             next.status = result.status

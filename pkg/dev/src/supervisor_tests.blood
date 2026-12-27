@@ -181,6 +181,76 @@ test "supervised sockets reject missing and wrong PIDs without replacing the gam
     }
 }
 
+test "native window close reserves the child until exit while transport loss allows reconnect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        child_fixture(t.path())?
+        let server = start_host(t.path(), mycelium.protocol.EngineConfig { mcp_port: 0 })?
+        defer RunningHost.close(move server)?
+        server.host.launch_thread = .None
+        let child = server.host.start_process("client", "demo")?
+        let hello = game_hello()
+        hello.pid = child.pid
+        let login = mycelium.protocol.GameMessage.BrowserHello { hello, proof: server.host.test_ticket("demo") }
+        scope {
+            let task = fork { server.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let addr = server.session.control_addr
+            {
+                let lost = connect_game(addr, "", login)?
+                defer std.sys.Net.close_quiet(move lost)
+                let rx = std.bytes.Bytes.new()
+                assert game_read(lost, mut rx)? is .Welcome
+            }
+            let start = now_ms()
+            while server.host.list_processes()[0].connected && now_ms() - start < 3000 {
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            let dropped = server.host.list_processes()[0]
+            assert !dropped.connected && dropped.state == "running" && dropped.pid == child.pid
+            let fd = connect_game(addr, "", login)?
+            defer std.sys.Net.close_quiet(move fd)
+            let rx = std.bytes.Bytes.new()
+            assert game_read(fd, mut rx)? is .Welcome
+            game_send(fd, .Log { level: .Info, message: "last frame" })?
+            send_bytes(fd, http.ws_encode_frame(true, 8, [3,232], .Some([1,2,3,4])))?
+            let closing = now_ms()
+            loop {
+                if now_ms() - closing > 3000 { fail problem("no close acknowledgement") }
+                match http.ws_decode_frame(rx, 1048576) {
+                    .Incomplete => { if !receive_bytes(fd, mut rx)? { fail problem("peer closed without reply") } },
+                    .Frame { frame, consumed } => {
+                        rx.consume(consumed)
+                        if frame.opcode != 8 { continue }
+                        assert !frame.masked && std.bytes.eq(frame.payload, [3,232])
+                        break
+                    },
+                    _ => fail problem("invalid frame"),
+                }
+            }
+            // Keep the child alive past its heartbeat deadline, as during GPU teardown.
+            server.host.set_watchdog_timeout(1)
+            std.sys.Clock.sleep(std.time.millis(3))
+            server.host.watchdog_step(true)
+            let stopping = server.host.list_processes()[0]
+            assert !stopping.connected && stopping.state == "stopping" && stopping.pid == child.pid
+            assert server.host.read_logs("demo", 1, false)?[0].message == "last frame"
+            assert (try server.host.start_process("client", "demo")).is_err()
+            std.sys.Fs.write_atomic("${child.data_dir}/stop", "")?
+            wait_file("${child.data_dir}/saved")?
+            let before = now_ms()
+            while server.host.list_processes()[0].pid.is_some() && now_ms() - before < 3000 {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            let exited = server.host.list_processes()[0]
+            assert exited.state == "stopped" && exited.pid.is_none() && exited.exit_status == .Some("exit 0")
+            assert exited.watchdog_restarts == 0
+        }
+    }
+}
+
 test "a wedged native process reports its stack when sampling is available" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.new()?
