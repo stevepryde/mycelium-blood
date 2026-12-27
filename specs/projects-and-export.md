@@ -18,7 +18,8 @@ my-game/
   pkg/
     game_logic/               # Pure Blood (caps: [], no ffi): components, systems, procgen, probes
       package.blood           # Depends only on mycelium.api, sgl.core, sgl.physics, math (ARCH-2)
-      src/game.blood
+      src/game.blood          # Annotated declarations and pure gameplay
+      src/generated_manifest.blood  # Produced by myce gen
     game_logic_hot/           # Auto-managed thin cdylib export wrapper compiled only by `myce dev` (HOT-1)
   shells/
     client/                   # Native release binary using mycelium.host
@@ -43,6 +44,8 @@ my-game/
   - `myce init [dir]` initializes or refreshes the marked Mycelium section in `AGENTS.md`, `.mcp.json`, `CLAUDE.md`, and `.gitignore` idempotently while preserving user files.
   - `myce dev [--web | --host-only] [--headless] [--port <n>] [--no-open]` starts or reuses the checkout's background `mycelium.dev` supervisor and game process. The native game normally opens a resizable window. `--headless` or `MYCELIUM_HEADLESS=1` renders to an offscreen texture on the same GPU. The dev client connects to the control WebSocket, runs the Director tools and hot reload, and services both experiment lanes. `--host-only` runs the supervisor without starting a game.
   - `myce status` and `myce stop` inspect or stop only this checkout's supervised session without invoking a rebuild.
+  - `myce gen` scans [game declarations](ecs-and-hot-reload.md#game-declarations-and-generated-registration) and updates the manifest, row codecs, static dispatch and native hot bridge. It replaces only changed files by atomic rename. `myce gen --check` exits nonzero for missing or stale output without writing. With no directives, manual projects keep their registration and bridge. If either the manifest or the hot adapter still carries the generator header, removing the final directive generates an empty registration.
+  - `myce new` includes generated files. Generation runs before `dev`, `check`, `test`, `audit` and `export`, and before live native and browser builds. Generation errors appear in build diagnostics and preserve the active generation. The hot package alone uses the task scheduler and native shim for these callbacks. Release targets use the pure `game_logic` package.
   - `myce check` runs `blood check` + `blood lint`, validates `game_logic` dependency boundaries (`ARCH-2`), parses all `.ron` files against registered schemas, and validates `.wgsl` shaders.
   - `myce test [filter]` runs `blood test` + replays all `tapes/*.tape.ron` digest checks headlessly.
   - `myce audit [--region <slug> | --chunks <min..max>]` runs spatial QA. In headless CI it validates compiled assets, shaders, material references and render budgets without a GPU. With a reachable local dev session it also requests `audit_region` over loopback MCP for live upload status and available GPU timing. `render_health` identifies the source and leaves unavailable telemetry null. Spatial, asset, budget or upload errors exit non-zero.

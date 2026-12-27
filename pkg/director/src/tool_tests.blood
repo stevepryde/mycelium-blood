@@ -282,7 +282,8 @@ test "tuner commits enforce containment and complete tokens, revert follows the 
         defer Game.release(move g)
         let path = "$root/value.blood"
         let outside = tmp.join("value.blood")?
-        std.sys.Fs.write_atomic(path,"let x = 0.05")?
+        let prefix = "pub exposure_stops: f32 = "
+        std.sys.Fs.write_atomic(path,"${prefix}0.05")?
         std.sys.Fs.write_atomic(outside,"let x = 0.0")?
         let key = "environment3d_tuner.exposure_stops"
         g.drawer.sources.push(TunerSource { key:key.clone(),path:outside.clone(),literal:.Some((8,11)) })
@@ -290,12 +291,13 @@ test "tuner commits enforce containment and complete tokens, revert follows the 
         assert g.invoke("commit_tuners",obj([])) is .Error(_)
         assert std.sys.Fs.read_text(outside)? == "let x = 0.0"
         g.drawer.sources[0].path = path.clone()
+        g.drawer.sources[0].literal = .Some((prefix.len(),prefix.len()+3))
         assert g.invoke("commit_tuners",obj([])) is .Error(_)
-        assert std.sys.Fs.read_text(path)? == "let x = 0.05"
-        std.sys.Fs.write_atomic(path,"let x = 0.0")?
+        assert std.sys.Fs.read_text(path)? == "${prefix}0.05"
+        std.sys.Fs.write_atomic(path,"${prefix}0.0")?
         g.drawer.revert_tuners(mut g.sim.world,.Director)?
         scrub(mut g.sim.world,.Director,key,uint(2))?
-        std.sys.Fs.write_atomic(path,"let x = 1.0")?
+        std.sys.Fs.write_atomic(path,"${prefix}1.0")?
         g.drawer.revert_tuners(mut g.sim.world,.Director)?
         let reg = g.sim.world.tuners()
         let .Some(row) = reg.read(mycelium.schema.fnv1a_64("environment3d_tuner")) else { assert false; return }
@@ -424,5 +426,31 @@ test "trace rejects non-string filters and treats null filters as absent" {
         let _ = g.call("patch_world",obj([("op",.Str("spawn"))]))?
         let rows = g.call("read_trace",json("{\"system\":null,\"component\":null,\"event\":null,\"kind\":null}")?)?
         assert rows.len() == 1
+    }
+}
+
+test "same-offset tuner rename rejects commit and refresh without losing pending edits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let w = mycelium.ecs.World.new(1,60,.Standalone)
+        defer mycelium.ecs.World.release(move w)
+        let d = mycelium.schema.Descriptor.new("stats",4,[mycelium.schema.FieldDescriptor.new("hp",.U32,0)],[100,0,0,0])
+        let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { tuners:[d] })?
+        let path = tmp.join("stats.blood")?
+        let source = "pub struct Stats { pub hp /* field */ : u32 = // current\n 100u32 }"
+        let a = source.find("100u32") ?? 0
+        std.sys.Fs.write_atomic(path,source)?
+        let drawer = TunerDrawer { root:tmp.path().clone(),sources:[TunerSource { key:"stats.hp",path:"stats.blood",literal:.Some((a,a+6)) }] }
+        drawer.refresh(mut w,false)?
+        scrub(mut w,.Director,"stats.hp",uint(42))?
+        let renamed = source.replace("hp","mp")
+        std.sys.Fs.write_atomic(path,renamed)?
+        assert (try drawer.commit_tuners(mut w,.Director)) is .Err(e) && e.message == "source changed"
+        assert std.sys.Fs.read_text(path)? == renamed
+        assert (try drawer.refresh(mut w,true)) is .Err(e) && e.message == "source changed"
+        std.sys.Fs.write_atomic(path,source)?
+        drawer.commit_tuners(mut w,.Director)?
+        assert std.sys.Fs.read_text(path)? == source.replace("100u32","42u32")
     }
 }

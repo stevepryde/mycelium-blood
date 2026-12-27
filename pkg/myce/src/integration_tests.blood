@@ -25,7 +25,7 @@ void check_abi(Module *m) {
 fn verify_replay(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
     let path = "$root/tapes/walk.tape.ron"
     let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
-    let first_tick = "0832106194c51f315927064b851a2b77ea06bcf82b4e2f2f11b7dfd7d17adf57"
+    let first_tick = "ea501c9d5439c09f585f4ab916590d43c26d7fad50efb59107169cec35d0e1b5"
     let tape = "(name:\"walk\",world_seed:1,tick_hz:60,start_tick:0,total_ticks:1,inputs:[],checkpoints:[(tick:1,blake3_hex:\"$zeros\")])"
     std.sys.Fs.write_atomic(path, tape.replace(zeros, zeros.replace("0", "Z")))?
     assert rejection(root, ["test"]).contains("hex digit")
@@ -52,7 +52,7 @@ fn verify_replay(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, st
     assert rejection(root, ["test", "walk"]).contains("base.ron")
     std.sys.Fs.write_atomic("$root/tapes/base.ron", "(world_seed:1,tick_hz:60,tick:1)")?
     assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
-    let tick_two = "0f5457c309e0cc4a1a09ebf1857d6f18ed4c6bd0d462c574731b92648be7bd46"
+    let tick_two = "100ae8fdc585086512d082f7c56bf95e518fa07f8a58a58092046483b95b35d8"
     std.sys.Fs.write_atomic(path, snapshot.replace(zeros, tick_two))?
     assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
     // A snapshot restoring a damaged actor diverges from the healthy prefix digest.
@@ -87,19 +87,92 @@ test "the first hot tick creates a healthy actor and survives a missing generati
             })
         })
         assert actors == 1
-        assert rt.world.state_digest().to_hex() == "0832106194c51f315927064b851a2b77ea06bcf82b4e2f2f11b7dfd7d17adf57"
+        assert rt.world.state_digest().to_hex() == "ea501c9d5439c09f585f4ab916590d43c26d7fad50efb59107169cec35d0e1b5"
+        let _ = loader.swap_and_migrate(mut rt.world,3,CHUNK_LIBRARY)?
+        let payload = loader.generate_chunk(0,19,mycelium.schema.ChunkCoord.new(-5,0,0),64.0)?
+        assert std.bytes.load_u32_le(payload,0) == 8 && std.bytes.load_u64_le(payload,4) == 64
+        assert std.f32.from_bits(std.bytes.load_u32_le(payload,12)) == -5.0
+        assert std.bytes.load_u16_le(payload,16) == 19
     }
 }
 "#
 
-fn verify_swaps(root: str, addr: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock }
+fn verify_swaps(root: str, addr: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock }
     fails { Error, std.sys.IoError, std.NotFound } {
     let empty = std.json.object().finish()
     let game = "$root/pkg/game_logic/src/game.blood"
-    let extra = "mycelium.schema.Descriptor.new(\"extra_actor\", 4, [mycelium.schema.FieldDescriptor.new(\"count\", .U32, 0)], [0,0,0,0])"
-    std.sys.Fs.write_atomic(game, read(game)?.replace("components: [sample_actor(),", "components: [sample_actor(), $extra,"))?
+    let extra = r#"
+@derive(Copy)
+// @component
+pub struct ExtraActor { pub count:u32 = 0 }
+
+@derive(Copy)
+// @tune
+pub struct Bonus {
+    // @tune(min = 0, max = 100)
+    pub amount:u32 = 41,
+}
+
+// @system(after = ["tick_actor"])
+pub fn bonus_actor<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    _frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],mut world:W,mut q:Q) {
+    let actor = world.component_id("sample_actor") ?? return
+    let extra = world.component_id("extra_actor") ?? return
+    let row = [0u8;4]
+    if !world.read_tuner(mycelium.schema.fnv1a_64("bonus"),mut row) { return }
+    let value = ExtraActor { count:Bonus.read_bytes(row).amount+1 }
+    world.write_pages(extra,{ entities,mut rows =>
+        for i in 0..entities.len() { value.write_bytes(mut rows[i*4..i*4+4]) }
+    })
+    value.write_bytes(mut row)
+    world.read_pages(actor,{ entities,_ =>
+        for e in entities {
+            let existing = [0u8;4]
+            if world.is_alive(e) && !world.read_component(e,extra,mut existing) { q.insert(e,extra,row) }
+        }
+    })
+}
+
+// @procgen(priority = -1)
+pub fn hills(ctx:mycelium.api.ChunkGenCtx,mut out:mycelium.api.ChunkGenOutput) {
+    out.height_grid_resolution = 8
+    for _ in 0..64 {
+        out.height_samples.push(mycelium.api.TerrainSample { height:ctx.chunk.x.to_f32(),material_id:ctx.world_seed.to_u16() })
+    }
+}
+
+// @probe(description = "Read the new component through the hot module")
+pub fn confirm_bonus<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    step:u64,_frame:mycelium.api.SystemFrame,mut world:W,mut _q:Q) -> Option<mycelium.api.ProbeOutcome> {
+    let id = world.component_id("extra_actor") ?? return .None
+    let passed = false
+    world.read_pages(id,{ entities,rows =>
+        for i in 0..entities.len() { if ExtraActor.read_bytes(rows[i*4..]).count == 42 { passed = true } }
+    })
+    .Some(mycelium.api.ProbeOutcome { passed,ticks_run:step+1 })
+}
+"#
+    let updated = "${read(game)?}$extra"
+    std.sys.Fs.write_atomic(game,updated)?
     let schemas = call_tool(addr, "describe_schemas", empty)?
-    assert schemas.encode().contains("extra_actor")
+    assert schemas.encode().contains("extra_actor") && schemas.encode().contains("bonus")
+    let _ = call_tool(addr,"step_sim",empty)?
+    let probe = std.json.Value.parse(r#"{"probe":"confirm_bonus"}"#) ?? fail problem("probe args")
+    assert game_result(call_tool(addr,"run_probe",probe)?)?.get("passed")? == .Bool(true)
+    let patch = std.json.Value.parse(r#"{"op":"set_tuner","tuner":"bonus","fields":{"amount":55}}"#) ?? fail problem("tuner args")
+    let _ = call_tool(addr,"patch_world",patch)?
+    let _ = call_tool(addr,"commit_tuners",empty)?
+    let committed = read(game)?
+    assert committed == updated.replace("amount:u32 = 41","amount:u32 = 55")
+    let _ = call_tool(addr,"describe_schemas",empty)?
+    // A manual project owns its bridge. Exercise native link and ABI failures
+    // without the generator repairing the intentionally broken adapter.
+    for rel in ["pkg/game_logic/src/generated_manifest.blood","pkg/game_logic_hot/src/hot.blood"] {
+        let path = "$root/$rel"
+        std.sys.Fs.write_atomic(path,read(path)?.replace("// @generated by myce gen","// manual"))?
+    }
+    std.sys.Fs.write_atomic(game,committed.replace("// @","// manual @"))?
+    let _ = call_tool(addr,"describe_schemas",empty)?
     let active = processes(addr)?.at(0)?
     let good = call_tool(addr, "build_status", empty)?.get("structuredContent")?
     assert active.get("generation")? == good.get("generation")?
@@ -130,6 +203,8 @@ fn verify_swaps(root: str, addr: str) needs { std.sys.Fs, std.sys.Net, std.sys.C
         assert current.get("pid")? == active.get("pid")? && current.get("generation")? == active.get("generation")?
     }
     std.sys.Fs.write_atomic(shim, source)?
+    std.sys.Fs.write_atomic(game,committed)?
+    good.get("last_dylib_path")?.encode()
 }
 
 test "host-only delegation reuses the checkout host and runs a connected standalone until graceful stop" {
@@ -194,7 +269,7 @@ test "host-only delegation reuses the checkout host and runs a connected standal
         assert (try call_tool(s.mcp_addr,"observe_view",view_args)) is .Err(e) && e.message.contains("capture asset upload failed")
         let _ = call_tool(s.mcp_addr,"patch_world",std.json.Value.parse(r#"{"op":"despawn","entity":ID}"#.replace("ID",id))?)?
         verify_frozen(root,s.mcp_addr)?
-        verify_swaps(root, s.mcp_addr)?
+        let chunk_library = verify_swaps(root, s.mcp_addr)?
         let stepped = call_tool(s.mcp_addr, "step_sim", std.json.Value.parse("{\"ticks\":3}")?)?
         let block = stepped.get("content")?.at(0)?.get("text")?
         let ticks = std.json.Value.parse(block.as_str() ?? "")?
@@ -222,7 +297,7 @@ test "host-only delegation reuses the checkout host and runs a connected standal
         defer std.sys.Fs.close_quiet(move lock)
         std.sys.Fs.lock(lock, .Exclusive)?
         assert !std.sys.Fs.exists("$root/.mycelium/session.json")?
-        std.sys.Fs.write_atomic("$root/shells/client_dev/src/loader_tests.blood", CHECK_HOT_ACTOR.replace("ARTIFACT", artifact))?
+        std.sys.Fs.write_atomic("$root/shells/client_dev/src/loader_tests.blood", CHECK_HOT_ACTOR.replace("ARTIFACT", artifact).replace("CHUNK_LIBRARY",chunk_library))?
         std.sys.Fs.write_atomic("$root/pkg/host/src/capture_tests.blood",CHECK_CAPTURE)?
         let _ = blood(root, ["test", "client_dev","mycelium.host"])?
     }

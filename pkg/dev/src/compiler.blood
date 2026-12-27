@@ -231,7 +231,33 @@ pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys
         if move published is .Some(next) { inputs.published_hashes = move next }
         if !paths.is_empty() { c.status.with { mut s => s.last_content_reload_paths = paths.clone() } }
         let changed = !changes(inputs.previous.code, fresh.code).is_empty()
-        let code = if changed { c.compile(inputs) } else { CodeSyncResult.Unchanged }
+        let code = CodeSyncResult.Unchanged
+        if changed {
+            match try generate(inputs.root) {
+                .Err(e) => {
+                    c.status.with { mut s =>
+                        s.last_build_ok = false
+                        let d = mycelium.protocol.WireDiagnostic { severity:.Error,message:e.message.clone(),line:e.line }
+                        let parts = e.message.split(":")
+                        let row = if parts.len() >= 3 { std.num.parse_u64(parts[1]) ?? 0 } else { 0u64 }
+                        if row > 0 {
+                            d.file = .Some(parts[0].clone())
+                            d.line = .Some(row.to_u32())
+                        }
+                        s.diagnostics = [d]
+                    }
+                    code = .Failed
+                },
+                .Ok(updated) => {
+                    if updated {
+                        for (path,suffix) in [(GENERATED,".blood"),("pkg/game_logic_hot/package.blood",".blood"),("pkg/game_logic_hot/src/hot.blood",".blood"),("pkg/game_logic_hot/hot_shim.c",".c")] {
+                            try { scan(inputs.root,path,suffix,mut fresh.code)? } catch { e => fail io(e) }
+                        }
+                    }
+                    code = c.compile(inputs)
+                },
+            }
+        }
         inputs.previous = move fresh
         SyncResult { content: ContentSyncResult { paths, files }, code }
     }
@@ -246,6 +272,7 @@ pub fn Compiler.sync_changes(c: Compiler) -> CodeSyncResult needs { std.sys.Fs, 
 fn Host.build_web(h:Host,role:str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
     let root = h.root
     check_id(role)?
+    let _ = generate(root)?
     let locked = locked_packages(root)?
     release_graph(root,.Web,locked)?
     let content = release_content(root,false)?

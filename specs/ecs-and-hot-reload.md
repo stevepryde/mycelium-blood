@@ -22,7 +22,7 @@
   - Handles: `Option<EntityId>`, `SymbolId` (host-interned immutable UTF-8), `AssetId`, `BlobId` / `SliceId` (immutable CoW slice in host `Arena`).
   - Composites: fixed arrays `[T; N]`, nested `@repr(C)` schema structs, and `@repr(C, u32)` tagged enums containing only `FieldKind` fields.
   - Heap-owning types (`Box`, `Vec`, `str`, `Map`, raw pointers) inside components are rejected by schema validation.
-- **ECS-4 — `SchemaDescriptor`.** Each registered component provides a `SchemaDescriptor` (authored via `@derive(mycelium.schema.Component)` using `std.meta` where supported, or explicit descriptor constructors):
+- **ECS-4 — `SchemaDescriptor`.** The generator emits a validated `mycelium.schema.Descriptor` for each annotated type. Its fields include
   - `slug: str` (globally unique `lower_snake_case`, e.g. `"health"`, `"transform3d"`),
   - `slug_hash: u64` (FNV-1a 64-bit hash; collision checked at registration),
   - `layout_hash: sgl.core.Digest` (canonical `BLAKE3` over field names, `FieldKind` tags, byte offsets, size, and alignment),
@@ -30,6 +30,46 @@
   - `fields: Vec<FieldDescriptor>` (name, `FieldKind`, byte offset, default bytes, optional `TuneRange { min, max, step, unit }`),
   - `default_bytes: Vec<u8>` (canonical zero-padded default image).
 - **ECS-5 — Stable host `ComponentId` binding.** Archetype lookup, queries, serialization, replication, and MCP inspection key components solely by host-assigned dense `ComponentId` (`u16`, resolved from `slug` / `slug_hash`), never compiler-internal type IDs. Modules bind their cached `ComponentId` slots at load/init time and validate against the world's slug table so fresh and migrated worlds can run the same module concurrently.
+
+### Game declarations and generated registration
+
+Place one directive on the line immediately above each public declaration in `pkg/game_logic/src`. Put Blood attributes before the directive. The generator uses sorted relative paths, then declaration order within each file. It ignores `*_tests.blood` and `generated_manifest.blood`. A type defaults to its snake-case name and a function to its declared name. Use `slug = "lower_snake_case"` to override either. Slugs must be unique.
+
+```blood
+@repr(C)
+@derive(Copy)
+// @component(replicated, predicted)
+pub struct SampleActor { pub health:u32 = 100 }
+
+@repr(C)
+@derive(Copy)
+// @tune
+pub struct Movement {
+    // @tune(min = 0, max = 100, step = 0.5, unit = "m/s")
+    pub speed:f32 = 10.0,
+}
+```
+
+- `@component` accepts the flags `replicated`, `predicted`, `spatial` and `tuneable`. A resource marked `@tune` has one row per world. Use `@event` and `@intent` for message rows. A nested `@schema_value` contributes a record layout without occupying a registry slot.
+- Field-level `@tune` on a component, resource or schema value requires a scalar literal and finite `min < max`. The optional step defaults to zero and the unit to an empty string. The generator records half-open UTF-8 byte offsets, including any sign and type suffix. Director registers them with the loaded generation alongside RON sources. For example, patch `movement.speed` and invoke `commit_tuners` to edit the Blood default. Commit operates on singleton tuner fields. Refresh and commit both require the original field name and scalar type immediately before the literal, ignoring whitespace and comments.
+- Each type gains `ROW_SIZE`, `schema()`, `read_bytes(bytes)` and `write_bytes(mut bytes)`. Rows use natural C alignment, zero padding and little-endian lanes. Defaults accept typed scalar literals, vector and quaternion constructors, fixed arrays and nested values. Partial record literals override the named fields at their schema offsets and retain declared defaults for omitted fields. Schema IDs use their raw integer width. Blood 0.0.22 provides floating vectors in `math`. Use `mycelium.schema.IVec2` and `mycelium.schema.IVec3` for integer lanes on this toolchain. Qualify names as required by Blood.
+- `@system` defaults to `phase = Gameplay` and `domain = Authority`. Phases are `PreSim`, `Gameplay`, `Physics` and `PostSim`. Domains are `Authority`, `Predicted` and `Presentation`. Use `before = ["other"]` and `after = ["earlier"]` for scheduling. The IDs slice follows component declaration order, independent of the schedule.
+- `@probe` takes an optional description. Return `.None` while pending. `@procgen` takes a signed priority, defaulting to zero.
+
+```blood
+// @system(phase = Gameplay, domain = Predicted)
+pub fn update<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    frame:mycelium.api.SystemFrame, ids:[mycelium.schema.ComponentId], mut world:W, mut q:Q)
+
+// @probe(description = "Check arrival")
+pub fn arrival<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    step:u64, frame:mycelium.api.SystemFrame, mut world:W, mut q:Q) -> Option<mycelium.api.ProbeOutcome>
+
+// @procgen(priority = -1)
+pub fn terrain(ctx:mycelium.api.ChunkGenCtx, mut out:mycelium.api.ChunkGenOutput)
+```
+
+Static and hot builds call the same indexed dispatch functions. The native wrapper runs game code in a scoped Blood task. The export thread serves synchronous host operations and retains exclusive access to the loader callback. Each concurrent dispatch borrows its own channels and scratch buffers from the generation. Refresh players, symbols and blobs in place before each dispatch and release the storage on unload. A component or tuner read copies only an exact-sized successful result. Completed probes submit one JSON outcome. Chunk generation uses the stage slug hash and returns the declaration-order binary representation from `ChunkGenOutput.encode`, with little-endian scalars and 64-bit collection and text lengths.
 
 ## 64 KiB Copy-on-Write Storage (`mycelium.ecs`)
 

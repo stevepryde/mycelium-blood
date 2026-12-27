@@ -70,6 +70,7 @@ fn Stage.add(mut st: Stage, src: TunerSource, index: u64, item: mycelium.protoco
     } else if src.path.ends_with(".blood") { src.literal ?? fail invalid("missing literal span") }
     else { fail invalid("unsupported tuner source") }
     let (a,b) = bounds
+    if src.path.ends_with(".blood") { check_declaration(st.before,f,a,b)? }
     if b <= a || b > st.before.len() { fail invalid("invalid literal span") }
     let bytes: [u8] = st.before
     let literal = token(bytes,a,b)?
@@ -203,13 +204,31 @@ priv fn token(bytes:[u8],a:u64,b:u64) -> str fails { Error } {
         (b < bytes.len() && adjacent(bytes[b])) { fail invalid("incomplete literal token") }
     std.text.from_utf8_slice(bytes[a..b]) ?? fail invalid("invalid source span")
 }
-priv fn disk_value(src:TunerSource,field:str,text:str) -> mycelium.ron.Node fails { Error } {
+// Match lexical tokens, so comments, strings and identifier suffixes cannot
+// impersonate the field that owned this half-open byte span at generation.
+priv fn check_declaration(text:str,f:mycelium.schema.FieldDescriptor,a:u64,b:u64) fails { Error } {
+    let tokens = mycelium.api.source_tokens(text,false)
+    for i in 4..tokens.len() {
+        if tokens[i].start != a { continue }
+        if tokens[i-4].text != f.name || tokens[i-3].text != ":" ||
+            tokens[i-2].text != f.kind.tag() || tokens[i-1].text != "=" { break }
+        let j = i
+        while j < tokens.len() && tokens[j].end < b { j += 1 }
+        if j >= tokens.len() || tokens[j].end != b || b <= a { break }
+        if j+1 < tokens.len() && tokens[j+1].line == tokens[j].line &&
+            tokens[j+1].text != "," && tokens[j+1].text != "}" && !tokens[j+1].text.is_empty() { break }
+        return
+    }
+    fail invalid("source changed")
+}
+priv fn disk_value(src:TunerSource,field:mycelium.schema.FieldDescriptor,text:str) -> mycelium.ron.Node fails { Error } {
     if src.path.ends_with(".ron") {
         let doc = mycelium.ron.parse(text) ?? fail invalid("bad tuner RON")
-        let .Some(node) = doc.root.field(field) else { fail invalid("missing tuner field") }
+        let .Some(node) = doc.root.field(field.name) else { fail invalid("missing tuner field") }
         return node.to_owned()
     }
     let (a,b) = src.literal ?? fail invalid("missing literal span")
+    check_declaration(text,field,a,b)?
     let raw = token(text,a,b)?
     for tag in ["f32","f64","u8","u16","u32","u64","i8","i16","i32","i64"] {
         if raw.ends_with(tag) { raw = raw[..raw.len()-tag.len()].clone(); break }
@@ -231,7 +250,7 @@ pub fn TunerDrawer.refresh(drawer:TunerDrawer,mut w:mycelium.ecs.World,revert:bo
         for f in t.fields {
             for src in drawer.sources {
                 if src.key != "${t.slug}.${f.name}" { continue }
-                let node = disk_value(src,f.name,read(project_path(drawer.root,src.path)?)?)?
+                let node = disk_value(src,f,read(project_path(drawer.root,src.path)?)?)?
                 if (try mycelium.schema.decode_field_ron(f.kind,node,mut row[f.offset..f.offset+f.size],mut syms)).is_err() { fail invalid("invalid disk value") }
                 found = true
             }
@@ -260,7 +279,9 @@ pub fn TunerDrawer.discover(mut drawer:TunerDrawer,root:str,mut w:mycelium.ecs.W
     drawer.root = root.clone()
     let dir = project_path(root,"world/tuning")?
     let sources = Vec.new<TunerSource>()
-    for src in drawer.sources { if !src.path.starts_with("world/tuning/") { sources.push(src.clone()) } }
+    for src in drawer.sources { if !src.path.starts_with("world/tuning/") && !src.path.starts_with("pkg/game_logic/src/") { sources.push(src.clone()) } }
+    for src in w.manifest().tuner_sources {
+        sources.push(TunerSource { key:src.key.clone(),path:src.path.clone(),literal:.Some((src.start,src.end)) }) }
     if std.sys.Fs.exists(dir) ?? false {
         let files = std.sys.Fs.list(dir) ?? fail invalid("cannot list tuners")
         for entry in files {

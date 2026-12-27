@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+const HOT_EXERCISE:str = r#"namespace game_logic
+
+// @system
+pub fn empty<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    _frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],mut _w:W,mut _q:Q) {}
+
+// @system
+pub fn exercise<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],mut w:W,mut q:Q) {
+    // Blood counts allocations on the current thread. Include the scoped
+    // worker that issues all of the reads and commands.
+    let before = std.perf.heap_allocs()
+    exercise_world(mut w,mut q)
+    let delta = std.perf.heap_allocs()-before
+    if frame.tick > 5 { assert delta == 0 }
+}
+// @system
+pub fn boom<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    _frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],mut _w:W,mut _q:Q) {
+    assert false
+}
+fn exercise_world<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(mut w:W,mut q:Q) {
+    let actor = w.component_id("sample_actor") ?? return
+    let hash = mycelium.schema.fnv1a_64("movement")
+    let count = 0u64
+    assert w.players().len() == 1 && w.action_held(1,7) && w.action_value(1,7) == 0.5
+    assert w.resolve_symbol(mycelium.schema.SymbolId { value:1 }) is .Some(s) && s == "a long symbol from the host arena"
+    assert w.read_blob(mycelium.schema.BlobId { value:1 }) is .Some(blob) && blob.len() == 128 && blob[127] == 71
+    w.read_pages(actor,{ entities,rows =>
+        for e in entities {
+            let row = [0u8;4]
+            assert w.read_component(e,actor,mut row) && std.bytes.eq(row,rows)
+            let tuner = [0u8;4]
+            assert w.read_tuner(hash,mut tuner) && Movement.read_bytes(tuner).speed == 10.0
+            let sentinel = [255u8;8]
+            assert !w.read_component(e,actor,mut sentinel)
+            for b in sentinel { assert b == 255 }
+            assert !w.read_tuner(hash,mut sentinel)
+            for b in sentinel { assert b == 255 }
+            row[0] += 1
+            q.insert(e,actor,row)
+            count += 1
+        }
+    })
+    assert count == 1
+}
+"#
+
+// The cdylib has its own Blood runtime. Sample it on the calling thread
+// around the complete export as well as measuring the host in the test.
+const METER:str = r#"
+#include <stdio.h>
+#define mycelium_logic_run_system run_measured
+#include "pkg/game_logic_hot/hot_shim.c"
+#undef mycelium_logic_run_system
+extern U blood_last_trap_code(void);
+extern U hot_allocations(void);
+Status mycelium_logic_run_system(U i, const SystemFrame *frame, const uint16_t *ids,
+                                  U count, void *ctx, HotHostCall host) {
+    U before = hot_allocations();
+    Status result = run_measured(i,frame,ids,count,ctx,host);
+    if (result || blood_last_trap_code()) return result;
+    U delta = hot_allocations() - before;
+    if (frame->tick > 5 && delta) {
+        fprintf(stderr,"hot system %llu allocated %llu times\n",(unsigned long long)i,(unsigned long long)delta);
+        return 1;
+    }
+    return result;
+}
+"#
+
+const HOT_DRIVER:str = r#"namespace client_dev
+test "static and native hot reads preserve sentinels and warmed dispatch allocates nothing" {
+    provide { mycelium.loader.Native } {
+        let header = mycelium.api.LogicModuleHeader.for_compiler(VERSION)
+        let loader = mycelium.loader.LogicLoader.new(header)
+        defer mycelium.loader.LogicLoader.release(move loader)
+        let w = mycelium.ecs.World.with_header(1,60,.Standalone,header)
+        defer mycelium.ecs.World.release(move w)
+        let _ = loader.swap_and_migrate(mut w,1,LIBRARY)?
+        let actor = w.resolve_id("sample_actor").get()?
+        let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(e,actor,[100,0,0,0])
+        let _ = w.intern_symbol("a long symbol from the host arena")
+        let _ = w.alloc_blob([71u8;128])
+        w.set_action(1,mycelium.ecs.Action { hash:7,held:true,value:0.5 })
+        for i in 0u64..2 {
+            for tick in 0u64..12 {
+                let f = mycelium.api.SystemFrame { tick,fixed_dt:0.01,chunk_size:64.0,phase:.Gameplay,
+                    role:.Standalone,system_index:i.to_u32(),lane:0 }
+                w.visit({ mut v,mut q =>
+                    if tick == 0 { game_logic.run_system(i,f,[actor],mut v,mut q); return }
+                    let before = std.perf.heap_allocs()
+                    assert loader.run_system(i,f,mut v,mut q) == .Ok
+                    let delta = std.perf.heap_allocs()-before
+                    if tick > 5 { assert delta == 0 }
+                })
+            }
+            let row = [0u8;4]
+            assert w.read_raw(e,actor,mut row) && row[0] == (if i == 0 { 100u8 } else { 112u8 })
+        }
+        let trap_frame = mycelium.api.SystemFrame { tick:13,fixed_dt:0.01,chunk_size:64.0,phase:.Gameplay,
+            role:.Standalone,system_index:2,lane:0 }
+        w.visit({ mut v,mut q => assert loader.run_system(2,trap_frame,mut v,mut q) != .Ok })
+        for k in 0u64..2 {
+            let ok_frame = mycelium.api.SystemFrame { tick:if k == 0 { 1 } else { 14 },fixed_dt:0.01,chunk_size:64.0,phase:.Gameplay,
+                role:.Standalone,system_index:1,lane:0 }
+            w.visit({ mut v,mut q => assert loader.run_system(1,ok_frame,mut v,mut q) == .Ok })
+        }
+        let after = [0u8;4]
+        assert w.read_raw(e,actor,mut after) && after[0] == 114u8
+    }
+}
+"#
+
+test "generated native hot systems reuse scratch and preserve short reads" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let _ = dispatch(tmp.path(),["new","meter","--engine",resolve(".")?])?
+        let root = "${tmp.path()}/meter"
+        std.sys.Fs.write_atomic("$root/pkg/game_logic/src/aaa.blood",HOT_EXERCISE)?
+        let _ = dispatch(root,["gen"])?
+        let hot = "$root/pkg/game_logic_hot"
+        std.sys.Fs.write_atomic("$hot/src/count.blood",r#"namespace game_logic_hot
+@export("hot_allocations")
+pub fn allocations() -> u64 { std.perf.heap_allocs() }
+"#)?
+        // Use the regular project compiler environment for the subprocess.
+        // Wrap the generated C entry point only in this test library.
+        let version = blood(root,["--version"])?
+        let mac = std.os.target() == .MacOs
+        let ext = if mac { "dylib" } else { "so" }
+        let raw = "$root/raw.$ext"
+        let lib = "$root/meter.$ext"
+        let _ = blood(root,["build","game_logic_hot","--dev","--emit","cdylib","-o",raw.clone()])?
+        std.sys.Fs.write_atomic("$root/meter.c",METER)?
+        let cmd = std.sys.command("cc")
+        cmd.cwd = root.clone()
+        cmd.args = ["-std=c11","-fPIC",if mac { "-dynamiclib" } else { "-shared" },
+            "-DHOT_COMPILER=${std.json.encode(version)}","meter.c",raw,"-o",lib.clone(),
+            if mac { "-Wl,-rpath,@loader_path" } else { "-Wl,-rpath,$$ORIGIN" }]
+        let linked = std.sys.Process.run_status(cmd)?
+        if linked.status != .Code(0) { fail problem(linked.stderr) }
+        let driver = HOT_DRIVER.replace("VERSION",std.json.encode(version)).replace("LIBRARY",std.json.encode(lib))
+        std.sys.Fs.write_atomic("$root/shells/client_dev/src/dispatch_tests.blood",driver)?
+        let _ = blood(root,["test","client_dev","-k","warmed dispatch","--engine","native"])?
+    }
+}

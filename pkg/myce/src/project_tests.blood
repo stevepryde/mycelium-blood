@@ -9,6 +9,7 @@ test "new creates a workspace Blood can check, lint and test" {
         let engine = resolve(".")?
         let _ = dispatch(cwd, ["new", "demo", "--engine", engine.clone(), "--port", "9012"])?
         let root = "$cwd/demo"
+        let _ = dispatch(root,["gen","--check"])?
         let game = config(root)?
         assert game.title == "demo" && game.mcp_port == 9012
         for path in ["pkg/game_logic/src/game.blood", "pkg/game_logic_hot/src/hot.blood",
@@ -43,7 +44,11 @@ test "2D starter compiles and runs component validation" {
         defer std.r#test.TempDir.close(move t)?
         let root = "${t.path()}/flat"
         let _ = dispatch(t.path(), ["new", "flat", "--engine", resolve(".")?, "--2d"])?
+        std.sys.Fs.write_atomic("$root/pkg/game_logic/src/alpha.blood", ROW_FIXTURE)?
+        assert rejection(root,["gen","--check"]).contains("stale")
+        let _ = dispatch(root,["gen"])?
         let _ = dispatch(root, ["test", "starter"])?
+        let _ = dispatch(root,["gen","--check"])?
         let _ = dispatch(root, ["check"])?
     }
 }
@@ -173,5 +178,113 @@ test "dev refuses symlinked log or session directory before opening the log" {
         std.sys.Fs.symlink("session", "$root/.mycelium")?
         assert rejection(root, ["dev"]).contains("expected directory")
         assert read("$root/notes")? == "keep"
+    }
+}
+
+// Exercise the emitted code on real Blood values. The packed row below is
+// independent of both the generated reader and the writer.
+const ROW_FIXTURE:str = r#"namespace game_logic
+@repr(C)
+@derive(Copy)
+// @component
+pub struct AlphaRow {
+    pub active:bool = true,
+    pub points:[Point;2],
+    pub gain:f32 = 2.0,
+}
+@repr(C)
+@derive(Copy)
+// @schema_value
+pub struct Point { pub x:i16 = -3, pub y:u8 = 7 }
+
+@budget(max_heap_allocs: 0)
+fn check_codec(mut bytes:[u8]) {
+    let v = AlphaRow.read_bytes([0,0,254,255,1,0,0,1,2,0,0,0,0,0,128,63])
+    assert !v.active && v.points[0].x == -2 && v.points[1].x == 256 && v.gain == 1.0
+    let row = AlphaRow { points:[Point {},Point { x:2 }] }
+    row.write_bytes(mut bytes)
+}
+test "starter generated codecs honor record padding and sorted bindings" {
+    let m = manifest()
+    assert m.components[0].slug == "alpha_row" && m.components[2].slug == "sample_actor"
+    let bytes = [255u8;16]
+    check_codec(mut bytes)
+    assert std.bytes.eq(bytes,[1,0,253,255,7,0,2,0,7,0,0,0,0,0,0,64])
+}
+
+@repr(C)
+@derive(Copy)
+// @schema_value
+pub struct Inner { pub x:i16 = -3, pub y:u32 = 99 }
+
+@repr(C)
+@derive(Copy)
+// @schema_value
+pub struct Pose {
+    pub origin:math.Vec3 = math.Vec3.ZERO,
+    pub rows:[[Inner;2];2] = [[Inner {};2];2],
+    pub rotation:math.Quat = math.Quat.IDENTITY,
+    pub tag:mycelium.schema.SymbolId = mycelium.schema.SymbolId.EMPTY,
+}
+
+@repr(C)
+// @component
+pub struct Nested {
+    pub inner:Inner = Inner { y:7u32 },
+    pub pose:Pose = Pose {
+        origin:math.Vec3.new(1.0,-2.5,3.0),
+        rows:[[Inner { x:-9i16 },Inner { y:257u32 }];2],
+        rotation:math.Quat.from_xyzw(0.0,1.0f32,0.0,0.0),
+        tag:mycelium.schema.SymbolId { value:513u32 },
+    },
+}
+
+test "starter nested partial literals retain omitted fields and exact C offsets" {
+    let d = Nested.schema()
+    d.validate()?
+    assert std.bytes.eq(d.default_bytes,[
+        253,255,0,0,7,0,0,0,
+        0,0,128,63,0,0,32,192,0,0,64,64,
+        247,255,0,0,99,0,0,0,253,255,0,0,1,1,0,0,
+        247,255,0,0,99,0,0,0,253,255,0,0,1,1,0,0,
+        0,0,0,0,0,0,128,63,0,0,0,0,0,0,0,0,
+        1,2,0,0])
+}
+"#
+
+test "gen removes the last registered system and leaves an unowned project alone" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = "${t.path()}/empty"
+        let _ = dispatch(t.path(),["new","empty","--engine",resolve(".")?])?
+        let src = "$root/pkg/game_logic/src"
+        let game = "$src/game.blood"
+        let manifest = "$src/generated_manifest.blood"
+        let hot = "$root/pkg/game_logic_hot/src/hot.blood"
+        std.sys.Fs.remove("$root/shells/client_web/package.blood")?
+        std.sys.Fs.remove("$root/shells/server/package.blood")?
+        let manual = r#"namespace game_logic
+pub fn sole<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    _frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],mut _w:W,mut _q:Q) {}
+"#
+        std.sys.Fs.remove(manifest)?
+        std.sys.Fs.remove(hot)?
+        std.sys.Fs.write_atomic(game,manual)?
+        assert dispatch(root,["gen","--check"])? == "Unchanged" && dispatch(root,["gen"])? == "Unchanged"
+        assert !std.sys.Fs.exists(manifest)?
+        std.sys.Fs.write_atomic(game,manual.replace("pub fn sole","// @system\npub fn sole"))?
+        let _ = dispatch(root,["gen"])?
+        std.sys.Fs.write_atomic(game,manual)?
+        assert rejection(root,["gen","--check"]).contains("stale")
+        std.sys.Fs.write_atomic("$src/count_tests.blood","namespace game_logic\ntest \"registered\" { assert manifest().systems.len() == 1 }")?
+        let _ = blood(root,["test","game_logic","-k","registered"])?
+        let _ = dispatch(root,["gen"])?
+        std.sys.Fs.write_atomic("$src/count_tests.blood","namespace game_logic\ntest \"removed\" { assert manifest().systems.is_empty() }")?
+        let _ = blood(root,["test","game_logic","-k","removed"])?
+        std.sys.Fs.remove(manifest)?
+        assert rejection(root,["gen","--check"]).contains("missing")
+        let _ = dispatch(root,["gen"])?
+        let _ = blood(root,["check","game_logic_hot"])?
     }
 }

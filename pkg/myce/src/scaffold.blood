@@ -196,10 +196,7 @@ fn package_text(name: str, deps: Vec<str>, shell: bool) -> str {
         "server" | "client" | "client_web" | "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
         _ => "[]",
     }
-    let exports = if name == "game_logic_hot" {
-        r#"
-    ffi: Ffi { symbols: ["hot_*"], common: Link { c_sources: ["hot_shim.c"], c_flags: ["-DHOT_RUNTIME"] } }"#
-    } else if name == "client_web" {
+    let exports = if name == "client_web" {
         r#"
     ffi: Ffi { symbols: ["mycelium_*"], common: Link { c_sources: ["state.c"], ld_flags: ["--allow-undefined","--export-memory"] } }"#
     } else { "" }
@@ -230,16 +227,16 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
     p.create("engine.ron", move text)?
     let api = dependency(engine, "api")
     let game = "Dep { name: \"game_logic\" }"
-    p.create("pkg/game_logic/package.blood", package_text("game_logic", [
+    let logic_package = package_text("game_logic", [
         api.clone(), dependency(engine, "schema"), sgl_dep("core"), sgl_dep("physics"),
         "Dep { name: \"math\", source: .Blood }",
-    ], false))?
+    ], false)
     let transform = if o.two_d { "Transform2d" } else { "Transform3d" }
     let source = GAME.replace("TRANSFORM", transform).replace("POSE_SIZE", if o.two_d { "24" } else { "40" }).replace("POSE_SLUG",std.text.ascii_lower_str(transform))
+    let files = try { mycelium.dev.starter_files(source,logic_package)? } catch { e => fail problem(e.message) }
+    p.create("pkg/game_logic/package.blood", move logic_package)?
     p.create("pkg/game_logic/src/game.blood", move source)?
-    p.create("pkg/game_logic_hot/hot_shim.c", ADAPTER.clone())?
-    p.create("pkg/game_logic_hot/package.blood", package_text("game_logic_hot", [game.clone(), api.clone()], false))?
-    p.create("pkg/game_logic_hot/src/hot.blood", HOT.clone())?
+    for (path,text) in files { p.create(path,text.clone())? }
     for name in ["server", "client", "client_dev","client_web"] {
         let deps: Vec<str> = [game.clone()]
         if name != "client" { deps.push(dependency(engine, "engine", ", caps: [.Clock, .Net, .Random, .Scheduler]")) }
@@ -278,22 +275,23 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
 
 const GAME: str = r#"namespace game_logic
 
-pub fn sample_actor() -> mycelium.schema.Descriptor {
-    mycelium.schema.Descriptor.new("sample_actor", 4, [
-        mycelium.schema.FieldDescriptor.new("health", .U32, 0),
-    ], [100, 0, 0, 0])
+@repr(C)
+@derive(Copy)
+// @component
+pub struct SampleActor { pub health: u32 = 100 }
+
+@repr(C)
+@derive(Copy)
+// @tune
+pub struct Movement {
+    // @tune(min = 0, max = 100, step = 0.5, unit = "m/s")
+    pub speed: f32 = 10.0,
 }
 
-pub fn manifest() -> mycelium.api.ModuleManifest {
-    mycelium.api.ModuleManifest {
-        components: [sample_actor(), mycelium.api.TRANSFORM.schema()],
-        systems: [mycelium.api.SystemDescriptor { slug: "tick_actor", domain: .Predicted }],
-    }
-}
-
-// Spawn once at the first simulation barrier, including in a replay from tick zero.
-pub fn tick_actor(frame: mycelium.api.SystemFrame, spawn: (mycelium.schema.EntityFlags, [u8]) -> ()) {
-    if frame.role != .Client && frame.tick == 1 { spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR, [100, 0, 0, 0]) }
+fn speed<W: mycelium.api.WorldView>(world:W) -> f32 {
+    let bytes = [0u8;4]
+    if world.read_tuner(mycelium.schema.fnv1a_64("movement"),mut bytes) { Movement.read_bytes(bytes).speed }
+    else { Movement {}.speed }
 }
 
 fn movement<W: mycelium.api.WorldView>(world: W, player: u32) -> (f32,f32) {
@@ -310,39 +308,39 @@ pub fn move_player<W: mycelium.api.WorldView,Q: mycelium.api.CommandQueue>(playe
     let bytes = [0u8;52]
     if !world.read_component(avatar,id,mut bytes) { return }
     let pose = mycelium.api.WorldTransform3d.read_bytes(bytes)
-    pose.local.position.x = std.num.clamp(pose.local.position.x + dx*frame.fixed_dt*10.0,-11.0,11.0)
-    pose.local.position.y = std.num.clamp(pose.local.position.y + dy*frame.fixed_dt*10.0,-6.0,6.0)
+    let distance = frame.fixed_dt*speed(world)
+    pose.local.position.x = std.num.clamp(pose.local.position.x + dx*distance,-11.0,11.0)
+    pose.local.position.y = std.num.clamp(pose.local.position.y + dy*distance,-6.0,6.0)
     pose.write_bytes(mut bytes)
     q.insert(avatar,id,bytes)
 }
 
-pub fn run_system<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(index: u64,
-    frame: mycelium.api.SystemFrame, ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
-    if index == 0 {
-        let (dx,dy) = movement(world,1)
-        if frame.role == .Standalone && (dx != 0.0 || dy != 0.0) {
-            let transform = world.component_id("POSE_SLUG") ?? return
-            world.read_pages(ids[0],{ entities,_ =>
-                for actor in entities {
-                    let bytes = [0u8;POSE_SIZE]
-                    let pose = if world.read_component(actor,transform,mut bytes) { mycelium.api.TRANSFORM.read_bytes(bytes) }
-                        else { mycelium.api.TRANSFORM {} }
-                    pose.position.x = std.num.clamp(pose.position.x+dx*frame.fixed_dt*10.0,-11.0,11.0)
-                    pose.position.y = std.num.clamp(pose.position.y+dy*frame.fixed_dt*10.0,-6.0,6.0)
-                    pose.write_bytes(mut bytes)
-                    q.insert(actor,transform,bytes)
-                }
-            })
-        }
-        tick_actor(frame, { flags, row =>
-            let actor = q.spawn(flags)
-            q.insert(actor, ids[0], row)
+// @system(domain = Predicted)
+pub fn tick_actor<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
+    frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
+    let actor_id = world.component_id("sample_actor") ?? return
+    let (dx,dy) = movement(world,1)
+    if frame.role == .Standalone && (dx != 0.0 || dy != 0.0) {
+        let transform = world.component_id("POSE_SLUG") ?? return
+        let distance = frame.fixed_dt*speed(world)
+        world.read_pages(actor_id,{ entities,_ =>
+            for actor in entities {
+                let bytes = [0u8;POSE_SIZE]
+                let pose = if world.read_component(actor,transform,mut bytes) { mycelium.api.TRANSFORM.read_bytes(bytes) }
+                    else { mycelium.api.TRANSFORM {} }
+                pose.position.x = std.num.clamp(pose.position.x+dx*distance,-11.0,11.0)
+                pose.position.y = std.num.clamp(pose.position.y+dy*distance,-6.0,6.0)
+                pose.write_bytes(mut bytes)
+                q.insert(actor,transform,bytes)
+            }
         })
     }
-}
-
-pub fn step_probe<W: mycelium.api.WorldView>(_world: W, _index:u64, _tick:u64) -> Option<mycelium.api.ProbeOutcome> {
-    .None
+    if frame.role != .Client && frame.tick == 1 {
+        let actor = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let row = [0u8;4]
+        SampleActor {}.write_bytes(mut row)
+        q.insert(actor,actor_id,row)
+    }
 }
 
 pub fn visit_actors<W: mycelium.api.WorldView>(w: W, visit: (f32,f32) -> ()) {

@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.api
+
+// HOT-1 returns owned bytes. Encode in declaration order, with explicit
+// little-endian scalars and u64 lengths, never Blood object headers.
+struct ChunkWriter { data:Vec<u8> = [] }
+fn ChunkWriter.word(mut w:ChunkWriter,n:u64) {
+    let b = [0u8;8]
+    std.bytes.store_u64_le_slice(mut b,0,n)
+    w.data.push_bytes(b)
+}
+fn ChunkWriter.small(mut w:ChunkWriter,n:u32) {
+    let b = [0u8;4]
+    std.bytes.store_u32_le_slice(mut b,0,n)
+    w.data.push_bytes(b)
+}
+fn ChunkWriter.flag(mut w:ChunkWriter,b:bool) { w.data.push(if b { 1 } else { 0 }) }
+fn ChunkWriter.text(mut w:ChunkWriter,s:str) { w.word(s.len()); w.data.push_bytes(s) }
+fn ChunkWriter.xyz(mut w:ChunkWriter,v:math.Vec3) { w.small(v.x.to_bits()); w.small(v.y.to_bits()); w.small(v.z.to_bits()) }
+fn ChunkWriter.xyzw(mut w:ChunkWriter,v:math.Vec4) {
+    w.small(v.x.to_bits()); w.small(v.y.to_bits()); w.small(v.z.to_bits()); w.small(v.w.to_bits())
+}
+fn ChunkWriter.mesh(mut w:ChunkWriter,m:ChunkVisualMesh) {
+    w.small(m.chunk.x.to_u32()); w.small(m.chunk.y.to_u32()); w.small(m.chunk.z.to_u32())
+    w.word(m.generation); w.small(m.lineage.value); w.word(m.material_key.value)
+    w.word(m.positions.len())
+    for v in m.positions { w.xyz(v) }
+    w.word(m.normals.len())
+    for v in m.normals { w.xyz(v) }
+    w.word(m.uvs.len())
+    for v in m.uvs { w.small(v.x.to_bits()); w.small(v.y.to_bits()) }
+    w.word(m.tangents.len())
+    for v in m.tangents { w.xyzw(v) }
+    w.word(m.colors.len())
+    for v in m.colors { w.data.push_bytes(v) }
+    w.word(m.indices.len())
+    for i in m.indices { w.small(i) }
+    w.xyzw(m.base_color); w.xyz(m.emissive)
+    w.small(m.roughness.to_bits()); w.small(m.metallic.to_bits())
+    w.small(m.uv_scale.x.to_bits()); w.small(m.uv_scale.y.to_bits()); w.small(m.alpha_cutoff.to_bits())
+    w.flag(m.double_sided); w.flag(m.alpha_masked); w.flag(m.emits_into_gi); w.flag(m.ray_displacement)
+}
+fn ChunkWriter.collider(mut w:ChunkWriter,c:sgl.physics.Collider<math.Vec3>) {
+    w.word(c.id)
+    match c.shape {
+        .Box(v) => { w.data.push(0); w.xyz(v) },
+        .Ball(r) => { w.data.push(1); w.small(r.to_bits()) },
+        .Capsule { half_axis,radius } => { w.data.push(2); w.xyz(half_axis); w.small(radius.to_bits()) },
+        .Convex(h) => {
+            w.data.push(3); w.word(h.points().len())
+            for v in h.points() { w.xyz(v) }
+        },
+    }
+    w.xyz(c.position)
+    w.data.push(match c.kind { .Solid => 0, .OneWay => 1, .Sensor => 2 })
+    w.small(c.layers)
+    w.flag(c.cut.is_some())
+    if c.cut is .Some(p) { w.xyz(p.normal()); w.small(p.offset().to_bits()) }
+    w.xyz(c.velocity)
+    match c.push { .Rigid => w.data.push(0), .Soft(k) => { w.data.push(1); w.small(k.to_bits()) } }
+}
+pub fn ChunkGenOutput.encode(out:ChunkGenOutput) -> Vec<u8> {
+    let w = ChunkWriter {}
+    w.small(out.height_grid_resolution)
+    w.word(out.height_samples.len())
+    for s in out.height_samples {
+        w.small(s.height.to_bits())
+        w.data.push(s.material_id.to_u8()); w.data.push((s.material_id >> 8).to_u8())
+    }
+    w.word(out.scatter.len())
+    for p in out.scatter {
+        w.text(p.tag); w.text(p.prefab_or_asset); w.xyz(p.local_position)
+        let q = p.rotation
+        w.xyzw(math.Vec4.new(q.x,q.y,q.z,q.w)); w.xyz(p.scale); w.word(p.instance_seed); w.small(p.lod_group)
+    }
+    w.word(out.meshes.len())
+    for m in out.meshes { w.text(m.tag); w.mesh(m.mesh); w.flag(m.walkable_collider); w.flag(m.nav_walkable) }
+    w.word(out.static_colliders.len())
+    for c in out.static_colliders { w.collider(c) }
+    w.flag(out.nav_from_meshes)
+    w.data
+}
