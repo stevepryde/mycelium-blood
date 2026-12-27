@@ -41,6 +41,10 @@ test "audit measures authored props, selects chunks and reports source paths" {
             (key:"near",shape:Sphere(center:(5,2,5),radius:0.1),op:SpawnPrefab(prefab:"crate")),
             (key:"far",shape:Sphere(center:(1605,2,5),radius:0.1),op:SpawnPrefab(prefab:"crate"))])"#)?
         std.sys.Fs.write_atomic("$root/world/prefabs/crate.prefab.ron",r#"(slug:"crate",components:{"mesh3d":()})"#)?
+        let gaps = rejection(root,["audit","--region","sub/crypt"])
+        assert gaps.contains("FloatingProp gap=1.5 m") && gaps.contains("crypt.region.ron#near")
+        std.sys.Fs.write_atomic("$root/world/prefabs/crate.prefab.ron",
+            r#"(slug:"crate",components:{"mesh3d":(),"audit_placement3d":(mode:Floating)})"#)?
         assert dispatch(root,["audit","--region","sub/crypt"])?.contains("2 chunks, 0 errors")
     }
 }
@@ -63,6 +67,43 @@ test "audit region uses sibling floors across the chunk boundary without reporti
         let err = rejection(root,["audit","--region","crate_region"])
         assert err.contains("FloatingProp gap=0.25 m") && err.contains("crate_region.region.ron#box")
         assert err.contains("chunk=(0,0,0)") && !err.contains("chunk=(0,-1,0)")
+        std.sys.Fs.write_atomic("$root/world/regions/floor_region.region.ron",r#"(slug:"floor_region",stamps:[
+            (key:"base",shape:Sphere(center:(5,-20.5,5),radius:0.1),op:SpawnPrefab(prefab:"floor"))])"#)?
+        let deep = rejection(root,["audit","--region","crate_region"])
+        assert deep.contains("FloatingProp gap=20.25 m") && deep.contains("crate_region.region.ron#box")
+        assert !deep.contains("chunk=(0,-2,0)")
+        std.sys.Fs.write_atomic("$root/world/prefabs/crate.prefab.ron",
+            r#"(slug:"crate",components:{"mesh3d":(),"audit_placement3d":(local_min_y:-8,use_local_min_y:true)})"#)?
+        std.sys.Fs.write_atomic("$root/world/regions/crate_region.region.ron",r#"(slug:"crate_region",stamps:[
+            (key:"box",shape:Sphere(center:(5,0.25,5),radius:0.1),op:SpawnPrefab(prefab:"crate"))])"#)?
+        std.sys.Fs.write_atomic("$root/world/regions/floor_region.region.ron",r#"(slug:"floor_region",stamps:[
+            (key:"base",shape:Sphere(center:(5,-32.5,5),radius:0.1),op:SpawnPrefab(prefab:"floor"))])"#)?
+        let lowered = rejection(root,["audit","--region","crate_region"])
+        assert lowered.contains("FloatingProp gap=24.25 m") && lowered.contains("crate_region.region.ron#box")
+        assert !lowered.contains("chunk=(0,-3,0)")
+    }
+}
+
+test "audit reports the selected stamp when its offset collider rests over a neighbouring chunk" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:16)")?
+        std.sys.Fs.make_dir_all("$root/world/prefabs")?
+        std.sys.Fs.make_dir_all("$root/world/regions")?
+        std.sys.Fs.write_atomic("$root/world/prefabs/floor.prefab.ron",
+            r#"(slug:"floor",components:{"collider3d":(half_extents:(4,0.5,4))})"#)?
+        std.sys.Fs.write_atomic("$root/world/prefabs/crate.prefab.ron",
+            r#"(slug:"crate",components:{"collider3d":(offset:(0.5,0,0))})"#)?
+        std.sys.Fs.write_atomic("$root/world/regions/seam.region.ron",r#"(slug:"seam",stamps:[
+            (key:"base",shape:Sphere(center:(20,-0.5,5),radius:0.1),op:SpawnPrefab(prefab:"floor")),
+            (key:"box",shape:Sphere(center:(15.75,0.75,5),radius:0.1),op:SpawnPrefab(prefab:"crate")),
+            (key:"outside",shape:Sphere(center:(16.25,0.75,5),radius:0.1),op:SpawnPrefab(prefab:"crate"))])"#)?
+        let result = rejection(root,["audit","--chunks","0,0,0..0,0,0"])
+        assert result.contains("FloatingProp gap=0.25 m") && result.contains("seam.region.ron#box")
+        assert result.contains("chunk=(0,0,0) local=(15.75,0.75,5")
+        assert !result.contains("outside") && !result.contains("SolidPenetration") && !result.contains("ZFighting")
     }
 }
 

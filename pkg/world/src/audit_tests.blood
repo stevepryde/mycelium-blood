@@ -147,3 +147,237 @@ test "deeply overlapping small spheres report exact signed penetration depth" {
     let b = sgl.physics.Collider.new(2u64, sgl.physics.Shape.Ball(0.04), math.Vec3.new(1.01, 1.0, 1.0))
     assert (solid_depth(a, b) - 0.07).abs() < 0.0001
 }
+
+test "cpu audit resolves authored mesh bases across a chunk seam and preserves prefab lineage" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let registry = PrefabRegistry.new()
+    let symbols = mycelium.schema.SymbolTable.new()
+    let lineage = LineageTable.new()
+    let props = r#"(slug:"gallery",components:{"world_transform3d":(chunk:(1048576,0,-1048576))},children:[
+        (key:"base",components:{"transform3d":(position:(1,0.125,1)),"mesh3d":(),"collider3d":(active:false),
+            "audit_placement3d":(mode:Grounded,use_local_min_y:true)}),
+        (key:"scaled",components:{"transform3d":(position:(2,0.625,1),scale:(1,2,1)),"mesh3d":(),
+            "audit_placement3d":(local_min_y:-0.25,use_local_min_y:true)}),
+        (key:"centered",components:{"transform3d":(position:(3,0.625,1)),"mesh3d":()}),
+        (key:"rotated",components:{"transform3d":(position:(4,0.875,1),scale:(2,1,1),rotation:(0,0,0.70710678,0.70710678)),"mesh3d":()}),
+        (key:"collider",components:{"transform3d":(position:(5,0.375,1)),"mesh3d":(),"collider3d":(),
+            "audit_placement3d":(use_local_min_y:true)}),
+        (key:"mounted",components:{"transform3d":(position:(1,3,5)),"mesh3d":(),"audit_placement3d":(mode:Mounted)}),
+        (key:"floating",components:{"transform3d":(position:(2,3,5)),"mesh3d":(),"audit_placement3d":(mode:Floating)}),
+        (key:"hidden",components:{"transform3d":(position:(3,3,5)),"mesh3d":(visible:false)}),
+        (key:"dynamic",flags:(static:false),components:{"transform3d":(position:(4,3,5)),"mesh3d":()})
+    ])"#
+    registry.load_prefab_ron("gallery.prefab.ron", props, mycelium.api.builtin_component_descriptors(), mut symbols)?
+    let instance = registry.instantiate("gallery", mut world, mut lineage, .None, .None)?
+    let hierarchy = HierarchyTransformCache.new()
+    hierarchy.update(mut world, 8.0)
+    let chunk = mycelium.schema.ChunkCoord.new(1048576, 0, -1048576)
+    let below = mycelium.schema.ChunkCoord.new(1048576, -1, -1048576)
+    let data = ChunkPhysicsData.new(below)
+    let _ = data.static_primitives.insert(test_box(1, math.Vec3.new(4.0, 7.375, 4.0), math.Vec3.new(4.0, 0.5, 4.0)))
+    let physics = PhysicsPartition.new(8.0)
+    physics.admit_chunk(below, move data)
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile {})
+    let before = world.state_digest()
+    let findings = audit_region_cpu(world, hierarchy, physics, nav, lineage, ChunkRange { min: chunk, max: chunk })?
+    assert world.state_digest() == before
+    assert findings.len() == 3
+    for key in ["base", "scaled", "centered"] {
+        let id = instance.node(key).get()?.entity
+        assert findings.any({ f => f.kind == .FloatingProp && f.entity == .Some(id) && f.chunk == chunk &&
+            (f.metric - 0.25).abs() < 0.00001 && f.lineage is .Prefab { file, key_path, .. } &&
+            file == "gallery.prefab.ron" && key_path == key })
+    }
+}
+
+test "cpu audit skips penetration on either side while keeping coplanar faces and grounded gaps" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let registry = PrefabRegistry.new()
+    let symbols = mycelium.schema.SymbolTable.new()
+    let lineage = LineageTable.new()
+    let group = r#"(slug:"fixtures",components:{"world_transform3d":()},children:[
+        (key:"left",components:{"transform3d":(position:(2,2,2)),"collider3d":(),"audit_placement3d":(mode:Mounted)}),
+        (key:"trim",components:{"transform3d":(position:(2.25,2,2)),"collider3d":(),"audit_placement3d":(skip_penetration:true)}),
+        (key:"right",components:{"transform3d":(position:(2.5,2,2)),"collider3d":(),"audit_placement3d":(mode:Floating)})
+    ])"#
+    registry.load_prefab_ron("fixtures.prefab.ron", group, mycelium.api.builtin_component_descriptors(), mut symbols)?
+    let instance = registry.instantiate("fixtures", mut world, mut lineage, .None, .None)?
+    let hierarchy = HierarchyTransformCache.new()
+    hierarchy.update(mut world, 8.0)
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let physics = PhysicsPartition.new(8.0)
+    physics.admit_chunk(chunk, test_floor(chunk, 8.0))
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile {})
+    let findings = audit_region_cpu(world, hierarchy, physics, nav, lineage, ChunkRange { min: chunk, max: chunk })?
+    assert findings.len() == 5
+    assert findings[0].kind == .FloatingProp && findings[0].entity == .Some(instance.node("trim").get()?.entity)
+    assert findings[1].kind == .SolidPenetration && findings[1].metric == 0.5
+    assert findings[1].entity == .Some(instance.node("left").get()?.entity)
+    assert findings[1].other_entity == .Some(instance.node("right").get()?.entity)
+    for i in 2..5 { assert findings[i].kind == .ZFighting }
+}
+
+test "cpu audit follows late and moved supports on any layer and ignores sensors" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let registry = PrefabRegistry.new()
+    let symbols = mycelium.schema.SymbolTable.new()
+    let lineage = LineageTable.new()
+    let hierarchy = HierarchyTransformCache.new()
+    let physics = PhysicsPartition.new(8.0)
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile {})
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let range = ChunkRange { min: chunk, max: chunk }
+    let below = mycelium.schema.ChunkCoord.new(0, -1, 0)
+    let data = ChunkPhysicsData.new(below)
+    let _ = data.static_primitives.insert(test_box(1, math.Vec3.new(4.0, 7.5, 4.0), math.Vec3.new(4.0, 0.5, 4.0)))
+    physics.admit_chunk(below, move data)
+    let scene = r#"(slug:"display",components:{"world_transform3d":()},children:[
+        (key:"left",components:{"transform3d":(position:(2,1.25,2)),"mesh3d":()}),
+        (key:"right",components:{"transform3d":(position:(6,1.25,2)),"mesh3d":()}),
+        (key:"dome",components:{"transform3d":(position:(4,0.5,6)),"collider3d":(shape_kind:1,radius:0.5)}),
+        (key:"cap",components:{"transform3d":(position:(4.3,1.4,6)),"mesh3d":()}),
+        (key:"zone",components:{"transform3d":(position:(6,0.375,2)),"collider3d":(half_extents:(1,0.375,1),is_sensor:true)}),
+        (key:"dais",components:{"transform3d":(position:(2,0.375,2)),"collider3d":(half_extents:(1,0.375,1),layers:4)})
+    ])"#
+    registry.load_prefab_ron("display.prefab.ron", scene, mycelium.api.builtin_component_descriptors(), mut symbols)?
+    let instance = registry.instantiate("display", mut world, mut lineage, .None, .None)?
+    hierarchy.update(mut world, 8.0)
+    let before = audit_region_cpu(world, hierarchy, physics, nav, lineage, range)?
+    assert before.len() == 1 && before[0].kind == .FloatingProp && before[0].entity == .Some(instance.node("right").get()?.entity)
+    assert (before[0].metric - 0.75).abs() < 0.00001
+    let _ = physics.admit_initial_statics(world, hierarchy)
+    let row = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    mycelium.api.Transform3d { position: math.Vec3.new(6.0, 0.375, 2.0) }.write_bytes(mut row.view_of_mut())
+    assert world.insert_raw(instance.node("dais").get()?.entity, world.resolve_id("transform3d").get()?, row)
+    hierarchy.update(mut world, 8.0)
+    let after = audit_region_cpu(world, hierarchy, physics, nav, lineage, range)?
+    assert after.len() == 1 && after[0].kind == .FloatingProp && after[0].entity == .Some(instance.node("left").get()?.entity)
+    assert (after[0].metric - 0.75).abs() < 0.00001
+}
+
+test "cpu audit drops disabled cached statics from both placement and support queries" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let registry = PrefabRegistry.new()
+    let symbols = mycelium.schema.SymbolTable.new()
+    let lineage = LineageTable.new()
+    let scene = r#"(slug:"stack",components:{"world_transform3d":()},children:[
+        (key:"base",components:{"transform3d":(position:(2,0.5,2)),"mesh3d":(),"collider3d":(),
+            "audit_placement3d":(use_local_min_y:true)}),
+        (key:"top",components:{"transform3d":(position:(2,1.5,2)),"mesh3d":()})
+    ])"#
+    registry.load_prefab_ron("stack.prefab.ron", scene, mycelium.api.builtin_component_descriptors(), mut symbols)?
+    let instance = registry.instantiate("stack", mut world, mut lineage, .None, .None)?
+    let base = instance.node("base").get()?.entity
+    let hierarchy = HierarchyTransformCache.new()
+    hierarchy.update(mut world, 8.0)
+    let physics = PhysicsPartition.new(8.0)
+    let _ = physics.admit_initial_statics(world, hierarchy)
+    let below = mycelium.schema.ChunkCoord.new(0, -1, 0)
+    let data = ChunkPhysicsData.new(below)
+    let _ = data.static_primitives.insert(test_box(1, math.Vec3.new(4.0, 7.5, 4.0), math.Vec3.new(4.0, 0.5, 4.0)))
+    physics.admit_chunk(below, move data)
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile {})
+    let range = ChunkRange { min: mycelium.schema.ChunkCoord.ZERO, max: mycelium.schema.ChunkCoord.ZERO }
+    assert audit_region_cpu(world, hierarchy, physics, nav, lineage, range)?.is_empty()
+    let row = Vec.zeroed_u8(mycelium.api.Collider3d.ROW_SIZE)
+    mycelium.api.Collider3d { active: false }.write_bytes(mut row.view_of_mut())
+    assert world.insert_raw(base, world.resolve_id("collider3d").get()?, row)
+    hierarchy.update(mut world, 8.0)
+    let findings = audit_region_cpu(world, hierarchy, physics, nav, lineage, range)?
+    assert findings.len() == 2
+    assert findings[0].kind == .FloatingProp && findings[0].entity == .Some(base) && (findings[0].metric - 0.5).abs() < 0.00001
+    assert findings[1].kind == .FloatingProp && findings[1].entity == .Some(instance.node("top").get()?.entity)
+    assert (findings[1].metric - 1.0).abs() < 0.00001
+}
+
+test "cpu audit reaches a cooked support 25 metres below across small chunks" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let physics = PhysicsPartition.new(8.0)
+    let data = ChunkPhysicsData.new(mycelium.schema.ChunkCoord.ZERO)
+    let _ = data.static_primitives.insert(test_box(1, math.Vec3.new(4.0, 0.0, 4.0), math.Vec3.new(4.0, 0.5, 4.0)).with_layers(4))
+    physics.admit_chunk(mycelium.schema.ChunkCoord.ZERO, move data)
+    let near = world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    let far = world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    audit_crate(mut world, near, math.Vec3.new(2.0, 26.0, 2.0))
+    audit_crate(mut world, far, math.Vec3.new(6.0, 26.1, 2.0))
+    let hierarchy = HierarchyTransformCache.new()
+    hierarchy.update(mut world, 8.0)
+    let chunk = mycelium.schema.ChunkCoord.new(0, 3, 0)
+    let findings = audit_region_cpu(world, hierarchy, physics, NavMeshWorld.new(8.0, NavAgentProfile {}), LineageTable.new(),
+        ChunkRange { min: chunk, max: chunk })?
+    assert findings.len() == 1 && findings[0].kind == .FloatingProp && findings[0].entity == .Some(near)
+    assert (findings[0].metric - 25.0).abs() < 0.00001
+}
+
+test "cpu audit reports coplanar mounted meshes once and separates solid overlap from visual defects" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let registry = PrefabRegistry.new()
+    let symbols = mycelium.schema.SymbolTable.new()
+    let lineage = LineageTable.new()
+    let scene = r#"(slug:"panels",components:{"world_transform3d":()},children:[
+        (key:"front",components:{"transform3d":(position:(1,2,1)),"mesh3d":(),"audit_placement3d":(mode:Mounted)}),
+        (key:"copy",components:{"transform3d":(position:(1,2,1)),"mesh3d":(),"audit_placement3d":(mode:Mounted)}),
+        (key:"hidden",components:{"transform3d":(position:(1,2,1)),"mesh3d":(visible:false)}),
+        (key:"frame",components:{"transform3d":(position:(4,2,1)),"mesh3d":(),"collider3d":()}),
+        (key:"trim",components:{"transform3d":(position:(4,2,1)),"mesh3d":(),"collider3d":(),"audit_placement3d":(skip_penetration:true)}),
+        (key:"left",components:{"transform3d":(position:(6,2,1)),"mesh3d":(),"collider3d":()}),
+        (key:"right",components:{"transform3d":(position:(6.7,2,1)),"mesh3d":(),"collider3d":()}),
+        (key:"hidden_panel",components:{"transform3d":(position:(4,2,1)),"mesh3d":(visible:false),"collider3d":(),
+            "audit_placement3d":(skip_penetration:true)}),
+        (key:"invisible",flags:(visible:false),components:{"transform3d":(position:(4,2,1)),"mesh3d":(),"collider3d":(),
+            "audit_placement3d":(skip_penetration:true)}),
+        (key:"disabled",flags:(enabled:false),components:{"transform3d":(position:(4,2,1)),"mesh3d":(),"collider3d":()})
+    ])"#
+    registry.load_prefab_ron("panels.prefab.ron", scene, mycelium.api.builtin_component_descriptors(), mut symbols)?
+    let instance = registry.instantiate("panels", mut world, mut lineage, .None, .None)?
+    let hierarchy = HierarchyTransformCache.new()
+    hierarchy.update(mut world, 8.0)
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let findings = audit_region_cpu(world, hierarchy, PhysicsPartition.new(8.0), NavMeshWorld.new(8.0, NavAgentProfile {}),
+        lineage, ChunkRange { min: chunk, max: chunk })?
+    assert findings.len() == 3
+    assert findings[0].kind == .SolidPenetration && (findings[0].metric - 0.3).abs() < 0.00001
+    assert findings[1].kind == .ZFighting && findings[1].entity == .Some(instance.node("front").get()?.entity)
+    assert findings[1].other_entity == .Some(instance.node("copy").get()?.entity)
+    assert findings[2].kind == .ZFighting && findings[2].entity == .Some(instance.node("frame").get()?.entity)
+    assert findings[2].other_entity == .Some(instance.node("trim").get()?.entity)
+}
+
+test "cpu audit selects both entities by pose and measures offset colliders across the seam" {
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let registry = PrefabRegistry.new()
+    let symbols = mycelium.schema.SymbolTable.new()
+    let lineage = LineageTable.new()
+    let scene = r#"(slug:"seam",components:{"world_transform3d":()},children:[
+        (key:"first",components:{"transform3d":(position:(15.75,2,1)),"collider3d":(offset:(0.5,0,0))}),
+        (key:"second",components:{"transform3d":(position:(15.5,2,1)),"collider3d":(offset:(1,0,0))}),
+        (key:"outside",components:{"transform3d":(position:(16.25,2,1)),"collider3d":(offset:(-0.5,0,0))})
+    ])"#
+    registry.load_prefab_ron("seam.prefab.ron", scene, mycelium.api.builtin_component_descriptors(), mut symbols)?
+    let instance = registry.instantiate("seam", mut world, mut lineage, .None, .None)?
+    let local = world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC.with(mycelium.schema.EntityFlags.LOCAL_ONLY, true))
+    audit_crate(mut world, local, math.Vec3.new(15.875, 2.0, 1.0))
+    let hierarchy = HierarchyTransformCache.new()
+    hierarchy.update(mut world, 16.0)
+    let physics = PhysicsPartition.new(16.0)
+    let _ = physics.admit_initial_statics(world, hierarchy)
+    let nav = NavMeshWorld.new(16.0, NavAgentProfile {})
+    let zero = mycelium.schema.ChunkCoord.ZERO
+    let next = mycelium.schema.ChunkCoord.new(1, 0, 0)
+    let findings = audit_region_cpu(world, hierarchy, physics, nav, lineage, ChunkRange { min: zero, max: zero })?
+    assert findings.len() == 2
+    assert findings[0].kind == .SolidPenetration && (findings[0].metric - 0.75).abs() < 0.00001
+    assert findings[1].kind == .ZFighting
+    for f in findings {
+        assert f.entity == .Some(instance.node("first").get()?.entity) && f.other_entity == .Some(instance.node("second").get()?.entity)
+        assert f.chunk == zero && f.position.chunk == zero && f.position.local == math.Vec3.new(15.75, 2.0, 1.0)
+    }
+    assert audit_region_cpu(world, hierarchy, physics, nav, lineage, ChunkRange { min: next, max: next })?.is_empty()
+}

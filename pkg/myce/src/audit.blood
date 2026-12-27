@@ -84,7 +84,7 @@ fn audit_chunks(o: Options, move selected: Vec<mycelium.schema.ChunkCoord>) -> V
     selected
 }
 
-fn with_halo(chunks: [mycelium.schema.ChunkCoord]) -> Vec<mycelium.schema.ChunkCoord> {
+fn with_halo(chunks: [mycelium.schema.ChunkCoord]) -> std.BTreeSet<mycelium.schema.ChunkCoord> {
     let loaded = std.BTreeSet.new<mycelium.schema.ChunkCoord>()
     for c in chunks {
         for x in std.num.max(-2147483648i64,c.x.to_i64()-1)..=std.num.min(2147483647i64,c.x.to_i64()+1) {
@@ -95,7 +95,18 @@ fn with_halo(chunks: [mycelium.schema.ChunkCoord]) -> Vec<mycelium.schema.ChunkC
             }
         }
     }
-    loaded.to_vec_cloned()
+    loaded
+}
+fn admit_audit_stamps(c: mycelium.schema.ChunkCoord, mut regions: mycelium.world.RegionRegistry,
+    mut prefabs: mycelium.world.PrefabRegistry, mut world: mycelium.ecs.World, mut lineage: mycelium.world.LineageTable) fails { Error } {
+    if (try regions.admit_stamped_prefabs(c,mut prefabs,mut world,mut lineage)) is .Err(e) {
+        for s in regions.stamps_for_chunk(c) {
+            if s.stamp.op is .SpawnPrefab {prefab,..} && prefab == e.path {
+                fail problem("${s.file}#${s.stamp.key}: ${e.message} $prefab")
+            }
+        }
+        fail authored_error(e.path,e)
+    }
 }
 fn AuditReport.finding(mut report: AuditReport, f: mycelium.world.AuditFinding, regions: mycelium.world.RegionRegistry) {
     let measure = match f.kind {
@@ -132,7 +143,8 @@ fn audit_game(root: str, o: Options) -> str needs { std.sys.Fs, std.sys.Process,
     report.assets(root)?
     let regions = mycelium.world.RegionRegistry.new()
     let selected = audit_chunks(o,load_regions(root,o.region_slug,size,mut regions)?)?
-    let chunks = with_halo(selected)
+    let nearby = with_halo(selected)
+    let chunks = nearby.to_vec_cloned()
     let game = project_manifest(root)?
     let prefabs = load_prefabs(root,game)?
     let world = mycelium.ecs.World.new(cfg.world_seed,cfg.tick_hz,.Standalone)
@@ -144,19 +156,21 @@ fn audit_game(root: str, o: Options) -> str needs { std.sys.Fs, std.sys.Process,
     let physics = mycelium.world.PhysicsPartition.new(size)
     let nav = mycelium.world.NavMeshWorld.new(size,mycelium.world.NavAgentProfile {})
     for c in chunks {
-        if (try regions.admit_stamped_prefabs(c,mut prefabs,mut world,mut lineage)) is .Err(e) {
-            for s in regions.stamps_for_chunk(c) {
-                if s.stamp.op is .SpawnPrefab {prefab,..} && prefab == e.path {
-                    fail problem("${s.file}#${s.stamp.key}: ${e.message} $prefab")
-                }
-            }
-            fail authored_error(e.path,e)
-        }
+        admit_audit_stamps(c,mut regions,mut prefabs,mut world,mut lineage)?
     }
     hierarchy.update(mut world,size)
+    // Resolve authored offsets first. Load supports in a single additional
+    // pass, without following their probes or expanding the navigation area.
+    let probes = mycelium.world.audit_support_chunks(world,hierarchy,selected)
+    for c in with_halo(probes).to_vec_cloned() {
+        if nearby.contains(c) || regions.stamps_for_chunk(c).is_empty() { continue }
+        admit_audit_stamps(c,mut regions,mut prefabs,mut world,mut lineage)?
+        chunks.push(c)
+    }
+    if chunks.len() > nearby.len() { hierarchy.update(mut world,size) }
     for c in chunks {
         let data = try { mycelium.world.audit_chunk_data(c,world,hierarchy,regions,mut lineage)? } catch { e => fail authored_error(e.path,e) }
-        if !data.static_primitives.is_empty() || data.terrain_field.is_some() {
+        if nearby.contains(c) && (!data.static_primitives.is_empty() || data.terrain_field.is_some()) {
             let tile = mycelium.world.bake_chunk_nav_tile(c,size,data,nav.profile) ?? fail problem("NavMesh bake exceeded query budget")
             nav.admit_tile(move tile)
         }
@@ -167,7 +181,7 @@ fn audit_game(root: str, o: Options) -> str needs { std.sys.Fs, std.sys.Process,
         min:mycelium.schema.ChunkCoord.new(std.i32.MIN,std.i32.MIN,std.i32.MIN),
         max:mycelium.schema.ChunkCoord.new(std.i32.MAX,std.i32.MAX,std.i32.MAX),
     }
-    let findings = mycelium.world.audit_region_cpu(world,hierarchy,physics,nav,lineage,range) ?? fail problem("audit exceeded physics query budget")
+    let findings = mycelium.world.audit_region_cpu(world,hierarchy,physics,nav,lineage,range,selected) ?? fail problem("audit exceeded physics query budget")
     for f in mut findings {
         if !selected.contains(f.chunk) { continue }
         // Nav findings identify a walkable cell. Resolve the surface under that

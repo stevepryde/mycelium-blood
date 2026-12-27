@@ -176,7 +176,7 @@ pub trait CommandQueue {
 
 ## Built-in registry
 
-Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/api.blood) covers 30 components, two independent tuner slots and three events. Use `describe_schemas` to see the active fields, offsets and defaults.
+Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/api.blood) lists the built-in components, independent tuner slots and events. Use `describe_schemas` to see the active fields, offsets and defaults.
 
 | `mycelium.api` component | Slug | Authoring convention |
 | --- | --- | --- |
@@ -186,6 +186,7 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `Mover3d` | `mover3d` | Capsule motion via `velocity`, `radius`, `half_height`, `step_height`, `snap_distance`, `collision_mask`. Read `grounded` and `floor_entity`. |
 | `Mover2d` | `mover2d` | 2D `velocity`, `half_extents`, `radius` and `bounce`. |
 | `Collider3d` | `collider3d` | Dynamic `shape_kind` 0 box, 1 ball, 2 capsule. Set `layers`, `offset`, `is_sensor` and `active`. |
+| `AuditPlacement3d` | `audit_placement3d` | Use `mode:Mounted` or `mode:Floating` to exempt intentionally suspended geometry from the floor check. The default is `Grounded`. A mesh without a solid collider may set `use_local_min_y:true,local_min_y:-0.4` for its scaled base. `skip_penetration:true` exempts deliberate intersections independently. |
 | `NavAgent3d` | `nav_agent3d` | Set `goal_chunk`, `goal_local`, `has_goal`, `max_speed` and `arrival_radius`. Inspect `reached_goal` and `path_blocked`. |
 | `NavLink3d` | `nav_link3d` | `start_chunk` / `start_local` to `end_chunk` / `end_local`, `bidirectional` and `cost_multiplier`. |
 | `Camera3d` | `camera3d` | Pose plus `active`, `priority`, `fov_y_degrees`, `near`, `far` or `orthographic` and `ortho_height`. Mark discontinuities with `camera_cut`. |

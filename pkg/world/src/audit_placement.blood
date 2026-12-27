@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+const AUDIT_MAX_GAP: f32 = 25.0
+const AUDIT_PROBE_LIFT: f32 = 0.05
+
+// A visible mesh and its collider can have different centres and extents.
+// Only one carries a floor probe. Only active solid colliders support others.
+struct PlacementItem {
+    id: mycelium.schema.EntityId, lineage: mycelium.schema.LineageId,
+    position: mycelium.api.WorldPos3d, half: math.Vec3, feet: Option<mycelium.api.WorldPos3d>,
+    support: Option<u64> = .None, mesh: bool = false,
+}
+
+const AUDIT_RAY_LENGTH: f32 = AUDIT_MAX_GAP + AUDIT_PROBE_LIFT
+
+fn audit_mesh_half(world: mycelium.ecs.World, id: mycelium.schema.EntityId, pose: CachedWorldPose) -> Option<math.Vec3> {
+    if audit_visual(world, .Some(id)) != .StaticMesh { return .None }
+    // Project the composed axes, including parent scale and shear.
+    let half = math.Vec3.ZERO
+    for axis in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+        half = half.add(pose.local_matrix.mul_vec4(axis.extend(0.0)).truncate().abs().scale(0.5))
+    }
+    .Some(half)
+}
+
+fn placement_feet(world: mycelium.ecs.World, id: mycelium.schema.EntityId, pose: CachedWorldPose,
+    body: Option<DynamicBody>, mesh: Option<math.Vec3>, size: f32) -> Option<mycelium.api.WorldPos3d> {
+    if body.is_none() && mesh.is_none() { return .None }
+    let placement = audit_placement(world, id)
+    if placement.mode != .Grounded { return .None }
+    if body is .Some(b) {
+        let h = world.header(id)?
+        if !h.flags.contains(mycelium.schema.EntityFlags.STATIC) && !(read_mover(world, id) is .Some(m) && m.grounded) { return .None }
+        let center = mycelium.api.WorldPos3d { chunk: b.chunk, local: b.collider.position }
+        return .Some(center.add_offset(math.Vec3.Y.scale(-b.collider.shape.half_extents().y), size))
+    }
+    let .Some(half) = mesh else { return .None }
+    let base = if placement.use_local_min_y { placement.local_min_y * pose.scale.y.abs() } else { -half.y }
+    .Some(pose.position.add_offset(math.Vec3.Y.scale(base), size))
+}
+
+/// Only the chunks crossed by selected probes, even when an authored offset
+/// places the base far from its entity. The intervening space stays unloaded.
+pub fn audit_support_chunks(world: mycelium.ecs.World, hierarchy: HierarchyTransformCache,
+    selected: [mycelium.schema.ChunkCoord]) -> Vec<mycelium.schema.ChunkCoord> {
+    let size = world.chunk_size()
+    let chunks = std.BTreeSet.new<mycelium.schema.ChunkCoord>()
+    for slot in hierarchy.authority {
+        let .Some(id) = slot.id.get() else { continue }
+        if !slot.pose.valid || !selected.any({ c => c == slot.pose.position.chunk }) { continue }
+        let body = entity_body(world, slot, size)
+        let mesh: Option<math.Vec3> = if body.is_none() { audit_mesh_half(world, id, slot.pose) } else { .None }
+        let .Some(feet) = placement_feet(world, id, slot.pose, body, mesh, size) else { continue }
+        let bottom = feet.add_offset(math.Vec3.Y.scale(-AUDIT_MAX_GAP), size).chunk
+        let top = feet.add_offset(math.Vec3.Y.scale(AUDIT_PROBE_LIFT), size).chunk
+        for y in bottom.y.to_i64()..=top.y.to_i64() {
+            let _ = chunks.insert(mycelium.schema.ChunkCoord.new(bottom.x, y.to_i32(), bottom.z))
+        }
+    }
+    chunks.to_vec_cloned()
+}
+
+fn surface_gap(feet: math.Vec3, c: sgl.physics.Collider<math.Vec3>) -> f32 {
+    let start = feet.add(math.Vec3.Y.scale(AUDIT_PROBE_LIFT))
+    let down = math.Vec3.Y.scale(-AUDIT_RAY_LENGTH)
+    let .Some(hit) = single_cast(.Box(math.Vec3.ZERO), start, down, [c], LAYER_ALL) else { return std.f32.MAX }
+    let surface_y = start.y + down.y * hit.t
+    feet.y - surface_y
+}
+
+fn cooked_gap(physics: PhysicsPartition, id: mycelium.schema.EntityId, feet: mycelium.api.WorldPos3d) -> f32 fails { sgl.physics.Unanswered } {
+    let w = LocalWorld { p: physics, base: feet.chunk, ignore_a: .Some(id) }
+    let start = feet.local.add(math.Vec3.Y.scale(AUDIT_PROBE_LIFT))
+    let gap = std.f32.MAX
+    candidates(w, start, start, math.Vec3.Y.scale(-AUDIT_RAY_LENGTH)) { c, owner, _ =>
+        if c.kind != .Solid || cached_entity_body(owner, c.id) || local_owner(owner) { return }
+        gap = std.f32.min(gap, surface_gap(feet.local, c))
+    }?
+    gap
+}
+
+fn supported_gap(item: PlacementItem, other: PlacementItem, bodies: [DynamicBody], size: f32, current: f32) -> f32 {
+    let .Some(i) = other.support else { return current }
+    let .Some(feet) = item.feet else { return current }
+    let delta = other.position.delta_to(feet, size)
+    if delta.x.abs() > other.half.x || delta.z.abs() > other.half.z { return current }
+    let gap = delta.y - other.half.y
+    if gap >= -AUDIT_PROBE_LIFT { return std.f32.min(current, gap) }
+    // A sloping or curved surface can be under the probe even when
+    // the highest point of its bounds lies above the cast origin.
+    let c = bodies[i].collider
+    if delta.y + other.half.y < -AUDIT_PROBE_LIFT || c.shape is .Box(_) { return current }
+    std.f32.min(current, surface_gap(feet.relative_to(bodies[i].chunk, size), c))
+}
+
+fn audit_mesh_pair(a: PlacementItem, b: PlacementItem, size: f32, pairs: Penetrations, table: LineageTable, mut out: Vec<AuditFinding>) {
+    let delta = a.position.delta_to(b.position, size).abs()
+    let diff = a.half.sub(b.half).abs()
+    let identical = diff.x < 0.002 && diff.y < 0.002 && diff.z < 0.002 && delta.x < 0.01 && delta.y < 0.01 && delta.z < 0.01
+    if !identical && pairs.by_pair.contains(AuditPair { first: entity_owner(a.id), second: entity_owner(b.id) }) { return }
+    // Compare like-facing planes only. Touching opposite sides of stacked
+    // props and edge-only contacts do not share visible coplanar area.
+    let overlap = a.half.add(b.half).sub(delta).max(math.Vec3.ZERO)
+    let sep = delta.sub(diff).abs()
+    let distance = 0.002f32
+    if overlap.y * overlap.z > 0.01 { distance = std.f32.min(distance, sep.x) }
+    if overlap.x * overlap.z > 0.01 { distance = std.f32.min(distance, sep.y) }
+    if overlap.x * overlap.y > 0.01 { distance = std.f32.min(distance, sep.z) }
+    if distance >= 0.002 { return }
+    let lineage = if table.origin(a.lineage) is .Some(origin) { origin.to_owned() } else { OriginKind.Dynamic }
+    out.push(AuditFinding { kind: .ZFighting, entity: .Some(a.id), other_entity: .Some(b.id), chunk: a.position.chunk,
+        position: a.position, metric: distance, lineage, message: "Overlapping coplanar faces" })
+}
+
+fn audit_placements(items: [PlacementItem], bodies: [DynamicBody], physics: PhysicsPartition, pairs: Penetrations, scope: AuditScope,
+    mut out: Vec<AuditFinding>) fails { sgl.physics.Unanswered } {
+    let size = physics.chunk_size
+    let gaps = Vec.filled<f32>(items.len(), std.f32.MAX)
+    let sorted = Vec.with_capacity<AuditInterval>(items.len())
+    for i in 0..items.len() {
+        let item = items[i]
+        let x = item.position.chunk.x.to_f64() * size.to_f64() + item.position.local.x.to_f64()
+        let r = item.half.x.to_f64()
+        sorted.push(AuditInterval { index: i, low: x - r, high: x + r })
+        if item.feet is .Some(feet) { gaps[i] = cooked_gap(physics, item.id, feet)? }
+    }
+    audit_overlaps(mut sorted) { i, j =>
+        let a = items[i]
+        let b = items[j]
+        if a.id == b.id { return }
+        if a.mesh && b.mesh {
+            if a.id < b.id { audit_mesh_pair(a, b, size, pairs, scope.lineage, mut out) }
+            else { audit_mesh_pair(b, a, size, pairs, scope.lineage, mut out) }
+        } else {
+            gaps[i] = supported_gap(a, b, bodies, size, gaps[i])
+            gaps[j] = supported_gap(b, a, bodies, size, gaps[j])
+        }
+    }
+    for i in 0..items.len() {
+        if gaps[i] <= 0.02 || gaps[i] > AUDIT_MAX_GAP { continue }
+        let item = items[i]
+        let lineage = if scope.lineage.origin(item.lineage) is .Some(origin) { origin.to_owned() } else { OriginKind.Dynamic }
+        let position = scope.hierarchy.world_pos(item.id) ?? item.position
+        out.push(AuditFinding { kind: .FloatingProp, entity: .Some(item.id), chunk: position.chunk,
+            position, metric: gaps[i], lineage, message: "Prop above ground" })
+    }
+}
