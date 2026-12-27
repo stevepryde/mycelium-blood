@@ -489,3 +489,41 @@ test "translational platform carry passes through soft actor instead of treating
     })
     assert !s.faulted && pose_of(s.world, rider).local.position.x > 5.5
 }
+
+test "tick-1 PostSim fault evicts newly admitted static colliders and retry re-admits them" {
+    let s = Simulation.new(123, 60, .Standalone, 16.0)
+    defer Simulation.release(move s)
+    let _ = s.world.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems: [
+            mycelium.api.SystemDescriptor { slug: "spawn_static", phase: .Gameplay },
+            mycelium.api.SystemDescriptor { slug: "post_check", phase: .PostSim },
+        ],
+    })?
+    let wt_bytes = [0u8; 52]
+    mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d { position: math.Vec3.new(4.0, 1.0, 4.0) } }.write_bytes(mut wt_bytes)
+    let col_bytes = [0u8; 64]
+    mycelium.api.Collider3d { half_extents: math.Vec3.splat(1.0) }.write_bytes(mut col_bytes)
+    let origin = mycelium.api.WorldPos3d { chunk: mycelium.schema.ChunkCoord.ZERO, local: math.Vec3.new(4.0, 5.0, 4.0) }
+    // First attempt faults in PostSim: entity and newly admitted static chunk must both roll back.
+    s.step_tick({ i, _, _, mut v, mut q =>
+        if i == 0 {
+            let e = q.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+            if v.component_id("world_transform3d") is .Some(id) { q.insert(e, id, wt_bytes) }
+            if v.component_id("collider3d") is .Some(id) { q.insert(e, id, col_bytes) }
+        } else {
+            v.abort_system()
+        }
+    })
+    assert s.faulted && s.world.tick() == 0
+    assert s.physics.raycast_3d(origin, math.Vec3.NEG_Y, 10.0, mycelium.api.LAYER_WORLD_SOLID, .None)?.is_none()
+    // Second attempt succeeds: static collider is admitted and raycastable.
+    s.step_tick({ i, _, _, mut v, mut q =>
+        if i == 0 {
+            let e = q.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+            if v.component_id("world_transform3d") is .Some(id) { q.insert(e, id, wt_bytes) }
+            if v.component_id("collider3d") is .Some(id) { q.insert(e, id, col_bytes) }
+        }
+    })
+    assert !s.faulted && s.world.tick() == 1
+    assert s.physics.raycast_3d(origin, math.Vec3.NEG_Y, 10.0, mycelium.api.LAYER_WORLD_SOLID, .None)?.is_some()
+}

@@ -204,12 +204,18 @@ fn package_text(name: str, deps: Vec<str>, shell: bool) -> str {
     "Package {\n    name: \"$name\"$entry\n    caps: $caps$exports\n    deps: [\n        $body\n    ]\n}\n"
 }
 
-fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sys.Fs } fails { Error } {
+fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let engine = o.engine.clone()
+    if engine.is_empty() && o.showcase { engine = showcase_checkout(cwd)? }
     if engine.is_empty() {
         engine = if kind("$cwd/pkg/myce/package.blood")?.is_some() && kind("$cwd/pkg/api/package.blood")?.is_some() { cwd.clone() } else { ENGINE_URL }
     }
     let local = !engine.contains("://") && !engine.starts_with("git@")
+    let template = ""
+    if o.showcase {
+        let checkout = if local { std.path.join(cwd,engine) } else { showcase_checkout(cwd)? }
+        template = "$checkout/examples/showcase"
+    }
     if local {
         snapshot_engine(mut p, resolve(std.path.join(cwd, engine))?)?
         engine = ""
@@ -232,7 +238,9 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
         "Dep { name: \"math\", source: .Blood }",
     ], false)
     let transform = if o.two_d { "Transform2d" } else { "Transform3d" }
-    let source = GAME.replace("TRANSFORM", transform).replace("POSE_SIZE", if o.two_d { "24" } else { "40" }).replace("POSE_SLUG",std.text.ascii_lower_str(transform))
+    let source = if o.showcase { read("$template/pkg/game_logic/src/game.blood")? } else {
+        GAME.replace("TRANSFORM", transform).replace("POSE_SIZE", if o.two_d { "24" } else { "40" }).replace("POSE_SLUG",std.text.ascii_lower_str(transform))
+    }
     let files = try { mycelium.dev.starter_files(source,logic_package)? } catch { e => fail problem(e.message) }
     p.create("pkg/game_logic/package.blood", move logic_package)?
     p.create("pkg/game_logic/src/game.blood", move source)?
@@ -267,6 +275,16 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
     let dev = dependency(engine, "dev", ", allow_ffi: true, caps: $DEV_CAPS")
     p.create("shells/dev/package.blood", package_text("dev", [dev], true))?
     p.create("shells/dev/src/main.blood", DEV_SHELL.clone())?
+    if o.showcase {
+        if kind("${p.root}/README.md")?.is_none() { p.create("README.md",read("$template/README.md")?)? }
+        for file in ["world/prefabs/pillar.prefab.ron","world/regions/courtyard.region.ron",
+            "world/tuning/lighting.ron","tapes/walkthrough.tape.ron","assets/LICENSES.ron"] {
+            p.create(file,read("$template/$file")?)?
+        }
+        p.create("shaders/.gitkeep","")?
+        showcase_assets(mut p)?
+        return
+    }
     let spatial = if o.two_d { "transform2d" } else { "transform3d" }
     p.create("world/prefabs/sample.prefab.ron", "(slug: \"sample\", components: {\"sample_actor\": (health: 100), \"$spatial\": {}})\n")?
     p.create("world/regions/start.region.ron", "(slug: \"start\", stamps: [])\n")?
@@ -462,7 +480,7 @@ fn snapshot_replay(path: str, tape: mycelium.protocol.ReplayTape, text: str,
     }
     let base = rt.world_snapshot()
     defer mycelium.ecs.WorldSnapshot.release(move base)
-    mycelium.engine.replay_tape_from_snapshot(text, base, config, .Standalone, true,
+    mycelium.engine.replay_simulation_tape_from_snapshot(text, base, config, .Standalone, true,
         { i, frame, ids, mut v, mut q => game_logic.run_system(i, frame, ids, mut v, mut q) })?
 }
 
@@ -480,7 +498,7 @@ fn replay(dir: str, filter: str, config: mycelium.engine.RuntimeManifest)
                 if tape.base_snapshot is .Some(base) {
                     snapshot_replay(base, tape, text, config)?
                 } else {
-                    mycelium.engine.replay_tape_with_module_ron(text, config, .Standalone,
+                    mycelium.engine.replay_simulation_tape_with_module_ron(text, config, .Standalone,
                         game_logic.manifest(), true,
                         { i, frame, ids, mut v, mut q => game_logic.run_system(i, frame, ids, mut v, mut q) })?
                 }

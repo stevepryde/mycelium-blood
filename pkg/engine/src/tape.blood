@@ -294,7 +294,7 @@ pub fn replay_tape_with_module_ron(text: str, manifest: RuntimeManifest, role: m
     let rt = Runtime.new(role, move config)
     defer Runtime.release(move rt)
     let _ = rt.apply_module_manifest(module)?
-    replay(mut rt.world, tape, verify_digests, { i, frame, ids, mut v, mut q => run(i, frame, ids, mut v, mut q) })?
+    replay_world(mut rt.world, tape, verify_digests, { i, frame, ids, mut v, mut q => run(i, frame, ids, mut v, mut q) })?
 }
 
 /// The base owns the registered schedule, RNG and simulation role. Detach
@@ -314,10 +314,66 @@ pub fn replay_tape_from_snapshot(text: str, base: mycelium.ecs.WorldSnapshot, ma
     if world.chunk_size() != manifest.chunk_size.to_f32() {
         fail invalid("snapshot chunk size differs from manifest")
     }
-    replay(mut world, tape, verify_digests, { i, frame, ids, mut v, mut q => run(i, frame, ids, mut v, mut q) })?
+    replay_world(mut world, tape, verify_digests, { i, frame, ids, mut v, mut q => run(i, frame, ids, mut v, mut q) })?
 }
 
-priv fn replay(mut world: mycelium.ecs.World, tape: Tape, verify_digests: bool,
+/// Replay a game tape with full `mycelium.sim.Simulation` physics and mover stepping
+/// matching `mycelium.client`, `mycelium.client_dev`, and `mycelium.director`.
+pub fn replay_simulation_tape_with_module_ron(text: str, manifest: RuntimeManifest, role: mycelium.api.SimRole,
+    module: mycelium.api.ModuleManifest, verify_digests: bool,
+    run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ())
+    -> TapeReport fails { Error } {
+    let tape = read_tape(text, false)?
+    let sim = mycelium.sim.Simulation.new(tape.seed, tape.hz, role, manifest.chunk_size.to_f32())
+    defer mycelium.sim.Simulation.release(move sim)
+    let _ = try { sim.world.apply_module_manifest(module)? } catch { cause => fail .Registration { cause } }
+    replay_sim(mut sim, tape, verify_digests, { i, frame, ids, mut v, mut q => run(i, frame, ids, mut v, mut q) })?
+}
+
+pub fn replay_simulation_tape_from_snapshot(text: str, base: mycelium.ecs.WorldSnapshot, manifest: RuntimeManifest,
+    role: mycelium.api.SimRole, verify_digests: bool,
+    run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ())
+    -> TapeReport fails { Error } {
+    let tape = read_tape(text, true)?
+    if base.tick() != tape.start_tick { fail invalid("snapshot tick differs from tape start") }
+    let shared = base.fork()
+    let world = shared.fork_isolated()
+    mycelium.ecs.World.release(move shared)
+    defer mycelium.ecs.World.release(move world)
+    if world.role() != role { fail invalid("snapshot role differs from replay") }
+    if world.tick_hz() != tape.hz { fail invalid("snapshot tick rate differs from tape") }
+    if world.chunk_size() != manifest.chunk_size.to_f32() {
+        fail invalid("snapshot chunk size differs from manifest")
+    }
+    let sim = mycelium.sim.Simulation.new(tape.seed, tape.hz, role, world.chunk_size())
+    defer mycelium.sim.Simulation.release(move sim)
+    std.mem.swap(mut sim.world, mut world)
+    sim.hierarchy.update(mut sim.world, sim.physics.chunk_size)
+    let _ = sim.physics.admit_initial_statics(sim.world, sim.hierarchy)
+    replay_sim(mut sim, tape, verify_digests, { i, frame, ids, mut v, mut q => run(i, frame, ids, mut v, mut q) })?
+}
+
+priv fn feed_tick_inputs(mut world: mycelium.ecs.World, events: Recording, next: u64,
+    mut edge: u64, mut look: u64, mut present: u64) {
+    while edge < events.inputs.len() && events.inputs[edge].tick == next {
+        let x = events.inputs[edge]
+        world.set_action(x.player, mycelium.ecs.Action {
+            hash: mycelium.schema.fnv1a_64(events.names[x.action_id]), held: x.held, value: x.value,
+        })
+        edge += 1
+    }
+    while look < events.aims.len() && events.aims[look].tick == next {
+        let x = events.aims[look]
+        world.set_aim(x.player, canonical_aim(x.yaw, x.pitch))
+        look += 1
+    }
+    while present < events.presentation.len() && events.presentation[present].tick == next {
+        world.set_presentation_input(events.presentation[present].input)
+        present += 1
+    }
+}
+
+priv fn replay_world(mut world: mycelium.ecs.World, tape: Tape, verify_digests: bool,
     run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ())
     -> TapeReport fails { Error } {
     let events = tape.events
@@ -335,22 +391,7 @@ priv fn replay(mut world: mycelium.ecs.World, tape: Tape, verify_digests: bool,
         }
         if tick == tape.end_tick { break }
         let next = tick + 1
-        while edge < events.inputs.len() && events.inputs[edge].tick == next {
-            let x = events.inputs[edge]
-            world.set_action(x.player, mycelium.ecs.Action {
-                hash: mycelium.schema.fnv1a_64(events.names[x.action_id]), held: x.held, value: x.value,
-            })
-            edge += 1
-        }
-        while look < events.aims.len() && events.aims[look].tick == next {
-            let x = events.aims[look]
-            world.set_aim(x.player, canonical_aim(x.yaw, x.pitch))
-            look += 1
-        }
-        while present < events.presentation.len() && events.presentation[present].tick == next {
-            world.set_presentation_input(events.presentation[present].input)
-            present += 1
-        }
+        feed_tick_inputs(mut world, events, next, mut edge, mut look, mut present)
         world.step_with({ i, frame, ids, mut v, mut q => run(i, frame, ids, mut v, mut q) })
         if world.tick() != next { fail invalid("simulation rolled back tick $next") }
     }
@@ -358,4 +399,32 @@ priv fn replay(mut world: mycelium.ecs.World, tape: Tape, verify_digests: bool,
         fail invalid("input outside tape ticks")
     }
     TapeReport { final_tick: world.tick(), final_digest: world.state_digest(), verified_checkpoints: verified }
+}
+
+priv fn replay_sim(mut sim: mycelium.sim.Simulation, tape: Tape, verify_digests: bool,
+    run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ())
+    -> TapeReport fails { Error } {
+    let events = tape.events
+    let edge = 0u64
+    let look = 0u64
+    let present = 0u64
+    let verified = 0u64
+    loop {
+        let tick = sim.world.tick()
+        while verify_digests && verified < tape.checkpoints.len() && tape.checkpoints[verified].tick == tick {
+            let expected = tape.checkpoints[verified].blake3_hex
+            let actual = sim.world.state_digest().to_hex()
+            if !std.text.eq_ignore_ascii_case(expected, actual) { fail .DigestMismatch { tick, expected: expected.clone(), actual } }
+            verified += 1
+        }
+        if tick == tape.end_tick { break }
+        let next = tick + 1
+        feed_tick_inputs(mut sim.world, events, next, mut edge, mut look, mut present)
+        sim.step_tick({ i, frame, ids, mut v, mut q => run(i, frame, ids, mut v, mut q) })
+        if sim.world.tick() != next { fail invalid("simulation rolled back tick $next") }
+    }
+    if edge != events.inputs.len() || look != events.aims.len() || present != events.presentation.len() {
+        fail invalid("input outside tape ticks")
+    }
+    TapeReport { final_tick: sim.world.tick(), final_digest: sim.world.state_digest(), verified_checkpoints: verified }
 }

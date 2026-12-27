@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace myce
+
+// A single authored template lives with the matching engine checkout. Also
+// support the documented out/myce binary when invoked from another directory.
+fn showcase_checkout(cwd:str) -> str needs { std.sys.Fs,std.sys.Env } fails { Error } {
+    if kind("$cwd/examples/showcase/README.md")?.is_some() { return cwd.clone() }
+    if std.os.argv0_bytes() is .Some(arg) {
+        let binary = arg.to_str() ?? ""
+        let file = std.sys.which(binary,.BinaryOnly) ?? binary.clone()
+        if (try resolve(file)) is .Ok(path) {
+            let dir = path.clone()
+            while (try std.path.parent(dir)) is .Ok(parent) {
+                if parent == dir { break }
+                if kind("$parent/examples/showcase/README.md")?.is_some() { return parent.clone() }
+                dir = parent.clone()
+            }
+        }
+    }
+    fail problem("showcase template unavailable. Pass --engine <mycelium-blood checkout>")
+}
+
+// Dry mono, 48 kHz. A short attack and two inharmonic partials give the jump
+// a bell-like transient without baking any directional cues into the asset.
+fn chime() -> Vec<u8> {
+    let wave:Vec<u8> = b"RIFF"
+    let frames = 19200u32
+    wave.push_u32_le(36+frames*2)
+    wave.push_str("WAVEfmt ")
+    for word in [16u32,65537,48000,96000,0x100002] { wave.push_u32_le(word) }
+    wave.push_str("data")
+    wave.push_u32_le(frames*2)
+    for i in 0..frames {
+        let t = i.to_f32()/48000.0
+        let angle = std.f32.TAU*740.0*t
+        let tail = 1.0-t*2.5
+        let gain = std.f32.min(1.0,t*250.0)*tail*tail*tail
+        let sample = gain*(std.f32.sin(angle)+0.28*std.f32.sin(angle*2.03)+0.13*std.f32.sin(angle*3.93))
+        wave.push_u16_le((sample*20000.0).to_i32().to_u16())
+    }
+    move wave
+}
+
+// Revolve a (height, radius) stone-cut profile. Flat normals keep arrises
+// crisp, even on the narrow bands around the capital and crystal girdle.
+struct Cut {
+    positions:Vec<u8> = [], normals:Vec<u8> = [],
+    lower:[f32;3], upper:[f32;3],
+}
+fn Cut.vertex(mut cut:Cut,point:[f32],normal:[f32]) {
+    for i in 0..3 {
+        cut.lower[i] = std.f32.min(cut.lower[i],point[i])
+        cut.upper[i] = std.f32.max(cut.upper[i],point[i])
+        cut.positions.push_u32_le(point[i].to_bits())
+    }
+    for v in normal { cut.normals.push_u32_le(v.to_bits()) }
+}
+fn solid(sides:u64,profile:[(f32,f32)]) -> Vec<u8> {
+    let cut = Cut {lower:[std.f32.MAX;3],upper:[-std.f32.MAX;3]}
+    let step = std.f32.TAU/sides.to_f32()
+    for side in 0..sides {
+        let angle = step*side.to_f32()
+        let (s,c) = std.f32.sin_cos(angle)
+        let (sa,ca) = std.f32.sin_cos(angle-step*0.5)
+        let (sb,cb) = std.f32.sin_cos(angle+step*0.5)
+        for i in 1..profile.len {
+            let (y,r) = profile[i-1]
+            let (top,rim) = profile[i]
+            let dy = top-y
+            let dr = (r-rim)*std.f32.cos(step*0.5)
+            let len = std.f32.sqrt(dy*dy+dr*dr)
+            let normal = [c*dy/len,dr/len,s*dy/len]
+            let a = [ca*r,y,sa*r]
+            let b = [ca*rim,top,sa*rim]
+            let d = [cb*rim,top,sb*rim]
+            if rim > 0.0 {
+                cut.vertex(a,normal)
+                cut.vertex(b,normal)
+                cut.vertex(d,normal)
+            }
+            if r > 0.0 {
+                cut.vertex(a,normal)
+                cut.vertex(d,normal)
+                cut.vertex([cb*r,y,sb*r],normal)
+            }
+        }
+    }
+    let size = cut.positions.len()
+    let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":TOTAL}],
+      "bufferViews":[{"buffer":0,"byteLength":SIZE},{"buffer":0,"byteOffset":SIZE,"byteLength":SIZE}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":COUNT,"type":"VEC3","min":LOWER,"max":UPPER},
+        {"bufferView":1,"componentType":5126,"count":COUNT,"type":"VEC3"}],
+      "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"material":0}]}],
+      "materials":[{"pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":0.65}}]}"#
+        .replace("LOWER","[${cut.lower[0]},${cut.lower[1]},${cut.lower[2]}]").replace("UPPER","[${cut.upper[0]},${cut.upper[1]},${cut.upper[2]}]")
+        .replace("TOTAL","${size*2}").replace("SIZE","$size").replace("COUNT","${size/12}")
+    let bytes:Vec<u8> = b"glTF"
+    for word in [2u32,0,0] { bytes.push_u32_le(word) }
+    bytes.push_str("JSON")
+    bytes.push_str(json)
+    while bytes.len()%4 != 0 { bytes.push(32) }
+    bytes.put_u32_le(12,(bytes.len()-20).to_u32())
+    bytes.push_u32_le((size*2).to_u32())
+    bytes.push_u32_le(0x004e4942)
+    bytes.push_bytes(cut.positions)
+    bytes.push_bytes(cut.normals)
+    bytes.put_u32_le(8,bytes.len().to_u32())
+    move bytes
+}
+
+fn showcase_assets(mut p:ProjectFiles) needs { std.sys.Fs } fails { Error } {
+    p.create_bytes("assets/chime.wav",chime())?
+    p.create_bytes("assets/stone.glb",solid(4,[
+        (-0.5,0.0),(-0.5,0.69),(-0.48,0.707107),(0.48,0.707107),(0.5,0.69),(0.5,0.0)]))?
+    p.create_bytes("assets/pillar.glb",solid(8,[
+        (0.0,0.0),(0.0,0.78),(0.18,0.78),(0.23,0.71),(0.31,0.71),(0.38,0.59),
+        (0.48,0.59),(0.52,0.53),(2.5,0.44),(2.54,0.51),(2.62,0.51),(2.66,0.47),
+        (2.84,0.68),(2.92,0.68),(2.96,0.75),(3.08,0.75),(3.12,0.70),(3.12,0.0)]))?
+    p.create_bytes("assets/prism.glb",solid(8,[
+        (-0.55,0.0),(-0.08,0.36),(0.06,0.36),(0.32,0.22),(0.45,0.0)]))?
+    p.create_bytes("assets/spindle.glb",solid(6,[
+        (-0.88,0.0),(-0.31,0.43),(-0.22,0.43),(-0.16,0.31),(-0.10,0.52),
+        (0.04,0.52),(0.10,0.35),(0.46,0.27),(0.57,0.32),(0.79,0.0)]))?
+}

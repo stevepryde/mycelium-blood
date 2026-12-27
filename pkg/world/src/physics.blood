@@ -91,6 +91,8 @@ pub fn PhysicsPartition.evict_chunk(mut p: PhysicsPartition, chunk: mycelium.sch
     p.chunks.swap(i, p.chunks.len() - 1)
     let _ = p.chunks.try_pop()
     if i < p.chunks.len() { p.residents.insert(p.chunks[i].chunk, i) }
+    p.static_padding = math.Vec3.ZERO
+    for c in p.chunks { p.static_padding = p.static_padding.max(c.overhang) }
     p.bodies.retain { b => b.chunk != chunk }
     p.reindex()
 }
@@ -206,4 +208,30 @@ pub fn PhysicsPartition.sync_dynamic_colliders(mut p: PhysicsPartition, world: m
         p.unlink(p.bodies.len() - 1)
         let _ = p.bodies.try_pop()
     }
+}
+
+// A game can spawn static colliders at startup without a streamed tile.
+// Group those bodies by their normalized centres. Already admitted chunks
+// retain their cooked geometry and ownership metadata.
+pub fn PhysicsPartition.admit_initial_statics(mut p:PhysicsPartition,world:mycelium.ecs.World,hierarchy:HierarchyTransformCache) -> Vec<mycelium.schema.ChunkCoord> {
+    let pending = std.BTreeMap.new<mycelium.schema.ChunkCoord,ChunkPhysicsData>()
+    for bank in [hierarchy.authority.view_of(),hierarchy.local.view_of()] {
+        for slot in bank {
+            let .Some(id) = slot.id.get() else { continue }
+            let .Some(h) = world.header(id) else { continue }
+            if !h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
+            let .Some(b) = entity_body(world,slot,p.chunk_size) else { continue }
+            if p.has_chunk(b.chunk) { continue }
+            let data = pending.remove(b.chunk) ?? ChunkPhysicsData.new(b.chunk)
+            let _ = data.static_primitives.insert(b.collider)
+            data.metadata.insert(b.collider.id,b.owner)
+            pending.insert(b.chunk,move data)
+        }
+    }
+    let admitted = Vec.new<mycelium.schema.ChunkCoord>()
+    while pending.pop_first() is .Some((chunk,data)) {
+        admitted.push(chunk)
+        p.admit_chunk(chunk,move data)
+    }
+    admitted
 }

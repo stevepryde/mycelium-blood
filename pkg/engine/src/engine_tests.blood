@@ -527,3 +527,30 @@ test "raw snapshot restore syncs chunk size and resets rewind history across tim
     assert (try replay_tape_from_snapshot(text, snap, RuntimeManifest { chunk_size: 32 }, .Standalone, false,
         { _, _, _, mut _v, mut _q => {} })) is .Err(.Invalid { .. })
 }
+
+test "Runtime snapshot replay matches Runtime.step_once for moving entities" {
+    let rt = Runtime.new(.Standalone, RuntimeManifest { world_seed: 7, tick_hz: 60, chunk_size: 32 })
+    defer Runtime.release(move rt)
+    let _ = rt.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems: [mycelium.api.SystemDescriptor { slug: "noop" }],
+    })?
+    let e = rt.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let wt_id = rt.world.resolve_id("world_transform3d") ?? { assert false; return }
+    let m_id = rt.world.resolve_id("mover3d") ?? { assert false; return }
+    let wt = [0u8; 52]
+    mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d { position: math.Vec3.new(1.0, 2.0, 3.0) } }.write_bytes(mut wt)
+    assert rt.world.insert_raw(e, wt_id, wt)
+    let m = [0u8; 64]
+    mycelium.api.Mover3d { velocity: math.Vec3.new(4.0, 0.0, 0.0) }.write_bytes(mut m)
+    assert rt.world.insert_raw(e, m_id, m)
+    let snap = rt.world_snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move snap)
+    rt.recording_inputs = true
+    rt.step_once({ _, _, _, mut _v, mut _q => {} })
+    let tape = rt.export_snapshot_tape_ron("mover", "snap.bin", 0, [
+        TapeCheckpoint { tick: 1, blake3_hex: rt.state_digest().to_hex() },
+    ])?
+    let report = replay_tape_from_snapshot(tape, snap, rt.manifest, .Standalone, true,
+        { _, _, _, mut _v, mut _q => {} })?
+    assert report.verified_checkpoints == 1 && report.final_digest == rt.state_digest()
+}

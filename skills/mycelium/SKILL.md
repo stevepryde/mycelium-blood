@@ -9,7 +9,7 @@ Use the matching mycelium-blood checkout. The links here resolve from its `skill
 
 ## Start or attach
 
-1. Read the game’s `AGENTS.md` and `world.annotations.json` if present. For a new game, follow the [CLI guide](../../docs/README.md). Build `myce` in the engine with `blood build myce.main -o out/myce` after creating `out/`. Put that directory on PATH. Run `myce new <dir> --engine <checkout>` or `myce init` in the intended directory. For an existing project, `init` refreshes integrations.
+1. Read the game’s `AGENTS.md` and `world.annotations.json` if present. For a new game, follow the [CLI guide](../../docs/README.md). Build `myce` in the engine with `blood build myce.main -o out/myce` after creating `out/`. Put that directory on PATH. Run `myce new <dir> --engine <checkout>` or `myce init` in the intended directory. Use `myce new <dir> --showcase` from the engine root for the lit courtyard, movement probe and replay. For an existing project, `init` refreshes integrations.
 2. Run `myce status` at the game root. Reuse the reported host. Choose `myce dev` for native, `myce dev --headless` for offscreen GPU work, `myce dev --web --no-open` for a browser URL or `myce dev --host-only` to supervise roles explicitly. Match the endpoint to `.mcp.json`.
 3. Call `list_annotations`, `list_processes` and `build_status`. Select the intended `process`. For a queued instruction, report `working` with `update_annotation` and its current revision. Re-read after a conflict. Preserve human wording and anchors. Use `reply` and `needs_input` for a material blocker.
 

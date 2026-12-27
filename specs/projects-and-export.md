@@ -40,11 +40,12 @@ my-game/
 
 - **PROJ-1 — Version-Pinned Dev Host Delegation.** Running `myce dev` (or bare `myce`) inside a game repo builds and executes `shells/dev` so the MCP server, asset compiler, and `LogicVTable` ABI always match the exact `mycelium-blood` revision pinned in `package.lock`.
 - **PROJ-2 — Non-Interactive Agent & CI Subcommands.**
-  - `myce new <dir> [--engine <url|path>] [--port <n>] [--2d]` scaffolds a complete Blood workspace copying the engine's pinned `sgl-blood` revision.
-  - `myce init [dir]` initializes or refreshes the marked Mycelium section in `AGENTS.md`, `.mcp.json`, `CLAUDE.md`, and `.gitignore` idempotently while preserving user files.
+  - `myce new <dir> [--engine <url|path>] [--port <n>] [--2d | --showcase]` scaffolds a complete Blood workspace copying the engine's pinned `sgl-blood` revision.
+  - `myce init [dir] [--2d | --showcase]` initializes or refreshes the marked Mycelium section in `AGENTS.md`, `.mcp.json`, `CLAUDE.md`, and `.gitignore` idempotently while preserving user files.
   - `myce dev [--web | --host-only] [--headless] [--port <n>] [--no-open]` starts or reuses the checkout's background `mycelium.dev` supervisor and game process. The native game normally opens a resizable window. `--headless` or `MYCELIUM_HEADLESS=1` renders to an offscreen texture on the same GPU. The dev client connects to the control WebSocket, runs the Director tools and hot reload, and services both experiment lanes. `--host-only` runs the supervisor without starting a game.
   - `myce status` and `myce stop` inspect or stop only this checkout's supervised session without invoking a rebuild.
   - `myce gen` scans [game declarations](ecs-and-hot-reload.md#game-declarations-and-generated-registration) and updates the manifest, row codecs, static dispatch and native hot bridge. It replaces only changed files by atomic rename. `myce gen --check` exits nonzero for missing or stale output without writing. With no directives, manual projects keep their registration and bridge. If either the manifest or the hot adapter still carries the generator header, removing the final directive generates an empty registration.
+  - `--showcase` installs the authored Lantern Court content from `examples/showcase/` and generates its GLB and WAV assets at creation time.
   - `myce new` includes generated files. Generation runs before `dev`, `check`, `test`, `audit` and `export`, and before live native and browser builds. Generation errors appear in build diagnostics and preserve the active generation. The hot package alone uses the task scheduler and native shim for these callbacks. Release targets use the pure `game_logic` package.
   - `myce check` runs `blood check` + `blood lint`, validates `game_logic` dependency boundaries (`ARCH-2`), parses all `.ron` files against registered schemas, and validates `.wgsl` shaders.
   - `myce test [filter]` runs `blood test` + replays all `tapes/*.tape.ron` digest checks headlessly.

@@ -28,11 +28,13 @@ myce status
 
 For native GPU builds, including native headless sessions, set `SGL_BLOOD_DIR` to the matching sgl-blood checkout or `BLOOD_CC` to its `scripts/sgl-cc`. The web shader validator also needs the checkout, discoverable through either path. Use `myce dev` from the game to attach and launch standalone. Read the reported URL, especially after a port override.
 
+Run `myce new <dir> --showcase` or `myce init --showcase` for the [playable courtyard](../examples/showcase/README.md). Use the engine root or pass `--engine <checkout>`.
+
 ## CLI
 
 ```text
-myce new <dir> [--engine <url|path>] [--port <n>] [--2d]
-myce init [dir] [--engine <url|path>] [--port <n>] [--2d]
+myce new <dir> [--engine <url|path>] [--port <n>] [--2d | --showcase]
+myce init [dir] [--engine <url|path>] [--port <n>] [--2d | --showcase]
 myce [dev] [--web | --host-only] [--headless] [--port <n>] [--no-open]
 myce status
 myce stop
