@@ -210,7 +210,7 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `ParticleBurst3d` | `particle_burst3d` | Set `pool_tag`, positive `count`, `velocity` and nonnegative `spread`. Change `serial` for each burst. |
 | `FogField3d` | `fog_field3d` | Local box with full `size`, `density`, `albedo`, linear `emission`, `edge_fade`, `pattern`, `seed` and `phase`. |
 | `AnimationState3d` | `animation_state3d` | Two ordered `AnimationLayer3d` values per rigged mesh. Use `play_clip_name(mut commands,"idle",true)` or `play_clip(symbol,true)`, then `state.step(dt)` each tick. |
-| `BonePose3d` | `bone_pose3d` | Bit i in `mask` selects local GLB node i in `rotations` (0–31). `weight` blends the override after the clips. |
+| `BonePose3d` | `bone_pose3d` | Bit i in `mask` selects local GLB node i in `rotations` (0–31). Independently, set `translation_node` to any source node index and `translation` to its absolute position in parent space. The default −1 disables translation. `weight` blends both overrides after the clips. |
 | `BoneAttachment3d` | `bone_attachment3d` | Place on a child mesh. Set `parent_entity` with `mycelium.schema.PodEntityId.some(parent)`, plus an interned `bone_name` or zero-based `bone_index`. |
 | `DirectionalLight3d` | `directional_light3d` | Orient via pose. Set `color`, `illuminance`, `shadow_distance` and `shadow_cascades`. |
 | `PointSpotLight3d` | `light3d` | `shape` 0 point, 1 spot, 2 rectangle. Use `intensity`, `range`, `inner_angle_deg` / `outer_angle_deg` or `rect_size`. |

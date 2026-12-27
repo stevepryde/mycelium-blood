@@ -145,15 +145,57 @@ test "sound envelope rejects malformed batches atomically and rejects replay and
     assert before == c.sim.world.state_digest()
 }
 
-fn put_rig(mut w: mycelium.ecs.World, id: mycelium.schema.EntityId, weight: f32) {
-    let bytes = [0u8;520]
-    mycelium.api.BonePose3d { mask: 4, weight }.write_bytes(mut bytes)
+fn put_rig(mut w: mycelium.ecs.World, id: mycelium.schema.EntityId, weight: f32,
+    translation_node: i32 = -1, translation: math.Vec3 = math.Vec3.ZERO) {
+    let bytes = [0u8;536]
+    mycelium.api.BonePose3d { mask: 4, weight, translation_node, translation }.write_bytes(mut bytes)
     store(mut w,id,"bone_pose3d",bytes)
 }
 fn rig(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> Option<mycelium.api.BonePose3d> {
-    let bytes = [0u8;520]
+    let bytes = [0u8;536]
     if !w.read_raw(id,w.resolve_id("bone_pose3d") ?? return .None,mut bytes) { return .None }
     .Some(mycelium.api.BonePose3d.read_bytes(bytes))
+}
+
+test "remote avatar translations switch nodes and turn off on the delayed sample tick" {
+    let (a,x) = sgl.net.memory_duplex()
+    let (b,y) = sgl.net.memory_duplex()
+    defer a.release()
+    defer b.release()
+    defer x.release()
+    defer y.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let viewer = NetClient.new(1,60,16.0,ClientHello {})
+    let owner = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer viewer.release()
+    defer owner.release()
+    let roots = Map.new<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>()
+    let bones = Map.new<mycelium.schema.EntityId,mycelium.api.BonePose3d>()
+    viewer.poll_and_step(mut a,0,PlayerInputFrame {},{ _,_,_,_,_ => })
+    owner.poll_and_step(mut b,0,PlayerInputFrame {},{ _,_,_,_,_ => })
+    for tick in 1..7u64 {
+        s.poll_source(1,mut x,tick)
+        s.poll_source(2,mut y,tick)
+        let avatar = s.avatar(2).get()?
+        if tick == 1 { put_rig(mut s.sim.world,avatar,1.0,42,math.Vec3.X) }
+        if tick == 2 { put_rig(mut s.sim.world,avatar,1.0,42,math.Vec3.new(5.0,0.0,0.0)) }
+        if tick == 3 { put_rig(mut s.sim.world,avatar,1.0,0,math.Vec3.Y) }
+        if tick == 4 { put_rig(mut s.sim.world,avatar,1.0) }
+        s.step({ _,_,_,_,_ => })
+        s.flush_source(1,mut x,tick)
+        s.flush_source(2,mut y,tick)
+        viewer.poll_and_step(mut a,tick,PlayerInputFrame {},{ _,_,_,_,_ => })
+        owner.poll_and_step(mut b,tick,PlayerInputFrame {},{ _,_,_,_,_ => })
+        if tick < 3 { continue }
+        assert rig(owner.sim.world,owner.avatar().get()?) == rig(s.sim.world,avatar)
+        viewer.sample_remote_poses(0.25,mut roots,mut bones)
+        let sampled = bones.lookup(viewer.local_entity(avatar).get()?).get()?
+        if tick == 3 { assert sampled.translation_node == 42 && sampled.translation == math.Vec3.new(2.0,0.0,0.0) }
+        if tick == 4 { assert sampled.translation_node == 42 && sampled.translation == math.Vec3.new(5.0,0.0,0.0) }
+        if tick == 5 { assert sampled.translation_node == 0 && sampled.translation == math.Vec3.Y }
+        if tick == 6 { assert sampled.translation_node == -1 }
+    }
 }
 
 test "one reliable slot makes progress on both continuous sound and oversized poses" {
@@ -188,7 +230,7 @@ fn media_tick(mut s: NetServer, mut c: NetClient, mut server: sgl.net.MemoryServ
     s.poll_source(0,mut server,tick)
     let avatar = s.avatar(1) ?? return
     let weight = tick.to_f32()/512.0
-    put_rig(mut s.sim.world,a,weight)
+    put_rig(mut s.sim.world,a,weight,0,math.Vec3.new(0.0,tick.to_f32(),0.0))
     put_rig(mut s.sim.world,b,1.0-weight)
     // The avatar's transform and rig together exceed the fast packet budget.
     set_pose(mut s.sim.world,avatar,mycelium.api.WorldTransform3d {
@@ -215,7 +257,8 @@ test "mixed reliable rigs cues and budgeted deltas converge across replay withou
     let (client,server) = sgl.net.memory_duplex()
     defer client.release()
     defer server.release()
-    let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 570 } })
+    // Fit a rig-only delta while sending the avatar's rig and root reliably.
+    let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 580 } })
     let c = NetClient.new(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
@@ -242,6 +285,7 @@ test "mixed reliable rigs cues and budgeted deltas converge across replay withou
     let local_b = c.local_entity(b).get()?
     let own = c.avatar().get()?
     assert display.lookup(local_a).get()?.weight == 318.5/512.0
+    assert display.lookup(local_a).get()?.translation == math.Vec3.new(0.0,318.5,0.0)
     assert display.lookup(local_b).get()?.weight == 1.0-318.5/512.0
     assert !display.contains(own)
     assert pose_of(c.sim.world,own).local.position.x == 0.0
