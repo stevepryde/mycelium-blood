@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+// Query inside Gameplay, before the Physics barrier could repair stale state.
+fn first_hit(mut s:Simulation) -> f32 {
+    let distance = -1.0f32
+    s.step_tick({ _,_,ctx,_,_ =>
+        let origin = mycelium.api.WorldPos3d {local:math.Vec3.new(0.0,2.0,2.0)}
+        provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+            let hit = mycelium.api.Spatial.raycast3d(origin,math.Vec3.X,15.0,mycelium.api.LAYER_ALL,.None)
+            distance = if hit is .Some(h) { h.distance } else { 0.0 }
+        }
+    })
+    distance
+}
+
+test "first gameplay query sees direct writes, checkpoints, partition edits, restores and swaps" {
+    let s = basic()
+    defer s.release()
+    gameplay(mut s)
+    let id = solid(mut s.world,math.Vec3.splat(2.0),math.Vec3.splat(0.5))
+    s.checkpoint()
+    assert first_hit(mut s) == 1.5
+    let snap = s.world.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move snap)
+    s.world.visit({ mut v,mut q => change_pose(mut v,mut q,id,math.Vec3.X.scale(3.0),math.Quat.IDENTITY) })
+    assert first_hit(mut s) == 4.5
+    s.world.visit({ mut v,_ =>
+        let .Some(cid) = v.component_id("world_transform3d") else { assert false; return }
+        v.write_pages(cid,{ _,mut bytes =>
+            mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(8.0,2.0,2.0)}.write_bytes(mut bytes)
+        })
+    })
+    assert first_hit(mut s) == 7.5
+    s.physics.remove_dynamic(id)
+    assert first_hit(mut s) == 7.5
+    s.world.restore(snap)
+    assert first_hit(mut s) == 1.5
+    set_pose(mut s.world,id,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(10.0,2.0,2.0)})
+    s.checkpoint()
+    assert first_hit(mut s) == 9.5
+    let other = s.fork()
+    defer other.release()
+    assert other.world.despawn(id)
+    other.sync_spatial()
+    other.checkpoint()
+    std.mem.swap(mut other.world,mut s.world)
+    assert first_hit(mut s) == 0.0 && first_hit(mut other) == 9.5
+}
+
+test "batched ticks match forced spatial rebuilds bit for bit across edits and collisions" {
+    let s = basic()
+    defer s.release()
+    let player = actor(mut s.world,math.Vec3.new(1.0,2.0,2.0),math.Vec3.X.scale(30.0))
+    let wall = solid(mut s.world,math.Vec3.new(12.0,2.0,2.0),math.Vec3.new(0.5,2.0,2.0))
+    let reference = s.fork()
+    defer reference.release()
+    for batch in 0..5 {
+        if batch == 1 {
+            let pose = mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(5.0,2.0,2.0)}
+            set_pose(mut s.world,wall,pose)
+            set_pose(mut reference.world,wall,pose)
+        }
+        if batch == 3 { assert s.world.despawn(wall) && reference.world.despawn(wall) }
+        assert s.advance(4.0/60.0,{ _,_,_,_,_ => }) == 4
+        for _ in 0..4 {
+            reference.physics.remove_dynamic(player)
+            reference.physics.remove_dynamic(wall)
+            reference.sync_spatial()
+            idle(mut reference)
+        }
+        assert s.world.state_digest() == reference.world.state_digest()
+        if batch == 1 { assert pose_of(s.world,player).local.position.x < 4.5 }
+    }
+}

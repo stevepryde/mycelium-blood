@@ -14,7 +14,7 @@ pub linear struct Session {
     pub input: mycelium.render.InputBridge,
     pub audio: mycelium.render.AudioBridge = mycelium.render.AudioBridge.offline(),
     pub audio_preloads_per_frame: u64 = 24,
-    pub size: [u32; 2], pub request_timing:bool = true,
+    pub size: [u32; 2], pub scale_factor: f32 = 1.0, pub request_timing:bool = true,
     pub network_player: Option<u32> = .None,
     priv player_id: u32, priv headless: bool, priv retry_seconds: f64,
     priv audio_output: Option<sgl.audio.Output> = .None,
@@ -36,11 +36,12 @@ pub fn Session.new(gpu: sgl.r3d.UploadContext, config: Config) -> Session
     let sim = mycelium.sim.Simulation.with_header(config.seed, config.tick_hz, .Standalone, config.chunk_size,config.header)
     errdefer mycelium.sim.Simulation.release(move sim)
     sim.clock = clock
-    let bridge = try { mycelium.render.gpu.RenderBridge.new(gpu, config.format, config.size, config.graphics)? }
+    let scale_factor = mycelium.render.gpu.display_scale(config.scale_factor)
+    let bridge = try { mycelium.render.gpu.RenderBridge.new(gpu, config.format, config.size, config.graphics, scale_factor)? }
         catch { e => fail .Scene(e) }
     Session {
         sim: move sim, reset_clock: clock, input: move input, bridge: move bridge,
-        size: config.size, player_id: config.player_id, headless: config.headless,
+        size: config.size, scale_factor, player_id: config.player_id, headless: config.headless,
         retry_seconds: config.audio_retry_seconds, setup_tick: config.setup_tick,
     }
 }
@@ -90,9 +91,10 @@ pub fn Session.handle_event(mut s: Session, event: Event, bind_world: bool = tru
             return s.input.button(.MouseButton { token }, down)
         }
         .Scroll { .. } | .Text { .. } => return false
-        .Resize { width, height } => {
+        .Resize { width, height, scale_factor } => {
             if width == 0 || height == 0 { return false }
             s.size = [width, height]
+            s.scale_factor = mycelium.render.gpu.display_scale(scale_factor)
             s.request_timing = true
         }
         .Focus { focused } => {
@@ -277,11 +279,13 @@ pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMe
     let visible = if chunks.is_empty() { source.visual_meshes.view_of() } else { chunks }
 
     if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
+    let picking = options.picking && !live_load
     let render = mycelium.render.gpu.Frame {
-        encoder: frame.encoder, target: frame.target, loading_gate: s.loading_gate, audio,
+        encoder: frame.encoder, target: frame.target, scale_factor: if picking { 1.0 } else { s.scale_factor },
+        loading_gate: s.loading_gate, audio,
         pending_chunks:if chunks.is_empty() { source.visual_pending() } else { 0 },
         hide_hud:options.hide_hud && !live_load,hover:if live_load { .None } else { options.hover },
-        director:if live_load { .None } else { camera.clone() }, picking:options.picking && !live_load, camera2d: frame.camera2d, frame_time_ms: dt.to_f32() * 1000.0,
+        director:if live_load { .None } else { camera.clone() }, picking, camera2d: frame.camera2d, frame_time_ms: dt.to_f32() * 1000.0,
         elapsed_seconds: if frame.elapsed_seconds.to_f32().is_finite() && frame.elapsed_seconds >= 0.0 {
             frame.elapsed_seconds
         } else { 0.0 },

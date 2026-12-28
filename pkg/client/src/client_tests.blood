@@ -575,3 +575,51 @@ test "malformed and missing kit textures do not hold the scene loading gate" {
         }
     }
 }
+
+test "display changes resize scene depth without scaling HUD input or pointer coordinates" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let c = config()
+        c.graphics.preset = .High
+        c.scale_factor = 2.0
+        let s = Session.new(gpu(), c)?
+        defer s.release()
+        assert encode(mut s, 0.0)? == .LoadingGate
+        assert encode(mut s, 0.0)? == .Rendered && s.settle_frame(true)
+        assert s.bridge.diagnostic_target(0,.Depth) is .Some(target) && target.size == [56;2]
+        let f = frame(0.0)
+        f.target.size = [128,64]
+        s.apply_events([.Resize {width:128,height:64,scale_factor:32.0}],.None,0.0)
+        assert s.scale_factor == 8.0
+        for scale_factor in [1.0f32,2.0,0.5,std.f32.NAN,std.f32.INFINITY] {
+            assert s.encode_frame([.Resize {width:128,height:64,scale_factor},
+                .PointerMove {x:119.0,y:61.0,dx:1.0,dy:1.0}],.None,[],f,{ _,_,_,_,_ => })? == .Rendered
+            assert s.settle_frame(true)
+            let expected = if scale_factor == 2.0 { [112u32,56] } else { [128u32,64] }
+            assert s.bridge.diagnostic_target(0,.Depth) is .Some(target) && target.size == expected
+            let input = s.sim.world.input().presentation
+            assert input.viewport_size == math.Vec2.new(128.0,64.0) && input.cursor_position == math.Vec2.new(119.0,61.0)
+        }
+    }
+}
+
+test "acquired surface reconciles a 2x to 1x to 2x round trip before input" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let c = config()
+        c.scale_factor = 2.0
+        let s = Session.new(gpu(),c)?
+        defer s.release()
+        let events:Vec<Event> = [.Resize {width:32,height:32,scale_factor:1.0},
+            .PointerMove {x:60.0,y:40.0,dx:1.0,dy:0.0}]
+        s.reconcile_surface(mut events,[64,64],2.0)
+        s.apply_events(events,.None,0.0)
+        assert s.scale_factor == 2.0 && s.size == [64,64]
+        let input = s.sim.world.input().presentation
+        assert input.viewport_size == math.Vec2.new(64.0,64.0) && input.cursor_position == math.Vec2.new(60.0,40.0)
+        events.clear()
+        s.reconcile_surface(mut events,[64,64],1.0)
+        s.apply_events(events,.None,0.0)
+        assert s.scale_factor == 1.0
+    }
+}

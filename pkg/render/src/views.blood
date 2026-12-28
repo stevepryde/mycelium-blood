@@ -8,7 +8,12 @@ struct AgentSlot {
 pub struct AgentView {
     pub camera:Camera3d, pub target:sgl.r3d.ViewTarget, pub active:bool = true,
 }
+pub fn display_scale(scale:f32) -> f32 {
+    if scale.is_finite() { std.num.clamp(scale,1.0,8.0) } else { 1.0 }
+}
 pub struct Frame {
+    // Only the primary 3D scene follows the display. HUD and input stay in backing pixels.
+    pub scale_factor:f32 = 1.0,
     pub pending_chunks:u64 = 0,
     pub audio:mycelium.render.AudioPreloads = mycelium.render.AudioPreloads {},
     pub encoder:u64, pub target:sgl.r3d.ViewTarget, pub director:Option<Camera3d> = .None,
@@ -41,15 +46,15 @@ fn lens(c:Camera3d,origin:mycelium.schema.ChunkCoord,size:f32,viewport:[u32;2]) 
     let view = math.Mat4.from_scale_rotation_translation(math.Vec3.ONE,rotation,rotation.mul_vec3(eye.scale(-1.0)))
     sgl.r3d.Camera {eye,view,projection}
 }
-fn new_view(renderer:sgl.r3d.Renderer, target:sgl.r3d.ViewTarget, settings:sgl.r3d.Settings) -> sgl.r3d.ViewFrame needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let v = sgl.r3d.View.new(renderer,renderer.gpu,target.format,target.size,1.0,settings)?
+fn new_view(renderer:sgl.r3d.Renderer, target:sgl.r3d.ViewTarget, settings:sgl.r3d.Settings, scale_factor:f32 = 1.0) -> sgl.r3d.ViewFrame needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let v = sgl.r3d.View.new(renderer,renderer.gpu,target.format,target.size,display_scale(scale_factor),settings)?
     let camera = lens(Camera3d {},mycelium.schema.ChunkCoord.ZERO,32.0,target.size)
     sgl.r3d.ViewFrame.new(move v,sgl.r3d.FrameInput.new(move camera),settings,.External(sgl.r3d.PostOutput.texture(target)))
 }
 fn configure(mut v:sgl.r3d.ViewFrame, target:sgl.r3d.ViewTarget, camera:Camera3d, origin:mycelium.schema.ChunkCoord,
-    size:f32, lighting:ProbeLighting, frame:Frame, settings:sgl.r3d.Settings, cut:bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    size:f32, lighting:ProbeLighting, frame:Frame, settings:sgl.r3d.Settings, cut:bool, scale_factor:f32 = 1.0) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     v.view.set_output_format(target.format)?
-    v.view.resize(target.size,1.0,settings)?
+    v.view.resize(target.size,display_scale(scale_factor),settings)?
     if cut { v.view.reset_history() }
     let input = sgl.r3d.FrameInput.new(lens(camera,origin,size,target.size))
     input.camera_cut = cut
@@ -79,7 +84,9 @@ fn RenderBridge.configure_views(mut b:RenderBridge,f:Presentation,frame:Frame,ag
     b.director = is_director
     if primary.lens.camera_cut { b.cut_tick = .Some(f.tick) }
     let lighting = b.resolve_lighting(f,settings)
-    configure(mut b.views[0],target,primary,b.render_origin_chunk,f.size,lighting,frame,settings,b.cut)?
+    // Pick coordinates and the diagnostic projection must share the exact output grid.
+    let scale = if frame.picking { 1.0 } else { frame.scale_factor }
+    configure(mut b.views[0],target,primary,b.render_origin_chunk,f.size,lighting,frame,settings,b.cut,scale)?
     if (frame.picking || is_director) && frame.hover is .Some(hit) {
         let outline = b.highlight(hit)?
         b.views[0].input.outline = outline

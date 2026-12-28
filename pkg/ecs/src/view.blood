@@ -8,7 +8,7 @@ pub struct SystemView {
     priv domain: mycelium.api.SystemDomain = .Authority, priv role: mycelium.api.SimRole,
     priv phase: mycelium.api.SystemPhase, priv system: str = "",
     priv predicted_rng: sgl.core.SplitMix64 = sgl.core.SplitMix64.new(0),
-    priv write_faulted: bool = false,
+    priv write_faulted: bool = false, priv wrote_pages: bool = false,
 }
 /// A direct visit has no tick transaction. Restore a snapshot or repair the
 /// column before continuing if a callback left a unique page invalid.
@@ -65,6 +65,7 @@ impl mycelium.api.WorldView for SystemView {
             for j in 0..t.pages.len() {
                 let old = t.pages[j].value.to_u64()
                 if w.domain == .Presentation && !w.pools.pages.pages[old].entities.any({ e => e.is_local() }) { continue }
+                w.wrote_pages = true
                 w.pools.pages.ensure_unique(mut t.pages[j])
                 let index = t.pages[j].value.to_u64()
                 let n = w.pools.pages.pages[index].entities.len()
@@ -260,9 +261,14 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
 /// dispatch, as sibling forks share the pool until this call returns.
 pub fn World.visit(mut w: World, visit: (mut SystemView, mut CommandBuffer) -> ()) {
     let phase = w.visit_phase
+    let changed = false
     w.edit({ mut p, mut s, mut trace =>
-        let _ = s.dispatch(mut p, mut trace, phase, false, false, false, { _, _, _, mut v, mut q => visit(mut v, mut q) })
+        let _ = s.dispatch(mut p, mut trace, phase, false, false, false, { _, _, _, mut v, mut q =>
+            visit(mut v, mut q)
+            changed = v.wrote_pages || !q.list.items.is_empty()
+        })
     })
+    if changed { w.spatial_sync = .None }
 }
 /// Static adapters that own their world and queue can move the two arguments
 /// into their game, dispatch run_system, then move both fields back.
@@ -291,6 +297,7 @@ pub fn World.step_with_hooks(mut w: World,
 pub fn World.step_with_context<C>(mut w: World, mut context: C,
     run: (C, u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> (),
     physics: (mut C, mut World) -> bool, post_validate: (mut World) -> bool, clear_aim: bool) {
+    w.spatial_sync = .None
     w.committed.clear()
     w.load_requested = false
     let load_requested = false

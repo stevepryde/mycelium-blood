@@ -29,6 +29,9 @@ pub struct ChunkPhysicsData {
 pub fn ChunkPhysicsData.new(chunk: mycelium.schema.ChunkCoord) -> ChunkPhysicsData { ChunkPhysicsData { chunk } }
 
 struct DynamicBody {
+    // Only a body built from ECS rows is reusable. Platform velocity and
+    // soft-push overrides replace the whole body and clear this source.
+    source: Option<BodySource> = .None,
     chunk: mycelium.schema.ChunkCoord, collider: sgl.physics.Collider<math.Vec3>, owner: ColliderOwner, next: u64 = 0,
 }
 @derive(Copy, Eq, Hash)
@@ -39,6 +42,7 @@ fn bucket(chunk: mycelium.schema.ChunkCoord, v: math.Vec3) -> BucketKey {
 }
 pub struct PhysicsPartition {
     pub chunk_size: f32,
+    spatial_sync: Option<u64> = .None,
     priv nav_dirty: Vec<mycelium.schema.ChunkCoord> = [],
     priv chunks: Vec<ChunkPhysicsData> = [],
     priv residents: Map<mycelium.schema.ChunkCoord, u64> = Map.new<mycelium.schema.ChunkCoord, u64>(),
@@ -60,6 +64,7 @@ fn visit_primitives(source: sgl.physics.ColliderSet<math.Vec3>, lo: math.Vec3, h
     try { source.colliders_near(lo, hi, visit)? } catch { _ => { assert false } }
 }
 pub fn PhysicsPartition.admit_chunk(mut p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord, move data: ChunkPhysicsData) {
+    p.spatial_sync = .None
     assert data.chunk == chunk
     if p.has_chunk(chunk) || data.has_geometry() { p.dirty_nav(chunk) }
     let half = math.Vec3.splat(p.chunk_size * 0.5)
@@ -95,6 +100,7 @@ pub fn PhysicsPartition.admit_chunk(mut p: PhysicsPartition, chunk: mycelium.sch
     p.chunks.push(move data)
 }
 pub fn PhysicsPartition.evict_chunk(mut p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord) {
+    p.spatial_sync = .None
     let .Some(i) = p.residents.remove(chunk) else { return }
     p.dirty_nav(chunk)
     p.chunks.swap(i, p.chunks.len() - 1)
@@ -152,6 +158,7 @@ fn PhysicsPartition.write_body(mut p: PhysicsPartition, i: u64, move b: DynamicB
     p.link(i)
 }
 pub fn PhysicsPartition.remove_dynamic(mut p: PhysicsPartition, entity: mycelium.schema.EntityId) {
+    p.spatial_sync = .None
     for i in 0..p.bodies.len() {
         if p.bodies[i].owner.entity != .Some(entity) { continue }
         p.unlink(i)
@@ -162,6 +169,7 @@ pub fn PhysicsPartition.remove_dynamic(mut p: PhysicsPartition, entity: mycelium
     }
 }
 pub fn PhysicsPartition.upsert_dynamic(mut p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord, collider: sgl.physics.Collider<math.Vec3>, entity: mycelium.schema.EntityId, lineage: mycelium.schema.LineageId) {
+    p.spatial_sync = .None
     let index = p.bodies.len()
     for i in 0..p.bodies.len() {
         if p.bodies[i].owner.entity == .Some(entity) { index = i; break }
@@ -170,7 +178,9 @@ pub fn PhysicsPartition.upsert_dynamic(mut p: PhysicsPartition, chunk: mycelium.
     p.write_body(index, DynamicBody { chunk: pos.chunk, collider: sgl.physics.Collider { position: pos.local, ..collider }, owner: ColliderOwner { entity: .Some(entity), lineage } })
 }
 fn read_mover(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> Option<mycelium.api.Mover3d> {
-    let cid = w.resolve_id("mover3d")?
+    read_mover_row(w, id, w.resolve_id("mover3d")?)
+}
+fn read_mover_row(w: mycelium.ecs.World, id: mycelium.schema.EntityId, cid: mycelium.schema.ComponentId) -> Option<mycelium.api.Mover3d> {
     let bytes = [0u8; 72]
     if w.read_raw(id, cid, mut bytes) { .Some(mycelium.api.Mover3d.read_bytes(bytes)) } else { .None }
 }
@@ -180,14 +190,18 @@ struct BodySource {
     center: mycelium.api.WorldPos3d, matrix: math.Mat4, scale: math.Vec3,
     collider: mycelium.api.Collider3d, velocity: math.Vec3,
 }
-fn body_source(w: mycelium.ecs.World, slot: PoseSlot, size: f32) -> Option<BodySource> {
-    let id = slot.id.get()?
-    let h = w.header(id)?
+@derive(Copy)
+struct BodyColumns { mover: Option<mycelium.schema.ComponentId>, collider: Option<mycelium.schema.ComponentId> }
+fn body_columns(w: mycelium.ecs.World) -> BodyColumns {
+    BodyColumns { mover:w.resolve_id("mover3d"), collider:w.resolve_id("collider3d") }
+}
+fn body_source(w: mycelium.ecs.World, slot: PoseSlot, size: f32, columns: BodyColumns,
+    id: mycelium.schema.EntityId, h: mycelium.ecs.Header) -> Option<BodySource> {
     if !slot.pose.valid || !h.flags.contains(mycelium.schema.EntityFlags.ENABLED) { return .None }
-    let mover = read_mover(w, id)
+    let mover: Option<mycelium.api.Mover3d> = if columns.mover is .Some(mid) { read_mover_row(w, id, mid) } else { .None }
     let bytes = [0u8; 64]
     let c = mycelium.api.Collider3d {}
-    if w.read_raw(id, w.resolve_id("collider3d")?, mut bytes) {
+    if w.read_raw(id, columns.collider?, mut bytes) {
         c = mycelium.api.Collider3d.read_bytes(bytes)
         if !c.active { return .None }
     } else if mover is .Some(m) {
@@ -198,7 +212,8 @@ fn body_source(w: mycelium.ecs.World, slot: PoseSlot, size: f32) -> Option<BodyS
         collider:c, velocity:if mover is .Some(m) { m.velocity } else { math.Vec3.ZERO } })
 }
 fn entity_body(w: mycelium.ecs.World, slot: PoseSlot, size: f32) -> Option<DynamicBody> {
-    let source = body_source(w, slot, size)?
+    let id = slot.id.get()?
+    let source = body_source(w, slot, size, body_columns(w), id, w.header(id)?)?
     source.body()
 }
 fn BodySource.body(src: BodySource) -> Option<DynamicBody> {
@@ -215,16 +230,23 @@ fn BodySource.body(src: BodySource) -> Option<DynamicBody> {
     .Some(DynamicBody { chunk: src.center.chunk, collider: col, owner: ColliderOwner { entity: .Some(src.id), lineage: src.lineage } })
 }
 pub fn PhysicsPartition.sync_dynamic_colliders(mut p: PhysicsPartition, world: mycelium.ecs.World, hierarchy: HierarchyTransformCache) {
+    p.spatial_sync = .None
     let written = 0u64
+    let columns = body_columns(world)
     for bank in [hierarchy.authority.view_of(), hierarchy.local.view_of()] {
         for slot in bank {
             let .Some(id) = slot.id.get() else { continue }
             let .Some(h) = world.header(id) else { continue }
             if h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
-            if entity_body(world, slot, p.chunk_size) is .Some(b) {
-                p.write_body(written, move b)
+            let .Some(src) = body_source(world, slot, p.chunk_size, columns, id, h) else { continue }
+            if written < p.bodies.len() && p.bodies[written].source is .Some(old) && old == src {
                 written += 1
+                continue
             }
+            let .Some(b) = src.body() else { continue }
+            b.source = .Some(move src)
+            p.write_body(written, move b)
+            written += 1
         }
     }
     while p.bodies.len() > written {
@@ -246,13 +268,15 @@ fn ChunkPhysicsData.observe(mut data: ChunkPhysicsData, move source: BodySource)
     data.seen += 1
 }
 pub fn PhysicsPartition.sync_statics(mut p: PhysicsPartition, world: mycelium.ecs.World, hierarchy: HierarchyTransformCache) {
+    p.spatial_sync = .None
     for data in mut p.chunks { data.seen = 0 }
+    let columns = body_columns(world)
     for bank in [hierarchy.authority.view_of(), hierarchy.local.view_of()] {
         for slot in bank {
             let .Some(id) = slot.id.get() else { continue }
             let .Some(h) = world.header(id) else { continue }
             if !h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
-            let .Some(src) = body_source(world, slot, p.chunk_size) else { continue }
+            let .Some(src) = body_source(world, slot, p.chunk_size, columns, id, h) else { continue }
             let chunk = src.center.chunk
             let i = p.residents.lookup(chunk) ?? p.chunks.len()
             if i == p.chunks.len() {

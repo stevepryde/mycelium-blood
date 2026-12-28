@@ -7,10 +7,14 @@ priv const FOG_BYTES:u64 = FOG_SIDE*FOG_SIDE*FOG_SIDE*4
 struct FogKey { pattern:u32, seed:u32, tick:f32 }
 @derive(Copy)
 struct FogSlot { id:sgl.r3d.ShaderResourceId, key:FogKey, owner:mycelium.schema.EntityId }
+@derive(Copy)
+struct FogRequest { row:u64, key:FogKey }
 struct FogFields {
-    // Scene owns at most MAX_FIELDS volume textures. Reuse them across visibility changes.
-    slots:Vec<FogSlot> = [], bytes:Vec<u8> = [],
-    wanted:Vec<Placed<mycelium.api.FogField3d>> = [], bound:Vec<sgl.r3d.FogVolumeId> = [],
+    // Texture handles stay in binding order, even when phases trade places.
+    slots:Vec<Option<FogSlot>> = [],
+    bytes:Vec<u8> = [], bytes_key:Option<FogKey> = .None,
+    wanted:Vec<Placed<mycelium.api.FogField3d>> = [], requests:Vec<FogRequest> = [],
+    bound:Vec<sgl.r3d.FogVolumeId> = [],
 }
 
 priv fn smooth(x:f32) -> f32 {
@@ -21,41 +25,81 @@ priv fn smooth(x:f32) -> f32 {
 priv fn phase_offset(seed:u32) -> f32 {
     (seed*0x9e3779b9u32).to_f32()*(6.2831853f32/std.u32.MAX.to_f32())
 }
-priv fn fog_texel(pattern:u32,x:f32,y:f32,z:f32,t:f32,offset:f32) -> [f32;4] {
-    let wave = std.f32.sin(6.0*x+3.0*z+t+offset)*std.f32.cos(5.0*z-4.0*y+t)
-    let eddy = std.f32.sin(9.0*y-5.0*t+offset+2.0*wave)
-    if pattern == mycelium.api.FogFieldPattern3d.Fireball.tag() {
-        let r = std.f32.sqrt(x*x+y*y+z*z)+0.1*wave+0.08*eddy
-        let core = smooth((0.8-r)*2.0)
-        let glow = core*core
-        return [core,glow,glow*glow,smooth((1.0-r)*6.0)*(1.0-0.7*core)]
+// One XZ sine row per slice and one YZ cosine per row. Keep the original
+// f32 operation order through quantization, including the seed offset.
+priv fn fog_rows(t:f32,offset:f32,coords:[f32],row:(u64,f32,f32,[f32]) -> ()) {
+    let sine = [0.0f32;32]
+    let waves = [0.0f32;32]
+    let base = 0u64
+    for z in coords {
+        for i in 0..FOG_SIDE { sine[i] = std.f32.sin(6.0*coords[i]+3.0*z+t+offset) }
+        for y in coords {
+            let cosine = std.f32.cos(5.0*z-4.0*y+t)
+            for i in 0..FOG_SIDE { waves[i] = sine[i]*cosine }
+            row(base,y,z,waves)
+            base += FOG_SIDE*4
+        }
     }
-    if pattern == mycelium.api.FogFieldPattern3d.DriftingMist.tag() {
-        let layer = std.f32.cos(17.0*y+2.0*wave+std.f32.sin(x*4.0-t))
-        let w = smooth(1.0-y.abs())*smooth(0.45+0.5*layer+0.3*wave)
-        return [w;4]
-    }
-    if pattern == mycelium.api.FogFieldPattern3d.ThresholdHaze.tag() {
-        let w = smooth(1.0-(x+0.04*eddy).abs()*5.0)*smooth(1.0-z.abs())*(0.8+0.2*wave)
-        return [w*w,w*w,w*w,w]
-    }
-    let h = (y+1.0)*0.5
-    let u = x+0.16*h*wave
-    let v = z+0.12*h*eddy
-    let r = std.f32.sqrt(u*u+v*v)
-    let w = smooth(1.0-r/(0.22+0.6*h+0.1*eddy))*smooth((1.0-h)*3.0)*(0.8+0.2*wave)
-    [w;4]
 }
-priv fn fog_coord(i:u64) -> f32 { (i.to_f32()+0.5)*(2.0/FOG_SIDE.to_f32())-1.0 }
+priv fn rgba8(mut bytes:Vec<u8>,at:u64,rgba:[f32;4]) {
+    for c in 0..4 { bytes[at+c] = (rgba[c]*255.0).to_u8() }
+}
 fn FogFields.synthesize(mut fog:FogFields,key:FogKey) {
+    if fog.bytes_key == .Some(key) { return }
     if fog.bytes.is_empty() { fog.bytes = Vec.zeroed_u8(FOG_BYTES) }
     let t = key.tick/30.0
     let offset = phase_offset(key.seed)
-    for i in 0..FOG_BYTES/4 {
-        let rgba = fog_texel(key.pattern,fog_coord(i%FOG_SIDE),fog_coord(i/FOG_SIDE%FOG_SIDE),
-            fog_coord(i/(FOG_SIDE*FOG_SIDE)),t,offset)
-        for c in 0..4 { fog.bytes[i*4+c] = (rgba[c]*255.0).to_u8() }
+    let coords = [0.0f32;32]
+    for i in 0..FOG_SIDE { coords[i] = (i.to_f32()+0.5)*(2.0/FOG_SIDE.to_f32())-1.0 }
+    if key.pattern == mycelium.api.FogFieldPattern3d.DriftingMist.tag() {
+        let drift = [0.0f32;32]
+        for i in 0..FOG_SIDE { drift[i] = std.f32.sin(coords[i]*4.0-t) }
+        fog_rows(t,offset,coords) { base,y,_,waves =>
+            let fade = smooth(1.0-y.abs())
+            for i in 0..FOG_SIDE {
+                let layer = std.f32.cos(17.0*y+2.0*waves[i]+drift[i])
+                let w = fade*smooth(0.45+0.5*layer+0.3*waves[i])
+                rgba8(mut fog.bytes,base+4*i,[w;4])
+            }
+        }
+    } else if key.pattern == mycelium.api.FogFieldPattern3d.Fireball.tag() {
+        fog_rows(t,offset,coords) { base,y,z,waves =>
+            let phase = 9.0*y-5.0*t+offset
+            for i in 0..FOG_SIDE {
+                let x = coords[i]
+                let eddy = std.f32.sin(phase+2.0*waves[i])
+                let r = std.f32.sqrt(x*x+y*y+z*z)+0.1*waves[i]+0.08*eddy
+                let core = smooth((0.8-r)*2.0)
+                let glow = core*core
+                rgba8(mut fog.bytes,base+4*i,[core,glow,glow*glow,smooth((1.0-r)*6.0)*(1.0-0.7*core)])
+            }
+        }
+    } else if key.pattern == mycelium.api.FogFieldPattern3d.ThresholdHaze.tag() {
+        fog_rows(t,offset,coords) { base,y,z,waves =>
+            let phase = 9.0*y-5.0*t+offset
+            let fade = smooth(1.0-z.abs())
+            for i in 0..FOG_SIDE {
+                let eddy = std.f32.sin(phase+2.0*waves[i])
+                let w = smooth(1.0-(coords[i]+0.04*eddy).abs()*5.0)*fade*(0.8+0.2*waves[i])
+                rgba8(mut fog.bytes,base+4*i,[w*w,w*w,w*w,w])
+            }
+        }
+    } else {
+        fog_rows(t,offset,coords) { base,y,z,waves =>
+            let phase = 9.0*y-5.0*t+offset
+            let h = (y+1.0)*0.5
+            let fade = smooth((1.0-h)*3.0)
+            for i in 0..FOG_SIDE {
+                let eddy = std.f32.sin(phase+2.0*waves[i])
+                let u = coords[i]+0.16*h*waves[i]
+                let v = z+0.12*h*eddy
+                let r = std.f32.sqrt(u*u+v*v)
+                let w = smooth(1.0-r/(0.22+0.6*h+0.1*eddy))*fade*(0.8+0.2*waves[i])
+                rgba8(mut fog.bytes,base+4*i,[w;4])
+            }
+        }
     }
+    fog.bytes_key = .Some(key)
 }
 priv fn fog_size(row:Placed<mycelium.api.FogField3d>) -> math.Vec3 {
     let scale = row.pose.local.scale
@@ -105,42 +149,73 @@ priv fn fog_matches(a:sgl.r3d.FogField,b:sgl.r3d.FogField) -> bool {
         a.volume.rotation == b.volume.rotation && a.volume.size == b.volume.size && a.volume.density == b.volume.density &&
         a.volume.albedo == b.volume.albedo && a.volume.edge_fade == b.volume.edge_fade
 }
+priv fn fog_key(v:mycelium.api.FogField3d) -> FogKey {
+    let tick = std.num.clamp(std.f32.floor(v.phase*30.0),std.i32.MIN.to_f32(),std.i32.MAX.to_f32())
+    FogKey {pattern:v.pattern,seed:v.seed,tick}
+}
+// Admit uploads in entity order. A deferred field can keep its previous
+// phase only when the same entity still occupies this binding.
+fn FogFields.plan(mut fog:FogFields,budget:UploadBudget,mut status:RenderStatus) {
+    fog.requests.clear()
+    let used = status.upload_bytes
+    for i in 0..fog.wanted.len() {
+        let row = fog.wanted[i]
+        let key = fog_key(row.value)
+        if fog.requests.len() == fog.slots.len() { fog.slots.push(.None) }
+        let current = fog.slots[fog.requests.len()]
+        if !(current is .Some(slot) && slot.key == key) {
+            if budget.admits(used,FOG_BYTES) { used += FOG_BYTES }
+            else {
+                status.pending += 1
+                let .Some(slot) = current else { continue }
+                if slot.owner != row.id { continue }
+                key = slot.key
+            }
+        }
+        fog.requests.push(FogRequest {row:i,key})
+    }
+}
+// Upload equal keys together, including nonadjacent fields, so one scratch
+// volume suffices. Each destination texture still costs a separate upload.
+fn FogFields.upload(mut fog:FogFields,mut s:sgl.r3d.Scene,mut status:RenderStatus)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for i in 0..fog.requests.len() {
+        let key = fog.requests[i].key
+        if fog.slots[i] is .Some(slot) && slot.key == key { continue }
+        fog.synthesize(key)
+        for j in i..fog.requests.len() {
+            let request = fog.requests[j]
+            if request.key != key { continue }
+            let id = if fog.slots[j] is .Some(slot) {
+                if slot.key == key { continue }
+                s.write_shader_resource(slot.id,fog.bytes)?
+                slot.id
+            } else { s.add_shader_volume([FOG_SIDE.to_u32();3],fog.bytes)?.id }
+            fog.slots[j] = .Some(FogSlot {id,key,owner:fog.wanted[request.row].id})
+            status.upload_bytes += FOG_BYTES
+        }
+    }
+}
 fn FogFields.sync(mut fog:FogFields,mut s:sgl.r3d.Scene,f:Presentation,origin:mycelium.schema.ChunkCoord,
     budget:UploadBudget,mut status:RenderStatus) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     fog.select(f,origin)
-    let count = 0u64
-    for i in 0..fog.wanted.len() {
-        let row = fog.wanted[i]
+    fog.plan(budget,mut status)
+    fog.upload(mut s,mut status)?
+    for count in 0..fog.requests.len() {
+        let request = fog.requests[count]
+        let row = fog.wanted[request.row]
         let v = row.value
-        let tick = std.num.clamp(std.f32.floor(v.phase*30.0),std.i32.MIN.to_f32(),std.i32.MAX.to_f32())
-        let key = FogKey {pattern:v.pattern,seed:v.seed,tick}
-        if i >= fog.slots.len() || fog.slots[i].key != key {
-            if !budget.admits(status.upload_bytes,FOG_BYTES) {
-                status.pending += 1
-                if i >= fog.slots.len() || fog.slots[i].owner != row.id { continue }
-            } else {
-                fog.synthesize(key)
-                if i == fog.slots.len() {
-                    let id = s.add_shader_volume([FOG_SIDE.to_u32();3],fog.bytes)?.id
-                    fog.slots.push(FogSlot {id,key,owner:row.id})
-                } else {
-                    s.write_shader_resource(fog.slots[i].id,fog.bytes)?
-                    fog.slots[i].key = key
-                }
-                status.upload_bytes += FOG_BYTES
-            }
-        }
-        fog.slots[i].owner = row.id
+        let .Some(slot) = fog.slots[count] else { fail .InvalidFrame }
+        fog.slots[count] = .Some(FogSlot {owner:row.id,..slot})
         let volume = sgl.r3d.FogVolume {center:relative(row.pose,origin,f.size),size:fog_size(row),
             rotation:row.pose.local.rotation.normalize_or_identity(),density:v.density,albedo:rgb(v.albedo),edge_fade:v.edge_fade}
-        let field = sgl.r3d.FogField {volume,texture:fog.slots[i].id,emission:rgb(v.emission)}
+        let field = sgl.r3d.FogField {volume,texture:slot.id,emission:rgb(v.emission)}
         // SGL's bulk replacement allocates a fresh slot table. Preserve its dense
         // order by replacing only the changed suffix, retaining the slot capacity.
         if count >= fog.bound.len() || !fog_matches(s.resources.fog_fields()[count],field) {
             fog.trim(mut s,count)?
             fog.bound.push(s.add_fog_field(move field)?)
         }
-        count += 1
     }
-    fog.trim(mut s,count)?
+    fog.trim(mut s,fog.requests.len())?
 }

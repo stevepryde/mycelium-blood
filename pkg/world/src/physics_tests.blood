@@ -310,3 +310,50 @@ test "dynamic colliders in chunks without static admission are hit by raycast an
         0.25, LAYER_ALL, .None, mut out)?
     assert n == 1 && out[0].entity == .Some(actor)
 }
+
+test "dynamic sync keeps unchanged neighbors and replaces overrides, shapes and distant placements" {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer w.release()
+    let cache = HierarchyTransformCache.new()
+    let p = PhysicsPartition.new(8.0)
+    let a = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let b = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    audit_crate(mut w,a,math.Vec3.splat(2.0))
+    audit_crate(mut w,b,math.Vec3.new(2.75,2.0,2.0))
+    cache.update(mut w,8.0)
+    p.sync_dynamic_colliders(w,cache)
+    let origin = mycelium.api.WorldPos3d {local:math.Vec3.new(0.0,2.0,2.0)}
+    for _ in 0..3 { sync_frame(mut p,w,cache) }
+    assert p.pick_ray(origin,math.Vec3.X,6.0,LAYER_ALL)?.get()?.entity == .Some(a)
+    p.upsert_dynamic(origin.chunk,test_box(87,math.Vec3.splat(6.0),math.Vec3.ONE),a,mycelium.schema.LineageId.DYNAMIC)
+    assert p.pick_ray(origin,math.Vec3.X,6.0,LAYER_ALL)?.get()?.entity == .Some(b)
+    sync_frame(mut p,w,cache)
+    assert p.pick_ray(origin,math.Vec3.X,6.0,LAYER_ALL)?.get()?.t == 1.5
+    let bytes = [0u8;64]
+    mycelium.api.Collider3d {half_extents:math.Vec3.ONE,layers:LAYER_SENSOR}.write_bytes(mut bytes)
+    assert w.insert_raw(a,w.resolve_id("collider3d").get()?,bytes)
+    sync_frame(mut p,w,cache)
+    assert p.pick_ray(origin,math.Vec3.X,6.0,LAYER_SENSOR)?.get()?.t == 1.0
+    assert p.pick_ray(origin,math.Vec3.X,6.0,LAYER_WORLD_SOLID)?.get()?.entity == .Some(b)
+    let far = mycelium.schema.ChunkCoord.new(30000,0,-30000)
+    let row = [0u8;52]
+    mycelium.api.WorldTransform3d {chunk:far,local:mycelium.api.Transform3d.from_xyz(2.75,2.0,2.0)}.write_bytes(mut row)
+    assert w.insert_raw(a,w.resolve_id("world_transform3d").get()?,row)
+    cache.update(mut w,8.0)
+    sync_frame(mut p,w,cache)
+    assert p.pick_ray(origin,math.Vec3.X,6.0,LAYER_SENSOR)?.is_none()
+    let remote = mycelium.api.WorldPos3d {chunk:far,local:origin.local}
+    assert p.pick_ray(remote,math.Vec3.X,6.0,LAYER_SENSOR)?.get()?.entity == .Some(a)
+    // Even with 1 m padding, [1.25, 2.75] stays in a single 4 m bucket.
+    let local = mycelium.api.WorldPos3d {local:math.Vec3.new(1.25,2.0,2.0)}
+    let distant = mycelium.api.WorldPos3d {chunk:far,local:local.local}
+    assert p.pick_ray(distant,math.Vec3.X,1.5,LAYER_ALL)?.get()?.entity == .Some(a)
+    assert p.pick_ray(local,math.Vec3.X,1.5,LAYER_ALL)?.get()?.entity == .Some(b)
+    assert w.despawn(a)
+    cache.update(mut w,8.0)
+    sync_frame(mut p,w,cache)
+    assert p.pick_ray(distant,math.Vec3.X,1.5,LAYER_ALL)?.is_none()
+    assert p.pick_ray(local,math.Vec3.X,1.5,LAYER_ALL)?.get()?.entity == .Some(b)
+    assert p.pick_ray(remote,math.Vec3.X,6.0,LAYER_SENSOR)?.is_none()
+    assert p.pick_ray(origin,math.Vec3.X,6.0,LAYER_ALL)?.get()?.entity == .Some(b)
+}
