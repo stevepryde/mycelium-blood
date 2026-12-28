@@ -3,6 +3,20 @@ namespace myce
 
 const HOT_EXERCISE:str = r#"namespace game_logic
 
+@repr(C)
+@derive(Copy)
+// @component(slug = "dash_reserve")
+pub struct Reserve {
+    pub enabled:bool = true,
+    pub next_tick:u64 = 0,
+    pub stamina:u32 = 2,
+}
+
+@repr(C)
+@derive(Copy)
+// @component
+pub struct Exhausted {}
+
 // @system
 pub fn empty<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
     _frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],mut _w:W,mut _q:Q) {}
@@ -29,21 +43,22 @@ fn exercise_world<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(mut w:W,
     assert w.players().len() == 1 && w.action_held(1,7) && w.action_value(1,7) == 0.5
     assert w.resolve_symbol(mycelium.schema.SymbolId { value:1 }) is .Some(s) && s == "a long symbol from the host arena"
     assert w.read_blob(mycelium.schema.BlobId { value:1 }) is .Some(blob) && blob.len() == 128 && blob[127] == 71
-    w.read_pages(actor,{ entities,rows =>
-        for e in entities {
-            let row = [0u8;4]
-            assert w.read_component(e,actor,mut row) && std.bytes.eq(row,rows)
-            let tuner = [0u8;4]
-            assert w.read_tuner(hash,mut tuner) && Movement.read_bytes(tuner).speed == 10.0
-            let sentinel = [255u8;8]
-            assert !w.read_component(e,actor,mut sentinel)
-            for b in sentinel { assert b == 255 }
-            assert !w.read_tuner(hash,mut sentinel)
-            for b in sentinel { assert b == 255 }
-            row[0] += 1
-            q.insert(e,actor,row)
-            count += 1
-        }
+    SampleActor.each_mut(mut w,{ _,mut state => state.health += 1 })
+    SampleActor.each(w,{ e,state =>
+        assert SampleActor.get(w,e) is .Some(current) && current.health == state.health
+        // A present marker and a miss both carry zero bytes across the hot ABI.
+        if Exhausted.get(w,e).is_some() { Exhausted.remove(w,mut q,e) }
+        else { Exhausted {}.insert(w,mut q,e) }
+        let sentinel = [255u8;8]
+        assert !w.read_component(e,actor,mut sentinel)
+        for b in sentinel { assert b == 255 }
+        assert !w.read_tuner(hash,mut sentinel)
+        for b in sentinel { assert b == 255 }
+        let speed = Movement.get(w) ?? return
+        let pose = mycelium.api.Transform2d.ROWS.get(w,e) ?? mycelium.api.Transform2d {}
+        pose.position.x += speed.speed
+        mycelium.api.Transform2d.ROWS.insert(w,mut q,e,pose)
+        count += 1
     })
     assert count == 1
 }
@@ -73,6 +88,42 @@ Status mycelium_logic_run_system(U i, const SystemFrame *frame, const uint16_t *
 "#
 
 const HOT_DRIVER:str = r#"namespace client_dev
+test "warmed dispatch typed edits preserve adjacent padded rows and an earlier fork" {
+    let w = mycelium.ecs.World.new(71,60,.Standalone)
+    defer w.release()
+    let _ = w.apply_module_manifest(game_logic.manifest())?
+    let reserve = w.resolve_id("dash_reserve").get()?
+    let a = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let b = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    w.visit({ mut v,mut q =>
+        game_logic.Reserve { next_tick:31,stamina:1 }.insert(v,mut q,a)
+        game_logic.Reserve { enabled:false,next_tick:65 }.insert(v,mut q,b)
+        assert game_logic.Reserve.get(v,a).is_none()
+    })
+    let before = w.state_digest()
+    let saved = w.fork()
+    defer saved.release()
+    w.visit({ mut v,mut q =>
+        game_logic.Reserve.each_mut(mut v,{ _,mut r =>
+            if r.enabled { r.stamina -= 1 }
+        })
+        game_logic.Reserve.each(v,{ e,r =>
+            if r.stamina == 0 { game_logic.Exhausted {}.insert(v,mut q,e) }
+        })
+        assert game_logic.Reserve.get(v,a) is .Some(r) && r.stamina == 0
+        assert game_logic.Exhausted.get(v,a).is_none()
+    })
+    let row = [0u8;24]
+    assert w.read_raw(a,reserve,mut row) && row[0] == 1 && std.bytes.load_u64_le(row,8) == 31 && std.bytes.load_u32_le(row,16) == 0
+    assert w.read_raw(b,reserve,mut row) && row[0] == 0 && std.bytes.load_u64_le(row,8) == 65 && std.bytes.load_u32_le(row,16) == 2
+    assert saved.state_digest() == before && w.state_digest() != before
+    w.visit({ mut v,mut q =>
+        game_logic.Exhausted.each(v,{ e,_ => game_logic.Reserve.remove(v,mut q,e) })
+        assert game_logic.Reserve.get(v,a).is_some()
+    })
+    assert !w.read_raw(a,reserve,mut row) && w.read_raw(b,reserve,mut row)
+}
+
 test "static and native hot reads preserve sentinels and warmed dispatch allocates nothing" {
     provide { mycelium.loader.Native } {
         let header = mycelium.api.LogicModuleHeader.for_compiler(VERSION)
@@ -82,6 +133,8 @@ test "static and native hot reads preserve sentinels and warmed dispatch allocat
         defer mycelium.ecs.World.release(move w)
         let _ = loader.swap_and_migrate(mut w,1,LIBRARY)?
         let actor = w.resolve_id("sample_actor").get()?
+        let exhausted = w.resolve_id("exhausted").get()?
+        let marker:[u8;0] = []
         let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
         assert w.insert_raw(e,actor,[100,0,0,0])
         let _ = w.intern_symbol("a long symbol from the host arena")
@@ -98,6 +151,7 @@ test "static and native hot reads preserve sentinels and warmed dispatch allocat
                     let delta = std.perf.heap_allocs()-before
                     if tick > 5 { assert delta == 0 }
                 })
+                if i == 1 { assert w.read_raw(e,exhausted,mut marker) == (tick % 2 == 0) }
             }
             let row = [0u8;4]
             assert w.read_raw(e,actor,mut row) && row[0] == (if i == 0 { 100u8 } else { 112u8 })
@@ -112,6 +166,9 @@ test "static and native hot reads preserve sentinels and warmed dispatch allocat
         }
         let after = [0u8;4]
         assert w.read_raw(e,actor,mut after) && after[0] == 114u8
+        let point = [0u8;24]
+        assert w.read_raw(e,w.resolve_id("transform2d").get()?,mut point)
+        assert std.f32.from_bits(std.bytes.load_u32_le(point,0)) == 140.0
 
         // The starter's predicted system follows the authority-only fixtures
         // in this module. Exercise its normal schedule through the hot ABI.

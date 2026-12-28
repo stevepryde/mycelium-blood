@@ -51,18 +51,10 @@ pub fn create_reserve<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
     frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId],
     mut world: W, mut q: Q) {
     if frame.tick != 1 { return }
-    let id = world.component_id("reserve") ?? return
-    let rules = [0u8;4]
-    let amount = if world.read_tuner(mycelium.schema.fnv1a_64("charge_rules"),mut rules) {
-        ChargeRules.read_bytes(rules).initial
-    } else { ChargeRules {}.initial }
+    let rules = ChargeRules.get(world) ?? ChargeRules {}
     let actor = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
-    let row = [0u8;8]
-    Reserve { charges: amount }.write_bytes(mut row)
-    q.insert(actor,id,row)
-    let event = [0u8;4]
-    Charged { amount }.write_bytes(mut event)
-    q.emit_event(mycelium.schema.fnv1a_64("charged"),event)
+    Reserve { charges: rules.initial }.insert(world,mut q,actor)
+    Charged { amount: rules.initial }.emit(mut q)
 }
 
 // @probe(description="Check the first tick created one reserve")
@@ -70,9 +62,7 @@ pub fn reserve_exists<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
     step: u64, _frame: mycelium.api.SystemFrame, mut world: W, mut _q: Q)
     -> Option<mycelium.api.ProbeOutcome> {
     let count = 0u64
-    if world.component_id("reserve") is .Some(id) {
-        world.read_pages(id,{ entities,_ => count += entities.len })
-    }
+    Reserve.each(world,{ _,_ => count += 1 })
     .Some(mycelium.api.ProbeOutcome { passed: count == 1, ticks_run: step + 1 })
 }
 
@@ -97,6 +87,38 @@ To exercise the example in `myce dev --headless`, use these [Director calls](mcp
 | `step_sim` | `{"target":"<id>","ticks":1}` | Fork reaches tick 1 with the same digest |
 | `query_entities` | `{"target":"<id>","components":["reserve"]}` | One reserve |
 | `dispose_fork` | `{"target":"<id>"}` | Releases the fork even if a previous observation failed |
+
+## Typed component access
+
+Use the component type in game logic. After adding a field such as `stamina: u32 = 2`, run `myce gen`. It updates the layout, default bytes and scratch sizes together. Code that reads or writes the component needs no buffer edits.
+
+| Operation | Game component | Engine component |
+| --- | --- | --- |
+| Read one entity | `Reserve.get(world,id)` | `mycelium.api.Transform3d.ROWS.get(world,id)` |
+| Queue an insert or replacement | `value.insert(world,mut q,id)` | `mycelium.api.Transform3d.ROWS.insert(world,mut q,id,pose)` |
+| Queue removal | `Reserve.remove(world,mut q,id)` | `mycelium.api.Transform3d.ROWS.remove(world,mut q,id)` |
+| Read matching entities | `Reserve.each(world,visit)` | `mycelium.api.Transform3d.ROWS.each(world,visit)` |
+| Edit matching entities | `Reserve.each_mut(mut world,visit)` | `mycelium.api.Transform3d.ROWS.each_mut(mut world,visit)` |
+
+`get` returns `.None` if the component is unregistered or the entity lacks it. Queries visit each match in host page order. Unregistered components have no matches and queue no changes. Use `each` with a nested `get` to filter on another component or to queue structural changes.
+
+```blood
+Reserve.each(world,{ id,reserve =>
+    if reserve.charges == 0 && SampleActor.get(world,id).is_some() {
+        Reserve.remove(world,mut q,id)
+    }
+})
+```
+
+Queued changes become visible at the phase barrier. To update existing rows immediately, use `each_mut`. The callback borrows the world exclusively. Read input and tuning before the visit. Keep entity lookups or structural edits that require the same world in a separate read pass.
+
+```blood
+Reserve.each_mut(mut world,{ _,mut reserve =>
+    if reserve.charges < reserve.capacity.maximum { reserve.charges += 1 }
+})
+```
+
+For a global `@tune` value, use `ChargeRules.get(world) ?? ChargeRules {}`. For a game `@event`, use `event.emit(mut q)`. The built-in `mycelium.api.PlaySoundEvent` also has `emit`. See the [courtyard systems](../examples/showcase/pkg/game_logic/src/game.blood) for movement, cameras, pickups and audio.
 
 ## Registration and row layout
 
@@ -127,7 +149,7 @@ Keep field types on one line. Use these Pod types in `@repr(C)`, `@derive(Copy)`
 
 Unspecified leaf bytes start at zero. Nested defaults and array elements inherit their record defaults. `Capacity { maximum: 20 }` overrides the named field. Use literals, typed lane records, constants such as `math.Quat.IDENTITY` or simple constructors such as `math.Vec3.new(1.0,2.0,3.0)`. The scanner does not evaluate arbitrary expressions.
 
-Generation owns `pkg/game_logic/src/generated_manifest.blood` (type `ROW_SIZE`, `schema()`, `read_bytes`, `write_bytes`, `manifest()`, `presentation_system`, `run_system`, `step_probe`, `generate_chunk` and `tuner_sources()`). The latter maps `slug.field` to a source path and UTF-8 byte interval `[start,end)` for literal commit-back. The adapter lives in `pkg/game_logic_hot/{package.blood,hot_shim.c,src/hot.blood}`. Regenerate after edits, including moves that shift spans.
+Generation owns `pkg/game_logic/src/generated_manifest.blood` ([typed helpers](#typed-component-access), type `ROW_SIZE`, `schema()`, `read_bytes`, `write_bytes`, `manifest()`, `presentation_system`, `run_system`, `step_probe`, `generate_chunk` and `tuner_sources()`). The latter maps `slug.field` to a source path and UTF-8 byte interval `[start,end)` for literal commit-back. The adapter lives in `pkg/game_logic_hot/{package.blood,hot_shim.c,src/hot.blood}`. Regenerate after edits, including moves that shift spans.
 
 ## Scheduling and host calls
 
@@ -137,7 +159,7 @@ Generation owns `pkg/game_logic/src/generated_manifest.blood` (type `ROW_SIZE`, 
 
 `SystemFrame` contains `tick: u64`, `fixed_dt: f32`, `chunk_size: f32`, `role: SimRole`, `phase: SystemPhase`, `system_index: u32`, `lane: u32` and `is_prediction_step: bool` (default false).
 
-Use `world.component_id("reserve")` for a component. Hash action, event, intent and tuner slugs with `mycelium.schema.fnv1a_64`. Page callbacks borrow matching entity IDs and contiguous row bytes only during the visit. Use `write_pages` for in-place changes. Queued payloads are copied on submission. Structural changes flush at phase barriers in lane order, preserving call order within each lane.
+For dynamic inspection or custom host adapters, the lower-level API resolves IDs with `world.component_id("reserve")` and hashes actions, events, intents and tuners with `mycelium.schema.fnv1a_64`. Page callbacks borrow matching entity IDs and contiguous row bytes only during the visit. Use `write_pages` for in-place changes. Queued payloads are copied on submission. Structural changes flush at phase barriers in lane order, preserving call order within each lane.
 
 The following are the trait signatures from `mycelium.api`.
 

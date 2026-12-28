@@ -16,7 +16,7 @@ Use the matching mycelium-blood checkout. The links here resolve from its `skill
 ## Inspect and change
 
 - Read [Director tools](../../docs/mcp-and-director.md). On web, use `get_director_focus` and `present_tuners` with the host annotation tools. Use native for forks, captures and source commits. Start with `get_director_focus`, `describe_schemas` and `inspect_entity` or `query_entities`. Follow lineage to the owning file. Use `observe_view` and `pick_pixel` without moving the player.
-- Use the [gameplay API](../../docs/gameplay-api.md) for pure `pkg/game_logic` systems, probes and generators. Keep `caps: []` and zero FFI. Run `myce gen` after directive or layout edits. Leave generated files to the CLI.
+- Use the [gameplay API](../../docs/gameplay-api.md) for pure `pkg/game_logic` systems, probes and generators. Keep `caps: []` and zero FFI. Run `myce gen` after directive or layout edits. Leave generated files to the CLI. Prefer [typed component access](../../docs/gameplay-api.md#typed-component-access) over byte buffers. Use `T.get`, `T.each`, `T.each_mut`, `value.insert` and `T.remove` for game components and `T.ROWS` for built-ins. Read tuners with `T.get(world)` and emit game events with `event.emit(mut q)`.
 - Follow [world and content](../../docs/world-and-content.md) for chunk coordinates, authored RON, media and export. Check `build_status` after reload and use `read_logs` for failures.
 
 ## Prove and finish

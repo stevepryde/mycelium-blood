@@ -37,21 +37,6 @@ fn outcome_from_json(data: [u8]) -> Option<mycelium.api.ProbeOutcome> {
     .Some(mycelium.api.ProbeOutcome { passed, ticks_run: ticks, message, metrics })
 }
 
-fn read_row(v: mycelium.ecs.SystemView, e: mycelium.schema.EntityId, id: mycelium.schema.ComponentId,
-    mut dst: [u8]) -> mycelium.api.AbiHostResult {
-    if v.read_component(e, id, mut dst) { return sized(dst.len(), dst.len()) }
-    // SystemView's fast lookup requires an exact-sized destination. Find the
-    // actual row on a size query or when the caller supplied spare capacity.
-    let r = reply(.NotBound)
-    v.read_pages(id, { entities, rows =>
-        for i in 0..entities.len() {
-            if entities[i] != e { continue }
-            let size = rows.len() / entities.len()
-            r = transfer(rows[i * size..(i + 1) * size], mut dst)
-        }
-    })
-    r
-}
 // Presentation reads whole pages, but SystemView exposes writable runs of
 // local entities only. Match the runs by entity, preserving read-page offsets.
 fn write_local(mut v: mycelium.ecs.SystemView, id: mycelium.schema.ComponentId, page: u64,
@@ -132,7 +117,10 @@ fn HostBridge.call(mut bridge: HostBridge, mut reg: Registration, mut v: myceliu
             if op == .Despawn { q.despawn(e); return reply(.Ok) }
             if b >= 65535 { return reply(.BadArg) }
             let id = mycelium.schema.ComponentId { value: b.to_u16() }
-            if op == .ReadComponent { return read_row(v, e, id, mut dst) }
+            if op == .ReadComponent {
+                let row = v.component_row(e, id) ?? return reply(.NotBound)
+                return transfer(row, mut dst)
+            }
             if op == .Insert { q.insert(e, id, src) } else { q.remove(e, id) }
         },
         .ComponentId | .InternSymbol => {

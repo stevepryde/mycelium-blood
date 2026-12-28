@@ -100,6 +100,40 @@ fn emit_type(name:str,d:mycelium.schema.Descriptor,decls:[GenDecl],mut out:str) 
     out.push("    ${std.text.join(writes,"; ")}\n}\n")
 }
 
+priv fn gen_row(size:u64) -> str {
+    // Blood accepts an empty fixed array but not a repeat count of zero.
+    if size == 0 { "let row:[u8;0] = []" } else { "let row = [0u8;$size]" }
+}
+
+priv fn emit_component_access(name:str,d:mycelium.schema.Descriptor,mut out:str) {
+    // Qualify game types inside generic methods so W and Q are legal component names.
+    let ty = "game_logic.$name"
+    let view = "<W:mycelium.api.WorldView>"
+    let queue = "<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>"
+    let entity = "mycelium.schema.EntityId"
+    let lookup = "world.component_id(\"${d.slug}\")"
+    out.push("pub fn $name.get$view(world:W, entity:$entity) -> Option<$ty> {\n")
+    out.push("    let id = $lookup?\n    ${gen_row(d.size)}\n")
+    out.push("    if !world.read_component(entity,id,mut row) { return .None }\n    .Some($ty.read_bytes(row))\n}\n")
+    out.push("pub fn $name.insert$queue(value:$ty, world:W, mut q:Q, entity:$entity) {\n")
+    out.push("    let id = $lookup ?? return\n    ${gen_row(d.size)}\n")
+    out.push("    value.write_bytes(mut row)\n    q.insert(entity,id,row)\n}\n")
+    out.push("pub fn $name.remove$queue(world:W, mut q:Q, entity:$entity) {\n")
+    out.push("    let id = $lookup ?? return\n    q.remove(entity,id)\n}\n")
+    for write in [false,true] {
+        let method = if write { "each_mut" } else { "each" }
+        let pages = if write { "write_pages" } else { "read_pages" }
+        let m = if write { "mut " } else { "" }
+        out.push("pub fn $name.$method$view(${m}world:W, visit:($entity, $m$ty) -> ()) {\n")
+        out.push("    let id = $lookup ?? return\n    world.$pages(id,{ entities,${m}rows =>\n")
+        out.push("        for i in 0..entities.len() {\n            let at = i * $ty.ROW_SIZE\n")
+        out.push("            let value = $ty.read_bytes(rows[at..at+$ty.ROW_SIZE])\n")
+        out.push("            visit(entities[i],${m}value)\n")
+        if write { out.push("            value.write_bytes(mut rows[at..at+$ty.ROW_SIZE])\n") }
+        out.push("        }\n    })\n}\n")
+    }
+}
+
 fn emit_dispatch(tag:str,decls:[GenDecl],mut out:str) {
     let funcs = Vec.new<str>()
     for d in decls { if d.ann.tag == tag { funcs.push(d.name.clone()) } }
@@ -147,6 +181,16 @@ fn emit_manifest(decls:[GenDecl]) -> str fails { Error } {
                 let stack = Vec.new<str>()
                 let desc = gen_descriptor(d,decls,mut stack,0)?
                 emit_type(name,desc,decls,mut out)
+                if a.tag == "@component" { emit_component_access(name,desc,mut out) }
+                if a.tag == "@event" {
+                    out.push("pub fn $name.emit<Q:mycelium.api.CommandQueue>(value:game_logic.$name,mut q:Q) {\n")
+                    out.push("    ${gen_row(desc.size)}\n    value.write_bytes(mut row)\n    q.emit_event(${desc.slug_hash}u64,row)\n}\n")
+                }
+                if a.tag == "@tune" {
+                    out.push("pub fn $name.get<W:mycelium.api.WorldView>(world:W) -> Option<game_logic.$name> {\n")
+                    out.push("    ${gen_row(desc.size)}\n")
+                    out.push("    if !world.read_tuner(${desc.slug_hash}u64,mut row) { return .None }\n    .Some(game_logic.$name.read_bytes(row))\n}\n")
+                }
                 if a.tag != "@schema_value" {
                     let table = match a.tag { "@component" => "components", "@event" => "events", "@intent" => "intents", _ => "tuners" }
                     body.push("    m.$table.push($name.schema())\n")

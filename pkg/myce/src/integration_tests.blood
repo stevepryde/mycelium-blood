@@ -106,10 +106,12 @@ fn verify_swaps(root: str, addr: str) -> str needs { std.sys.Fs, std.sys.Net, st
     let empty = std.json.object().finish()
     let game = "$root/pkg/game_logic/src/game.blood"
     let extra = r#"
+@repr(C)
 @derive(Copy)
 // @component
 pub struct ExtraActor { pub count:u32 = 0 }
 
+@repr(C)
 @derive(Copy)
 // @tune
 pub struct Bonus {
@@ -120,19 +122,13 @@ pub struct Bonus {
 // @system(after = ["tick_actor"])
 pub fn bonus_actor<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
     _frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],mut world:W,mut q:Q) {
-    let actor = world.component_id("sample_actor") ?? return
-    let extra = world.component_id("extra_actor") ?? return
-    let row = [0u8;4]
-    if !world.read_tuner(mycelium.schema.fnv1a_64("bonus"),mut row) { return }
-    let value = ExtraActor { count:Bonus.read_bytes(row).amount+1 }
-    world.write_pages(extra,{ entities,mut rows =>
-        for i in 0..entities.len() { value.write_bytes(mut rows[i*4..i*4+4]) }
+    let bonus = Bonus.get(world) ?? return
+    ExtraActor.each_mut(mut world,{ _,mut extra =>
+        extra.count = bonus.amount+1
     })
-    value.write_bytes(mut row)
-    world.read_pages(actor,{ entities,_ =>
-        for e in entities {
-            let existing = [0u8;4]
-            if world.is_alive(e) && !world.read_component(e,extra,mut existing) { q.insert(e,extra,row) }
+    SampleActor.each(world,{ e,_ =>
+        if ExtraActor.get(world,e).is_none() {
+            ExtraActor { count:bonus.amount+1 }.insert(world,mut q,e)
         }
     })
 }
@@ -162,15 +158,17 @@ pub fn hills(ctx:mycelium.api.ChunkGenCtx,mut out:mycelium.api.ChunkGenOutput) {
 // @probe(description = "Read the new component through the hot module")
 pub fn confirm_bonus<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
     step:u64,_frame:mycelium.api.SystemFrame,mut world:W,mut _q:Q) -> Option<mycelium.api.ProbeOutcome> {
-    let id = world.component_id("extra_actor") ?? return .None
     let passed = false
-    world.read_pages(id,{ entities,rows =>
-        for i in 0..entities.len() { if ExtraActor.read_bytes(rows[i*4..]).count == 42 { passed = true } }
+    ExtraActor.each(world,{ e,extra =>
+        let actor = SampleActor.get(world,e) ?? return
+        if extra.count == 42 && actor.stamina == 2 { passed = true }
     })
     .Some(mycelium.api.ProbeOutcome { passed,ticks_run:step+1 })
 }
 "#
-    let updated = "${read(game)?}$extra"
+    // Grow a live component without changing the starter's reads, queries or inserts.
+    let resized = read(game)?.replace("pub health: u32 = 100","pub health: u32 = 100, pub stamina: u32 = 2")
+    let updated = "$resized$extra"
     std.sys.Fs.write_atomic("$root/assets/survey.mat.ron",SURVEY_GREEN)?
     std.sys.Fs.write_atomic(game,updated)?
     let schemas = call_tool(addr, "describe_schemas", empty)?
