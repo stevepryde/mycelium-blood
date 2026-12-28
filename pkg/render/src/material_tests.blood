@@ -181,7 +181,7 @@ test "PBR kit substitutes deterministic checker or flat texels and encodes the e
     let parts = [mycelium.api.ChunkVisualMesh {material_key:key,metallic:0.4}]
     let check = r#"(albedo_texture:Some("missing.png"))"#
     a.put(key,std.slice.to_vec<u8>(check))
-    let _ = kits.stage_maps(a,parts,mut status,false)
+    let _ = kits.stage_maps(a,parts,mut status,.None)
     let .Some(tile) = kits.staged.images[0].pixels else { assert false; return }
     assert tile.pixels[0]-tile.pixels[16] == 48 && tile.pixels[0] == tile.pixels[32]
     assert tile.pixels[0] == tile.pixels[528] && tile.pixels[0] != tile.pixels[512]
@@ -189,7 +189,7 @@ test "PBR kit substitutes deterministic checker or flat texels and encodes the e
         normal_texture:Some("bad.png"),orm_texture:Some("bad.png"),roughness_factor:0.8)"#
     a.put(key,std.slice.to_vec<u8>(flat))
     a.put(mycelium.schema.AssetId.from_path("bad.png"),b"not an image")
-    let _ = kits.stage_maps(a,parts,mut status,false)
+    let _ = kits.stage_maps(a,parts,mut status,.None)
     let .Some(base) = kits.staged.images[0].pixels else { assert false; return }
     assert std.bytes.cmp(base.pixels[16..20],[51u8,153,255,255]) == .Equal
     let .Some(normal) = kits.staged.images[1].pixels else { assert false; return }
@@ -328,5 +328,60 @@ test "baseline storage fits opaque GLB uploads before accounting and protects ma
             if masked { assert upload.width == 1024 && b.status.upload_bytes > 8388608 }
             else { assert upload.width == 512 && b.status.upload_bytes < 3145728 }
         }
+    }
+}
+
+test "an 8192 square GLB map leaves room for geometry in a 256 MiB ray binding" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(536870912)
+        sgl.gpu_mock.Record.limit(2,268435456)
+        sgl.gpu_mock.Record.limit(0,8192)
+        let b = test_bridge()?
+        defer b.release()
+        // Replace the decoded image directly to avoid encoding a 256 MiB PNG fixture.
+        let asset = sgl.r3d.load_slice(textured_triangle()?)?
+        asset.images[0] = .Rgba8(image.Image {w:8192,h:8192,pixels:Vec.filled(268435456,255u8)})
+        let .Some(limit) = ray_storage_limit(b.scene) else { assert false; return }
+        fit_glb_maps(mut asset,false,limit)?
+        let _ = b.scene.add_asset(asset)?
+        let upload = sgl.gpu_mock.Upload {}
+        sgl.gpu_mock.Record.last_upload(mut upload)
+        assert upload.width == 512 && upload.height == 512
+    }
+}
+
+test "PBR maps fit constrained ray storage and keep 2048 textures on large devices" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        let a = mycelium.render.AssetSource.new()
+        let key = mycelium.schema.AssetId.from_path("tile.mat.ron")
+        a.put(key,std.slice.to_vec<u8>(r#"(albedo_texture:Some("tile.png"))"#))
+        let tile = image.Image {w:2048,h:2048,pixels:Vec.filled(16777216,255u8)}
+        a.put(mycelium.schema.AssetId.from_path("tile.png"),image.png_encode(tile)?)
+        let parts = [triangle(0)]
+        parts[0].material_key = key
+        for limit in [268435456u64,1073741824] {
+            sgl.gpu_mock.Record.reset(1073741824)
+            sgl.gpu_mock.Record.limit(2,limit)
+            let b = test_bridge()?
+            defer b.release()
+            b.prepare(Presentation {},a,parts,test_frame(),[])?
+            let upload = sgl.gpu_mock.Upload {}
+            sgl.gpu_mock.Record.last_upload(mut upload)
+            assert b.status.admitted == 1 && b.status.failed_uploads == 0 && b.status.material_fallbacks == 0
+            if limit == 268435456 { assert upload.width == 512 && upload.height == 512 }
+            else { assert upload.width == 2048 && upload.height == 2048 }
+        }
+    }
+}
+
+test "ray maps match the first fitting full-chain mip for odd, tall colour and data textures" {
+    let pixels = Vec.with_capacity<u8>(7*2051*4)
+    for i in 0..7*2051 { pixels.push_bytes([(i%256).to_u8(),0,255,(i%17).to_u8()]) }
+    let source = image.Image {w:7,h:2051,pixels:move pixels}
+    let chain = sgl.r3d.Rgba8MipChain.new(source)?
+    for srgb in [false,true] {
+        let mip = ray_map_mip(source,srgb,512)?
+        let expected = chain.levels(srgb)[2]
+        assert mip.w == expected.w && mip.h == expected.h && std.bytes.eq(mip.pixels,expected.pixels)
     }
 }

@@ -7,32 +7,37 @@ struct Platform {
     delta: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY,
     collider: Option<sgl.physics.Collider<math.Vec3>> = .None, chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
 }
-fn platform_body(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> Option<mycelium.api.Collider3d> {
+fn platform_body(w: mycelium.ecs.ReadView, columns: mycelium.world.BodyColumns, id: mycelium.schema.EntityId) -> Option<mycelium.api.Collider3d> {
     let h = w.header(id)?
     if h.flags.contains(mycelium.schema.EntityFlags.STATIC) || !h.flags.contains(mycelium.schema.EntityFlags.ENABLED) { return .None }
     let row = [0u8; 64]
-    if mycelium.world.read_mover(w, id).is_some() || !w.read_raw(id, w.resolve_id("collider3d")?, mut row) { return .None }
+    if columns.mover is .Some(mid) && mycelium.world.read_mover_row(w, id, mid).is_some() { return .None }
+    if !w.read_raw(id, columns.collider?, mut row) { return .None }
     let c = mycelium.api.Collider3d.read_bytes(row)
     if c.active && !c.is_sensor { .Some(c) } else { .None }
 }
-fn Simulation.snapshot_platforms(mut s: Simulation) {
-    s.scratch.platforms.clear()
-    collect(mut s.world, "collider3d", mut s.scratch.ids)
-    for id in s.scratch.ids {
-        if platform_body(s.world, id).is_none() { continue }
-        let .Some(p) = s.hierarchy.pose(id) else { continue }
-        s.scratch.platforms.push(Platform { id, pivot: p.position, rotation: p.rotation })
+fn snapshot_platforms(v: mycelium.ecs.SystemView, hierarchy: mycelium.world.HierarchyTransformCache, mut scratch: Scratch) {
+    scratch.platforms.clear()
+    let w = v.read_view()
+    let columns = mycelium.world.body_columns(w)
+    let .Some(cid) = columns.collider else { return }
+    collect(v, cid, mut scratch.ids)
+    for id in scratch.ids {
+        if platform_body(w, columns, id).is_none() { continue }
+        let .Some(p) = hierarchy.pose(id) else { continue }
+        scratch.platforms.push(Platform { id, pivot: p.position, rotation: p.rotation })
     }
 }
-fn update_platforms(w: mycelium.ecs.World, hierarchy: mycelium.world.HierarchyTransformCache,
+fn update_platforms(w: mycelium.ecs.ReadView, hierarchy: mycelium.world.HierarchyTransformCache,
     mut physics: mycelium.world.PhysicsPartition, mut scratch: Scratch, clamp: f32, dt: f32) {
+    let columns = mycelium.world.body_columns(w)
     let size = physics.chunk_size
     for p in mut scratch.platforms {
-        let .Some(c) = platform_body(w, p.id) else { continue }
+        let .Some(c) = platform_body(w, columns, p.id) else { continue }
         let .Some(h) = w.header(p.id) else { continue }
         let .Some(now) = hierarchy.pose(p.id) else { continue }
         let slot = mycelium.world.PoseSlot { id: mycelium.schema.PodEntityId.some(p.id), pose: now.clone() }
-        let .Some(body) = mycelium.world.entity_body(w, slot, size) else { continue }
+        let .Some(body) = mycelium.world.body_from_view(w, slot, size, columns) else { continue }
         if !physics.has_chunk(body.chunk) { continue }
         let delta = p.pivot.delta_to(now.position, size)
         if delta.length() > clamp { continue }
@@ -48,8 +53,9 @@ fn update_platforms(w: mycelium.ecs.World, hierarchy: mycelium.world.HierarchyTr
 }
 // The partition normally synthesizes a rigid actor capsule. Override only
 // movers requesting soft contact, preserving authored shapes and layers.
-fn sync_soft_bodies(w: mycelium.ecs.World, mut physics: mycelium.world.PhysicsPartition,
+fn sync_soft_bodies(w: mycelium.ecs.ReadView, mut physics: mycelium.world.PhysicsPartition,
     hierarchy: mycelium.world.HierarchyTransformCache, ids: [mycelium.schema.EntityId], mid: mycelium.schema.ComponentId) {
+    let columns = mycelium.world.body_columns(w)
     let row = [0u8; 72]
     for id in ids {
         if !w.read_raw(id, mid, mut row) { continue }
@@ -59,7 +65,7 @@ fn sync_soft_bodies(w: mycelium.ecs.World, mut physics: mycelium.world.PhysicsPa
         if h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
         let .Some(pose) = hierarchy.pose(id) else { continue }
         let slot = mycelium.world.PoseSlot { id: mycelium.schema.PodEntityId.some(id), pose }
-        let .Some(body) = mycelium.world.entity_body(w, slot, physics.chunk_size) else { continue }
+        let .Some(body) = mycelium.world.body_from_view(w, slot, physics.chunk_size, columns) else { continue }
         if !physics.has_chunk(body.chunk) || body.collider.kind == .Sensor { continue }
         physics.upsert_dynamic(body.chunk, body.collider.with_push(m.push()), id, h.lineage)
     }

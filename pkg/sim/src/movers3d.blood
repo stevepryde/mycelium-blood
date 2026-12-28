@@ -5,20 +5,17 @@ fn collision(mut events: Vec<mycelium.api.CollisionEvent3d>, id: mycelium.schema
     other: mycelium.schema.PodEntityId, normal: math.Vec3) {
     events.push(mycelium.api.CollisionEvent3d { entity_a: mycelium.schema.PodEntityId.some(id), entity_b: other, normal })
 }
-fn emit_contacts(mut w: mycelium.ecs.World, scratch: Scratch) {
-    if scratch.collisions.is_empty() && scratch.crushes.is_empty() { return }
-    w.visit({ _, mut q =>
-        let row = [0u8; 32]
-        for event in scratch.collisions {
-            event.write_bytes(mut row)
-            q.emit_event(mycelium.schema.fnv1a_64("collision3d"), row)
-        }
-        let crush = [0u8; 40]
-        for event in scratch.crushes {
-            event.write_bytes(mut crush)
-            q.emit_event(mycelium.schema.fnv1a_64("crush3d"), crush)
-        }
-    })
+fn emit_contacts(mut q: mycelium.ecs.CommandBuffer, scratch: Scratch) {
+    let row = [0u8; 32]
+    for event in scratch.collisions {
+        event.write_bytes(mut row)
+        q.emit_event(mycelium.schema.fnv1a_64("collision3d"), row)
+    }
+    let crush = [0u8; 40]
+    for event in scratch.crushes {
+        event.write_bytes(mut crush)
+        q.emit_event(mycelium.schema.fnv1a_64("crush3d"), crush)
+    }
 }
 // Sweep in the translating body's frame. SGL reports only the last wall
 // normal, so retain both opposing contacts before resolving displacement.
@@ -166,12 +163,12 @@ fn solve_mover_3d(physics: mycelium.world.PhysicsPartition, mut scratch: Scratch
     if hits.last_ceiling_id is .Some(raw) { collision(mut scratch.collisions, id, mycelium.schema.PodEntityId { value: raw }, hits.last_ceiling_normal) }
     next.floor
 }
-fn step_movers_3d(mut w: mycelium.ecs.World, mut physics: mycelium.world.PhysicsPartition,
+fn step_movers_3d(mut w: mycelium.ecs.SystemView, mut physics: mycelium.world.PhysicsPartition,
     hierarchy: mycelium.world.HierarchyTransformCache, mut scratch: Scratch, dt: f32) -> bool {
-    let .Some(mid) = w.resolve_id("mover3d") else { return false }
-    let .Some(tid) = w.resolve_id("world_transform3d") else { return false }
-    collect(mut w, "mover3d", mut scratch.ids)
-    sync_soft_bodies(w, mut physics, hierarchy, scratch.ids, mid)
+    let .Some(mid) = w.component_id("mover3d") else { return false }
+    let .Some(tid) = w.component_id("world_transform3d") else { return false }
+    collect(w, mid, mut scratch.ids)
+    sync_soft_bodies(w.read_view(), mut physics, hierarchy, scratch.ids, mid)
     scratch.collisions.clear()
     scratch.crushes.clear()
     for i in 0..scratch.ids.len() {
@@ -179,7 +176,7 @@ fn step_movers_3d(mut w: mycelium.ecs.World, mut physics: mycelium.world.Physics
         if scratch.predicted_avatar is .Some(owner) && id != owner { continue }
         let row = [0u8; 72]
         let pose = [0u8; 52]
-        if !w.read_raw(id, mid, mut row) || !w.read_raw(id, tid, mut pose) { continue }
+        if !w.read_component(id, mid, mut row) || !w.read_component(id, tid, mut pose) { continue }
         let m = mycelium.api.Mover3d.read_bytes(row)
         let t = mycelium.api.WorldTransform3d.read_bytes(pose)
         let result = try solve_mover_3d(physics, mut scratch, id, mut m, mut t, dt)
@@ -191,9 +188,8 @@ fn step_movers_3d(mut w: mycelium.ecs.World, mut physics: mycelium.world.Physics
         } else { m.clear_floor() }
         t.write_bytes(mut pose)
         m.write_bytes(mut row)
-        if !w.insert_raw(id, tid, pose) || !w.insert_raw(id, mid, row) { return false }
+        if !w.replace_row(id, tid, pose) || !w.replace_row(id, mid, row) { return false }
     }
-    emit_contacts(mut w, scratch)
     true
 }
 

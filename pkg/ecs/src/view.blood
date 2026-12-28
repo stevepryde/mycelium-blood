@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.ecs
 
+/// Borrow the host tables for a read-only pass. Do not reenter this world
+/// or a sibling fork until the callback returns.
+pub struct ReadView {
+    priv pools: view Pools, priv state: view State,
+}
+pub fn World.read_view<R>(w: World, visit: ReadView -> R) -> R {
+    let p = checkout(w.host)
+    defer checkin(w.host, move p)
+    visit(ReadView { pools:p, state:w.state })
+}
+fn SystemView.read_view(w: SystemView) -> ReadView from { w } {
+    ReadView { pools:w.pools, state:w.state }
+}
+pub fn ReadView.header(v: ReadView, id: mycelium.schema.EntityId) -> Option<Header> {
+    v.state.directory.lookup(v.pools.slots, id)
+}
+pub fn ReadView.resolve_id(v: ReadView, slug: str) -> Option<mycelium.schema.ComponentId> {
+    v.pools.generations.entries[v.state.generation].data.registry.resolve_id(slug)
+}
+pub fn ReadView.read_raw(v: ReadView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, mut row: [u8]) -> bool {
+    v.state.read(v.pools.slots, v.pools.pages, entity, id, mut row)
+}
+
 /// Valid only during dispatch. The writable columns and RNG move into this
 /// adapter for the call, along with the host-owned lookup tables.
 pub struct SystemView {
@@ -15,6 +38,17 @@ pub struct SystemView {
 pub fn SystemView.write_faulted(w: SystemView) -> bool { w.write_faulted }
 pub fn SystemView.header(w: SystemView, entity: mycelium.schema.EntityId) -> Option<Header> {
     w.state.directory.lookup(w.pools.slots, entity)
+}
+// Physics commits existing rows immediately, in entity order. Keep validation,
+// CoW, dirty stamps and tracing on the same path as World.insert_raw.
+fn SystemView.replace_row(mut v: SystemView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) -> bool {
+    if v.domain == .Presentation && !entity.is_local() { return false }
+    if v.component_row(entity,id).is_none() { return false }
+    v.wrote_pages = true
+    v.state.change(mut v.pools, entity, id, .Some(row), mut v.trace, v.phase, v.system)
+}
+fn SystemView.visit_sounds_since(v: SystemView, cursor: u64, visit: mycelium.api.PlaySoundEvent -> ()) -> u64 {
+    v.pools.sounds.entries[v.state.sounds].data.read_since(cursor, visit)
 }
 /// Borrow one row for a host-side transfer, including when the caller needs its size.
 pub fn SystemView.component_row(w: SystemView, entity: mycelium.schema.EntityId,

@@ -119,27 +119,35 @@ pub fn Simulation.floor_normal_3d(s: Simulation, id: mycelium.schema.EntityId) -
 }
 pub fn Simulation.floor_normal_2d(s: Simulation, id: mycelium.schema.EntityId) -> Option<math.Vec2> { s.scratch.floors2.lookup(id) }
 
-fn collect(mut w: mycelium.ecs.World, slug: str, mut ids: Vec<mycelium.schema.EntityId>) {
+fn collect(v: mycelium.ecs.SystemView, cid: mycelium.schema.ComponentId, mut ids: Vec<mycelium.schema.EntityId>) {
     ids.clear()
-    w.visit({ mut v, _ =>
-        let .Some(cid) = v.component_id(slug) else { return }
-        v.read_pages(cid, { page, _ =>
-            for id in page {
-                if v.entity_flags(id) is .Some(flags) && flags.contains(mycelium.schema.EntityFlags.ENABLED) { ids.push(id) }
-            }
-        })
+    v.read_pages(cid, { page, _ =>
+        for id in page {
+            if v.entity_flags(id) is .Some(flags) && flags.contains(mycelium.schema.EntityFlags.ENABLED) { ids.push(id) }
+        }
     })
     ids.sort_unstable()
+}
+fn refresh_soft_bodies(mut world: mycelium.ecs.World, mut physics: mycelium.world.PhysicsPartition,
+    hierarchy: mycelium.world.HierarchyTransformCache, mut scratch: Scratch) {
+    world.visit({ v, _ =>
+        let .Some(mid) = v.component_id("mover3d") else { return }
+        collect(v, mid, mut scratch.ids)
+        sync_soft_bodies(v.read_view(), mut physics, hierarchy, scratch.ids, mid)
+    })
+}
+fn snapshot_colliders(mut world: mycelium.ecs.World, hierarchy: mycelium.world.HierarchyTransformCache, mut scratch: Scratch) {
+    world.visit({ v, _ =>
+        snapshot_platforms(v, hierarchy, mut scratch)
+        snapshot_planar(v, mut scratch)
+    })
 }
 pub fn Simulation.sync_spatial(mut s: Simulation) {
     s.hierarchy.update(mut s.world, s.physics.chunk_size)
     s.physics.sync_statics(s.world, s.hierarchy)
     s.physics.sync_nav(mut s.nav)
     s.physics.sync_dynamic_colliders(s.world, s.hierarchy)
-    if s.world.resolve_id("mover3d") is .Some(mid) {
-        collect(mut s.world, "mover3d", mut s.scratch.ids)
-        sync_soft_bodies(s.world, mut s.physics, s.hierarchy, s.scratch.ids, mid)
-    }
+    refresh_soft_bodies(mut s.world, mut s.physics, s.hierarchy, mut s.scratch)
     // Pair the three owners only after the final soft-body overrides.
     // A world swap, restore, hierarchy clear or partition edit breaks the pair.
     let stamp = std.sync.next_unique_id()
@@ -163,8 +171,7 @@ pub fn Simulation.step_tick(mut s: Simulation, run_game_system: (u64, mycelium.a
         let old = std.mem.replace(mut s.recording, .Some(move ring))
         if move old is .Some(r) { mycelium.ecs.RewindRing.release(move r) }
     }
-    s.snapshot_platforms()
-    snapshot_planar(mut s.world, mut s.scratch)
+    snapshot_colliders(mut s.world, s.hierarchy, mut s.scratch)
     let tick = s.world.tick()
     let dt = 1.0 / s.world.tick_hz().to_f32()
     let ran = dispatch(mut s.world, mut s.hierarchy, mut s.physics, mut s.nav, s.spatial_scratch, mut s.scratch, s.teleport_clamp_distance, dt, run_game_system)
@@ -249,8 +256,17 @@ fn dispatch(mut world: mycelium.ecs.World, mut hierarchy: mycelium.world.Hierarc
         data.physics.sync_statics(w, hierarchy)
         data.physics.sync_nav(mut data.nav)
         data.physics.sync_dynamic_colliders(w, hierarchy)
-        update_platforms(w, hierarchy, mut data.physics, mut scratch, clamp, dt)
-        step_movers_3d(mut w, mut data.physics, hierarchy, mut scratch, dt) && step_movers_2d(mut w, mut scratch, dt)
+        let ok = false
+        w.visit({ mut v, mut q =>
+            update_platforms(v.read_view(), hierarchy, mut data.physics, mut scratch, clamp, dt)
+            if !step_movers_3d(mut v, mut data.physics, hierarchy, mut scratch, dt) { return }
+            emit_contacts(mut q, scratch)
+            ok = true
+        })
+        // Flush 3D contacts before planar writes, preserving causal trace order.
+        if !ok { return false }
+        w.visit({ mut v, _ => ok = step_movers_2d(mut v, mut scratch, dt) })
+        ok
     }, { mut w => valid_movers(mut w) }, true)
     ran
 }

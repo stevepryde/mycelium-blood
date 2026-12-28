@@ -1,36 +1,48 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
-// The WebGPU baseline leaves 128 MiB for packed ray images and geometry.
-// Choose the first fitting SGL mip before estimating or charging the upload.
-fn baseline_ray_storage(scene:sgl.r3d.Scene) -> bool needs { sgl.gpu.Driver } {
-    scene.ray_data() == .Enabled && sgl.gpu.Driver.limit(scene.gpu.device,2) <= 134217728
+fn ray_storage_limit(scene:sgl.r3d.Scene) -> Option<u64> needs { sgl.gpu.Driver } {
+    if scene.ray_data() != .Enabled { return .None }
+    .Some(sgl.gpu.Driver.limit(scene.gpu.device,2))
 }
-fn fits_ray_map(p:image.Image) -> bool { std.num.max(p.w,p.h) <= 512 }
-fn ray_map_mip(p:image.Image,srgb:bool) -> image.Image fails { sgl.r3d.SceneError } {
-    let .Ok(chain) = try sgl.r3d.Rgba8MipChain.new(p) else { fail .MissingDecodedImage }
-    for level in chain.levels(srgb) { if fits_ray_map(level) { return level.clone() } }
-    fail .MissingDecodedImage
+// SGL packs geometry, image headers and two mip tails into the same binding.
+// Keep the 512 cap on constrained devices except for coverage-sensitive maps.
+// Even those maps must leave room for other images and geometry, so budget
+// at most one eighth of the binding for a single RGBA8 base level.
+fn ray_map_side(p:image.Image,limit:u64,preserve:bool) -> u32 {
+    let w = p.w
+    let h = p.h
+    if !preserve && limit <= 268435456 { return 512 }
+    while w.to_u64()*h.to_u64() > std.num.max(1u64,limit/32) {
+        w = std.num.max(1u32,w/2)
+        h = std.num.max(1u32,h/2)
+    }
+    std.num.max(w,h)
 }
-fn fit_glb_maps(mut asset:sgl.r3d.Asset,reflective:bool) fails { sgl.r3d.SceneError } {
+fn ray_map_mip(p:image.Image,srgb:bool,side:u32) -> image.Image fails { sgl.r3d.SceneError } {
+    let .Ok(mip) = try sgl.r3d.Rgba8MipChain.fit(p,srgb,side) else { fail .MissingDecodedImage }
+    move mip
+}
+fn fit_glb_maps(mut asset:sgl.r3d.Asset,reflective:bool,limit:u64) fails { sgl.r3d.SceneError } {
     for i in 0..asset.images.len() {
         let .Rgba8(p) = asset.images[i] else { continue }
-        if fits_ray_map(p) { continue }
+        let side = ray_map_side(p,limit,false)
+        if std.num.max(p.w,p.h) <= side { continue }
         let srgb = false
         // Any masked or blended base reference needs the original coverage.
         let preserve = for m in asset.materials {
             if m.base_texture is .Some(t) && t.image == i {
-                if reflective || !(m.alpha is .Opaque) { break true }
                 srgb = true
+                if reflective || !(m.alpha is .Opaque) { break true }
             }
             for slot in [m.emissive_texture,m.specular_color_texture,m.sheen_color_texture,m.diffuse_transmission_color_texture] {
                 if slot is .Some(t) && t.image == i { srgb = true }
             }
         } else { false }
-        if !preserve {
-            let mip = ray_map_mip(p,srgb)?
-            asset.images[i] = .Rgba8(move mip)
-        }
+        if preserve { side = ray_map_side(p,limit,true) }
+        if std.num.max(p.w,p.h) <= side { continue }
+        let mip = ray_map_mip(p,srgb,side)?
+        asset.images[i] = .Rgba8(move mip)
     }
 }
 
@@ -121,7 +133,7 @@ fn StagedMaps.clear(mut s:StagedMaps) {
     s.parts.clear()
     s.images.clear()
 }
-fn Kits.stage_map(mut k:Kits,a:mycelium.render.AssetSource,want:MapKey) -> Option<MapKey> {
+fn Kits.stage_map(mut k:Kits,a:mycelium.render.AssetSource,want:MapKey,storage:Option<u64>) -> Option<MapKey> {
     for t in k.maps { if t.key.matches(want) { return .Some(t.key) } }
     for t in k.staged.images { if t.key.matches(want) { return .Some(t.key) } }
     let key = want
@@ -135,16 +147,23 @@ fn Kits.stage_map(mut k:Kits,a:mycelium.render.AssetSource,want:MapKey) -> Optio
             move p
         },
     }
-    if fits_ray_map(pixels) { key.filter = .Small }
-    else if want.filter != .Full {
-        let .Ok(mip) = try ray_map_mip(pixels,want.filter == .Color) else { return .None }
-        pixels = move mip
+    if storage is .Some(limit) {
+        let side = ray_map_side(pixels,limit,false)
+        let size = std.num.max(pixels.w,pixels.h)
+        if size <= side { key.filter = .Small }
+        else {
+            if want.filter == .Full { side = ray_map_side(pixels,limit,true) }
+            if size > side {
+                let .Ok(mip) = try ray_map_mip(pixels,want.filter != .Data,side) else { return .None }
+                pixels = move mip
+            }
+        }
     }
     k.staged.images.push(DecodedMap {key,pixels:.Some(move pixels)})
     .Some(key)
 }
 fn Kits.stage_maps(mut k:Kits,a:mycelium.render.AssetSource,parts:[mycelium.api.ChunkVisualMesh],mut status:RenderStatus,
-    baseline:bool,meta:Metadata = Metadata {}) -> u64 {
+    storage:Option<u64>,meta:Metadata = Metadata {}) -> u64 {
     k.staged.clear()
     for m in parts {
         let key = m.material_key
@@ -166,13 +185,13 @@ fn Kits.stage_maps(mut k:Kits,a:mycelium.render.AssetSource,parts:[mycelium.api.
         for i in 0..p.maps.len() {
             let .Some(map) = p.maps[i] else { continue }
             let preserve = i == 0 && (meta.reflective || !(p.authored.alpha is .Opaque))
-            if baseline && !preserve {
+            if storage.is_some() && !preserve {
                 map.filter = if i == 0 || i == 3 { .Color } else { .Data }
             }
-            p.maps[i] = k.stage_map(a,map)
+            p.maps[i] = k.stage_map(a,map,storage)
             if p.maps[i].is_none() {
                 failed = true
-                if p.substitute(i) is .Some(replacement) { p.maps[i] = k.stage_map(a,replacement) }
+                if p.substitute(i) is .Some(replacement) { p.maps[i] = k.stage_map(a,replacement,storage) }
             }
         }
         if p.maps[4].is_none() { p.authored.micro_detail = .None }

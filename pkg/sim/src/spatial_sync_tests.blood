@@ -73,3 +73,39 @@ test "batched ticks match forced spatial rebuilds bit for bit across edits and c
         if batch == 1 { assert pose_of(s.world,player).local.position.x < 4.5 }
     }
 }
+
+test "warm spatial sync follows a moving parent across a seam without changing authoritative rows" {
+    let s = basic()
+    defer s.release()
+    let next = mycelium.schema.ChunkCoord.new(1,0,0)
+    s.physics.admit_chunk(next,mycelium.world.ChunkPhysicsData.new(next))
+    let parent = actor(mut s.world,math.Vec3.new(15.0,2.0,2.0),math.Vec3.X.scale(7.5))
+    let child = solid(mut s.world,math.Vec3.ZERO,math.Vec3.splat(0.25))
+    let local = [0u8;40]
+    mycelium.api.Transform3d.from_xyz(0.0,0.0,3.0).write_bytes(mut local)
+    store(mut s.world,child,"transform3d",local)
+    assert s.world.set_parent(child,.Some(parent))
+    let wall = solid(mut s.world,math.Vec3.new(12.0,2.0,5.0),math.Vec3.splat(0.5))
+    assert s.world.set_flags(wall,mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    s.prewarm(3,0,3)
+    for _ in 0..6 { idle(mut s) }
+    let digest = s.world.state_digest()
+    s.sync_spatial()
+    assert s.world.state_digest() == digest
+    let reference = s.fork()
+    defer reference.release()
+    let before = std.perf.heap_allocs()
+    for _ in 0..4 { idle(mut s) }
+    assert std.perf.heap_allocs() == before
+    assert s.world.tick() == 10
+    let origin = mycelium.api.WorldPos3d {local:math.Vec3.new(14.0,2.0,5.0)}
+    let hit = s.physics.pick_ray(origin,math.Vec3.X,5.0,mycelium.api.LAYER_ALL)?
+    assert hit is .Some(h) && h.entity == .Some(child) && h.t == 2.0
+    let back = s.physics.pick_ray(origin,math.Vec3.NEG_X,5.0,mycelium.api.LAYER_ALL)?
+    assert back is .Some(b) && b.entity == .Some(wall) && b.t == 1.5
+    for _ in 0..4 {
+        reference.hierarchy.clear()
+        idle(mut reference)
+    }
+    assert s.world.state_digest() == reference.world.state_digest()
+}

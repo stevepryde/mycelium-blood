@@ -162,6 +162,7 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
     f.suns = [.None,.None]
     f.primary = Camera3d {}
     f.has_camera = false
+    let client = world.role() == .Client
     world.visit({ mut v, _ =>
         f.extract_effects(v,hierarchy,alpha)
         let animation = v.component_id("animation_state3d")
@@ -186,7 +187,8 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
                 let n = mycelium.api.Mesh3d.ROW_SIZE
                 for i in 0..ids.len() {
                     let id = ids[i]
-                    let flags = flags_of(v,id)
+                    let .Some(header) = v.header(id) else { continue }
+                    let flags = header.flags
                     let value = mycelium.api.Mesh3d.read_bytes(rows[i*n..(i+1)*n])
                     let mesh = value
                     mesh.visible = mesh.visible && visible(flags)
@@ -194,7 +196,7 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
                         else if mesh.moving_structure { sgl.r3d.Mobility.MovingStructure } else { sgl.r3d.Mobility.Moving }
                     let motion = f.motion(v,id,animation,bones)
                     let socket = f.socket(v,id,attachment)
-                    f.actors.push(Actor {id,motion,socket,entity_visible:visible(flags),pose:f.pose(hierarchy,id,flags,alpha,false),mesh,mobility})
+                    f.actors.push(Actor {id,motion,socket,lineage:header.lineage,entity_visible:visible(flags),pose:f.pose(hierarchy,id,flags,alpha,false),mesh,mobility})
                 }
             })
         }
@@ -268,20 +270,19 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
         f.setting(v,"graphics_settings3d","graphics_settings3d_tuner",true,{ row => mycelium.api.GraphicsSettings3d.read_bytes(row) },
             { mut p,x => p.graphics = .Some(x) })
         f.setting(v,"environment3d","environment3d_tuner",true,{ row => mycelium.api.Environment3d.read_bytes(row) },{ mut p,x => p.environment = x })
+        // Loading may span multiple frames. Keep the setup or transition tick's
+        // one-shots in the ECS ring until the first live presentation.
+        if loading { return }
+        // The browser switches from a standalone world to the joined world.
+        // A network cue may arrive without advancing the predicted avatar.
+        if client {
+            f.network_sound_cursor = v.visit_sounds_since(f.network_sound_cursor,{ event => f.sounds.push(event) })
+        } else if f.last_sound_tick != .Some(f.tick) {
+            let rewind = f.last_sound_tick is .Some(last) && f.tick < last
+            f.sound_cursor = v.visit_sounds_since(f.sound_cursor,{ event => if !rewind { f.sounds.push(event) } })
+            f.last_sound_tick = .Some(f.tick)
+        }
     })
-    for a in mut f.actors { if world.header(a.id) is .Some(header) { a.lineage = header.lineage } }
-    // Loading may span multiple frames. Keep the setup or transition tick's
-    // one-shots in the ECS ring until the first live presentation.
-    if loading { return }
-    // The browser switches from a standalone world to the joined world.
-    // A network cue may arrive without advancing the predicted avatar.
-    if world.role() == .Client {
-        f.network_sound_cursor = world.visit_sounds_since(f.network_sound_cursor,{ event => f.sounds.push(event) })
-    } else if f.last_sound_tick != .Some(f.tick) {
-        let rewind = f.last_sound_tick is .Some(last) && f.tick < last
-        f.sound_cursor = world.visit_sounds_since(f.sound_cursor,{ event => if !rewind { f.sounds.push(event) } })
-        f.last_sound_tick = .Some(f.tick)
-    }
 }
 // The first enabled owner wins, independent of archetype/page traversal order.
 // Only a missing override falls through to live tuners and host configuration.

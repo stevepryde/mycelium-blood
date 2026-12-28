@@ -13,11 +13,43 @@ import { createServer } from "node:net";
 const WebSocketImpl = WebSocket;
 let throwPass = false;
 let schedule, presented, deviceUsed, canvas2dUsed = 0, bad = false;
-let onlineBundle;
+let onlineBundle, bundleRef;
+let wasmMode, hideDuringDownload = false;
+const compilations = [];
+const { compile, compileStreaming } = WebAssembly;
+WebAssembly.compile = bytes => {
+  compilations.push("buffer");
+  return compile(bytes);
+};
+WebAssembly.compileStreaming = async response => {
+  compilations.push("stream");
+  if (wasmMode === "reject") {
+    await response.arrayBuffer();
+    throw Error("stream failed after consuming the body");
+  }
+  return compileStreaming(response);
+};
+const mounts = [];
 globalThis.fetch = async url => {
   const bytes = await readFile(onlineBundle && url.pathname.endsWith("game.bundle") ? onlineBundle : url);
   if (bad && url.pathname.endsWith("game.bundle")) bytes[bytes.length - 1] ^= 1;
-  return new Response(bytes);
+  if (url.pathname.endsWith(".wasm")) {
+    if (wasmMode === "headerless") return { ok:true, arrayBuffer:() => new Response(bytes).arrayBuffer() };
+    if (wasmMode === "stream" || wasmMode === "reject") {
+      const type = wasmMode === "stream" ? "application/wasm" : "Application/Wasm ; charset=utf-8";
+      return new Response(bytes, { headers: { "Content-Type": type } });
+    }
+  }
+  const response = new Response(bytes);
+  if (url.pathname.endsWith("game.bundle")) {
+    response.arrayBuffer = async () => {
+      const buffer = await Response.prototype.arrayBuffer.call(response);
+      bundleRef = new WeakRef(buffer);
+      if (hideDuringDownload) handlers.get("pagehide")();
+      return buffer;
+    };
+  }
+  return response;
 };
 const handlers = new Map();
 globalThis.addEventListener = (event, cb) => handlers.set(event, cb);
@@ -115,6 +147,7 @@ globalThis.document = { body: {}, addEventListener, querySelector: () => canvas 
 const instantiate = WebAssembly.instantiate;
 let highest;
 WebAssembly.instantiate = async (bytes, imports) => {
+  mounts.push(bytes);
   highest = 0;
   for (const [key,fn] of Object.entries(imports.env)) {
     if (key === "sgl_limit" || key === "sgl_shader_asset") continue;
@@ -139,6 +172,7 @@ function checkStop(session) {
 }
 let generation = 0;
 async function boot(connect = "") {
+  mounts.length = compilations.length = 0;
   globalThis.location = new URL("https://example.org/?connect=" + encodeURIComponent(connect) + "&name=Jo%20%26%20Sam");
   return (await import("./mycelium-web.mjs?" + ++generation)).ready;
 }
@@ -164,6 +198,71 @@ globalThis.WebSocket = class {
   send(data) { this.sent = data.slice(); }
   close() { this.closed = true; }
 };
+async function checkBundleReleased() {
+  // A weak reference stays alive through the job that created it.
+  await delay(0);
+  globalThis.gc();
+  assert.equal(bundleRef.deref(), undefined, "session retained the JS bundle");
+}
+await checkBundleReleased();
+hideDuringDownload = true;
+await boot();
+hideDuringDownload = false;
+assert.equal(mounts.length,0);
+await checkBundleReleased();
+const features = ["shader-f16","float32-filterable","texture-compression-bc","depth-clip-control",
+  "rg11b10ufloat-renderable","subgroups","texture-compression-etc2","texture-compression-astc"];
+const limits = { ...new GPUDevice().limits, maxBufferSize:1073741824, maxStorageBufferBindingSize:536870912,
+  maxStorageTexturesPerShaderStage:8, maxSampledTexturesPerShaderStage:32, maxStorageBuffersPerShaderStage:12 };
+for (const [mode, path, expected] of [
+  ["capable","stream",["stream"]], ["minimal","headerless",["buffer"]],
+  ["reject","reject",["stream","buffer"]], ["throw","untyped",["buffer"]]
+]) {
+  const requests = [];
+  const adapter = {
+    requestDevice(...args) {
+      requests.push(args);
+      if (args.length && mode === "reject") return Promise.reject(Error("limit refused"));
+      if (args.length && mode === "throw") throw Error("unsupported descriptor");
+      const device = new GPUDevice();
+      if (mode === "capable") {
+        device.features = new Set(args[0].requiredFeatures);
+        Object.assign(device.limits, args[0].requiredLimits);
+      }
+      return device;
+    }
+  };
+  if (mode === "capable") {
+    adapter.features = new Set([...features, "timestamp-query"]);
+    adapter.limits = {...limits, maxVertexBuffers:16};
+  } else if (mode !== "minimal") {
+    adapter.features = new Set(["shader-f16"]);
+    adapter.limits = {maxBufferSize:0,maxBindGroups:NaN,maxTextureDimension3D:-1,
+      maxTextureDimension2D:Infinity,maxTextureArrayLayers:"256",maxStorageTexturesPerShaderStage:4.5,
+      maxStorageBufferBindingSize:Number.MAX_SAFE_INTEGER + 1};
+  }
+  navigator.gpu = {...gpu, requestAdapter:async () => adapter};
+  deviceUsed = null;
+  wasmMode = path;
+  const session = await boot();
+  assert.deepEqual(compilations,expected);
+  assert.ok(deviceUsed instanceof GPUDevice);
+  assert.equal(mounts.length,1);
+  assert.ok(mounts[0] instanceof WebAssembly.Module);
+  const [descriptor] = requests[0];
+  assert.deepEqual(descriptor.requiredLimits, mode === "capable" ? limits : {});
+  assert.deepEqual(descriptor.requiredFeatures.toSorted(),
+    mode === "capable" ? features.toSorted() : mode === "minimal" ? [] : ["shader-f16"]);
+  assert.deepEqual(requests.slice(1),mode === "throw" || mode === "reject" ? [[]] : []);
+  if (mode === "capable") {
+    await checkBundleReleased();
+    const id = session.gpu.hold(deviceUsed);
+    assert.equal(session.gpu.env.sgl_limit(id,2),536870912n);
+    assert.equal(session.gpu.env.sgl_limit(id,9),1n);
+    session.gpu.release(id);
+  }
+  session.stop();
+}
 const gpuModes = [
   gpu,
   { requestAdapter: async () => ({ requestDevice: async () => { throw new Error("denied"); } }) },
@@ -369,6 +468,9 @@ let replacement;
 canvas.cloneNode = () => ({...canvas});
 canvas.replaceWith = next => { replacement = next; };
 const recovered = await boot();
+assert.equal(mounts.length,2);
+assert.equal(mounts[1],mounts[0],"fallback recompiled Wasm");
+await checkBundleReleased();
 assert.ok(replacement && deviceUsed.destroyed);
 deviceUsed = null;
 await draw(0);

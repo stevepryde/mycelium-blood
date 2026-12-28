@@ -93,7 +93,38 @@ const WEB_START: str = r#"
 async function download(path) {
   const response = await fetch(new URL(path, import.meta.url));
   if (!response.ok) throw new Error(path + " HTTP " + response.status);
-  return response.arrayBuffer();
+  return response;
+}
+
+async function compileGame() {
+  const response = await download(wasmURL);
+  const mime = response.headers?.get?.("content-type")?.split(";")[0].trim().toLowerCase();
+  if (WebAssembly.compileStreaming && mime === "application/wasm") {
+    const fallback = response.clone?.();
+    if (fallback) {
+      try { return await WebAssembly.compileStreaming(response); }
+      catch { return WebAssembly.compile(await fallback.arrayBuffer()); }
+    }
+  }
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+
+function deviceDescriptor(adapter) {
+  const requiredFeatures = [
+    "float32-filterable", "shader-f16", "depth-clip-control", "rg11b10ufloat-renderable",
+    "texture-compression-bc", "texture-compression-etc2", "texture-compression-astc", "subgroups"
+  ].filter(feature => adapter.features?.has(feature));
+  const requiredLimits = {};
+  for (const key of [
+    "maxTextureDimension2D", "maxBufferSize", "maxStorageBufferBindingSize",
+    "maxStorageTexturesPerShaderStage", "maxSampledTexturesPerShaderStage",
+    "maxStorageBuffersPerShaderStage", "maxBindGroups", "maxComputeWorkgroupsPerDimension",
+    "maxTextureDimension3D", "maxTextureArrayLayers", "maxColorAttachmentBytesPerSample"
+  ]) {
+    const value = adapter.limits?.[key];
+    if (Number.isSafeInteger(value) && value > 0) requiredLimits[key] = value;
+  }
+  return { requiredFeatures, requiredLimits };
 }
 
 async function start(openControls) {
@@ -130,7 +161,7 @@ async function start(openControls) {
         }
       };
     }
-    ({ instance } = await WebAssembly.instantiate(wasm, { env }));
+    instance = await WebAssembly.instantiate(wasm, { env });
     if (events.signal.aborted) return;
     game = instance.exports;
     game.__wasm_call_ctors?.();
@@ -162,6 +193,7 @@ async function start(openControls) {
   }
   function stop() {
     if (events.signal.aborted) return;
+    bundle = undefined;
     events.abort();
     cancelAnimationFrame(request);
     control?.close();
@@ -224,7 +256,13 @@ async function start(openControls) {
     try {
       const adapter = await navigator.gpu?.requestAdapter();
       if (events.signal.aborted) return;
-      device = await adapter?.requestDevice();
+      if (adapter) {
+        try { device = await adapter.requestDevice(deviceDescriptor(adapter)); }
+        catch {
+          if (events.signal.aborted) return;
+          device = await adapter.requestDevice();
+        }
+      }
       if (events.signal.aborted) { releaseDevice(); return; }
       if (device) {
         format = navigator.gpu.getPreferredCanvasFormat();
@@ -354,7 +392,7 @@ async function start(openControls) {
   try {
     listen(globalThis,"pagehide",stop);
     [wasm, bundle, shaders] = await Promise.all([
-      download(wasmURL), download("game.bundle"),
+      compileGame(), download("game.bundle").then(response => response.arrayBuffer()),
       loadShaderPacks(...shaderPacks.map(path => new URL(path, import.meta.url)))
     ]);
     if (events.signal.aborted) return session();
@@ -384,6 +422,10 @@ async function start(openControls) {
       return session();
     }
   } catch (error) { stop(); throw error; }
+  finally {
+    // Keep the bytes through a possible Canvas 2D remount, even on GPU failure.
+    bundle = undefined;
+  }
   // Physical key codes accepted by mycelium.client.macos_key_token.
   const keys = {
     KeyA:0, KeyS:1, KeyD:2, KeyF:3, KeyH:4, KeyG:5, KeyZ:6,
