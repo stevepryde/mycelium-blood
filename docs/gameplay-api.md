@@ -244,7 +244,7 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `AudioSettings` | `audio_settings` | Local mixer override. Global tuner uses `audio_settings_tuner`. |
 | `GameplayPause` | `gameplay_pause` | `active` flag. |
 | `Sprite2d` | `sprite2d` | `texture` asset, `size`, `color` and `screen_space` (default false). |
-| `Text2d` | `text2d` | Pair with `Transform2d`. Set a TrueType `font`, interned `text`, `font_size`, `color` and `align` (0 left, 1 center, 2 right). Text wraps at the viewport edge and honors newlines. `screen_space` defaults to true. A missing font ID uses `RenderBridge.set_default_font` when configured. |
+| `Text2d` | `text2d` | Pair with `Transform2d`. Set interned `text`, `font_size`, `color` and `align` (0 left, 1 center, 2 right). Text wraps at the viewport edge and honors newlines. `screen_space` defaults to true. Leave `font` unset (`AssetId.NONE`) to use `RenderBridge.set_default_font` if configured (skipping text when that asset is missing), or embedded IBM Plex Sans Regular otherwise. An explicit TrueType `font` overrides both. |
 | `Environment3d` | `environment3d` | Environment override. Global tuner uses `environment3d_tuner`. |
 | `GraphicsSettings3d` | `graphics_settings3d` | Graphics override. Global tuner uses `graphics_settings3d_tuner`. |
 

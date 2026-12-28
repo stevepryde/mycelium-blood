@@ -142,7 +142,7 @@ The [asset daemon](../pkg/dev/src/assets.blood) watches dependencies and caches 
 | `*.hdr` | Radiance RGBE with `-Y height +X width` orientation. The daemon prepares environment mip levels. |
 | `*.wav` | Mono or stereo, 8000–192000 Hz. Use PCM 8/16/24/32-bit or 32-bit float with finite samples in [−1, 1]. |
 | `*.mp3`, `*.ogg` | Put `ffmpeg` on the import host’s PATH. The [decoder](../pkg/dev/src/assets_audio.blood) converts the first audio stream to 16-bit PCM WAV at its original rate and channel count. The WAV limits apply. Playback uses the cached or bundled WAV. |
-| `*.ttf`, `*.otf` | Use supported outlines and character maps. Check font warnings before assigning `Text2d.font`. |
+| `*.ttf`, `*.otf` | Leave `Text2d.font` unset (`AssetId.NONE`) to render immediately with embedded IBM Plex Sans Regular unless the bridge overrides the default. For custom fonts, use supported outlines and character maps and check font warnings. |
 | `shaders/*.slang` | Use UTF-8 and one shader contract per file. Set `shader` on `Mesh3d`, `HdrEffect3d`, `SkyLayer3d` or `RayEmission3d`. Put the [shader header](gameplay-api.md#water-shaders-and-procedural-models) on line 1. Sky and ray emission shaders take no resource inputs. |
 
 Record actual credits in `assets/LICENSES.ron` as a RON list for the [attribution parser](../pkg/dev/src/notices.blood). Each record requires nonempty string `asset` and `license`. Optional strings are `author`, `source` and `notice`. Export folds these into `THIRD_PARTY_NOTICES.txt`.
