@@ -132,3 +132,59 @@ test "command syntax and required project files" {
         }
     }
 }
+
+test "command rejects invalid benchmark options and misplaced PGO profiles" {
+    for value in ["0","-1","1.5","bad","18446744073709551616"] {
+        assert (try parse_args(["bench","--samples",value.clone()])).is_err()
+    }
+    for flag in ["--samples","--save","--compare"] {
+        assert (try parse_args(["bench",flag.clone()])).is_err()
+        assert (try parse_args(["bench",flag.clone(),"3",flag.clone(),"5"])).is_err()
+        assert (try parse_args(["test",flag.clone(),"3"])).is_err()
+    }
+    assert (try parse_args(["bench","tick","extra"])).is_err()
+    assert (try parse_args(["bench","--pgo","train.profdata"])).is_err()
+    assert (try parse_args(["export","web","--pgo","train.profdata"])).is_err()
+    assert (try parse_args(["export","native","--pgo"])).is_err()
+    assert (try parse_args(["export","server","--pgo","a","--pgo","b"])).is_err()
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Net.Live, std.sys.Clock.Fixed } {
+        std.sys.Fs.create_dir("/game")?
+        std.sys.Fs.write_atomic("/game/engine.ron","()")?
+        for target in ["native","macos-app","server"] {
+            assert rejection("/game",["export",target.clone(),"--pgo","absent.profdata"]).contains("regular file")
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "bench command creates the lock, filters game benchmarks and forwards baseline paths" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close()?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron","()")?
+        std.sys.Fs.write_atomic("$root/workspace.blood",r#"Workspace { members: ["pkg/*"] }"#)?
+        std.sys.Fs.make_dir_all("$root/pkg/game_logic/src")?
+        std.sys.Fs.write_atomic("$root/pkg/game_logic/package.blood",r#"Package { name: "game_logic", caps: [] }"#)?
+        std.sys.Fs.write_atomic("$root/pkg/game_logic/src/game_bench.blood",r#"namespace game_logic
+pub fn bench_motion(mut b: std.perf.Bencher) -> u64 {
+    let n = 0u64
+    while b.step() { n = 1u64.black_box() }
+    n
+}
+pub fn bench_other(mut b: std.perf.Bencher) -> u64 {
+    let n = 0u64
+    while b.step() { n = 2u64.black_box() }
+    n
+}
+"#)?
+        let path = "$root/base run.json"
+        let log = dispatch(root,["bench","motion","--samples","3","--save",path.clone()])?
+        assert log.contains("bench_motion") && !log.contains("bench_other")
+        assert std.sys.Fs.stat("$root/package.lock")?.kind == .File
+        assert std.sys.Fs.stat(path)?.kind == .File
+        let _ = dispatch(root,["bench","motion","--samples","5","--compare",path.clone()])?
+        assert rejection(root,["bench","motion","--compare","$root/absent.json"]).contains("absent.json")
+    }
+}

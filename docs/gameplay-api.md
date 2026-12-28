@@ -10,6 +10,25 @@ For a custom client, call `Session.apply_events` and `advance_frame`, synchroniz
 
 In a predicted system, iterate `world.players()` and look up each `world.player_avatar(player)`. The host supplies the local entity for the current world. Player IDs, server entity IDs and client entity IDs are distinct. An unbound or despawned avatar returns `.None`. Read that player’s actions and aim through the same view on authority, prediction and replay.
 
+## Performance and budgets
+
+In `pkg/game_logic/src/*_bench.blood`, use `pub fn bench_motion(mut b: std.perf.Bencher) -> u64` without type parameters, `needs`, `fails` or `requires`. Prepare and warm the fixture once, run one operation per `while b.step()` and consume its result with `.black_box()`. Return a per-operation checksum that stays stable when Blood changes the iteration count. Defer release of linear owners. In tests, call a private wrapper marked `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` after warm-up. A trap identifies the allocation or copy. Borrow rows and reuse scratch buffers.
+
+`myce bench` regenerates bindings, creates a missing lock and runs Blood from the game root. The optional filter matches a substring. Interleave old and new runs on one machine. Use a separate profile baseline for a deterministic, finite executable with stable output.
+
+```sh
+mkdir -p out
+myce bench motion --samples 5 --save ./out/motion.json
+myce bench motion --samples 5 --compare ./out/motion.json
+blood profile ENTRY --alloc --save ./out/profile.json
+blood profile ENTRY --alloc --compare ./out/profile.json
+blood profile ENTRY --static
+```
+
+Replace `ENTRY` with the workload entry point. Use `--alloc` to locate allocations and copies, and `--static` to inspect remaining traps and spills. In the engine checkout, `blood bench --samples 5` covers ECS iteration and forks, physics, navigation, simulation, network deltas and CPU render extraction.
+
+For profile-guided optimization, build the matching `client.main` or `server.main` with `blood build ENTRY --release --opt 3 --pgo generate`. Run a representative workload and merge its raw profiles with the matching LLVM tool, e.g. `llvm-profdata merge *.profraw -o out/game.profdata`. Inspect counts with `blood profile --profdata out/game.profdata`. Pass the regular file to `myce export server --pgo out/game.profdata` or the corresponding `native` or `macos-app` export. Paths are relative to the game root. Web exports reject PGO. Keep profiles and baselines out of source control.
+
 ## Add a system, probe and terrain stage
 
 Append this block to the generated `pkg/game_logic/src/game.blood`, inside its existing `namespace game_logic`. The starter’s predicted `tick_actor` calls `move_player`. Keep `visit_actors` for the shells’ fallback view. The system creates one charge reserve on tick 1. Run `reserve_exists` on a fresh standalone seed to check the spawn after the phase barrier.

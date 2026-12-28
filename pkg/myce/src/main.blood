@@ -32,8 +32,10 @@ myce stop
 myce gen [--check]
 myce check
 myce test [filter]
+myce bench [filter] [--samples <n>] [--save <path>] [--compare <ref>]
 myce audit [--region <slug> | --chunks <x,y,z..x,y,z>]
-myce export <native|macos-app|web|server>"#
+myce export <native|macos-app|server> [--pgo <profdata>]
+myce export web"#
 
 struct Options {
     command: str,
@@ -41,6 +43,8 @@ struct Options {
     chunks: Option<mycelium.world.ChunkRange> = .None,
     operand: str = "",
     engine: str = "",
+    bench_flags: Vec<str> = [],
+    pgo: Option<str> = .None,
     port: Option<u16> = .None,
     check_only: bool = false,
     two_d: bool = false,
@@ -80,7 +84,7 @@ fn parse_args(args: [str]) -> Options fails { Error } {
     let create = cmd == "new" || cmd == "init"
     let dev = cmd == "dev"
     match cmd {
-        "--help" | "-h" | "help" | "dev" | "new" | "init" | "status" | "stop" | "gen" | "check" | "test" | "audit" | "export" => (),
+        "--help" | "-h" | "help" | "dev" | "new" | "init" | "status" | "stop" | "gen" | "check" | "test" | "bench" | "audit" | "export" => (),
         _ => fail problem("unknown command $cmd"),
     }
     let o = Options { command: cmd.clone() }
@@ -88,7 +92,7 @@ fn parse_args(args: [str]) -> Options fails { Error } {
     while i < args.len {
         let arg = args[i]
         i += 1
-        if !arg.starts_with("-") && !arg.trim().is_empty() && o.operand.is_empty() && (create || cmd == "test" || cmd == "export") {
+        if !arg.starts_with("-") && !arg.trim().is_empty() && o.operand.is_empty() && (create || cmd == "test" || cmd == "bench" || cmd == "export") {
             o.operand = arg.clone()
             continue
         }
@@ -101,7 +105,7 @@ fn parse_args(args: [str]) -> Options fails { Error } {
             "--headless" if dev => o.headless = true,
             "--host-only" if dev => o.host_only = true,
             "--no-open" if dev => o.no_open = true,
-            "--engine" | "--port" | "--region" | "--chunks" => {
+            "--engine" | "--port" | "--region" | "--chunks" | "--samples" | "--save" | "--compare" | "--pgo" => {
                 if i == args.len || args[i].trim().is_empty() || args[i].starts_with("--") { fail problem("missing value for $arg") }
                 let value = args[i]
                 i += 1
@@ -112,6 +116,14 @@ fn parse_args(args: [str]) -> Options fails { Error } {
                         if n == 0 || n > 65535 { fail problem("port out of range") }
                         o.port = .Some(n.to_u16())
                     },
+                    "--samples" | "--save" | "--compare" if cmd == "bench" => {
+                        if arg == "--samples" && (std.num.parse_u64(value) ?? 0) == 0 {
+                            fail problem("--samples requires a positive integer")
+                        }
+                        o.bench_flags.push(arg.clone())
+                        o.bench_flags.push(value.clone())
+                    },
+                    "--pgo" if cmd == "export" => o.pgo = .Some(value.clone()),
                     "--region" if cmd == "audit" => {
                         o.region_slug = value.clone()
                         if value.starts_with("-") || value.starts_with("/") || value.ends_with("/") || value.contains("//") { fail problem("invalid region slug") }
@@ -133,6 +145,7 @@ fn parse_args(args: [str]) -> Options fails { Error } {
     if seen.contains("--region") && seen.contains("--chunks") { fail problem("choose --region or --chunks") }
     if cmd == "new" && o.operand.is_empty() { fail problem("new requires a directory") }
     if cmd == "export" {
+        if o.operand == "web" && o.pgo.is_some() { fail problem("--pgo is unavailable for web exports") }
         match o.operand {
             "native" | "macos-app" | "web" | "server" => (),
             _ => fail problem("expected native, macos-app, web or server"),
@@ -157,9 +170,10 @@ pub fn dispatch(cwd: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Env, s
         "dev" => develop(root, o)?,
         "stop" | "status" => session_command(root, o.command == "stop")?,
         "test" => test_game(root, o.operand)?,
+        "bench" => bench_game(root,o)?,
         "check" => check_game(root)?,
         "audit" => audit_game(root,o)?,
-        _ => export_game(root,o.operand)?,
+        _ => export_game(root,o.operand,o.pgo)?,
     }
 }
 

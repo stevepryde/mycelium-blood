@@ -102,7 +102,7 @@ fn publish(dir: str, name: str, version: str) needs { std.sys.Fs } fails { Error
     if !old.is_empty() && (try remove_output(old)).is_err() { return }
 }
 
-fn build_release(root: str, env: Option<Vec<str>>, binary: str, target: ExportTarget) needs { std.sys.Process, std.sys.Fs } fails { Error, std.sys.IoError } {
+fn build_release(root: str, env: Option<Vec<str>>, binary: str, target: ExportTarget, pgo: Option<str>) needs { std.sys.Process, std.sys.Fs } fails { Error, std.sys.IoError } {
     if target == .Web {
         let _ = release_command(root,env,["build","client_web","--release","--target","wasm32-unknown-unknown",
             "--emit","cdylib","--opt","s","--lto","thin","-o",binary.clone()])?
@@ -120,6 +120,10 @@ fn build_release(root: str, env: Option<Vec<str>>, binary: str, target: ExportTa
             }
         }
         let args: Vec<str> = ["build",entry,"--release","--opt","3","--lto",lto,"-o",binary.clone()]
+        if pgo is .Some(path) {
+            args.push("--pgo")
+            args.push("use=$path")
+        }
         if target != .Server && !std.os.windows() && env is .Some(vars) {
             link_slang_client(root,vars,binary,target,move args)?
         } else {
@@ -131,7 +135,7 @@ fn build_release(root: str, env: Option<Vec<str>>, binary: str, target: ExportTa
     }
 }
 
-fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>) -> ExportReport needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>, pgo: Option<str>) -> ExportReport needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
     let name = match target { .Native => "native", .MacosApp => "macos-app", .Web => "web", .Server => "server" }
     let content = release_content(root,target == .Server)?
     let locked = locked_packages(root)?
@@ -177,7 +181,7 @@ fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>) -> Exp
         std.sys.Fs.write_atomic("$stage/$app/Info.plist",plist(content.title,slug,icon))?
         files.push("$app/Info.plist")
     }
-    build_release(root,compiler,"$stage/$binary",target)?
+    build_release(root,compiler,"$stage/$binary",target,pgo)?
     if (target == .Native || target == .MacosApp) && compiler is .Some(vars) {
         let dest = if target == .Native { "" } else if std.os.macos() { "$app/Frameworks/" } else { "$app/MacOS/" }
         stage_slang_runtime(root,vars,stage,dest,mut files,mut notices)?
@@ -208,12 +212,22 @@ fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>) -> Exp
         notices_path:"$output/$credits",bundle_entries:content.files.len(),bundle_bytes:archive.len(),files }
 }
 
-pub fn export_project(project_root: str, target: ExportTarget, env: Option<Vec<str>> = .None) -> ExportReport needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
-    export_with_env(project_root,target,if env.is_some() { env.clone() } else { .Some(compiler_env(project_root,target != .Server)?) })?
+fn export_profile(root: str, target: ExportTarget, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if target == .Web { fail problem("--pgo is unavailable for web exports") }
+    let file = std.path.join_in(std.path.host_flavor(),root,path)
+    if member_kind(file)? != .Some(.File) { fail problem("--pgo requires a regular file: $file") }
+    try { std.sys.Fs.resolve(file)? } catch { e => fail io(e) }
 }
 
-fn export_with_env(project_root:str,target:ExportTarget,env:Option<Vec<str>>) -> ExportReport needs { std.sys.Fs,std.sys.Process } fails { Error } {
-    try { export_release(std.sys.Fs.resolve(project_root)?,target,env)? } catch {
+pub fn export_project(project_root: str, target: ExportTarget, env: Option<Vec<str>> = .None,
+    pgo: Option<str> = .None) -> ExportReport needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    let profile: Option<str> = if pgo is .Some(path) { .Some(export_profile(project_root,target,path)?) } else { .None }
+    let vars: Option<Vec<str>> = if env.is_some() { env.clone() } else { .Some(compiler_env(project_root,target != .Server)?) }
+    export_with_env(project_root,target,vars,profile)?
+}
+
+fn export_with_env(project_root:str,target:ExportTarget,env:Option<Vec<str>>,pgo:Option<str> = .None) -> ExportReport needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    try { export_release(std.sys.Fs.resolve(project_root)?,target,env,pgo)? } catch {
         std.sys.IoError { kind,path } => fail problem("$path: $kind"),
         _ => ?,
     }

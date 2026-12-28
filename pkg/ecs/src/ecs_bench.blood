@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+priv fn populate_actors(mut w: World, cid: mycelium.schema.ComponentId) -> mycelium.schema.EntityId {
+    let row = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    let first = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    for i in 0..4096 {
+        let id = if i == 0 { first } else { w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR) }
+        let pose = mycelium.api.Transform3d {position:math.Vec3.X.scale(i.to_f32())}
+        pose.write_bytes(mut row)
+        assert w.insert_raw(id,cid,row)
+    }
+    first
+}
+
+pub fn bench_ecs_iterate(mut b: std.perf.Bencher) -> u64 {
+    let w = World.new(1,60,.Standalone)
+    defer w.release()
+    let .Some(cid) = w.resolve_id("transform3d") else { assert false; return 0 }
+    let _ = populate_actors(mut w,cid)
+    let checksum = 0u64
+    while b.step() {
+        checksum = 0
+        w.visit({ v, _ =>
+            v.read_pages(cid,{ ids, rows =>
+                let n = mycelium.api.Transform3d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let pose = mycelium.api.Transform3d.read_bytes(rows[i*n..(i+1)*n])
+                    checksum = checksum.wrapping_add(pose.position.x.to_bits().to_u64())
+                }
+            })
+        })
+        checksum = checksum.black_box()
+    }
+    checksum
+}
+
+pub fn bench_ecs_cow_fork(mut b: std.perf.Bencher) -> u64 {
+    let w = World.new(1,60,.Standalone)
+    defer w.release()
+    let .Some(cid) = w.resolve_id("transform3d") else { assert false; return 0 }
+    let first = populate_actors(mut w,cid)
+    let row = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    mycelium.api.Transform3d {position:math.Vec3.X}.write_bytes(mut row)
+    let checksum = 0u64
+    while b.step() {
+        let child = w.fork()
+        defer child.release()
+        assert child.insert_raw(first,cid,row)
+        assert child.read_raw(first,cid,mut row.view_of_mut())
+        checksum = mycelium.api.Transform3d.read_bytes(row).position.x.to_bits().to_u64().black_box()
+    }
+    checksum
+}

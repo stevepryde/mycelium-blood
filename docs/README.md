@@ -45,15 +45,18 @@ myce stop
 myce gen [--check]
 myce check
 myce test [filter]
+myce bench [filter] [--samples <n>] [--save <path>] [--compare <ref>]
 myce audit [--region <slug> | --chunks <x,y,z..x,y,z>]
-myce export <native|macos-app|web|server>
+myce export <native|macos-app|server> [--pgo <profdata>]
+myce export web
 myce help
 ```
 
 - **Create.** `new` requires a missing or empty directory. `init` defaults to the current directory. With an existing `engine.ron` it refreshes integrations only and rejects creation options. `--2d` changes the sample pose. A local engine path copies runtime sources and a filtered lock. A URL selects Git dependencies on `main`. Omit `--engine` for the current engine at its root or the default Git URL elsewhere.
 - **Run.** Bare `myce` means `dev`. It reuses the project host and a running role when available. `--web` selects the browser role, `--no-open` suppresses browser launch, `--host-only` starts supervision without a game and `--headless` requests a windowless native game. `--port` selects the MCP listener (1–65535, default 7801). `status` prints session PID and endpoint. `stop` requests host shutdown. Inspect `.mycelium/dev.log` for startup failures.
-- **Generate.** `gen` updates bindings. `gen --check` fails on missing or stale generated output without writing it. `dev`, `check`, `test`, `audit` and `export` generate first.
+- **Generate.** `gen` updates bindings. `gen --check` fails on missing or stale generated output without writing it. `dev`, `check`, `test`, `bench`, `audit` and `export` generate first.
 - **Verify.** `check` covers configuration, world and tape data, assets, package boundaries, Blood checks and lint, and prefab loading. `test` runs Blood tests and replays matching tapes. A filter passes to Blood `-k` and matches tape filenames or names. `audit` selects affected region chunks or an inclusive box of at most 512 chunks, e.g. `myce audit --chunks -1,0,-1..1,0,1`. Use `audit_region` for a running simulation.
+- **Measure.** Run `myce bench` for game benchmarks or `blood bench` in the engine checkout for the engine suite. See [Performance and budgets](gameplay-api.md#performance-and-budgets) for comparisons, profiling and PGO.
 - **Export.** Choose one [release target](world-and-content.md). `help`, `-h` and `--help` print the [command grammar](../pkg/myce/src/main.blood).
 
 ## Navigate and debug
