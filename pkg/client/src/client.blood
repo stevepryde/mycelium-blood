@@ -15,6 +15,7 @@ pub linear struct Session {
     pub audio: mycelium.render.AudioBridge = mycelium.render.AudioBridge.offline(),
     pub audio_preloads_per_frame: u64 = 24,
     pub size: [u32; 2], pub request_timing:bool = true,
+    pub network_player: Option<u32> = .None,
     priv player_id: u32, priv headless: bool, priv retry_seconds: f64,
     priv audio_output: Option<sgl.audio.Output> = .None,
     priv retry_in: f64 = 0.0, priv audio_drain_rem: f64 = 0.0, priv audio_scratch: [f32; 1600] = [0.0; 1600],
@@ -66,21 +67,23 @@ pub fn Session.request_scene_load(mut s: Session, game_hud: bool = false) {
 pub fn Session.is_loading(s: Session) -> bool { s.loading_gate }
 
 /// A false result leaves the event with the shell (e.g. an activation click).
-pub fn Session.handle_event(mut s: Session, event: Event) -> bool {
+pub fn Session.handle_event(mut s: Session, event: Event, bind_world: bool = true) -> bool {
     match event {
         .Key { token, down, repeat } => {
             if repeat { return false }
             return s.input.button(.Key(token), down)
         }
         .PointerMove { x, y, dx, dy } => {
+            if !s.focused { return false }
             s.pointer.cursor_position = math.Vec2.new(x, y)
             s.input.motion(dx, dy)
             return s.input.locked
         }
         .MouseButton { button, down, x, y } => {
+            if !s.focused { return false }
             s.pointer.cursor_position = math.Vec2.new(x, y)
             let .Some(token) = mouse_token(button) else { return false }
-            if down && button == 0 && !s.input.locked && s.focused && !s.paused && !s.headless {
+            if down && button == 0 && !s.input.locked && !s.paused && !s.headless {
                 s.input.capture(true)
                 return true
             }
@@ -92,7 +95,18 @@ pub fn Session.handle_event(mut s: Session, event: Event) -> bool {
             s.size = [width, height]
             s.request_timing = true
         }
-        .Focus { focused } => { s.focused = focused; s.input.focus(focused) }
+        .Focus { focused } => {
+            s.focused = focused
+            s.input.focus(focused)
+            if !focused {
+                // A suspended window may receive no more frames or fixed ticks.
+                s.input.consume_tick()
+                if bind_world {
+                    if s.sim.world.role() != .Client { s.input.apply(mut s.sim.world, s.player_id) }
+                    else if s.network_player is .Some(player) { s.input.apply(mut s.sim.world, player) }
+                }
+            }
+        }
         .Occluded { occluded } => { s.occluded = occluded }
         .PointerLockChanged { locked } => s.input.capture(locked)
         .CloseRequested => { s.closed = true }
@@ -109,7 +123,7 @@ pub fn Session.apply_events(mut s: Session, events: [Event],
     let dt = safe_dt(dt_seconds).to_f32()
     s.input.begin_frame()
     for event in events {
-        let _ = s.handle_event(event)
+        let _ = s.handle_event(event, bind_world)
         if s.closed { return }
     }
     s.input.gamepad(pad, dt)

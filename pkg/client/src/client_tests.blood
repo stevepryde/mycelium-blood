@@ -167,6 +167,24 @@ fn action(s: Session, name: str) -> mycelium.render.PlayerAction {
     mycelium.render.PlayerAction { hash }
 }
 
+test "window activation captures the first click while the paused menu keeps it" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let c = config()
+        c.headless = false
+        let s = Session.new(gpu(), c)?
+        defer s.release()
+        assert encode(mut s, 0.0)? == .LoadingGate
+        let click = Event.MouseButton { button: 0, down: true, x: 10.0, y: 20.0 }
+        assert s.handle_event(click) && s.status().pointer_locked && !action(s, "primary").held
+        assert s.handle_event(.PointerLockChanged { locked: false })
+        let id = actor(mut s)?
+        insert(mut s.sim.world, id, "gameplay_pause", [1])
+        assert encode(mut s, 0.0)? == .Rendered && s.settle_frame(true) && s.status().paused
+        assert !s.handle_event(click) && !s.status().pointer_locked && !action(s, "primary").held
+    }
+}
+
 test "activation clicks, blur, key edges, lock warp, escape and close reach the right owner" {
     provide { sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver } {
         sgl.gpu_mock.Record.reset(67108864)
@@ -187,11 +205,16 @@ test "activation clicks, blur, key edges, lock warp, escape and close reach the 
         assert s.input.aim.yaw != 0.0 && action(s, "move_forward").held && !action(s, "move_forward").pressed
         s.apply_events([.Key { token: w, down: false, repeat: false }], .None, 0.0)
         assert action(s, "move_forward").released
-        s.apply_events([press, .Focus { focused: false }], .None, 0.0)
+        let forward = mycelium.schema.fnv1a_64("move_forward")
+        let primary = mycelium.schema.fnv1a_64("primary")
+        s.apply_events([press], .None, 0.0)
+        assert s.sim.world.input().action(0, forward).held && s.sim.world.input().action(0, primary).held
+        assert s.handle_event(.Focus { focused: false })
         assert !s.status().focused && !s.status().pointer_locked && action(s, "primary").released
-        assert !s.sim.world.input().action(0, mycelium.schema.fnv1a_64("move_forward")).held
-        s.apply_events([.Focus { focused: true }, lock], .None, 0.0)
-        assert s.status().pointer_locked
+        assert !s.sim.world.input().action(0, forward).held && !s.sim.world.input().action(0, primary).held
+        s.apply_events([.Focus { focused: true }, lock, click], .None, 0.0)
+        assert s.status().pointer_locked && action(s, "primary").pressed
+        assert s.sim.world.input().action(0, primary).held && !s.sim.world.input().action(0, forward).held
         s.apply_events([.Key { token: .Escape, down: true, repeat: false }], .None, 0.0)
         assert !s.status().pointer_locked
         let passes = sgl.gpu_mock.Record.passes()

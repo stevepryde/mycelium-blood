@@ -284,6 +284,80 @@ test "FilesChanged replaces a live prop using loadable model bytes and retains i
     }
 }
 
+test "switcher chords never toggle Director and blur forgets lost modifier releases" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        for mode in [mycelium.director.Mode.Playing,.Director] {
+            for key in [mycelium.schema.KeyToken.SuperLeft,.SuperRight,.ControlLeft,.ControlRight,.AltLeft,.AltRight] {
+                cycle(mut s,[press(key),press(.Tab),up(key)])?
+                assert s.director.mode == mode
+            }
+            cycle(mut s,[press(.SuperLeft),press(.ControlLeft),up(.SuperLeft),press(.Tab)])?
+            assert s.has_control_down() && s.director.mode == mode
+            cycle(mut s,[press(.ShiftLeft),press(.ShiftRight),up(.ShiftLeft)])?
+            assert s.director.flight.boost
+            cycle(mut s,[.Focus {focused:false},.Focus {focused:true},press(.Tab)])?
+            assert !s.has_control_down() && !s.director.flight.boost && s.director.mode != mode
+        }
+        cycle(mut s,[press(.ShiftLeft),press(.Tab)])?
+        assert s.director.mode == .Director && s.director.flight.boost
+        cycle(mut s,[up(.ShiftLeft),click(true,110.0),click(false,110.0)])?
+        assert s.director.mode == .HistoryPreview && !s.director.flight.boost
+        cycle(mut s,[press(.AltRight),press(.Tab)])?
+        assert s.director.mode == .HistoryPreview
+        cycle(mut s,[.Focus {focused:false},.Focus {focused:true},press(.Tab)])?
+        assert s.director.mode == .Playing
+    }
+}
+
+test "blur rejects trailing switcher, flight and pointer events until focus returns" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        cycle(mut s,[])?
+        for mode in [mycelium.director.Mode.Playing,.Director,.HistoryPreview] {
+            if mode == .Director { s.toggle() }
+            if mode == .HistoryPreview { s.scrub_history(s.tick(),{ _,_,_,_,_ => })? }
+            let cursor = s.director.cursor
+            let speed = s.director.speed
+            let look = mycelium.client.Event.MouseButton {button:1,down:true,x:124.0,y:66.0}
+            cycle(mut s,[press(.AltLeft),.Focus {focused:false},press(.Tab),press(.SuperLeft),
+                press(.ShiftRight),press(.KeyW),.PointerLockChanged {locked:true},look,click(true,110.0),
+                .PointerMove {x:130.0,y:70.0,dx:6.0,dy:4.0},.Scroll {dx:0.0,dy:1.0}])?
+            assert !s.session.status().focused && s.director.mode == mode && s.modifiers == 0
+            assert !s.director.flight.boost && !s.director.flight.forward && !s.director.flight.look
+            assert !s.pointer_held && !s.scrubbing && !s.session.input.locked
+            assert s.director.cursor == cursor && s.director.speed == speed
+            cycle(mut s,[press(.ControlRight),.Focus {focused:true},press(.KeyW),look])?
+            assert s.session.status().focused && !s.has_control_down() && s.director.mode == mode
+            if mode == .Playing {
+                assert s.session.sim.world.input().action(0,mycelium.schema.fnv1a_64("move_forward")).held
+            } else { assert s.director.flight.forward && s.director.flight.look }
+        }
+    }
+}
+
+test "clipboard priming tracks both Command keys, focus and guarded Tab in event order" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        assert !s.should_prime_paste([press(.AltRight),press(.Tab),up(.AltRight),press(.ControlLeft),press(.KeyV)])
+        assert s.should_prime_paste([press(.Tab),press(.ControlRight),press(.KeyV)])
+        cycle(mut s,[press(.Tab),press(.SuperLeft)])?
+        assert s.should_prime_paste([press(.SuperRight),up(.SuperRight),press(.KeyV)])
+        assert !s.should_prime_paste([.Focus {focused:false},press(.SuperRight),press(.KeyV)])
+        assert !s.should_prime_paste([.Focus {focused:false},press(.ControlLeft),.Focus {focused:true},press(.KeyV)])
+        assert !s.should_prime_paste([up(.SuperLeft),press(.Tab),press(.SuperRight),press(.KeyV)])
+    }
+}
+
 test "focus and key releases survive hidden gameplay and director frames" {
     provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
         sgl.gpu_mock.Record.reset(67108864)
@@ -291,17 +365,25 @@ test "focus and key releases survive hidden gameplay and director frames" {
         defer s.release()
         assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
         let hash = mycelium.schema.fnv1a_64("move_forward")
+        let primary = mycelium.schema.fnv1a_64("primary")
+        let lock = mycelium.client.Event.PointerLockChanged {locked:true}
         for director in [false,true] {
             if director { s.toggle() }
-            cycle(mut s,[press(.KeyW)])?
-            assert if director { s.director.flight.forward } else { s.session.sim.world.input().action(0,hash).held }
+            if director { cycle(mut s,[press(.KeyW)])?; assert s.director.flight.forward }
+            else {
+                cycle(mut s,[lock,press(.KeyW),click(true,80.0)])?
+                assert s.session.sim.world.input().action(0,hash).held && s.session.sim.world.input().action(0,primary).held
+            }
             let hidden = frame()
+            hidden.dt_seconds = 0.0
             if !director { hidden.target.size = [0,0] }
-            let events = [mycelium.client.Event.Focus {focused:false},up(.KeyW),.Occluded {occluded:director}]
+            let events = [mycelium.client.Event.Focus {focused:false},.Occluded {occluded:director}]
             assert s.step_frame(events,.None,[],hidden,{ _,_,_,_,_ => })? == .SkippedOccluded
-            assert !s.session.status().focused && !s.director.flight.forward
-            cycle(mut s,[.Occluded {occluded:false},.Focus {focused:true}])?
+            assert !s.session.status().focused && !s.session.input.locked && !s.director.flight.forward
+            assert !s.session.sim.world.input().action(0,hash).held && !s.session.sim.world.input().action(0,primary).held
+            cycle(mut s,[.Occluded {occluded:false},.Focus {focused:true},lock,click(true,80.0)])?
             assert !s.session.sim.world.input().action(0,hash).held
+            assert s.session.sim.world.input().action(0,primary).held == !director
         }
         cycle(mut s,[press(.Tab)])?
         assert s.step_frame([.Occluded {occluded:true}],.None,[],frame(),{ _,_,_,_,_ => })? == .SkippedOccluded
@@ -380,7 +462,7 @@ test "Director inbox protects a pending answer, undo and the saved anchors" {
         cycle(mut s,[at(236.0,118.0,true),at(236.0,118.0,false)])?
         assert s.take_clipboard_text() == .Some("Rebuild\nagent: How tall?\n\nMycelium annotation arch (tick 18)")
         cycle(mut s,[at(258.0,150.0,true),at(258.0,150.0,false),press(.KeyW),.Text {codepoint:233},press(.ShiftLeft),
-            press(.Enter),up(.ShiftLeft),.Text {codepoint:0x1f44d},press(.Backspace),press(.SuperLeft),press(.KeyZ),
+            press(.Enter),up(.ShiftLeft),.Text {codepoint:0x1f44d},press(.Backspace),press(.SuperLeft),press(.SuperRight),up(.SuperRight),press(.KeyZ),
             press(.KeyA),press(.KeyC),up(.SuperLeft)])?
         assert s.take_clipboard_text() == .Some("é\n👍") && !s.director.flight.forward
         cycle(mut s,[press(.SuperLeft),press(.KeyV),up(.SuperLeft),press(.Enter)])?

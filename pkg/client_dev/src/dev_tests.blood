@@ -363,3 +363,76 @@ test "shader feedback reports runtime limits once per published Slang revision a
         cycle(mut s,[])?
     }
 }
+
+// The game's sprite pass and the Director controls must load the same scene
+// attachment in that order. A high game z-order cannot cross the pass boundary.
+priv fn check_overlays(start:u32,view_id:u64,show_game:bool) needs { sgl.gpu_mock.Record } {
+    let pass = sgl.gpu_mock.Pass {}
+    let overlays = 0u64
+    for i in start..sgl.gpu_mock.Record.passes() {
+        sgl.gpu_mock.Record.pass(i,mut pass)
+        if pass.view_id != view_id || pass.load != 1 || pass.draws == 0 { continue }
+        let draw = sgl.gpu_mock.Draw {}
+        sgl.gpu_mock.Record.draw(i,0,mut draw)
+        if overlays == 0 && show_game { assert pass.draws == 1 && draw.instances == 1 }
+        else { assert pass.draws > 1 || draw.instances > 1 }
+        overlays += 1
+    }
+    assert overlays == if show_game { 2 } else { 1 }
+}
+
+test "Director owns clicks and restores the game menu on each entry from play or pause" {
+    provide { std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        for paused in [false,true] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let s = session(.Standalone)?
+            defer s.release()
+            let _ = s.session.sim.apply_module_manifest(mycelium.api.ModuleManifest {components:[mycelium.api.GameplayPause.schema()]})?
+            let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            let pause = Vec.zeroed_u8(mycelium.api.GameplayPause.ROW_SIZE)
+            mycelium.api.GameplayPause {active:paused}.write_bytes(mut pause)
+            let sprite = Vec.zeroed_u8(mycelium.api.Sprite2d.ROW_SIZE)
+            mycelium.api.Sprite2d {screen_space:true,size:math.Vec2.new(320.0,180.0)}.write_bytes(mut sprite)
+            let transform = Vec.zeroed_u8(mycelium.api.Transform2d.ROW_SIZE)
+            mycelium.api.Transform2d {position:math.Vec2.new(160.0,90.0),z_order:1000000.0}.write_bytes(mut transform)
+            assert s.session.sim.world.resolve_id("gameplay_pause") is .Some(cid) && s.session.sim.world.insert_raw(id,cid,pause)
+            assert s.session.sim.world.resolve_id("sprite2d") is .Some(cid) && s.session.sim.world.insert_raw(id,cid,sprite)
+            assert s.session.sim.world.resolve_id("transform2d") is .Some(cid) && s.session.sim.world.insert_raw(id,cid,transform)
+            assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+            let cursor = math.Vec2.new(7.0,70.0)
+            cycle(mut s,[.PointerMove {x:cursor.x,y:cursor.y,dx:0.0,dy:0.0}])?
+            let view_id = s.hud.target([320,180])?.view_id
+            let start = sgl.gpu_mock.Record.passes()
+            cycle(mut s,[key(.Tab)])?
+            assert s.history().game_paused == paused
+            check_overlays(start,view_id,true)
+            start = sgl.gpu_mock.Record.passes()
+            cycle(mut s,[key(.KeyH)])?
+            assert s.director.hidden
+            check_overlays(start,view_id,true)
+            let primary = mycelium.schema.fnv1a_64("primary")
+            let tools = mycelium.client.Event.MouseButton {button:0,down:true,x:220.0,y:22.0}
+            cycle(mut s,[key(.KeyH),.PointerMove {x:220.0,y:22.0,dx:0.0,dy:0.0},tools])?
+            assert !s.session.sim.world.input().action(0,primary).held
+            cycle(mut s,[.MouseButton {button:0,down:false,x:220.0,y:22.0}])?
+            assert s.director.editor.menu == .Tools
+            start = sgl.gpu_mock.Record.passes()
+            cycle(mut s,[.MouseButton {button:0,down:true,x:51.0,y:156.0},.MouseButton {button:0,down:false,x:51.0,y:156.0}])?
+            assert !s.director.editor.game_hud
+            check_overlays(start,view_id,false)
+            cycle(mut s,[key(.Tab)])?
+            assert s.director.mode == .Playing && s.session.status().paused == paused
+            assert s.session.sim.world.input().presentation.cursor_position == cursor
+            assert !s.session.sim.world.input().action(0,primary).held && !s.session.input.locked
+            start = sgl.gpu_mock.Record.passes()
+            cycle(mut s,[key(.Tab)])?
+            check_overlays(start,view_id,true)
+            cycle(mut s,[key(.Tab)])?
+            s.director.paused = true
+            cycle(mut s,[key(.Tab)])?
+            assert s.history().game_paused
+            cycle(mut s,[key(.Space)])?
+            assert s.history().game_paused == paused
+        }
+    }
+}

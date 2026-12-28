@@ -122,6 +122,114 @@ test "browser join and reconnect deliver a queued tap to the assigned avatar onc
     }
 }
 
+test "browser blur clears held keys and clicks before another frame on Canvas and WebGPU" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        let bundle = mycelium.schema.pack_bundle([])?
+        let forward = mycelium.schema.fnv1a_64("move_forward")
+        let primary = mycelium.schema.fnv1a_64("primary")
+        for gpu in [false,true] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let .Some(s) = move Session.new(bundle,1,50,32.0,mycelium.schema.InputConfig {},mycelium.schema.default_action_bindings()) else { assert false; return }
+            defer s.release()
+            if gpu {
+                assert s.init_gpu(1,2,64,64,3) == 0
+                assert s.render_gpu(1,51,64,64,0.0,0.0,{ _,_ => },{ _,_,_,_,_ => },{ _,_,_,_ => false }) == 1
+            }
+            for first in [true,false] {
+                assert s.focus(1,0,1) == 0
+                if first { assert s.input(256+13,1,0.0,0.0) == 0 }
+                assert s.input(1,1,10.0,20.0) == 0
+                if gpu {
+                    assert s.render_gpu(1,51,64,64,0.0,0.0,{ _,_ => },{ _,_,_,_,_ => assert false },{ _,_,_,_ => false }) == 0
+                    assert s.settle_gpu(1) == 0
+                } else { s.advance(0.0,{ _,_,_,_,_ => assert false }) }
+                assert s.simulation().world.input().action(1,forward).held == first
+                assert s.simulation().world.input().action(1,primary).held
+                if first { assert s.focus(0,0,0) == 0 } else { assert s.focus(1,1,0) == 0 }
+                assert !s.simulation().world.input().action(1,primary).held
+                assert !s.simulation().world.input().action(1,forward).held && s.tick() == 0
+            }
+        }
+    }
+}
+
+test "joined native, Canvas and WebGPU blur release only live local input and preserve replay" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        let bundle = mycelium.schema.pack_bundle([])?
+        let game = mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"move",domain:.Predicted}]}
+        let forward = mycelium.schema.fnv1a_64("move_forward")
+        for path in ["native","canvas","gpu"] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let .Some(s) = move Session.new(bundle,1,50,32.0,mycelium.schema.InputConfig {},mycelium.schema.default_action_bindings()) else { assert false; return }
+            defer s.release()
+            if path != "canvas" { assert s.init_gpu(1,2,64,64,3) == 0 }
+            let server = mycelium.net.NetServer.new(1,50,32.0,mycelium.net.NetConfig {})
+            defer server.release()
+            let _ = server.sim.apply_module_manifest(game)?
+            // Keep slot one occupied. The assigned ID must differ from standalone.
+            assert s.connect("First",game) == 0
+            s.advance(20.0,{ _,_,_,_,_ => })
+            join_browser(mut s,mut server,1,false)?
+            assert s.connect("Second",game) == 0
+            let (client,endpoint) = sgl.net.memory_duplex()
+            defer client.release()
+            defer endpoint.release()
+            s.client.poll_and_step(mut client,0,s.input,{ _,_,_,_,_ => })
+            server.poll_and_step(mut endpoint,20,{ _,_,_,_,_ => })
+            assert s.input(256+13,1,0.0,0.0) == 0
+            if path == "canvas" { s.advance(0.0,{ _,_,_,_,_ => }) }
+            else { assert s.render_gpu(1,51,64,64,0.0,0.0,{ _,_ => },{ _,_,_,_,_ => },{ _,_,_,_ => false }) == 1 }
+            s.client.poll_and_step(mut client,40,s.input,{ _,_,_,_,_ => })
+            let player = s.client.welcome.get()?.player_id
+            let avatar = s.client.avatar().get()?
+            let tick = s.client.local_tick
+            assert player != 1 && s.client.sim.world.input().action(player,forward).held
+            if path == "native" {
+                // Native Network.poll lends the predicted simulation to the window between polls.
+                std.mem.swap(mut s.client.sim,mut s.gpu[0].sim)
+                s.gpu[0].network_player = .Some(player)
+                assert s.gpu[0].handle_event(.Focus {focused:false})
+                std.mem.swap(mut s.client.sim,mut s.gpu[0].sim)
+                s.input = network_input(s.gpu[0].input)
+            } else {
+                // Input is separate from the replicated entity digest. Observe the parked player directly.
+                let held = mycelium.ecs.Action {hash:forward,held:true,value:1.0}
+                if path == "canvas" { s.local.world.set_action(1,held) }
+                else { s.gpu[0].sim.world.set_action(1,held) }
+                assert s.focus(0,0,0) == 0
+                if path == "canvas" { assert s.local.world.input().action(1,forward).held }
+                else { assert s.gpu[0].sim.world.input().action(1,forward).held }
+            }
+            assert s.input.count == 0 && s.client.local_tick == tick
+            s.client.sim.world.visit({ v,_ =>
+                assert !v.action_held(player,forward) && v.action_value(player,forward) == 0.0
+                assert v.players().len() == 1 && v.player_avatar(player) == .Some(avatar)
+            })
+            // A correction behind the predicted tick must replay the original hold.
+            let actor = server.avatar(player).get()?
+            let cid = server.sim.world.resolve_id("transform3d").get()?
+            let row = [0u8;40]
+            mycelium.api.Transform3d.from_xyz(2.0,0.0,0.0).write_bytes(mut row)
+            assert server.sim.world.insert_raw(actor,cid,row)
+            server.poll_and_step(mut endpoint,60,{ _,_,_,_,_ => })
+            let replayed = false
+            s.client.poll_and_step(mut client,80,s.input,{ _,f,_,v,_ =>
+                if f.is_prediction_step && f.tick == tick { replayed = v.action_held(player,forward) }
+            })
+            assert replayed && !s.client.sim.world.input().action(player,forward).held
+            // The next connected frame must also leave standalone local input untouched.
+            if path == "canvas" {
+                s.advance(16.0,{ _,_,_,_,_ => })
+                assert s.local.world.input().action(1,forward).held
+            } else if path == "gpu" {
+                assert s.render_gpu(1,51,64,64,16.0,0.1,{ _,_ => },{ _,_,_,_,_ => },{ _,_,_,_ => false }) == 0
+                assert s.settle_gpu(1) == 0
+                assert s.gpu[0].sim.world.input().action(1,forward).held
+            }
+        }
+    }
+}
+
 test "Canvas 2D applies captured motion and a short tap to only the first standalone tick" {
     provide { sgl.gpu.Driver,sgl.audio.Driver } {
         let bundle = mycelium.schema.pack_bundle([])?

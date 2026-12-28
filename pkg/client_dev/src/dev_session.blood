@@ -24,8 +24,8 @@ pub linear struct DevSession {
     priv mark:Option<u64> = .None, priv playing_back:bool = false, priv play_until:u64 = 0, priv play_time:f64 = 0.0,
     priv pointer_held:bool = false, priv refresh:bool = false,
     priv paste:Option<str> = .None,
-    priv control_down:bool = false, priv scrubbing:bool = false, priv focus_dirty:bool = false, priv camera_changed:bool = false,
-    priv player_id:u32, priv logic_path: str = "", priv events: Vec<mycelium.client.Event> = [], priv interactive: bool = false, priv pending: bool = false,
+    priv modifiers:u8 = 0, priv scrubbing:bool = false, priv focus_dirty:bool = false, priv camera_changed:bool = false,
+    priv logic_path: str = "", priv events: Vec<mycelium.client.Event> = [], priv interactive: bool = false, priv pending: bool = false,
     priv history_frame: mycelium.render.gpu.Presentation = mycelium.render.gpu.Presentation.new(),
 }
 priv fn error(move message: str) -> mycelium.director.Error { mycelium.director.Error { message } }
@@ -50,7 +50,7 @@ pub fn DevSession.new(gpu: sgl.r3d.UploadContext,config: mycelium.client.Config,
     if (try drawer.discover(".",mut session.sim.world)) is .Err(e) { director.error = e.message.clone() }
     let completed = std.sync.Channel.new<Completion>(0)
     let results = completed.sink()
-    DevSession { completed,results,drawer,director,header:config.header,player_id:config.player_id,pool:mycelium.director.ForkPool.new(),session: move session,hud: move hud,loader: mycelium.loader.LogicLoader.new(config.header),
+    DevSession { completed,results,drawer,director,header:config.header,pool:mycelium.director.ForkPool.new(),session: move session,hud: move hud,loader: mycelium.loader.LogicLoader.new(config.header),
         tools: mycelium.director.ToolDispatcher.new(move actions) }
 }
 pub fn DevSession.release(move s: DevSession) needs { sgl.gpu.Driver,sgl.audio.Driver,mycelium.loader.Native,std.sys.Net } {
@@ -100,20 +100,19 @@ fn DevSession.material_seconds(s:DevSession) -> f64 {
     let behind = s.session.sim.world.tick().saturating_sub(p.world().tick())
     std.num.max(0.0,s.live_seconds-behind.to_f64()/hz)
 }
+// Preserve window changes that preceded a blur or Tab in the same batch.
+priv fn DevSession.discard_game_input(mut s: DevSession) {
+    for e in s.events {
+        if e is .Resize {..} | .Occluded {..} { let _ = s.session.handle_event(e) }
+    }
+    s.events.clear()
+}
 pub fn DevSession.toggle(mut s: DevSession) {
     s.leave_preview()
-    // Discard buffered game input, but keep window state changes that
-    // arrived in the same native batch as Tab.
-    for e in s.events {
-        if e is .Focus {..} | .Resize {..} | .Occluded {..} { let _ = s.session.handle_event(e) }
-    }
-    s.session.input.focus(false)
+    s.discard_game_input()
     let focused = s.session.status().focused
-    s.session.input.focus(focused)
-    s.session.input.consume_tick()
-    if s.session.sim.world.role() != .Client { s.session.input.apply(mut s.session.sim.world,s.player_id) }
-    s.events.clear()
-    s.control_down = false
+    let _ = s.session.handle_event(.Focus {focused:false})
+    if focused { let _ = s.session.handle_event(.Focus {focused:true}) }
     s.scrubbing = false
     s.focus_dirty = true
     s.drawer.open = false
@@ -132,12 +131,10 @@ priv fn DevSession.widgets(mut s:DevSession,event:mycelium.director.gpu.Gesture,
 }
 priv fn DevSession.key_action(mut s:DevSession,k:mycelium.schema.KeyToken,down:bool,repeat:bool)
     -> mycelium.director.Action needs { sgl.gpu.Driver } {
-    if k is .ControlLeft | .ControlRight | .SuperLeft | .SuperRight { s.control_down = down; return .Ignore }
-    if k is .ShiftLeft | .ShiftRight { s.director.flight.boost = down; return .Ignore }
     if down && k == .Escape && !repeat { return .Dismiss }
     let shift = s.director.flight.boost
     if down && s.director.editor.typing() && !s.drawer.open && !s.director.hidden {
-        let action = s.director.editor.key(k,mycelium.director.Modifiers {shift,ctrl:s.control_down,repeat})
+        let action = s.director.editor.key(k,mycelium.director.Modifiers {shift,ctrl:s.has_control_down(),repeat})
         if s.paste is .Some(text) && s.director.editor.take_paste_request() {
             let contents = text.clone()
             s.text(contents)
@@ -146,8 +143,8 @@ priv fn DevSession.key_action(mut s:DevSession,k:mycelium.schema.KeyToken,down:b
     }
     if repeat { return .Ignore }
     if down && !s.director.hidden && !s.drawer.open && s.director.editor.menu == .Closed && !s.director.editor.compare {
-        if s.control_down && k == .KeyZ { return .Undo }
-        if s.control_down && k == .KeyC && s.director.editor.panel == .Detail && !s.director.editor.inbox { return .Copy }
+        if s.has_control_down() && k == .KeyZ { return .Undo }
+        if s.has_control_down() && k == .KeyC && s.director.editor.panel == .Detail && !s.director.editor.inbox { return .Copy }
         if k == .Delete && s.director.editor.panel == .Detail && !s.director.editor.inbox { return .Delete }
     }
     if down && !s.director.hidden && (s.drawer.open || s.director.editor.menu != .Closed ||
@@ -178,9 +175,30 @@ priv fn DevSession.key_action(mut s:DevSession,k:mycelium.schema.KeyToken,down:b
 }
 priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
     -> mycelium.director.Action needs { std.sys.Fs,sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.director.Error } {
-    if e is .Key {token:.Tab,down:true,repeat:false} {
-        if !(s.director.editor.panel is .Compose | .Reply | .Edit) { s.toggle() }
+    if e is .Focus {focused} {
+        if !focused { s.discard_game_input() }
+        let _ = s.session.handle_event(e)
+        if focused { return .Ignore }
+        s.modifiers = 0
+        s.director.flight = mycelium.director.Flight {}
+        s.director.cancel()
+        s.hud.cancel()
+        s.pointer_held = false
+        s.scrubbing = false
         return .Ignore
+    }
+    let interactive = e is .Key {..} | .Text {..} | .PointerMove {..} | .MouseButton {..} | .Scroll {..}
+    if !s.session.status().focused {
+        if interactive { return .Ignore }
+        if e is .PointerLockChanged {..} { let _ = s.session.handle_event(e); return .Ignore }
+    }
+    if e is .Key {token,down,repeat} {
+        s.modifiers = modifier_mask(s.modifiers,token,down)
+        s.director.flight.boost = s.modifiers & SHIFT != 0
+        if token == .Tab && down && !repeat {
+            if s.can_toggle(s.modifiers) { s.toggle() }
+            return .Ignore
+        }
     }
     if e is .Key {token:.F2,down:true,repeat:false} { return .Tune }
     if e is .CloseRequested {
@@ -191,12 +209,12 @@ priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycel
         return .Ignore
     }
     if s.director.mode == .Playing {
-        if !s.director.locked || !(e is .Key {..} | .Text {..} | .PointerMove {..} | .MouseButton {..} | .Scroll {..}) { s.events.push(e) }
+        if !s.director.locked || !interactive { s.events.push(e) }
         return .Ignore
     }
     match e {
         .Text {codepoint} => {
-            if !s.control_down && !s.drawer.open && !s.director.hidden && s.director.editor.typing() &&
+            if !s.has_control_down() && !s.drawer.open && !s.director.hidden && s.director.editor.typing() &&
                 codepoint >= 32 && !(codepoint >= 127 && codepoint <= 159) &&
                 !(codepoint >= 0xd800 && codepoint <= 0xdfff) && codepoint <= 0x10ffff {
                 let text = ""
@@ -260,15 +278,6 @@ priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycel
             s.director.wheel(dy)
         },
         .PointerLockChanged {..} => s.session.input.capture(false),
-        .Focus {focused:false} => {
-            s.director.cancel()
-            s.hud.cancel()
-            s.control_down = false
-            s.pointer_held = false
-            s.scrubbing = false
-            s.director.flight = mycelium.director.Flight {}
-            let _ = s.session.handle_event(e)
-        },
         _ => { let _ = s.session.handle_event(e) },
     }
     .Ignore

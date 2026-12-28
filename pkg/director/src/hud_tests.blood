@@ -22,3 +22,74 @@ test "the paused Director HUD submits glyphs without filesystem access" {
         assert pass.draws > 0
     }
 }
+
+test "live transport labels distinguish gameplay pause and give way to history and clip titles" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let hud = DirectorHud.new(sgl.r3d.UploadContext {device:1,queue:2},[320,180],.Rgba8Unorm)?
+        defer hud.release()
+        let d = mycelium.director.Director.new()
+        d.toggle(.Standalone,mycelium.render.gpu.Camera3d {})
+        let drawer = mycelium.director.TunerDrawer {}
+        let h = History {first:0,latest:123456,tick:123456,playing:false,mark:.None}
+        for width in [320u32,960] {
+            let _ = hud.target([width,360])?
+            for title in ["Paused","Game paused","History","Clip"] {
+                d.mode = if title == "History" || title == "Clip" { .HistoryPreview } else { .Director }
+                h.game_paused = title != "Paused"
+                h.archived = title == "Clip"
+                let _ = hud.update(mut d,mut drawer,h,mycelium.protocol.AgentStatus {},32.0,Gesture {},.Some(1))
+                let heap = std.perf.heap_allocs()
+                let gpu = sgl.gpu_mock.Record.resources()
+                let _ = hud.update(mut d,mut drawer,h,mycelium.protocol.AgentStatus {},32.0,Gesture {},.Some(1))
+                assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+                assert hud.scratch == "$title   123456"
+                // Count the submitted, non-space glyphs in the title, away from the transport buttons.
+                let glyphs = 0u64
+                for quad in hud.draws.screen {
+                    if quad.texture == hud.white || quad.src.is_none() { continue }
+                    if width == 320 {
+                        if quad.pos.y >= 255.0 && quad.pos.y < 277.0 { glyphs += 1 }
+                    } else if quad.pos.y >= 330.0 && quad.pos.x >= 320.0 && quad.pos.x < 656.0 { glyphs += 1 }
+                }
+                assert glyphs == title.len()+6-if title == "Game paused" { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+test "narrow hidden controls show archived Clip and reuse warmed drawing resources" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let hud = DirectorHud.new(sgl.r3d.UploadContext {device:1,queue:2},[280,180],.Rgba8Unorm)?
+        defer hud.release()
+        let d = mycelium.director.Director.new()
+        d.mode = .HistoryPreview
+        d.hidden = true
+        let drawer = mycelium.director.TunerDrawer {}
+        let h = History {first:0,latest:42,tick:8,playing:false,mark:.None,archived:true,game_paused:true}
+        for _ in 0..4 { let _ = hud.update(mut d,mut drawer,h,mycelium.protocol.AgentStatus {},32.0,Gesture {},.Some(1)) }
+        let heap = std.perf.heap_allocs()
+        let gpu = sgl.gpu_mock.Record.resources()
+        for _ in 0..8 { let _ = hud.update(mut d,mut drawer,h,mycelium.protocol.AgentStatus {},32.0,Gesture {},.Some(1)) }
+        assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
+        let glyphs = 0u64
+        for quad in hud.draws.screen {
+            if quad.texture == hud.white || quad.src.is_none() { continue }
+            assert quad.pos.x >= 86.0 && quad.pos.x < 194.0 && quad.pos.y >= 146.0 && quad.pos.y < 172.0
+            glyphs += 1
+        }
+        assert glyphs == "Clip".len()
+        // Hidden Director with gameplay pause active and Director unpaused still shows "Game paused".
+        d.mode = .Director
+        d.paused = false
+        h.archived = false
+        h.game_paused = true
+        let _ = hud.update(mut d,mut drawer,h,mycelium.protocol.AgentStatus {},32.0,Gesture {},.Some(1))
+        let paused_glyphs = 0u64
+        for quad in hud.draws.screen {
+            if quad.texture != hud.white && quad.src.is_some() { paused_glyphs += 1 }
+        }
+        assert paused_glyphs == "Game paused".len()-1
+    }
+}

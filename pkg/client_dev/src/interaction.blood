@@ -27,7 +27,40 @@ pub fn DevSession.text(mut s:DevSession,text:str) {
 }
 pub fn DevSession.take_paste_request(mut s:DevSession) -> bool { s.director.editor.take_paste_request() }
 pub fn DevSession.take_clipboard_text(mut s:DevSession) -> Option<str> { s.director.editor.take_clipboard_text() }
-pub fn DevSession.has_control_down(s:DevSession) -> bool { s.control_down }
+const CONTROL_OR_SUPER:u8 = 0x0f
+const ALT:u8 = 0x30
+const SHIFT:u8 = 0xc0
+fn modifier_mask(mask:u8,key:mycelium.schema.KeyToken,down:bool) -> u8 {
+    let bit:u8 = match key {
+        .ControlLeft => 1, .ControlRight => 2, .SuperLeft => 4, .SuperRight => 8,
+        .AltLeft => 16, .AltRight => 32, .ShiftLeft => 64, .ShiftRight => 128,
+        _ => return mask,
+    }
+    if down { mask | bit } else { mask & ~bit }
+}
+fn DevSession.can_toggle(s:DevSession,mask:u8) -> bool {
+    mask & (CONTROL_OR_SUPER | ALT) == 0 && !(s.director.editor.panel is .Compose | .Reply | .Edit)
+}
+/// Scan without changing live input. An earlier event can open a text field.
+pub fn DevSession.should_prime_paste(s:DevSession,events:[mycelium.client.Event]) -> bool {
+    let director = s.director.mode != .Playing
+    let mask = s.modifiers
+    let active = s.session.status().focused
+    for event in events {
+        if event is .Focus {focused} {
+            active = focused
+            if !active { mask = 0 }
+        }
+        if active && event is .Key {token,down,repeat} {
+            mask = modifier_mask(mask,token,down)
+            if !down || repeat { continue }
+            if token == .Tab && s.can_toggle(mask) { director = !director }
+            if director && token == .KeyV && mask & CONTROL_OR_SUPER != 0 { return true }
+        }
+    }
+    false
+}
+pub fn DevSession.has_control_down(s:DevSession) -> bool { s.modifiers & CONTROL_OR_SUPER != 0 }
 pub fn DevSession.prime_paste(mut s:DevSession,text:str) { s.paste = .Some(text.clone()) }
 
 fn DevSession.history(s:DevSession) -> mycelium.director.gpu.History {
@@ -38,7 +71,8 @@ fn DevSession.history(s:DevSession) -> mycelium.director.gpu.History {
     let latest = s.session.sim.world.tick()
     let first = if s.session.sim.recording is .Some(r) { std.num.max(r.oldest_tick() ?? latest,std.u64.saturating_sub(latest,r.window_ticks)) }
         else { latest }
-    mycelium.director.gpu.History {first,latest,tick:s.tick(),playing:s.playing_back,mark:s.mark}
+    mycelium.director.gpu.History {first,latest,tick:s.tick(),playing:s.playing_back,mark:s.mark,
+        game_paused:s.session.status().paused || (s.director.prior_paused() && s.director.paused)}
 }
 priv fn DevSession.install_preview(mut s:DevSession,move preview:mycelium.director.HistoryPreview) {
     let old = std.mem.replace(mut s.preview,.Some(move preview))
@@ -187,6 +221,8 @@ fn DevSession.perform(mut s:DevSession,action:mycelium.director.Action,run:(u64,
     capture:(mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     needs { std.sys.Fs,std.sys.Clock,mycelium.loader.Native,sgl.gpu.Driver } fails { mycelium.director.Error } {
     if action == .Ignore { return }
+    // Restoring a saved camera resets flight, but Shift may still be held.
+    defer { s.director.flight.boost = s.modifiers & SHIFT != 0 }
     s.director.cancel()
     if action != .Dismiss { s.director.editor.error.clear() }
     match action {
