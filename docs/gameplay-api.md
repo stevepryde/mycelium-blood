@@ -76,7 +76,7 @@ pub fn plateau(ctx: mycelium.api.ChunkGenCtx, mut out: mycelium.api.ChunkGenOutp
 }
 ```
 
-Run `myce gen`, `blood check` and `blood lint game_logic` from the game root. `Spend` declares an intent only. To handle it, use `read_intents` in an authority system and validate sender and amount before mutating a row.
+Run `myce gen`, `blood check` and `blood lint game_logic` from the game root. `Spend` declares an intent only. To handle it, use `Spend.each(world,{ player,spend => ... })` in an authority system and validate sender and amount before mutating a row.
 
 To exercise the example in `myce dev --headless`, use these [Director calls](mcp-and-director.md) on the same process. Replace `<id>` with the `fork_id` from the first call.
 
@@ -118,7 +118,108 @@ Reserve.each_mut(mut world,{ _,mut reserve =>
 })
 ```
 
-For a global `@tune` value, use `ChargeRules.get(world) ?? ChargeRules {}`. For a game `@event`, use `event.emit(mut q)`. The built-in `mycelium.api.PlaySoundEvent` also has `emit`. See the [courtyard systems](../examples/showcase/pkg/game_logic/src/game.blood) for movement, cameras, pickups and audio.
+## Events, intents and global tuners
+
+| Directive | Queue a value | Read from the world |
+| --- | --- | --- |
+| `@event` | `event.emit(mut q)` | `Charged.each(world,{ event => ... })` |
+| `@intent` | `intent.send(player,mut q)` | `Spend.each(world,{ player,intent => ... })` |
+| `@tune` | `rules.write(mut q)` | `ChargeRules.get(world) ?? ChargeRules {}` |
+
+The next phase sees queued changes. Event and intent readers visit matching payloads, including empty markers. An intent carries the player ID separately. Validate the sender and request on authority. Reading does not consume a message; events and intents expire at the end of the tick, so emit or send them in an earlier phase than their readers.
+
+In `mycelium.api`, use `CollisionEvent3d.each`, `CrushEvent3d.each` and `PlaySoundEvent.each` the same way. A `PlaySoundEvent` also supports `emit`. The [courtyard systems](../examples/showcase/pkg/game_logic/src/game.blood) show one-shot audio.
+
+Use `Environment3d.TUNER`, `GraphicsSettings3d.TUNER` and `AudioSettings.TUNER` for global settings. Each offers `.get(world)` and `.write(mut q,value)`. For example, read the current mix, edit one field and queue the whole row. A per-entity `.ROWS` override still takes precedence.
+
+```blood
+if mycelium.api.AudioSettings.TUNER.get(world) is .Some(mix) {
+    mix.music_volume = 0.5
+    mycelium.api.AudioSettings.TUNER.write(mut q,mix)
+}
+```
+
+## Dash and test the cooldown
+
+Append this block inside the 3D starter’s `namespace game_logic` and run `myce gen`. On a fresh standalone seed, player 1 controls the single `SampleActor`. The probe supplies a `dash` action directly. PreSim sends the request, Gameplay checks the cooldown once per actor, and Physics applies the accepted dash to the chunked pose.
+
+```blood
+@repr(C)
+@derive(Copy)
+// @tune
+pub struct DashRules {
+    // @tune(min=1, max=60, step=1, unit="ticks")
+    pub cooldown: u64 = 4,
+}
+
+@repr(C)
+@derive(Copy)
+// @component
+pub struct DashClock { pub ready: u64 = 0 }
+
+@repr(C)
+@derive(Copy)
+// @intent
+pub struct Dash {}
+
+@repr(C)
+@derive(Copy)
+// @event
+pub struct Dashed { pub actor: mycelium.schema.EntityId }
+
+// @system(phase=PreSim)
+pub fn request_dash<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
+    _frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
+    if world.action_held(1,mycelium.schema.fnv1a_64("dash")) { Dash {}.send(1,mut q) }
+}
+
+// @system(phase=Gameplay)
+pub fn accept_dash<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
+    frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
+    let requested = false
+    Dash.each(world,{ player,_ => if player == 1 { requested = true } })
+    if !requested { return }
+    let rules = DashRules.get(world) ?? DashRules {}
+    SampleActor.each(world,{ actor,_ =>
+        let clock = DashClock.get(world,actor) ?? DashClock {}
+        if frame.tick >= clock.ready {
+            DashClock { ready: frame.tick + rules.cooldown }.insert(world,mut q,actor)
+            Dashed { actor }.emit(mut q)
+        }
+    })
+}
+
+// @system(phase=Physics)
+pub fn move_dash<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
+    frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
+    Dashed.each(world,{ event =>
+        let pose = mycelium.api.WorldTransform3d.ROWS.get(world,event.actor) ?? mycelium.api.WorldTransform3d {}
+        pose.local.position.x += 2.0
+        pose.normalize(frame.chunk_size)
+        mycelium.api.WorldTransform3d.ROWS.insert(world,mut q,event.actor,pose)
+    })
+}
+
+// @probe(description="Holding dash for four ticks should move two metres at the default cooldown")
+pub fn dash_once<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
+    step: u64, frame: mycelium.api.SystemFrame, mut world: W, mut q: Q) -> Option<mycelium.api.ProbeOutcome> {
+    let action = mycelium.schema.fnv1a_64("dash")
+    if step == 0 { q.set_bot_action(1,action,true,1.0) }
+    if step < 4 { return .None }
+    q.set_bot_action(1,action,false,0.0)
+    let x = 0.0f32
+    SampleActor.each(world,{ actor,_ =>
+        if mycelium.api.WorldTransform3d.ROWS.get(world,actor) is .Some(pose) {
+            x = pose.relative_to_chunk(mycelium.schema.ChunkCoord.ZERO,frame.chunk_size).x
+        }
+    })
+    let metrics = std.json.object()
+    metrics.push("x_metres",std.json.Value.from_f64(x.to_f64()))
+    .Some(mycelium.api.ProbeOutcome { passed: x == 2.0, ticks_run: step + 1, metrics: metrics.finish() })
+}
+```
+
+Run `dash_once` with `max_ticks: 5` on a fresh fork. Step 0 runs after the actor spawns, so the input affects ticks 2–5. The default passes with `x_metres: 2`. Set `dash_rules.cooldown` to 2 before running again on a fresh fork. Two dashes now move four metres and the original expectation fails.
 
 ## Registration and row layout
 

@@ -134,6 +134,28 @@ priv fn emit_component_access(name:str,d:mycelium.schema.Descriptor,mut out:str)
     }
 }
 
+priv fn emit_message_access(tag:str,name:str,d:mycelium.schema.Descriptor,mut out:str) {
+    let ty = "game_logic.$name"
+    let intent = tag == "@intent"
+    let player = if intent { "player:u32," } else { "" }
+    let arg = if intent { "player," } else { "" }
+    let method = if intent { "send" } else if tag == "@event" { "emit" } else { "write" }
+    let command = if intent { "send_intent" } else if tag == "@event" { "emit_event" } else { "write_tuner" }
+    out.push("pub fn $name.$method<Q:mycelium.api.CommandQueue>(value:$ty,${player}mut q:Q) {\n")
+    out.push("    ${gen_row(d.size)}\n    value.write_bytes(mut row)\n    q.$command($arg${d.slug_hash}u64,row)\n}\n")
+    if tag == "@tune" {
+        out.push("pub fn $name.get<W:mycelium.api.WorldView>(world:W) -> Option<$ty> {\n")
+        out.push("    ${gen_row(d.size)}\n")
+        out.push("    if !world.read_tuner(${d.slug_hash}u64,mut row) { return .None }\n    .Some($ty.read_bytes(row))\n}\n")
+        return
+    }
+    let visit = if intent { "(u32, $ty)" } else { ty.clone() }
+    let read = if intent { "read_intents" } else { "read_events" }
+    out.push("pub fn $name.each<W:mycelium.api.WorldView>(world:W, visit:$visit -> ()) {\n")
+    out.push("    world.$read(${d.slug_hash}u64,{ ${arg}row =>\n")
+    out.push("        if row.len() == $ty.ROW_SIZE { visit($arg$ty.read_bytes(row)) }\n    })\n}\n")
+}
+
 fn emit_dispatch(tag:str,decls:[GenDecl],mut out:str) {
     let funcs = Vec.new<str>()
     for d in decls { if d.ann.tag == tag { funcs.push(d.name.clone()) } }
@@ -182,14 +204,8 @@ fn emit_manifest(decls:[GenDecl]) -> str fails { Error } {
                 let desc = gen_descriptor(d,decls,mut stack,0)?
                 emit_type(name,desc,decls,mut out)
                 if a.tag == "@component" { emit_component_access(name,desc,mut out) }
-                if a.tag == "@event" {
-                    out.push("pub fn $name.emit<Q:mycelium.api.CommandQueue>(value:game_logic.$name,mut q:Q) {\n")
-                    out.push("    ${gen_row(desc.size)}\n    value.write_bytes(mut row)\n    q.emit_event(${desc.slug_hash}u64,row)\n}\n")
-                }
-                if a.tag == "@tune" {
-                    out.push("pub fn $name.get<W:mycelium.api.WorldView>(world:W) -> Option<game_logic.$name> {\n")
-                    out.push("    ${gen_row(desc.size)}\n")
-                    out.push("    if !world.read_tuner(${desc.slug_hash}u64,mut row) { return .None }\n    .Some(game_logic.$name.read_bytes(row))\n}\n")
+                if a.tag == "@event" || a.tag == "@intent" || a.tag == "@tune" {
+                    emit_message_access(a.tag,name,desc,mut out)
                 }
                 if a.tag != "@schema_value" {
                     let table = match a.tag { "@component" => "components", "@event" => "events", "@intent" => "intents", _ => "tuners" }

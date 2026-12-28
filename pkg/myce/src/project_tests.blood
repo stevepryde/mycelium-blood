@@ -312,3 +312,55 @@ pub fn sole<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
         let _ = blood(root,["check","game_logic_hot"])?
     }
 }
+
+test "project gameplay guide probes run on the starter and detect a shorter dash cooldown" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = "${t.path()}/guide"
+        let engine = resolve(".")?
+        let _ = dispatch(t.path(),["new","guide","--engine",engine.clone()])?
+        let doc = read("$engine/docs/gameplay-api.md")?
+        let path = "$root/pkg/game_logic/src/game.blood"
+        let source = read(path)?
+        for heading in ["## Add a system, probe and terrain stage","## Dash and test the cooldown"] {
+            let section = doc.split(heading)[1]
+            source.push("\n")
+            source.push(section.split("```blood\n")[1].split("```")[0])
+        }
+        std.sys.Fs.write_atomic(path,source)?
+        let _ = dispatch(root,["gen"])?
+        let _ = dispatch(root,["gen","--check"])?
+        std.sys.Fs.write_atomic("$root/shells/client_dev/src/guide_tests.blood",r#"namespace client_dev
+test "guide probes" {
+    let manifest = game_logic.manifest()
+    for cooldown in [4u64,2] {
+        let sim = mycelium.sim.Simulation.new(7,60,.Standalone,32.0)
+        defer sim.release()
+        let _ = sim.apply_module_manifest(manifest)?
+        if cooldown == 2 {
+            sim.world.visit({ mut _v,mut q => game_logic.DashRules { cooldown }.write(mut q) })
+        }
+        let game = Game {}
+        let dash = manifest.probes.find_index({ p => p.slug == "dash_once" }).get()?
+        let reserve = manifest.probes.find_index({ p => p.slug == "reserve_exists" }).get()?
+        for tick in 1u64..6 {
+            sim.step_tick({ i,f,ids,mut v,mut q => mycelium.host_dev.Game.system(game,i,f,ids,mut v,mut q) })
+            assert !sim.faulted
+            if tick == 1 { assert mycelium.host_dev.Game.probe(game,mut sim,reserve,tick) is .Some(r) && r.passed }
+            let result = mycelium.host_dev.Game.probe(game,mut sim,dash,tick)
+            if tick < 5 { assert result.is_none(); continue }
+            let outcome = result.get()?
+            assert outcome.ticks_run == 5 && outcome.passed == (cooldown == 4)
+            let metres = outcome.metrics.get("x_metres")?.as_f64().get()?
+            assert metres == (if cooldown == 4 { 2.0 } else { 4.0 })
+        }
+    }
+}
+"#)?
+        if (try blood(root,["test","client_dev","-k","guide probes","--engine","native"])) is .Err(e) {
+            std.sys.Stdio.eprintln(e.message)
+            fail e
+        }
+    }
+}

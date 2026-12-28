@@ -138,9 +138,35 @@ impl WorldView for TestWorld {
     fn write_pages(mut w: TestWorld, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], mut [u8]) -> ()) {
         if id.value == 23 { visit(w.entities, mut w.pause) }
     }
-    fn read_events(w: TestWorld, slug_hash: u64, visit: [u8] -> ()) {}
+    fn read_events(w: TestWorld, slug_hash: u64, visit: [u8] -> ()) {
+        visit([0])
+        if slug_hash == mycelium.schema.fnv1a_64("collision3d") {
+            let row = [0u8;32]
+            row[28] = 1
+            visit(row)
+        }
+        if slug_hash == mycelium.schema.fnv1a_64("crush3d") {
+            let row = [0u8;40]
+            row[36] = 1
+            visit(row)
+        }
+        if slug_hash == mycelium.schema.fnv1a_64("play_sound") {
+            let row = [0u8;64]
+            PlaySoundEvent { volume: 0.25 }.write_bytes(mut row[..PlaySoundEvent.ROW_SIZE])
+            visit(row[..PlaySoundEvent.ROW_SIZE])
+        }
+    }
     fn read_intents(w: TestWorld, slug_hash: u64, visit: (u32, [u8]) -> ()) {}
-    fn read_tuner(w: TestWorld, slug_hash: u64, mut row: [u8]) -> bool { false }
+    fn read_tuner(w: TestWorld, slug_hash: u64, mut row: [u8]) -> bool {
+        if slug_hash == mycelium.schema.fnv1a_64("environment3d_tuner") {
+            Environment3d { exposure_stops: -2.0 }.write_bytes(mut row)
+        } else if slug_hash == mycelium.schema.fnv1a_64("graphics_settings3d_tuner") {
+            GraphicsSettings3d { sharpness: 0.125 }.write_bytes(mut row)
+        } else if slug_hash == mycelium.schema.fnv1a_64("audio_settings_tuner") {
+            AudioSettings { master_volume: 0.75 }.write_bytes(mut row)
+        } else { return false }
+        true
+    }
     fn resolve_symbol(w: TestWorld, id: mycelium.schema.SymbolId) -> Option<view str> { .None }
     fn read_blob(w: TestWorld, id: mycelium.schema.BlobId) -> Option<[u8]> { .None }
     fn players(w: TestWorld) -> [u32] { w.player_ids }
@@ -155,6 +181,7 @@ impl WorldView for TestWorld {
 @derive(Copy)
 priv struct TestQueue {
     spawn_id: mycelium.schema.EntityId,
+    exposure: f32 = 0.0, sharpness: f32 = 0.0, volume: f32 = 0.0,
     spawned_flags: mycelium.schema.EntityFlags = mycelium.schema.EntityFlags.NONE,
     inserted: Option<mycelium.schema.EntityId> = .None,
     pause: GameplayPause = GameplayPause {},
@@ -179,12 +206,43 @@ impl CommandQueue for TestQueue {
     }
     fn emit_event(mut q: TestQueue, slug_hash: u64, row: [u8]) {}
     fn send_intent(mut q: TestQueue, player: u32, slug_hash: u64, row: [u8]) {}
-    fn write_tuner(mut q: TestQueue, slug_hash: u64, row: [u8]) {}
+    fn write_tuner(mut q: TestQueue, slug_hash: u64, row: [u8]) {
+        if slug_hash == mycelium.schema.fnv1a_64("environment3d_tuner") { q.exposure = get_f32(row,56) }
+        if slug_hash == mycelium.schema.fnv1a_64("graphics_settings3d_tuner") { q.sharpness = get_f32(row,24) }
+        if slug_hash == mycelium.schema.fnv1a_64("audio_settings_tuner") { q.volume = get_f32(row,0) }
+    }
     fn intern_symbol(mut q: TestQueue, text: str) -> mycelium.schema.SymbolId { mycelium.schema.SymbolId.EMPTY }
     fn alloc_blob(mut q: TestQueue, bytes: [u8]) -> mycelium.schema.BlobId { mycelium.schema.BlobId.EMPTY }
     fn set_bot_action(mut q: TestQueue, player: u32, action: u64, held: bool, value: f32) {}
     fn set_bot_aim(mut q: TestQueue, player: u32, aim: PlayerAim) {}
     fn request_scene_load(mut q: TestQueue) {}
+}
+
+test "typed built-in readers skip malformed events and edit independent global tuners without allocating" {
+    let id = mycelium.schema.EntityId.new(1,1).get()?
+    let world = TestWorld { entities: [id] }
+    for pass in 0..3 {
+        let q = TestQueue { spawn_id: id }
+        let before = std.perf.heap_allocs()
+        let collisions = 0u32
+        let crushes = 0u32
+        let sounds = 0u32
+        CollisionEvent3d.each(world,{ hit => assert hit.is_sensor; collisions += 1 })
+        CrushEvent3d.each(world,{ hit => assert hit.from_carrier; crushes += 1 })
+        PlaySoundEvent.each(world,{ sound => assert sound.volume == 0.25; sounds += 1 })
+        assert collisions == 1 && crushes == 1 && sounds == 1
+        let env = Environment3d.TUNER.get(world).get()?
+        let graphics = GraphicsSettings3d.TUNER.get(world).get()?
+        let audio = AudioSettings.TUNER.get(world).get()?
+        env.exposure_stops += 1.0
+        graphics.sharpness *= 2.0
+        audio.master_volume -= 0.25
+        Environment3d.TUNER.write(mut q,env)
+        GraphicsSettings3d.TUNER.write(mut q,graphics)
+        AudioSettings.TUNER.write(mut q,audio)
+        assert q.exposure == -1.0 && q.sharpness == 0.25 && q.volume == 0.5
+        if pass > 0 { assert std.perf.heap_allocs() == before }
+    }
 }
 
 priv fn toggle<W: WorldView, Q: CommandQueue>(id: mycelium.schema.ComponentId, mut world: W, mut commands: Q) {
