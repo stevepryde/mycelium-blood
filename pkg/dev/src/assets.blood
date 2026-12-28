@@ -37,7 +37,7 @@ const SOURCE_LIMIT: u64 = 1073741824
 
 fn asset_kind(path: str) -> Option<AssetKind> {
     let p = std.text.ascii_lower_str(path)
-    if p.starts_with("shaders/") && p.ends_with(".wgsl") { return .Some(.Shader) }
+    if p.starts_with("shaders/") && (p.ends_with(".slang") || p.ends_with(".wgsl")) { return .Some(.Shader) }
     if !p.starts_with("assets/") { return .None }
     if p.ends_with(".glb") || p.ends_with(".gltf") { return .Some(.Model) }
     if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".ktx2") { return .Some(.Texture) }
@@ -119,6 +119,8 @@ fn compile_asset(root: str, path: str, kind: AssetKind, prior: Option<view Entry
     needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let bytes = asset_bytes(root,path)?
     let hash = asset_hash(bytes)
+    // A new SGL revision changes callback contracts and generated runtime code.
+    if kind == .Shader { hash = asset_hash("$SGL_REV$hash") }
     let size = if kind == .Model { load_engine_config(root)?.chunk_size } else { 0u32 }
     if prior is .Some(old) && old.chunk_size == size && old.texture_space == space && old.input_hash == hash && old.valid(root) {
         return (old.to_owned(),false)
@@ -167,8 +169,13 @@ fn AssetDaemon.update(mut d: AssetDaemon, root: str, path: str, mut index: Asset
     let exists = safe_kind(root,path)?
     let .Some(kind) = asset_kind(path) else { return }
     let i = for j in 0..index.assets.len() { if index.assets[j].rel_path == path { break j } } else { index.assets.len() }
-    if exists.is_none() {
+    // A previous daemon may have indexed raw WGSL, which is no longer a runtime asset.
+    let legacy = kind == .Shader && std.text.ascii_lower_str(path).ends_with(".wgsl")
+    if exists.is_none() || legacy {
         if i < index.assets.len() { let _ = index.assets.try_remove(i); d.changed.push(path.clone()) }
+        if exists.is_some() {
+            fail problem("WGSL game shaders are no longer supported. Port this callback to a .slang file with a // mycelium: (kind: ...) header")
+        }
         return
     }
     let (entry,compiled) = compile_asset(root,path,kind,index.assets.get_view(i),space)?
@@ -177,25 +184,29 @@ fn AssetDaemon.update(mut d: AssetDaemon, root: str, path: str, mut index: Asset
         if i == index.assets.len() { index.assets.push(move entry) } else { index.assets[i] = move entry }
     }
 }
-fn ingest(root: str, paths: [str], all: bool) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
+@derive(Copy, Eq)
+enum IngestScope { Changed, All, Server }
+fn ingest(root: str, paths: [str], scope: IngestScope) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let _ = safe_kind(root,CACHE)?
     try { std.sys.Fs.make_dir_all("$root/$CACHE")? } catch { e => fail io(e) }
     let lock = "$CACHE/index.lock"
     let _ = safe_kind(root,lock)?
     try {
-        std.sys.Fs.with_lock("$root/$lock",.Exclusive) { update_index(root,paths,all)? }?
+        std.sys.Fs.with_lock("$root/$lock",.Exclusive) { update_index(root,paths,scope)? }?
     } catch {
         std.sys.IoError {kind,path} => fail problem("$path: $kind"),
         _ => ?,
     }
 }
-fn update_index(root: str, paths: [str], all: bool) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
+fn update_index(root: str, paths: [str], scope: IngestScope) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let index = asset_index(root)?
     let d = AssetDaemon {}
     let work = std.BTreeSet.new<str>()
     for p in paths { let _ = work.insert(p.clone()) }
     for e in index.assets {
-        if all || e.dependencies.any({ dep => work.contains(dep.path) }) { let _ = work.insert(e.rel_path.clone()) }
+        // A server export leaves the client's compiled shaders in the cache.
+        if scope == .Server && e.rel_path.starts_with("shaders/") { continue }
+        if scope != .Changed || e.dependencies.any({ dep => work.contains(dep.path) }) { let _ = work.insert(e.rel_path.clone()) }
     }
     // Bind kits first. A kit-only edit may change the transfer function of
     // an unchanged map, including one no longer referenced by the kit.
@@ -244,13 +255,16 @@ fn update_index(root: str, paths: [str], all: bool) -> AssetDaemon needs { std.s
     d
 }
 pub fn AssetDaemon.ingest_paths(project_root: str, rel_paths: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
-    ingest(project_root,rel_paths,false)?
+    ingest(project_root,rel_paths,.Changed)?
 }
 pub fn AssetDaemon.ingest_all(project_root: str) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    ingest_tree(project_root,.All)?
+}
+fn ingest_tree(project_root: str, scope: IngestScope) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let files = std.BTreeMap.new<str, Stamp>()
     try {
         scan(project_root,"assets","",mut files,false)?
-        scan(project_root,"shaders",".wgsl",mut files,false)?
+        if scope != .Server { scan_shaders(project_root,mut files,false)? }
     } catch { e => fail io(e) }
-    ingest(project_root,files.keys_cloned(),true)?
+    ingest(project_root,files.keys_cloned(),scope)?
 }

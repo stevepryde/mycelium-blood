@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+/// Game manifests, shader artifacts and the native compiler must agree.
+pub const SGL_REV: str = "970b32fd240bc5c154c483502b58bf05a62dd9e9"
+
+const SGL_DRIVER: str = "/scripts/sgl-cc"
+
+// The supervisor and CLI can run each other with BLOOD_CC already pointing
+// into an exported tool tree. Keep the SDK and cache on the original checkout.
+fn sgl_source(path:str) -> str {
+    let dir = path.replace("\\","/")
+    let suffix = "/out/game-tools/$SGL_REV"
+    if dir.ends_with(suffix) { return dir[..dir.len()-suffix.len()].clone() }
+    move dir
+}
+
+fn sgl_checkout(root:str,env:[str]) -> str needs { std.sys.Fs,std.sys.Process } fails { Error,std.sys.IoError } {
+    for key in ["BLOOD_CC=","SGL_CC=","SGL_BLOOD_DIR="] {
+        for item in env {
+            if !item.starts_with(key) || item.len() == key.len() { continue }
+            let value = item[key.len()..].clone().replace("\\","/")
+            if key == "SGL_BLOOD_DIR=" { return sgl_source(std.sys.Fs.resolve(value)?) }
+            if value.ends_with(SGL_DRIVER) {
+                return sgl_source(std.sys.Fs.resolve(value[..value.len()-SGL_DRIVER.len()].clone())?)
+            }
+        }
+    }
+    // An asset worker inherits the process environment, whereas a build may
+    // override it. Only ask Python for the location of its SGL compiler module.
+    let cmd = std.sys.command("python3")
+    cmd.cwd = root.clone()
+    if !env.is_empty() { cmd.env = .Some(std.slice.to_vec(env)) }
+    cmd.args = ["-I","-B","-c",r#"
+import os
+from pathlib import Path
+repo = next((Path(cc).resolve().parents[1] for cc in (os.getenv("BLOOD_CC"), os.getenv("SGL_CC"))
+             if cc and Path(cc).as_posix().endswith("/scripts/sgl-cc")), os.getenv("SGL_BLOOD_DIR"))
+if not repo:
+    root = Path.cwd()
+    repo = next((p / "sgl-blood" for p in (root, *root.parents)
+                 if (p / "sgl-blood/scripts/sgl-cc").is_file()), Path.home() / "projects/sgl-blood")
+print(Path(repo).resolve())
+"#]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail problem("Cannot locate the SGL shader tools: ${result.stderr}") }
+    let dir = sgl_source(result.stdout.trim())
+    if !compiler_file("$dir/scripts/sgl-cc") { fail problem("Set SGL_BLOOD_DIR to the sgl-blood checkout") }
+    dir.clone()
+}
+
+fn sgl_command(program:str,move args:Vec<str>) needs { std.sys.Process } fails { Error,std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail problem("Preparing SGL $SGL_REV with $program: ${result.stderr}") }
+}
+
+// Share the immutable export used by SGL's own game launcher. The checkout
+// supplies Git objects and the SDK, never working-tree shaders or host sources.
+fn sgl_tools(dir:str) -> str needs { std.sys.Fs,std.sys.Process } fails { Error,std.sys.IoError } {
+    let cache = "$dir/out/game-tools"
+    let tools = "$cache/$SGL_REV"
+    if compiler_file("$tools/scripts/sgl-cc") { return tools }
+    std.sys.Fs.make_dir_all(cache)?
+    let (pid,nonce) = std.sys.Fs.temp_seed(cache)
+    let stage = "$cache/myce-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(stage,0o700)?
+    defer { let _ = try remove_output(stage) }
+    std.sys.Fs.create_dir("$stage/files")?
+    sgl_command("git",["-C",dir.clone(),"archive","--output=$stage/src.tar",SGL_REV.clone(),
+        "scripts","tools","pkg/gpu","pkg/host","pkg/*/shaders/slang/*"])?
+    sgl_command("tar",["-xf","$stage/src.tar","-C","$stage/files"])?
+    try { std.sys.Fs.rename("$stage/files",tools)? } catch { e => {
+        if !compiler_file("$tools/scripts/sgl-cc") { fail e }
+    } }
+    tools
+}
+
+fn sgl_tool_env(dir:str,env:[str]) -> Vec<str> {
+    let vars:Vec<str> = ["SGL_BLOOD_DIR=$dir","SGL_SHADER_EXAMPLES=0"]
+    for item in env {
+        if !item.starts_with("SGL_SHADER_EXAMPLES=") && !item.starts_with("SGL_BLOOD_DIR=") { vars.push(item.clone()) }
+    }
+    for (key,value) in [("SGL_SLANG_ROOT","$dir/.local/slang"),("SGL_SPIRV_CROSS_ROOT","$dir/.local/spirv-cross"),
+        ("SGL_SHADER_CACHE","$dir/out/shaders")] {
+        if !env.any({ v => v.starts_with("$key=") }) { vars.push("$key=$value") }
+    }
+    move vars
+}
+
+fn use_sgl_compiler(cc:str,mut env:Vec<str>) needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    let path = cc.replace("\\","/")
+    if !path.ends_with(SGL_DRIVER) { env.push("BLOOD_CC=$cc"); return }
+    let dir = sgl_source(path[..path.len()-SGL_DRIVER.len()].clone())
+    let tools = try { sgl_tools(dir)? } catch { std.sys.IoError {kind,path} => fail problem("$path: $kind"),_ => ? }
+    env = sgl_tool_env(dir,env)
+    env.push("BLOOD_CC=$tools/scripts/sgl-cc")
+}

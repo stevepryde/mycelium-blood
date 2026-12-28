@@ -26,24 +26,40 @@ struct Object {
 struct Objects {
     live:Map<mycelium.schema.EntityId,LiveMotion> = Map.new<mycelium.schema.EntityId,LiveMotion>(),
     sockets:SocketScratch = SocketScratch {},
-    headers:Map<mycelium.schema.AssetId,Header> = Map.new<mycelium.schema.AssetId,Header>(),
+    shaders:Map<mycelium.schema.AssetId,MaterialShader> = Map.new<mycelium.schema.AssetId,MaterialShader>(),
     registered:Vec<Registration> = [], kits:Kits = Kits {}, inputs:Inputs = Inputs {},
     diagnostics:Vec<ShaderDiagnostic> = [],
     displacement:Map<mycelium.schema.AssetId,f32> = Map.new<mycelium.schema.AssetId,f32>(),
     models:Vec<Model> = [], slots:Vec<Option<Object>> = [],
     reverse:Map<sgl.r3d.InstanceId,Source> = Map.new<sgl.r3d.InstanceId,Source>(),
 }
-struct Header { revision:u64, meta:Metadata }
-fn Objects.header(mut o:Objects,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId,revision:u64)
-    -> Metadata fails { sgl.r3d.SceneError } {
-    if key.is_none() { return Metadata {} }
-    let meta = if o.headers.get_view(key) is .Some(h) && h.revision == revision { h.meta } else {
-        let value = metadata(wgsl(assets,key)?)?
-        o.headers.insert(key,Header {revision,meta:value})
-        value
+// One decode per material revision, shared across mesh variants and ocean
+// patches. A malformed artifact remains rejected until a replacement arrives.
+struct MaterialShader { revision:u64, meta:Metadata = Metadata {}, asset:Option<sgl.r3d.ShaderAsset> = .None }
+fn Objects.header(mut o:Objects,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId,revision:u64,
+    mut status:RenderStatus) -> Option<Metadata> {
+    if key.is_none() { return .Some(Metadata {}) }
+    if o.shaders.get_view(key) is .Some(h) && h.revision == revision {
+        if h.asset.is_none() { status.reject_asset(key,.Shader); return .None }
+        return .Some(h.meta)
     }
-    meta.displacement = o.displacement.lookup(key) ?? meta.displacement
-    meta
+    try {
+        let shader = shader_artifact(assets,key)?
+        let meta = metadata(shader.header)?
+        o.shaders.insert(key,MaterialShader {revision,meta,asset:.Some(move shader.asset)})
+        .Some(meta)
+    } catch { error => {
+        o.shaders.insert(key,MaterialShader {revision})
+        o.diagnostics.push(ShaderDiagnostic {asset:key,error:move error})
+        status.reject_asset(key,.Shader)
+        .None
+    } }
+}
+fn Objects.add_shader(o:Objects,mut s:sgl.r3d.Scene,key:mycelium.schema.AssetId,meta:Metadata)
+    -> sgl.r3d.ShaderId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let .Some(entry) = o.shaders.get_view(key) else { fail .UnknownShader }
+    let .Some(asset) = entry.asset else { fail .UnknownShader }
+    s.add_shader(asset,o.inputs.resolve(meta)?)?
 }
 fn Objects.model(mut o:Objects,mut s:sgl.r3d.Scene,assets:mycelium.render.AssetSource,key:mycelium.schema.AssetId,
     meta:Metadata,dedicated:bool,asset_rev:u64,shader:mycelium.schema.AssetId,shader_rev:u64,emission:Option<sgl.r3d.RayEmissionId>)
@@ -55,8 +71,9 @@ fn Objects.model(mut o:Objects,mut s:sgl.r3d.Scene,assets:mycelium.render.AssetS
         if stale { continue }
         if m.shader_revision != shader_rev {
             let .Some(program) = m.program else { fail .UnknownShader }
-            let source = wgsl(assets,shader)?
-            s.replace_shader(program,source)?
+            let .Some(entry) = o.shaders.get_view(shader) else { fail .UnknownShader }
+            let .Some(asset) = entry.asset else { fail .UnknownShader }
+            s.replace_shader(program,asset)?
             m.shader_revision = shader_rev
         }
         return .Some(m.ids.model)
@@ -138,8 +155,7 @@ fn Objects.stage(mut o:Objects,mut s:sgl.r3d.Scene,mesh:mycelium.api.Mesh3d,asse
         errdefer { status.upload_bytes += cost+(s.frame_upload_bytes()-before) }
         let program:Option<sgl.r3d.ShaderId> = .None
         if !mesh.shader.is_none() {
-            let source = wgsl(assets,mesh.shader)?
-            program = .Some(s.add_shader(source,o.inputs.resolve(meta)?)?)
+            program = .Some(o.add_shader(mut s,mesh.shader,meta)?)
         }
         errdefer { if program is .Some(id) { let _ = try s.remove_shader(id) } }
         let ids = upload_parts(mut s,mut o.kits,assets,m.parts,program,meta,unique)?
@@ -156,7 +172,7 @@ fn Objects.stage(mut o:Objects,mut s:sgl.r3d.Scene,mesh:mycelium.api.Mesh3d,asse
     let model = if mesh.shader.is_none() && !unique {
         Model {key,ids:s.add_asset(asset)?}
     } else {
-        shaded_model(mut s,asset,key,mesh.shader,assets,meta,o.inputs)?
+        o.shaded_model(mut s,asset,key,mesh.shader,meta)?
     }
     model.rig = .Some(move asset.rig)
     status.upload_bytes += cost
@@ -236,11 +252,8 @@ fn Objects.admit(mut o:Objects,mut s:sgl.r3d.Scene,f:Presentation,assets:myceliu
         (f.emissions.any({ e => e.value.active && e.value.target_asset == mesh.asset && !e.value.target_asset.is_none() &&
             e.value.target_shader.is_none() }) && o.registered.any({ m => m.key == mesh.asset &&
                 m.parts.any({ part => !part.material_key.is_none() }) })))
-    let meta = try { o.header(assets,shader,shader_rev)? } catch { error => {
-        o.diagnostics.push(ShaderDiagnostic {asset:shader,error:move error})
-        status.reject_asset(shader,.Shader)
-        return .None
-    } }
+    let .Some(meta) = o.header(assets,shader,shader_rev,mut status) else { return .None }
+    meta.displacement = o.displacement.lookup(shader) ?? meta.displacement
     if (o.inputs.field.is_none() && meta.uses(false)) || (o.inputs.ocean.is_none() && meta.uses(true)) {
         if preload { status.reject_asset(shader,.Shader) }
         return .None

@@ -5,6 +5,7 @@ struct PublishedBuild {
     generation: u64 = 0,
     last_dylib_path: Option<str> = .None,
     errors: Option<u64> = .None,
+    web_waiting_for_assets: bool = false,
 }
 
 fn BuildStatus.publication(status: BuildStatus) -> PublishedBuild {
@@ -54,9 +55,13 @@ pub fn Host.sync_before_tool(h: Host) -> BuildStatus needs { std.sys.Fs, std.sys
 // live. A fresh page can connect as soon as its link changes, even while the
 // next role compiles. Never hold the process lock during those builds.
 fn Host.queue_build(h: Host, status: BuildStatus, result: SyncResult) -> std.BTreeSet<str> {
-    let rebuild_web = result.code == .Built || !result.content.paths.is_empty()
+    let asset_errors = status.asset_diagnostics.any({ d => d.severity == .Error })
     h.state.with { mut s =>
         let roles = std.BTreeSet.new<str>()
+        // Removing a failed import or reverting to its last good bytes clears
+        // diagnostics without changing native payloads. Retry any blocked page.
+        let waiting = s.published.web_waiting_for_assets
+        let rebuild_web = result.code == .Built || !result.content.paths.is_empty() || (waiting && !asset_errors)
         s.published = status.publication()
         for p in mut s.processes {
             if p.info.state != "running" { continue }
@@ -85,6 +90,7 @@ fn Host.queue_build(h: Host, status: BuildStatus, result: SyncResult) -> std.BTr
                 p.queue.push(.BuildDiagnostics(status.diagnostics.len()))
             }
         }
+        s.published.web_waiting_for_assets = waiting && asset_errors
         roles
     }
 }
@@ -100,6 +106,9 @@ fn Host.publish_changes(h: Host, result: SyncResult) -> BuildStatus needs { std.
         if (try h.build_web(role)) is .Err(e) {
             h.fault(role,e.message)
             h.state.with { mut s =>
+                // The web packer rescans after the native compile. A broken
+                // save can arrive between that earlier snapshot and this one.
+                if e.asset_path.is_some() { s.published.web_waiting_for_assets = true }
                 for p in mut s.processes {
                     if p.browser && !p.external && p.info.role == role && p.info.connected && p.info.state == "running" {
                         p.queue.push(.BuildDiagnostics(std.num.max(1u64, status.diagnostics.len())))

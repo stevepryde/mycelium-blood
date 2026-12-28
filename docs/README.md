@@ -26,7 +26,11 @@ myce dev --host-only
 myce status
 ```
 
-For native GPU builds, including native headless sessions, set `SGL_BLOOD_DIR` to the matching sgl-blood checkout or `BLOOD_CC` to its `scripts/sgl-cc`. The web shader validator also needs the checkout, discoverable through either path. Use `myce dev` from the game to attach and launch standalone. Read the reported URL, especially after a port override.
+For native GPU builds (including headless), web builds and custom shaders, point `SGL_BLOOD_DIR` at a Git checkout of `sgl-blood` containing the locked commit, or set `BLOOD_CC` to its `scripts/sgl-cc`. Fetch missing commits there with `git fetch origin main`. Mycelium extracts the pinned tools under `out/game-tools/` in that checkout without switching branches.
+
+Follow the [pinned SGL setup](https://github.com/stevepryde/sgl-blood/blob/970b32fd240bc5c154c483502b58bf05a62dd9e9/docs/getting-started.md#2-slang-shaders) for Python 3.9+, platform tools and Slang 2026.24.2. Keep the complete SDK at `$SGL_BLOOD_DIR/.local/slang` or set `SGL_SLANG_ROOT` to its absolute path. The asset importer uses the SDK to compile [custom callbacks](gameplay-api.md#water-shaders-and-procedural-models) for both native and web.
+
+Use `myce dev` from the game to attach and launch standalone. Read the reported URL, especially after a port override.
 
 Run `myce new <dir> --showcase` or `myce init --showcase` for the [playable courtyard](../examples/showcase/README.md). Use the engine root or pass `--engine <checkout>`.
 
@@ -66,7 +70,7 @@ myce help
 | `shells/client_web/`, `shells/client_web_dev/` | Browser release and development clients. Only development links the Director. |
 | `shells/server/`, `shells/dev/` | Multiplayer server and project-pinned dev host. |
 | `world/prefabs/sample.prefab.ron`, `world/regions/start.region.ron`, `world/tuning/` | Entity templates, stamps and tuner overrides. |
-| `assets/`, `shaders/`, `tapes/` | Source media, WGSL and regression recordings. |
+| `assets/`, `shaders/`, `tapes/` | Source media, Slang and regression recordings. |
 
 ## Updating an existing game
 
@@ -87,6 +91,6 @@ For exported builds, run the server executable with `--port 8801` and the native
 ## Working rules
 
 - Read `list_annotations` before editing, or `world.annotations.json` offline. Preserve human text, anchors, revisions and unrelated instructions.
-- Use `fork_world` before experiments. Pass its `fork_id` as `target` throughout and call `dispose_fork` even on failure. Save lasting changes in Blood, RON or WGSL.
+- Use `fork_world` before experiments. Pass its `fork_id` as `target` throughout and call `dispose_fork` even on failure. Save lasting changes in Blood, RON or Slang.
 - Keep `pkg/game_logic` pure (`caps: []`, no FFI). Use host-owned Pod rows with `SymbolId`, `AssetId`, `BlobId` or `SliceId` handles. Never retain borrowed host storage across callbacks.
 - Keep simulation deterministic and chunk-local. Reuse buffers and pools. Warm ticks and frames must allocate zero heap memory and create zero GPU resources.

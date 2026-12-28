@@ -67,9 +67,11 @@ fn ReleaseContent.collision(mut c: ReleaseContent, path: str, metadata: str, byt
 
 fn release_content(root: str, server: bool) -> ReleaseContent needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let _ = safe_kind(root,"engine.ron")?
-    let daemon = AssetDaemon.ingest_all(root)?
+    let daemon = ingest_tree(root,if server { .Server } else { .All })?
     for d in daemon.diagnostics {
-        if d.severity == .Error { fail problem("${d.path}: ${d.message}") }
+        if d.severity == .Error {
+            fail Error { message:"${d.path}: ${d.message}",asset_path:.Some(d.path.clone()),line:d.line,column:d.column }
+        }
     }
     let engine = asset_bytes(root,"engine.ron")?
     let text = std.bytes.to_str(engine) ?? fail problem("engine.ron: invalid UTF-8")
@@ -93,17 +95,12 @@ fn release_content(root: str, server: bool) -> ReleaseContent needs { std.sys.Fs
         c.files.push(RuntimeFile {path:path.clone(),bytes:move data})
     }
     for asset in daemon.assets {
-        if mycelium.schema.excluded_from_release(asset.rel_path) || (server && asset.kind != .Model && asset.kind != .Shader) { continue }
+        if mycelium.schema.excluded_from_release(asset.rel_path) || (server && asset.kind != .Model) { continue }
         let (source,expected) = if !server && asset.kind == .Model {
             model_payload(asset.rel_path,asset.runtime_path,asset.runtime_hash)?
         } else { (asset.cache_path.clone(),asset.artifact_hash.clone()) }
         let bytes = asset_bytes(root,source)?
         if asset_hash(bytes) != expected { fail problem("changed artifact for ${asset.rel_path}") }
-        // Revalidate cached shaders compiled by earlier versions of the daemon.
-        if asset.kind == .Shader {
-            try { let _ = wgsl_metadata(bytes)? } catch { e => fail problem("${asset.rel_path}: ${e.message}") }
-            if server { continue }
-        }
         if server { c.collision(asset.rel_path,asset.metadata_json,bytes)? }
         else { c.files.push(RuntimeFile {path:asset.rel_path.clone(),bytes:move bytes}) }
     }

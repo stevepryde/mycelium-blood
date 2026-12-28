@@ -32,13 +32,27 @@ an encoder.
 
 ## Live edits
 
-Replace WGSL bytes with `AssetSource.put`. After preparation, inspect
+Edit the game’s [Slang callback](../../docs/gameplay-api.md#water-shaders-and-procedural-models).
+The daemon compiles it for desktop and WebGPU before publishing. Custom hosts
+pass the compiled artifact to `AssetSource.put` under the authored path.
+After preparation, inspect
 `shader_diagnostics()` for the asset ID and SGL error. Failed replacements
 keep the previous instance. Call `invalidate_probes()` for room edits.
 Sky and sun edits automatically schedule a refresh.
 
 `bind_emission` selects a separate material variant at the next preparation.
 Unbind with `.None` and prepare before calling `remove_ray_emission`.
+
+The engine’s [built-in emission patterns](shaders/emission_patterns.slang) ship
+as a generated Blood factory. Regenerate it from the engine root with the pinned
+SGL checkout and SDK after changing the callback or compiler.
+
+```sh
+python3 "$SGL_BLOOD_DIR/scripts/compile-r3d-shader.py" \
+  --slangc "$SGL_SLANG_ROOT/bin/slangc" --kind emission \
+  --namespace mycelium.render.gpu --name emission_patterns \
+  pkg/render/shaders/emission_patterns.slang -o pkg/render/src/emission_patterns.blood
+```
 
 ## Capture
 

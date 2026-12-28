@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
-priv const TINT:str = r#"struct EffectParams { tint:vec4f }
-fn hdr_effect(color:vec3f,ctx:EffectContext,p:EffectParams)->vec3f { return color+p.tint.rgb; }"#
-priv const HAZE:str = r#"struct SkyLayerParams { haze:vec4f }
-fn sky_layer(base:vec3f,ctx:SkyLayerContext,p:SkyLayerParams)->vec3f { return base+p.haze.rgb; }"#
+// The driver mock only records registration and draws. The production
+// compiler supplies both callbacks and reflection in this wire format.
+fn mock_shader(kind:str,size:u32 = 16,header:str = "",inputs:str = "[]") -> Vec<u8> {
+    let line = std.json.encode(header)
+    let artifact = """
+        {"header":$line,"asset":{"kind":"$kind","slang":"native","web":"browser",
+        "layout":{"size":$size,"alignment":16,"fields":[{"name":"params","offset":0,"size":$size}]},
+        "inputs":$inputs,"may_coat":false,"reads_volume_path":false,"reads_time":false,
+        "vertex_reads_time":false,"reads_sun":false}}
+        """
+    std.slice.to_vec<u8>(artifact)
+}
 
 test "shader activation warms inactive programs at the gate and reuses them on first and repeated toggles" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
@@ -23,20 +31,17 @@ test "shader activation warms inactive programs at the gate and reuses them on f
                 assert b.finish_frame()
             }
             let key = mycelium.schema.AssetId {value:555}
-            let source = if sky { HAZE } else { TINT }
-            a.put(key,std.slice.to_vec<u8>(source))
-            validated(source)
+            let source = if sky { "Sky" } else { "Hdr" }
+            a.put(key,mock_shader(source))
             if sky {
                 f.sky_layer = .Some(mycelium.api.SkyLayer3d {shader:key})
-                sgl.gpu_mock.Record.expect_shader(sgl.r3d.sky_layer_program(.SkyEnvironment,source))
             } else {
                 f.hdr_effect = .Some(mycelium.api.HdrEffect3d {shader:key})
-                sgl.gpu_mock.Record.expect_shader(sgl.r3d.hdr_effect_program(source))
             }
+            let before = sgl.gpu_mock.Record.resources()
             b.prepare(f,a,[],gate,[])?
-            assert b.status.failed_uploads == 0 && sgl.gpu_mock.Record.shader_received() != 0
+            assert b.status.failed_uploads == 0 && sgl.gpu_mock.Record.resources() > before
             assert b.views[0].input.hdr_effect.is_none() && b.views[0].input.environment is .Sky(env) && env.layer.is_none()
-            parse_failure()
             for _ in 0..8 {
                 b.render_frame(f,a,[],frame,[])?
                 assert b.finish_frame()
@@ -71,29 +76,24 @@ test "shader activation rejects a broken edit once and keeps the last working HD
         let frame = test_frame()
         let tint = mycelium.schema.AssetId {value:555}
         let haze = mycelium.schema.AssetId {value:556}
-        a.put(tint,std.slice.to_vec<u8>(TINT))
-        a.put(haze,std.slice.to_vec<u8>(HAZE))
+        a.put(tint,mock_shader("Hdr"))
+        a.put(haze,mock_shader("Sky"))
         let effect = mycelium.api.HdrEffect3d {shader:tint,enabled:true,params:math.Vec4.X}
         let layer = mycelium.api.SkyLayer3d {shader:haze,enabled:true}
         f.hdr_effect = .Some(effect)
-        validated(TINT)
         b.prepare(f,a,[],frame,[])?
         let .Some(first) = b.views[0].input.hdr_effect else { fail sgl.r3d.SceneError.InvalidFrame }
         let old_effect = first.effect
         f.sky_layer = .Some(layer)
-        validated(HAZE)
         b.prepare(f,a,[],frame,[])?
         let .Some(old_sky) = b.sky else { fail sgl.r3d.SceneError.InvalidFrame }
-        a.put(tint,b"fn hdr_effect(")
-        a.put(haze,b"fn sky_layer(")
-        parse_failure()
+        a.put(tint,b"{")
+        a.put(haze,mock_shader("Hdr"))
         b.prepare(f,a,[],frame,[])?
         assert b.status.failed_uploads == 2 && b.shader_diagnostics().len() == 2
         for key in [tint,haze] {
-            assert b.shader_diagnostics().any({ issue => issue.asset == key && issue.error is .Shader(.Parse {line:3,column:7,..}) })
+            assert b.shader_diagnostics().any({ issue => issue.asset == key && issue.error is .Shader(.Validate {..}) })
         }
-        // Even if a validator retry would now succeed, a source edit is required.
-        validated(TINT)
         let heap = std.perf.heap_allocs()
         let gpu = sgl.gpu_mock.Record.resources()
         for i in 0..8 {
@@ -117,12 +117,11 @@ test "shader activation rejects a broken edit once and keeps the last working HD
         b.prepare(f,a,[],frame,[])?
         assert b.shader_diagnostics().len() == 1 && b.shader_diagnostics()[0].asset == tint
         assert b.shader_diagnostics()[0].error is .Shader(.Validate {..})
-        a.put(tint,std.slice.to_vec<u8>(TINT))
+        a.put(tint,mock_shader("Hdr"))
         b.prepare(f,a,[],frame,[])?
         assert b.status.failed_uploads == 1 && b.shader_diagnostics().is_empty()
         assert (try b.scene.hdr_effect_parameters_layout(old_effect)).is_err()
-        a.put(haze,std.slice.to_vec<u8>(HAZE))
-        validated(HAZE)
+        a.put(haze,mock_shader("Sky"))
         b.prepare(f,a,[],frame,[])?
         assert b.status.failed_uploads == 0 && (try b.scene.sky_layer_parameters_layout(old_sky)).is_err()
         b.release()
@@ -139,13 +138,11 @@ test "shader activation manual HDR survives an absent row and dormant scene owne
         let f = Presentation {}
         let frame = test_frame()
         let shader = mycelium.schema.AssetId {value:81}
-        a.put(shader,std.slice.to_vec<u8>(TINT))
-        validated(TINT)
+        a.put(shader,mock_shader("Hdr"))
         b.load_effect(a,shader)?
         b.prepare(f,a,[],frame,[])?
         let .Some(manual) = b.views[0].input.hdr_effect else { fail sgl.r3d.SceneError.InvalidFrame }
         let id = manual.effect
-        parse_failure()
         f.hdr_effect = .Some(mycelium.api.HdrEffect3d {shader})
         b.prepare(f,a,[],frame,[])?
         assert b.views[0].input.hdr_effect.is_none()

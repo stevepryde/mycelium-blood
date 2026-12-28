@@ -295,10 +295,18 @@ test "host-only delegation reuses the checkout host and runs a connected standal
         let output = dispatch(root, ["dev", "--web", "--no-open"])?
         let browser = std.sys.command("node")
         browser.cwd = root.clone()
-        browser.args = ["--input-type=module","-e",DEV_BROWSER.clone(),output.split("\n")[1].clone()]
+        browser.args = ["--input-type=module","-e",DEV_BROWSER.clone(),output.split("\n")[1].clone(),TEST_HDR_SHADER.clone()]
         std.sys.timeout(mut browser,90000000000)
         let result = std.sys.Process.run_status(browser)?
         if result.status != .Code(0) { std.sys.Stdio.eprintln(result.stderr); fail problem(result.stderr) }
+        let recovered = std.sys.Fs.read("$root/recovered.bundle")?
+        let tuning = mycelium.schema.BundleReader.from_bytes(recovered)?
+        tuning.verify_hashes()?
+        assert tuning.get("world/tuning/browser.ron").is_some() && tuning.get("shaders/preview.slang").is_none()
+        let preview = std.sys.Fs.read("$root/preview.bundle")?
+        let updated = mycelium.schema.BundleReader.from_bytes(preview)?
+        updated.verify_hashes()?
+        assert updated.get("world/tuning/browser.ron").is_some() && updated.get("shaders/preview.slang").is_some()
         let both = processes(s.mcp_addr)?
         assert both.len() == 2
         let web = both.at(1)?
@@ -441,7 +449,7 @@ test "a reused capture draws the replacement sprite and refuses a removed PNG" {
 // browser globals and a Canvas surface, including the browser Origin header.
 const DEV_BROWSER: str = r#"
 import assert from "node:assert/strict";
-import {readFile,writeFile} from "node:fs/promises";
+import {readFile,writeFile,unlink} from "node:fs/promises";
 import {get as navigate} from "node:http";
 import {setTimeout as delay} from "node:timers/promises";
 import {pathToFileURL} from "node:url";
@@ -611,17 +619,31 @@ try {
 
   draft.value = "Keep this browser note";
   draft.dispatchEvent(new Event("input"));
+  // A broken shader blocks publication even when another file is ready.
+  // Removing the never-published file produces no new native asset bytes.
+  const shader = "shaders/preview.slang";
+  await writeFile(shader,'// mycelium: (kind:"hdr")\nfloat3 hdr_effect(');
   await writeFile("world/tuning/browser.ron","(health:27)");
+  const rejected = (await tool("build_status",{})).structuredContent;
+  assert.ok(rejected.asset_diagnostics.some(d => d.path === shader && d.severity === "error"));
+  assert.deepEqual(Buffer.from(await (await get("game.bundle")).arrayBuffer()),bundle);
+  await unlink(shader);
+  const recovered = (await tool("build_status",{})).structuredContent;
+  assert.ok(!recovered.asset_diagnostics.some(d => d.severity === "error"));
+  assert.deepEqual(recovered.last_content_reload_paths,rejected.last_content_reload_paths);
+  await writeFile("recovered.bundle",Buffer.from(await (await get("game.bundle")).arrayBuffer()));
+  const ready = () => element("director-build").textContent?.startsWith("Update ready");
+  for (let i=0;i<100 && !ready();i++) await delay(50);
+  assert.ok(ready());
+  // A later valid shader should join the deferred reload.
+  await writeFile(shader,process.argv[2]);
   await browser();
-  for (let i=0;i<100 && !element("director-build").textContent;i++) await delay(50);
-  assert.ok(element("director-build").textContent);
   assert.equal(reloads,0);
   element("director-note").dispatchEvent(new Event("click"));
   for (let i=0;i<100 && !reloads;i++) await delay(50);
   assert.equal(reloads,1);
   const notes = JSON.parse(await readFile("world.annotations.json","utf8"));
   assert.ok(notes.some(n => n.text === "Keep this browser note" && n.kind === "note" && n.status === "saved"));
-  const next = Buffer.from(await (await get("game.bundle")).arrayBuffer());
-  assert.ok(next.includes("(health:27)"));
+  await writeFile("preview.bundle",Buffer.from(await (await get("game.bundle")).arrayBuffer()));
 } finally { session.stop(); }
 "#

@@ -38,18 +38,16 @@ fn RenderBridge.patch_bound(b:RenderBridge,f:Presentation,v:mycelium.api.Ocean3d
     }
     std.num.max(b.objects.displacement.lookup(v.shader) ?? authored,required)
 }
-fn RenderBridge.stage_patch(mut b:RenderBridge,a:mycelium.render.AssetSource,f:Presentation,row:Placed<mycelium.api.Ocean3d>,size:f32)
+fn RenderBridge.stage_patch(mut b:RenderBridge,a:mycelium.render.AssetSource,f:Presentation,row:Placed<mycelium.api.Ocean3d>,size:f32,authored:Metadata)
     -> Patch needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let v = row.value
-    let source = wgsl(a,v.shader)?
-    let meta = metadata(source)?
-    if meta.count == 0 { meta.inputs[0] = .Ocean; meta.count = 1 }
+    let meta = authored
     meta.reflective = true
     meta.ior = .Some(v.ior)
     meta.transmission = .Some(v.transmission)
     let authored_bound = meta.displacement
     meta.displacement = b.patch_bound(f,v,authored_bound)
-    let program = b.scene.add_shader(source,b.objects.inputs.resolve(meta)?)?
+    let program = b.objects.add_shader(mut b.scene,v.shader,meta)?
     errdefer { let _ = try b.scene.remove_shader(program) }
     let parts = [ocean_grid(v)]
     let ids = upload_parts(mut b.scene,mut b.objects.kits,a,parts,.Some(program),meta,true)?
@@ -116,14 +114,13 @@ fn RenderBridge.sync_ocean(mut b:RenderBridge,f:Presentation,a:mycelium.render.A
         return
     }
     // A field-dependent patch stays dormant while the spectrum keeps running.
-    // Only defer a valid header. Shader errors still follow normal admission.
-    if b.objects.inputs.field.is_none() &&
-        (try b.objects.header(a,v.shader,a.revision(v.shader))) is .Ok(meta) && meta.uses(false) {
+    let .Some(meta) = b.objects.header(a,v.shader,a.revision(v.shader),mut b.status) else { return }
+    if b.objects.inputs.field.is_none() && meta.uses(false) {
         b.remove_patch()?
         return
     }
     if b.budget.max_upload_bytes_per_frame == 0 { b.status.pending += 1; return }
-    match try b.stage_patch(a,f,row,f.size) {
+    match try b.stage_patch(a,f,row,f.size,meta) {
         .Err(error) => { b.objects.diagnostics.push(ShaderDiagnostic {asset:v.shader,error:move error}); b.status.reject_asset(v.shader,.Shader) }
         .Ok(next) => { b.remove_patch()?; b.water.patch = .Some(move next) }
     }

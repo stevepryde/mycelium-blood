@@ -1,6 +1,6 @@
 # Architecture
 
-Mycelium Engine for Blood is a modular Blood `0.0.25` game engine workspace and out-of-process MCP development supervisor built on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents build and verify large 3D and 2D games in typed Blood, RON data, and WGSL shaders while the game runs (`D-1`, `D-3`), and export standalone native, browser (`wasm32` + WebGPU), and headless server executables (`D-25`, `D-27`).
+Mycelium Engine for Blood is a modular Blood `0.0.25` game engine workspace and out-of-process MCP development supervisor built on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents build and verify large 3D and 2D games in typed Blood, RON data, and Slang shaders while the game runs (`D-1`, `D-3`), and export standalone native, browser (`wasm32` + WebGPU), and headless server executables (`D-25`, `D-27`).
 
 ## Package DAG
 
@@ -63,7 +63,7 @@ Dependencies flow strictly downward. Cycles, upward imports, and GPU/FFI/network
 | `mycelium.loader` | `pkg/loader` | Isolated native `dylib`/`cdylib` loader (`dlopen`/`dlsym`), epoch-numbered temp copies, ABI/compiler/hash handshake, trap-code boundary (`D-4`). Native `dev-hot` only. | `ffi: Ffi { ... }`, `.Fs` | `sgl.gpu`, `sgl.r3d`, `http` |
 | `mycelium.sim` | `pkg/sim` | Deterministic fixed steps, system scheduling, movers, probes, tactical goals and schema bindings. | None | Any FFI, GPU, net or I/O package |
 | `mycelium.net` | `pkg/net` | `NetClient`, `NetServer`, prediction, reconciliation, wire codecs and chunk AOI replication over `sgl.net`. | `.Net`, `.Random`, `.Clock`, `.Scheduler` | GPU, windowing, FFI |
-| `mycelium.render` | `pkg/render` | `sgl.r3d` + `sgl.r2d` presentation bridge, `Scene.move_origin`, upload budgets, `.wgsl` shader hot-swap, `sgl.audio` live & offline PCM driver, triple-buffered GPU readback ring, `sgl.capture` MP4 encoder. Tests link `sgl.gpu_mock`. | `allow_ffi: true`, `.Fs`, `.Process` (capture) | `mycelium.dev`, `sgl.host` (owned by executable facade) |
+| `mycelium.render` | `pkg/render` | `sgl.r3d` + `sgl.r2d` presentation bridge, `Scene.move_origin`, upload budgets, `.slang` shader hot-swap, `sgl.audio` live & offline PCM driver, triple-buffered GPU readback ring, `sgl.capture` MP4 encoder. Tests link `sgl.gpu_mock`. | `allow_ffi: true`, `.Fs`, `.Process` (capture) | `mycelium.dev`, `sgl.host` (owned by executable facade) |
 | `mycelium.director` | `pkg/director` | In-game `Tab` Director Mode (`sgl.r2d` UI + overlays + `sgl.r3d` outlines: flycam, `@pin`/`@zone`, read-only rewind preview, `@tune` drawer, PiP) and outbound WebSocket control client (`D-11`). | `allow_ffi: true`, `.Fs`, `.Net`, `.Clock`, `.Random`, `.Scheduler` | `mycelium.dev` |
 | `mycelium.engine` | `pkg/engine` | Headless/server runtime facade (`mycelium.net` + `sgl.net`, zero GPU/FFI). Imported by `shells/server` and headless tests. | Same as `mycelium.net` | `sgl.gpu`, `sgl.host`, `mycelium.director`, `mycelium.loader`, `mycelium.dev` |
 | `mycelium.client` | `pkg/client` | Release client facade (`mycelium.sim` + `mycelium.render`). Zero dev/Director/loader code (`ARCH-7`). | `allow_ffi: true`, client caps | `mycelium.director`, `mycelium.loader`, `mycelium.protocol`, `mycelium.dev` |

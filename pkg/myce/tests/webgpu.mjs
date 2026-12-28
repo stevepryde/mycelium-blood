@@ -31,9 +31,12 @@ async function exercise() {
   const context = canvas.getContext("webgpu");
   const readback = device.createBuffer({size:1280,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
   let time = 0;
-  function draw() {
+  async function draw() {
     if (!frame) throw Error(document.body.textContent);
-    frame(time);
+    // The loading pass schedules its next frame only after pipeline creation.
+    const next = frame;
+    frame = null;
+    await next(time);
     time += 17;
   }
   async function position() {
@@ -54,12 +57,12 @@ async function exercise() {
     return n >= 8 ? x/n : -1;
   }
   try {
-    for (let i=0; i<120 && sent<4; i++) { await new Promise(resolve => setTimeout(resolve,17)); draw(); }
+    for (let i=0; i<120 && sent<4; i++) { await new Promise(resolve => setTimeout(resolve,17)); await draw(); }
     if (sent<4) throw Error("no multiplayer handshake");
     const start = await position();
     delay = true;
     dispatchEvent(new KeyboardEvent("keydown",{code:"KeyD"}));
-    for (let i=0; i<5; i++) draw();
+    for (let i=0; i<5; i++) await draw();
     const end = await position();
     return {start,end,withheld};
   } finally { session.stop(); }
@@ -86,7 +89,7 @@ try {
         (${exercise})().catch(error => ({error:String(error)})).then(value =>
           fetch("/result",{method:"POST",body:JSON.stringify(value)}));
       </script>`);
-    } else if (/^\/[\w.-]+\.(wasm|mjs|bundle)$/.test(path)) {
+    } else if (/^\/[\w.-]+\.(wasm|mjs|bundle|shaders\.gz)$/.test(path)) {
       res.setHeader("Content-Type",path.endsWith("mjs") ? "text/javascript" : "application/octet-stream");
       res.end(await readFile(resolve(dir,path.slice(1))));
     } else res.writeHead(404).end();

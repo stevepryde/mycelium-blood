@@ -143,7 +143,7 @@ The [asset daemon](../pkg/dev/src/assets.blood) watches dependencies and caches 
 | `*.wav` | Mono or stereo, 8000–192000 Hz. Use PCM 8/16/24/32-bit or 32-bit float with finite samples in [−1, 1]. |
 | `*.mp3`, `*.ogg` | Put `ffmpeg` on the import host’s PATH. The [decoder](../pkg/dev/src/assets_audio.blood) converts the first audio stream to 16-bit PCM WAV at its original rate and channel count. The WAV limits apply. Playback uses the cached or bundled WAV. |
 | `*.ttf`, `*.otf` | Use supported outlines and character maps. Check font warnings before assigning `Text2d.font`. |
-| `shaders/*.wgsl` | Use UTF-8 and one shader contract per file. Set `shader` on `Mesh3d`, `HdrEffect3d`, `SkyLayer3d` or `RayEmission3d`. Put any [material header](gameplay-api.md#water-shaders-and-procedural-models) on the first nonblank line. Sky and ray emission shaders take no resource inputs. |
+| `shaders/*.slang` | Use UTF-8 and one shader contract per file. Set `shader` on `Mesh3d`, `HdrEffect3d`, `SkyLayer3d` or `RayEmission3d`. Put the [shader header](gameplay-api.md#water-shaders-and-procedural-models) on line 1. Sky and ray emission shaders take no resource inputs. |
 
 Record actual credits in `assets/LICENSES.ron` as a RON list for the [attribution parser](../pkg/dev/src/notices.blood). Each record requires nonempty string `asset` and `license`. Optional strings are `author`, `source` and `notice`. Export folds these into `THIRD_PARTY_NOTICES.txt`.
 
@@ -211,7 +211,7 @@ Use `myce dev --web --no-open` to serve the browser build and print its URL. `my
 
 | Command | Output |
 | --- | --- |
-| `myce export native` | Release `client.main` executable named from the title with adjacent bundle and notices. |
-| `myce export macos-app` | App with executable in `Contents/MacOS/` and resources in `Contents/Resources/`. Uses `assets/icon.icns` if present. Ad hoc signed on macOS. |
-| `myce export web` | `client_web` Wasm, `index.html`, `mycelium-web.mjs`, `sgl_wgsl.wasm` and `_headers`. Serve the whole directory. The [browser adapter](../pkg/dev/src/export_web.blood) tries WebGPU and falls back to Canvas 2D during initialization. |
+| `myce export native` | Release `client.main` executable named from the title with adjacent bundle, shader runtime libraries and notices. |
+| `myce export macos-app` | App with executable in `Contents/MacOS/` with the Slang library in `Contents/Frameworks/` and resources in `Contents/Resources/`. Uses `assets/icon.icns` if present. Ad hoc signed on macOS. |
+| `myce export web` | `client_web` Wasm, `index.html`, `mycelium-web.mjs`, four `*.shaders.gz` packs and `_headers`. Serve the whole directory. Send shader packs as binary files without `Content-Encoding: gzip`. The [browser adapter](../pkg/dev/src/export_web.blood) tries WebGPU and falls back to Canvas 2D during initialization. |
 | `myce export server` | `server.main` as `<slug>-server`. Headless simulation with collision data instead of presentation assets. Use `--port 8801` for the default client endpoint. |

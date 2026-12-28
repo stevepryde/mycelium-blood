@@ -1,6 +1,6 @@
 # Mycelium Engine for Blood — Specifications
 
-Mycelium Engine for Blood is an AI-first game engine written in Blood `0.0.25` on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents author all gameplay Blood, RON data, procedural generators, and WGSL shaders while the game runs; the human steers from inside the live game window via Director Mode (`@pin` / `@zone` spatial deixis, 60-second read-only rewind preview, and `@tune` feel sliders).
+Mycelium Engine for Blood is an AI-first game engine written in Blood `0.0.25` on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents author all gameplay Blood, RON data, procedural generators, and Slang shaders while the game runs; the human steers from inside the live game window via Director Mode (`@pin` / `@zone` spatial deixis, 60-second read-only rewind preview, and `@tune` feel sliders).
 
 Every boundary has one owning contract below. Keep requirement and decision identifiers stable when amending specs.
 
@@ -38,7 +38,7 @@ Build the workspace in four ordered phases so each phase yields a verified, test
 - **Deliverables:**
   - `(ChunkCoord, LocalPos)` coordinate space, chunk streaming state machine, `ProcGen ⊕ .region.ron Stamps ⊕ Entities` stack, `.prefab.ron` key-matched live patching, and `Lineage` registry (`WORLD-1`..`WORLD-5`, `PG-1`..`PG-4`).
   - Partitioned per-chunk pure-Blood `sgl.physics` (`TriangleSet`, `HeightField`, `ColliderSet`), built-in 3D/2D `Mover` systems with moving-platform carry & crush events, and off-thread tiled NavMesh + HPA\* + crowd steering (`PHYS-1`..`PHYS-5`, `NAV-1`..`NAV-3`).
-  - `sgl.r3d` + `sgl.r2d` + `sgl.host` presentation bridge: chunk-aligned `Scene.move_origin`, upload budgets, `Mobility.Static` default, dirty-checked `Pose` + `SpringBones`, live validated `.wgsl` shaders, and `sgl.audio` spatial playback (`REN-1`..`REN-10`, `REN-13`, `CAP-4`).
+  - `sgl.r3d` + `sgl.r2d` + `sgl.host` presentation bridge: chunk-aligned `Scene.move_origin`, upload budgets, `Mobility.Static` default, dirty-checked `Pose` + `SpringBones`, live validated `.slang` shaders, and `sgl.audio` spatial playback (`REN-1`..`REN-10`, `REN-13`, `CAP-4`).
 - **Exit Gate:** A multi-kilometre procedural 3D world streams and remeshes live `.region.ron` edits at 60 FPS with zero steady-state heap allocations (`@budget(max_heap_allocs: 0)`), bit-identical native/`wasm32` physics digests, automatic NavMesh pathfinding, and zero floating-origin shadow/TAA resets.
 
 ### Phase 3 — Director Mode (`@pin`/`@zone`) & Multimodal Agent Superpowers

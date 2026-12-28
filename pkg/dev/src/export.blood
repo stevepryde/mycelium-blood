@@ -119,7 +119,12 @@ fn build_release(root: str, env: Option<Vec<str>>, binary: str, target: ExportTa
                 }
             }
         }
-        let _ = release_command(root,env,["build",entry,"--release","--opt","3","--lto",lto,"-o",binary.clone()])?
+        let args: Vec<str> = ["build",entry,"--release","--opt","3","--lto",lto,"-o",binary.clone()]
+        if target != .Server && !std.os.windows() && env is .Some(vars) {
+            link_slang_client(root,vars,binary,target,move args)?
+        } else {
+            let _ = release_command(root,env,move args)?
+        }
         let fd = std.sys.Fs.open(binary,.Read)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.set_file_mode(fd,0o755)?
@@ -135,13 +140,12 @@ fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>) -> Exp
         let .Some(environment) = env else { fail problem("Set BLOOD_CC or SGL_BLOOD_DIR for native GPU builds") }
         require_native_compiler(environment)?
     }
-    // The validator may locate its checkout via sgl-cc. Only native
-    // clients need that compiler for linking.
+    // Keep the original environment for SGL tool discovery. Only native
+    // clients use sgl-cc for linking.
     let compiler: Option<Vec<str>> = if (target == .Server || target == .Web) && env is .Some(vars) {
         .Some(vars.filter({ item => !item.starts_with("BLOOD_CC=") }))
     } else { env.clone() }
     let notices = third_party_notices(root,locked,compiler)?
-    if target == .Web { notices.push(VALIDATOR_NOTICES) }
     let _ = safe_kind(root,"export/.releases")?
     let archive = content.pack(root,compiler)?
     let slug = game_slug(content.title)
@@ -174,21 +178,25 @@ fn export_release(root: str, target: ExportTarget, env: Option<Vec<str>>) -> Exp
         files.push("$app/Info.plist")
     }
     build_release(root,compiler,"$stage/$binary",target)?
+    if (target == .Native || target == .MacosApp) && compiler is .Some(vars) {
+        let dest = if target == .Native { "" } else if std.os.macos() { "$app/Frameworks/" } else { "$app/MacOS/" }
+        stage_slang_runtime(root,vars,stage,dest,mut files,mut notices)?
+    }
     std.sys.Fs.write_atomic("$stage/$bundle",archive)?
     std.sys.Fs.write_atomic("$stage/$credits",notices)?
     if target == .Web {
         let .Some(environment) = env else { fail problem("missing web build environment") }
-        stage_validator(root,stage,locked,environment)?
+        let packs = stage_web_shaders(root,stage,environment)?
         std.sys.Fs.write_atomic("$stage/index.html",web_page(content.title))?
         std.sys.Fs.write_atomic("$stage/_headers",HEADERS)?
-        std.sys.Fs.write_atomic("$stage/mycelium-web.mjs",web_module(root,locked,binary,compiler)?)?
-        for file in ["index.html","_headers","mycelium-web.mjs","sgl_wgsl.wasm"] { files.push(file.clone()) }
+        std.sys.Fs.write_atomic("$stage/mycelium-web.mjs",web_module(root,locked,binary,packs,compiler)?)?
+        for file in ["index.html","_headers","mycelium-web.mjs"] { files.push(file.clone()) }
+        for file in packs { files.push(file.clone()) }
     }
-    if target == .MacosApp && std.os.target() == .MacOs {
-        let sign = std.sys.command("/usr/bin/codesign")
-        sign.args = ["--force","--sign","-","--timestamp=none","$stage/${app_name(content.title)}.app"]
-        let result = std.sys.Process.run_status(sign)?
-        if result.status != .Code(0) { fail problem("codesign: ${result.stderr}") }
+    if target == .Native && std.os.macos() {
+        sign_release("$stage/$binary")?
+    } else if target == .MacosApp && std.os.macos() {
+        sign_release("$stage/${app_name(content.title)}.app")?
         files.push("$app/_CodeSignature/CodeResources")
     }
     let _ = safe_kind(root,".mycelium/export.lock")?

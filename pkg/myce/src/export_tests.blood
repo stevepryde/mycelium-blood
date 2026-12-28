@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace myce
 
+const TEST_HDR_SHADER:str = r#"// mycelium: (kind:"hdr")
+struct EffectParams { float4 gain; };
+float3 hdr_effect(float3 color, EffectContext ctx, EffectParams p) {
+    return color * p.gain.rgb;
+}
+"#
+
 fn check_distribution(dir: str, server: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError, mycelium.schema.BundleError } {
     let bytes = std.sys.Fs.read("$dir/game.bundle")?
     let reader = mycelium.schema.BundleReader.from_bytes(bytes)?
@@ -9,7 +16,7 @@ fn check_distribution(dir: str, server: bool) needs { std.sys.Fs } fails { Error
     for file in ["engine.ron","world/regions/start.region.ron","world/prefabs/sample.prefab.ron","world/tuning/sub/stats.ron"] {
         assert reader.get(file).is_some()
     }
-    for file in ["assets/sound.wav","shaders/effect.wgsl"] { assert reader.get(file).is_some() != server }
+    for file in ["assets/sound.wav","shaders/effect.slang"] { assert reader.get(file).is_some() != server }
     assert reader.entries().len == (if server { 4u64 } else { 6u64 })
     let notices = read("$dir/THIRD_PARTY_NOTICES.txt")?
     for value in ["Mycelium Engine for Blood","SGL for Blood","stevepryde/sgl-blood","sgl.physics 0.1.0","anomalyco/blood",
@@ -18,10 +25,27 @@ fn check_distribution(dir: str, server: bool) needs { std.sys.Fs } fails { Error
     }
 }
 
-fn check_executable(path: str, dir: str, server: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn check_executable(path: str, dir: str, server: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o755
     let cmd = std.sys.command(path)
     cmd.args = if server { ["--port","0","--max-ticks","3"] } else { ["--ticks","3"] }
+    if !server {
+        let bin = std.path.parent(path) ?? fail std.sys.io(.Invalid,path)
+        let name = if std.os.macos() { "libslang.dylib" } else if std.os.windows() { "slang-compiler.dll" } else { "libslang-compiler.so" }
+        let library = if std.os.macos() && bin != dir { "$bin/../Frameworks/$name" } else { "$bin/$name" }
+        assert std.sys.Fs.lstat(library)?.kind == .File
+        // SGL tries the build SDK first. Force the packaged library for this run
+        // so a development machine cannot mask a broken copy.
+        let vars: Vec<str> = ["SGL_SLANG_LIB=${std.sys.Fs.resolve(library)?}"]
+        for (key,value) in std.sys.Env.vars() { if key != "SGL_SLANG_LIB" { vars.push("$key=$value") } }
+        cmd.env = .Some(move vars)
+        if std.os.macos() {
+            let tool = std.sys.command("/usr/bin/otool")
+            tool.args = ["-l",path.clone()]
+            let rpath = if bin == dir { "@executable_path" } else { "@executable_path/../Frameworks" }
+            assert std.sys.Process.run_status(tool)?.stdout.contains("path $rpath (offset ")
+        }
+    }
     let result = std.sys.Process.run_status(cmd)?
     if result.status != .Code(0) { fail std.sys.io(.Invalid,result.stderr) }
     assert result.stdout.contains("prefabs=1 regions=1")
@@ -68,38 +92,6 @@ fn upload_triangle(side:u32) -> Vec<u8> fails { image.Error } {
     bytes.put_u32_le(8,bytes.len().to_u32())
     move bytes
 }
-fn check_validator_export(root:str,web:str,published:str)
-    needs { std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Net,std.sys.Clock } fails { Error,std.sys.IoError } {
-    let credits = read("$web/THIRD_PARTY_NOTICES.txt")?
-    assert credits.contains("naga 30.0.1") && credits.contains("unicode-ident 1.0.27")
-    assert credits.contains("Unicode-3.0") && credits.contains("UNICODE LICENSE V3") && credits.contains("1991-2023 Unicode, Inc.")
-    let validator = std.sys.Fs.read("$web/sgl_wgsl.wasm")?
-    let dir = "$root/.mycelium/wgsl-$SGL_REV/target/wasm32-unknown-unknown/release"
-    let path = "$dir/sgl_wgsl.wasm"
-    // Point both links at valid bytes so only path checks can reject them.
-    std.sys.Fs.rename(dir,"$dir-saved")?
-    std.sys.Fs.symlink("$dir-saved",dir)?
-    assert rejection(root,["export","web"]).contains("symlink")
-    std.sys.Fs.remove(dir)?
-    std.sys.Fs.rename("$dir-saved",dir)?
-    std.sys.Fs.remove(path)?
-    std.sys.Fs.symlink("$web/sgl_wgsl.wasm",path)?
-    assert rejection(root,["export","web"]).contains("symlink")
-    std.sys.Fs.remove(path)?
-    std.sys.Fs.write_atomic(path,"broken")?
-    assert rejection(root,["export","web"]).contains("invalid WebAssembly")
-    // Valid Wasm with a memory export but no validator functions.
-    let missing:Vec<u8> = [0,97,115,109,1,0,0,0,5,3,1,0,1,7,10,1,6,109,101,109,111,114,121,2,0]
-    std.sys.Fs.write_atomic(path,missing)?
-    assert rejection(root,["export","web"]).contains("missing Wasm function")
-    let corrupt = validator.clone()
-    corrupt[corrupt.len()-1] ^= 1
-    std.sys.Fs.write_atomic(path,corrupt)?
-    assert rejection(root,["export","web"]).contains("corrupt cached WGSL validator")
-    assert std.sys.Fs.resolve(web)? == published && std.sys.Fs.read("$web/sgl_wgsl.wasm")? == validator
-    std.sys.Fs.write_atomic(path,validator)?
-}
-
 test "starter export builds native app web and headless distributions and preserves good releases" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
@@ -117,7 +109,7 @@ test "starter export builds native app web and headless distributions and preser
         let licenses = "$root/assets/LICENSES.ron"
         std.sys.Fs.write_atomic(licenses,r#"[Attribution(asset:"sound.wav",license:"CC-BY-4.0",author:"A. Composer",
             source:"https://example.org/sound",notice:"Looped and trimmed")]"#)?
-        std.sys.Fs.write_atomic("$root/shaders/effect.wgsl","@fragment fn main() -> @location(0) vec4f { return vec4f(1.0); }")?
+        std.sys.Fs.write_atomic("$root/shaders/effect.slang",TEST_HDR_SHADER)?
         std.sys.Fs.write_atomic("$root/tapes/test.tape.ron","private")?
         std.sys.Fs.write_atomic("$root/world.annotations.json","[]")?
         std.sys.Fs.make_dir_all("$root/world/tuning/sub")?
@@ -133,6 +125,9 @@ test "starter export builds native app web and headless distributions and preser
         let binary = std.sys.Fs.read("$dir/native/demo")?
         let archive = std.sys.Fs.read("$dir/native/game.bundle")?
         let notices = read("$dir/native/THIRD_PARTY_NOTICES.txt")?
+        assert notices.contains("LLVM Exceptions to the Apache 2.0 License")
+        assert notices.contains("Boost Software License - Version 1.0")
+        assert notices.contains("Copyright (c) 2011-2020, Yann Collet")
         let prefab = "$root/world/prefabs/sample.prefab.ron"
         let authored = read(prefab)?
         let published_native = std.sys.Fs.resolve("$dir/native")?
@@ -150,7 +145,8 @@ test "starter export builds native app web and headless distributions and preser
         std.sys.Fs.write_atomic(client,"namespace client\npub fn main() { missing_symbol() }")?
         assert rejection(root,["export","native"]).contains("missing_symbol")
         std.sys.Fs.write_atomic(client,source)?
-        assert entries(dir)?.len() == 2 && entries("$dir/native")?.len() == 3
+        let d3d = std.os.windows() && std.sys.Env.var("SGL_BACKEND") != .Some("vulkan")
+        assert entries(dir)?.len() == 2 && entries("$dir/native")?.len() == (if d3d { 6u64 } else { 4u64 })
         assert std.sys.Fs.read("$dir/native/demo")? == binary
         assert std.sys.Fs.read("$dir/native/game.bundle")? == archive
         assert read("$dir/native/THIRD_PARTY_NOTICES.txt")? == notices
@@ -177,6 +173,7 @@ test "starter export builds native app web and headless distributions and preser
         std.sys.Fs.write_atomic(prefab,authored)?
         std.sys.Fs.remove(mesh)?
         let _ = dispatch(root,["export","server"])?
+        assert entries("$dir/server")?.len() == 3
         check_executable("$dir/server/demo-server","$dir/server",true)?
         check_distribution("$dir/server",true)?
         let manifest = "$root/engine.ron"
@@ -201,7 +198,8 @@ test "starter export builds native app web and headless distributions and preser
         }
         // A stamped screen-space sprite exercises the r2d overlay and blit
         // on top of the scene rendered by the r3d passes.
-        std.sys.Fs.write_atomic(prefab,r#"(slug:"sample",components:{"transform2d":(),"sprite2d":(screen_space:true)})"#)?
+        std.sys.Fs.write_atomic(prefab,r#"(slug:"sample",components:{"transform2d":(),"sprite2d":(screen_space:true),
+            "hdr_effect3d":(shader:"shaders/effect.slang",enabled:true,params:(1,0.8,1,0))})"#)?
         std.sys.Fs.write_atomic(region_file,r#"(slug:"start",stamps:[(key:"hud",shape:Sphere(center:(2,2,2),radius:1),op:SpawnPrefab(prefab:"sample"))])"#)?
         let web = "$root/shells/client_web/src/web.blood"
         let original = read(web)?
@@ -217,7 +215,12 @@ test "starter export builds native app web and headless distributions and preser
         check_distribution("$dir/web",false)?
         let wasm = std.sys.Fs.read("$dir/web/demo-co.wasm")?
         let published = std.sys.Fs.resolve("$dir/web")?
-        check_validator_export(root,"$dir/web",published)?
+        // A bad prebuilt archive must fail after linking, before publication.
+        let vars = mycelium.dev.compiler_env(root) ?? fail std.sys.io(.Invalid,"compiler")
+        vars.retain({ v => !v.starts_with("SGL_SHADER_PACK=") })
+        vars.push("SGL_SHADER_PACK=$dir/web/game.bundle")
+        assert (try mycelium.dev.export_project(root,.Web,.Some(vars))) is .Err(e) && e.message.contains("SGL web shaders")
+        assert std.sys.Fs.resolve("$dir/web")? == published
         let state = "$root/shells/client_web/state.c"
         let code = read(state)?
         std.sys.Fs.write_atomic(state,code.replace("return handle;","extern void sgl_missing_symbol(void); sgl_missing_symbol(); return handle;"))?
@@ -309,17 +312,17 @@ test "export refuses invalid credits, symlinks, failed ingestion and direct or i
         }
         std.sys.Fs.remove(file)?
         std.sys.Fs.write_atomic("${tmp.path()}/outside.ron","(secret:42)")?
-        for link in ["world/link.ron","shaders/link.wgsl","assets/icon.icns","export"] {
+        for link in ["world/link.ron","shaders/link.slang","assets/icon.icns","export"] {
             std.sys.Fs.symlink("${tmp.path()}/outside.ron","$root/$link")?
             assert rejection(root,["export","native"]).contains("symlink")
             std.sys.Fs.remove("$root/$link")?
         }
-        for shader in ["@fragment fn f(){ break; }","@vertex fn v() -> vec4f { return vec4f(1.0); }"] {
-            std.sys.Fs.write_atomic("$root/shaders/error.wgsl",shader)?
-            assert rejection(root,["export","native"]).contains("shaders/error.wgsl")
+        for shader in ["float3 hdr_effect(","float3 other() { return float3(1.0); }"] {
+            std.sys.Fs.write_atomic("$root/shaders/error.slang","// mycelium: (kind:\"hdr\")\n$shader")?
+            assert rejection(root,["export","native"]).contains("shaders/error.slang")
             assert kind("$root/export/native")?.is_none()
         }
-        for bad in ["shaders/error.wgsl","assets/error.wav","world/regions/error.region.ron"] {
+        for bad in ["assets/error.wav","world/regions/error.region.ron"] {
             std.sys.Fs.write_atomic("$root/$bad","(unknown:42)")?
             assert rejection(root,["export","server"]).contains(bad)
             std.sys.Fs.remove("$root/$bad")?

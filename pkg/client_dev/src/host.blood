@@ -48,8 +48,6 @@ priv fn DevSession.reload(mut s: DevSession,cache:LiveAssetCache,path: str) need
                 mut syms) ?? fail error("prefab reload failed for $path")
         }
     }
-    // The asset daemon validates the shader contract. Each active scene
-    // binding recompiles only its own variant from the new asset revision.
     s.session.assets.put_path(path,move bytes)
 }
 priv fn DevSession.refresh_notes(mut s:DevSession) needs { std.sys.Fs } {
@@ -87,7 +85,7 @@ fn DevSession.report_loading(mut s:DevSession) {
 }
 
 // A rejected revision may be referenced by many meshes and retried on
-// later frames. Only an edit can produce a new compiler diagnostic.
+// later frames. Report activation failures once per published revision.
 fn DevSession.report_shaders(mut s:DevSession) {
     for issue in s.session.bridge.shader_diagnostics() {
         let key = issue.asset
@@ -97,16 +95,10 @@ fn DevSession.report_shaders(mut s:DevSession) {
         let diagnostic = mycelium.protocol.WireDiagnostic {severity:.Error,message:""}
         if s.session.assets.asset_path(key) is .Some(path) { diagnostic.file = .Some(path.to_owned()) }
         match issue.error {
-            .Shader(.Parse {message,line,column}) => {
-                diagnostic.message = message.clone()
-                diagnostic.line = .Some(line)
-                diagnostic.column = .Some(column)
-            },
             .Shader(.Validate {message}) => diagnostic.message = message.clone(),
             .Shader(.Input {slot,reason}) => diagnostic.message = "Shader input $slot failed. $reason",
             .Shader(.Limit {resource,required,limit}) => diagnostic.message = "$resource requires $required, limit $limit",
-            .Shader(.Signature {name,expected}) => diagnostic.message = "Expected $expected for $name",
-            .Shader(.MissingFunction {name}) => diagnostic.message = "Missing shader function $name",
+            .ShaderInputCount {expected,given} => diagnostic.message = "Shader expects $expected inputs, received $given",
             .Shader(.ParamsTooLarge {size,max}) => diagnostic.message = "Shader parameters require $size bytes, limit $max",
             .InvalidRayDisplacement => diagnostic.message = "Invalid shader displacement for ray tracing",
             .UnknownShader => diagnostic.message = "Missing shader ${key.value}",
@@ -183,7 +175,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
         },
         .FilesChanged(paths) => {
             s.session.request_timing = true
-            let cache = if paths.any({ path => path.starts_with("assets/") }) { LiveAssetCache.load(s.tools.root) } else { LiveAssetCache {} }
+            let cache = if paths.any({ path => !runtime_extension(path).is_empty() }) { LiveAssetCache.load(s.tools.root) } else { LiveAssetCache {} }
             for path in paths {
                 if path == "world.annotations.json" {
                     s.refresh_notes()

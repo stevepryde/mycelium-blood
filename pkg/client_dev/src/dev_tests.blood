@@ -288,34 +288,51 @@ priv fn blocked_capture(jobs:std.sync.Channel<Experiment>,
     assert frames == 3
 }
 
-test "shader feedback identifies the rejected source location and waits for an edit" {
+// The mock driver records GPU work. SGL still enforces its real HDR layout limit.
+priv fn publish_effect(root:str,path:str,size:u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let artifact = r#"{"header":"// mycelium: (kind:\"hdr\")","asset":{"kind":"Hdr","slang":"native","web":"browser",
+        "inputs":[],"may_coat":false,"reads_volume_path":false,"reads_time":false,"vertex_reads_time":false,
+        "reads_sun":false,"layout":{"alignment":16,"fields":[{"name":"gain","offset":0,"size":16}],"size":"#
+    artifact.push("$size}}}")
+    let source = std.enc.hex_str(std.hash.blake3("tones-$size"))
+    let hash = std.enc.hex_str(std.hash.blake3(artifact))
+    let key = std.enc.hex_str(std.hash.blake3("$source$hash"))
+    let file = "$ASSET_CACHE/$key.slang"
+    std.sys.Fs.write_atomic("$root/$file",artifact)?
+    let row = CachedAsset {rel_path:path.clone(),source_hash:source,cache_path:file,artifact_hash:hash}
+    std.sys.Fs.write_atomic("$root/$ASSET_CACHE/index.json",std.json.encode(CachedAssets {assets:[move row]}))?
+}
+
+test "shader feedback reports runtime limits once per published Slang revision and recovers after an edit" {
     provide { std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        std.sys.Fs.make_dir_all("$root/$ASSET_CACHE")?
         sgl.gpu_mock.Record.reset(67108864)
         let s = session(.Standalone)?
         defer s.release()
+        s.tools.root = root.clone()
         assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
-        let path = "shaders/tones.wgsl"
+        let path = "shaders/tones.slang"
+        // A newer, broken save must never replace the published artifact.
+        std.sys.Fs.write_atomic("$root/$path","float3 hdr_effect(")?
         let shader = mycelium.schema.AssetId.from_path(path)
         let row = Vec.zeroed_u8(mycelium.api.HdrEffect3d.ROW_SIZE)
         mycelium.api.HdrEffect3d {shader,enabled:true}.write_bytes(mut row)
         let id = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
         assert s.session.sim.world.resolve_id("hdr_effect3d") is .Some(cid) && s.session.sim.world.insert_raw(id,cid,row)
-        for line in [4u32,9] {
-            // Inject a parser rejection at the driver boundary. The live
-            // session must still present and route the fault to the host.
-            let reply = Vec.new<u8>()
-            reply.push_u32_le(3)
-            reply.push_u32_le(5)
-            reply.push_bytes(b"token")
-            reply.push_u32_le(line)
-            reply.push_u32_le(11)
-            sgl.gpu_mock.Record.validation(reply)
-            s.session.assets.put_path(path,if line == 4 { b"fn hdr_effect(" } else { b"fn hdr_effect( {" })
+        for size in [272u32,304] {
             s.outgoing.clear()
-            if line == 4 { cycle(mut s,[])? }
-            else {
+            publish_effect(root,path,size)?
+            if size == 272 {
+                assert LiveAssetCache.load(root).install(root,path,mut s.session.assets).is_none()
+                cycle(mut s,[])?
+            } else {
+                host_message(mut s,.FilesChanged([path.clone()]))
                 // An edit followed by the game's HUD-only frame must not
-                // publish the previous error against the replacement source.
+                // publish the previous error against the replacement asset.
                 s.session.request_scene_load(true)
                 assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
                 assert !s.outgoing.any({ m => m is .Diagnostic(_) })
@@ -329,13 +346,20 @@ test "shader feedback identifies the rejected source location and waits for an e
                     d.message.contains(file) })
             }
             assert s.outgoing.any({ m => m is .Diagnostic(d) && d.file is .Some(file) && file == path &&
-                d.line == .Some(line) && d.column == .Some(11) && d.message.contains("token") })
+                d.line.is_none() && d.column.is_none() && d.message.contains("$size bytes") && d.message.contains("limit 256") })
         }
         s.outgoing.clear()
+        // A reconnect can repeat a notification without publishing a new revision.
+        host_message(mut s,.FilesChanged([path.clone()]))
         assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
         assert !s.outgoing.any({ m => m is .Diagnostic(_) })
         s.session.assets.put_path("assets/late.wav",mycelium.render.encode_wav_pcm16([0.5f32;128],48000))
         assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
         assert s.session.bridge.render_status().failed_asset == shader && !s.outgoing.any({ m => m is .Diagnostic(_) })
+        publish_effect(root,path,16)?
+        host_message(mut s,.FilesChanged([path.clone()]))
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        assert !s.session.is_loading() && !s.outgoing.any({ m => m is .Diagnostic(_) })
+        cycle(mut s,[])?
     }
 }

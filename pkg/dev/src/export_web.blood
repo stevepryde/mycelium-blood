@@ -34,6 +34,24 @@ fn web_page(title: str, development: bool = false) -> str {
     html
 }
 
+// SGL also emits Velox. Publish only the packs used by the two renderers.
+fn stage_web_shaders(root:str,stage:str,env:[str]) -> Vec<str>
+    needs { std.sys.Fs,std.sys.Process } fails { Error,std.sys.IoError } {
+    let dir = sgl_checkout(root,env)?
+    let tools = sgl_tools(dir)?
+    let output = "$stage/.shaders"
+    let cmd = std.sys.command("python3")
+    cmd.cwd = root.clone()
+    cmd.env = .Some(sgl_tool_env(dir,env))
+    cmd.args = ["-B","$tools/scripts/shaders.py","web","--output",output.clone()]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail problem("SGL web shaders: ${result.stderr}") }
+    let packs:Vec<str> = ["r2d.shaders.gz","r3d.shaders.gz","fidelity.shaders.gz","post_fx.shaders.gz"]
+    for file in packs { std.sys.Fs.rename("$output/$file","$stage/$file")? }
+    remove_output(output)?
+    move packs
+}
+
 // Read the browser adapters from the exact packages installed by Blood.
 fn web_adapter(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, name: str, env: Option<Vec<str>>)
     -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
@@ -43,7 +61,7 @@ fn web_adapter(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, name: str
     read_text("$dir/web.mjs")?
 }
 
-fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str, env: Option<Vec<str>>, role:str = "", version:str = "")
+fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str, packs: Vec<str>, env: Option<Vec<str>>, role:str = "", version:str = "")
     -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let out = web_adapter(root,locked,"sgl.net",env)?
     for adapter in ["sgl.gpu","sgl.input"] {
@@ -51,6 +69,7 @@ fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str,
         out.push(web_adapter(root,locked,adapter,env)?)
     }
     out.push("\nconst wasmURL = ${std.json.encode(wasm)};\n")
+    out.push("const shaderPacks = ${std.json.encode(packs)};\n")
     if !role.is_empty() {
         let hello = mycelium.protocol.Hello {role:role.clone(),title:"Browser",web_release:version.clone()}
         let message = mycelium.protocol.GameMessage.BrowserHello {hello,proof:""}
@@ -82,7 +101,7 @@ async function start(openControls) {
   const connect = args.get("connect");
   const name = args.get("name") ?? "";
   let canvas = document.querySelector("canvas");
-  let wasm, bundle, validator;
+  let wasm, bundle, shaders;
   let bridgeError;
   let instance, gpu, game;
   function allocate(size) {
@@ -92,26 +111,16 @@ async function start(openControls) {
   }
   const bytes = (ptr, len) => new Uint8Array(game.memory.buffer, ptr, len);
   async function mount() {
-    gpu = webGPU(() => instance.exports.memory,validator);
+    gpu = webGPU(() => instance.exports.memory, shaders);
     bridgeError = undefined;
     gpu.env.sinf = Math.sin;
     gpu.env.cosf = Math.cos;
-    gpu.env.sgl_validate = (ptr,len,start) => {
-      ptr >>>= 0;
-      len >>>= 0;
-      if ((start >>> 0) > len || len > 0x7fffffff || ptr + len > game.memory.buffer.byteLength) return 1;
-      const dst = validator.shader_alloc(len) >>> 0;
-      try {
-        new Uint8Array(validator.memory.buffer,dst,len).set(bytes(ptr,len));
-        return validator.sgl_validate(dst,len,start);
-      } finally { validator.shader_free(dst,len); }
-    };
     // Never unwind a host exception through a borrowed Blood owner. Return a
     // null handle on failure, let Blood finish/discard, then report the error.
     // Wrap imports only, leaving calls internal to the SGL adapter untouched.
     const env = {...gpu.env};
     for (const [key,fn] of Object.entries(env)) {
-      if (!key.startsWith("sgl_") || key.includes("validate")) continue;
+      if (!key.startsWith("sgl_")) continue;
       env[key] = (...args) => {
         try { return fn(...args); }
         catch (error) {
@@ -337,9 +346,9 @@ async function start(openControls) {
   const session = () => ({ instance, socket, name, stop, gpu });
   try {
     listen(globalThis,"pagehide",stop);
-    [wasm, bundle, validator] = await Promise.all([
+    [wasm, bundle, shaders] = await Promise.all([
       download(wasmURL), download("game.bundle"),
-      download("sgl_wgsl.wasm").then(bytes => WebAssembly.instantiate(bytes)).then(module => module.instance.exports)
+      loadShaderPacks(...shaderPacks.map(path => new URL(path, import.meta.url)))
     ]);
     if (events.signal.aborted) return session();
     await mount();

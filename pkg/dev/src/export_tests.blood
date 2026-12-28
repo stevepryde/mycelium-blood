@@ -130,25 +130,44 @@ test "an installed package without a known license requires attribution" {
     }
 }
 
-test "shader entry points and flow control are checked before caching" {
+test "client bundles deliver compiled water callbacks and reflected bindings while servers omit them" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
         std.sys.Fs.create_dir("$root/shaders")?
-        for invalid in ["@fragment fn f(){ break; }","fn f(){ switch 1 { default: { continue; } } }",
-            "@vertex fn v() -> vec4f { return vec4f(0.0); }","@vertex fn v() {}","@compute fn c() {}",
-            "@compute @workgroup_size(2) fn c() -> i32 { return 1; }","fn f(){ discard; }",
-            "fn f() -> f32 { if true { return 1.0; } }"] {
-            std.sys.Fs.write_atomic("$root/shaders/f.wgsl",invalid)?
-            let result = AssetDaemon.ingest_all(root)?
-            assert result.diagnostics.len() == 1 && result.diagnostics[0].severity == .Error && result.assets.is_empty()
-        }
-        for valid in ["@vertex fn v() -> @builtin(position) vec4<f32> { return vec4f(1.0); }",
-            "@vertex fn v() -> Out { return Out(vec4f(1.0)); } struct Out { @builtin(position) p: vec4f }",
-            "@fragment fn f(){ loop { break; } switch 1 { default: { break; } } discard; }"] {
-            std.sys.Fs.write_atomic("$root/shaders/f.wgsl",valid)?
-            assert AssetDaemon.ingest_all(root)?.diagnostics.is_empty()
-        }
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        let file = "shaders/water.slang"
+        let water = r#"// mycelium: (kind: "material", resources: ["water_field", "water_shore"], displacement_bound: 0.45)
+struct ShaderParams { float4 tint; };
+MaterialVertex material_vertex(MaterialVertex v, VertexContext ctx, ShaderParams p) {
+    v.position.y += shader_vertex_0(ctx, 0u).x;
+    return v;
+}
+MaterialSurface material_surface(MaterialSurface s, SurfaceContext ctx, ShaderParams p) {
+    s.base_color = p.tint * shader_input_1(uint2(0, 0));
+    return s;
+}"#
+        std.sys.Fs.write_atomic("$root/$file",water)?
+        let client = release_content(root,false)?.pack(root)?
+        let reader = mycelium.schema.BundleReader.from_bytes(client)?
+        let bytes = reader.get(file) ?? fail problem("missing shader")
+        let compiled = json(std.bytes.to_str(bytes)?)?
+        let shader = field(compiled,"asset")
+        assert !string(shader,"slang").is_empty() && !string(shader,"web").is_empty()
+        let inputs = field(shader,"inputs")
+        let vertex = inputs.at(0) ?? fail problem("missing vertex input")
+        let surface = inputs.at(1) ?? fail problem("missing surface input")
+        assert string(vertex,"kind") == "Buffer" && field(vertex,"stages") == num(1)
+        assert string(surface,"kind") == "Texture2D" && field(surface,"stages") == num(2)
+        assert field(surface,"binding") == num(6)
+        let files = payloads(root,[file.clone()],snapshot(root)?)?
+        assert files[0].bytes_base64 == .Some(std.enc.base64_str(bytes,.Standard))
+        std.sys.Fs.write_atomic("$root/$file",std.text.replace(water,"shader_input_1","shader_input_2"))?
+        assert (try release_content(root,false)).is_err()
+        // A broken client edit must neither block headless releases nor
+        // leak the previous compiled shader into the server archive.
+        let server = release_content(root,true)?.pack(root)?
+        assert mycelium.schema.BundleReader.from_bytes(server)?.get(file).is_none()
     }
 }

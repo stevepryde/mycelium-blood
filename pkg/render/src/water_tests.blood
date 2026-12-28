@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
-const WATER_HEADER:str = r#"// mycelium: (displacement_bound: 0.45, reflective_blend: true, transmission: 0.92, ior: 1.333, resources: ["water_field", "water_shore"])"#
-fn resource_reply(source:str,kinds:[u32]) needs { sgl.gpu_mock.Record } {
-    let reply = Vec.new<u8>()
-    for word in [0u32,0,16,16,0,kinds.len().to_u32()] { reply.push_u32_le(word) }
-    for i in 0..kinds.len() {
-        for word in [kinds[i],4+i.to_u32()*2,if i == 0 { 1u32 } else { 2u32 },1] { reply.push_u32_le(word) }
-    }
-    reply.push_u32_le(source.len().to_u32())
-    reply.push_bytes(source)
-    sgl.gpu_mock.Record.validation(reply)
-}
+const WATER_HEADER:str = r#"// mycelium: (kind:"material", displacement_bound: 0.45, reflective_blend: true, transmission: 0.92, ior: 1.333, resources: ["water_field", "water_shore"])"#
+priv const WATER_INPUTS:str = r#"[{"kind":"Buffer","binding":4,"stages":1,"shades":true},
+    {"kind":"Texture2D","binding":6,"stages":2,"shades":true}]"#
+priv const OCEAN_INPUT:str = r#"[{"kind":"Ocean","binding":4,"stages":1,"shades":true}]"#
+priv const COMBINED_INPUTS:str = r#"[{"kind":"Ocean","binding":4,"stages":1,"shades":true},
+    {"kind":"Buffer","binding":6,"stages":2,"shades":true}]"#
+
 test "water selects the lowest visible active owner independently for each component" {
     let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
     defer sim.release()
@@ -50,8 +46,7 @@ test "water components bind resources, mask obstacles and retire referenced surf
         let key = mycelium.schema.AssetId {value:1}
         let shader = mycelium.schema.AssetId {value:2}
         let kit = mycelium.schema.AssetId {value:3}
-        let source = "$WATER_HEADER\n$SURFACE"
-        a.put(shader,std.slice.to_vec<u8>(source))
+        a.put(shader,mock_shader("Material",16,WATER_HEADER,WATER_INPUTS))
         b.register_mesh(key,triangle(0))?
         let pose = mycelium.api.WorldTransform3d {}
         f.actors.push(Actor {id,pose,mesh:mycelium.api.Mesh3d {asset:key,shader}})
@@ -69,7 +64,6 @@ test "water components bind resources, mask obstacles and retire referenced surf
         let frame = test_frame()
         frame.frame_time_ms = 40.0
         f.suns[0] = .Some(Sun {rotation:math.Quat.from_rotation_x(-1.2),light:mycelium.api.DirectionalLight3d {shadow_cascades:0}})
-        resource_reply(source,[4,1])
         b.render_frame(f,a,chunks,frame,[])?
         assert b.finish_frame() && b.status.failed_uploads == 0
         // The low-quality projection splats at twice the 96x96 resolve
@@ -112,14 +106,12 @@ test "water components bind resources, mask obstacles and retire referenced surf
         f.reflectors.clear()
         v.reset_revision = 1
         f.water = .Some(Placed {id,pose,value:v})
-        resource_reply(source,[4,1])
         b.prepare(f,a,chunks,frame,[])?
         assert (try b.scene.planar_reflector(plane)) is .Err(.UnknownPlanarReflector)
         assert (try b.scene.water_body(first)) is .Err(.UnknownWaterBody)
         assert b.scene.water.medium.is_some() && b.scene.water.caustics.is_some()
-        let edited = source.replace("0.92","0.75")
-        a.put(shader,std.slice.to_vec<u8>(edited))
-        resource_reply(edited,[4,1])
+        let edited = WATER_HEADER.replace("0.92","0.75")
+        a.put(shader,mock_shader("Material",16,edited,WATER_INPUTS))
         b.prepare(f,a,chunks,frame,[])?
         let .Some(next) = b.scene.water.medium else { assert false; return }
         assert b.scene.material(next.surface)?.values.transmission == 0.75
@@ -151,18 +143,17 @@ test "water selects the lowest eligible mesh and shader and the lowest active pl
         f.reflectors.push(Placed {id:high,pose,value:mycelium.api.PlanarReflector3d {target_asset:key,clip_margin:0.2}})
         f.reflectors.push(Placed {id:low,pose,value:mycelium.api.PlanarReflector3d {target_asset:key}})
         f.reflectors[1].pose.local.position.y = 2.0
-        let source = "// mycelium: (reflective_blend:true, transmission:0.6)\n$SURFACE"
-        a.put(shader,std.slice.to_vec<u8>(source))
-        a.put(later,std.slice.to_vec<u8>(source))
-        let blend = "// mycelium: (reflective_blend:true)\n$SURFACE"
-        a.put(dry,std.slice.to_vec<u8>(blend))
+        let source = "// mycelium: (reflective_blend:true, transmission:0.6)"
+        a.put(shader,mock_shader("Material",16,source))
+        a.put(later,mock_shader("Material",16,source))
+        let blend = "// mycelium: (reflective_blend:true)"
+        a.put(dry,mock_shader("Material",16,blend))
         let programs = [shader,later,dry,shader]
         for i in 0..programs.len() {
             let id = mycelium.schema.EntityId.new(i.to_u32()+1,1).get()?
             let asset = if i == 0 { other } else { key }
             let program = programs[i]
             f.actors.push(Actor {id,mesh:mycelium.api.Mesh3d {asset,shader:program}})
-            validated(if program == dry { blend } else { source })
             b.prepare(f,a,[],test_frame(),[])?
         }
         let top = b.instance(f.actors[3].id) ?? fail sgl.r3d.SceneError.UnknownInstance
@@ -199,8 +190,8 @@ test "ocean patch tracks transmission and waits for a missing water field withou
         let pose = mycelium.api.WorldTransform3d {}
         let id = mycelium.schema.EntityId.new(1,1).get()?
         let shader = mycelium.schema.AssetId {value:2}
-        let source = "// mycelium: (resources:[\"ocean\",\"water_field\"])\n$SURFACE"
-        a.put(shader,std.slice.to_vec<u8>(source))
+        let source = "// mycelium: (resources:[\"ocean\",\"water_field\"])"
+        a.put(shader,mock_shader("Material",16,source,COMBINED_INPUTS))
         let field = mycelium.api.WaterField3d {resolution:16}
         f.water = .Some(Placed {id,pose,value:field})
         f.reflectors.push(Placed {id,pose,value:mycelium.api.PlanarReflector3d {target_shader:shader,clip_margin:-2.0}})
@@ -208,7 +199,6 @@ test "ocean patch tracks transmission and waits for a missing water field withou
         f.medium = .Some(Placed {id,pose,value:medium})
         let value = mycelium.api.Ocean3d {shader,transmission:0.0}
         f.ocean = .Some(Placed {id,pose,value})
-        resource_reply(source,[5,4])
         b.prepare(f,a,[],test_frame(),[])?
         let .Some(patch) = b.water.patch else { assert false; return }
         let mat = patch.ids.materials[0]
@@ -246,13 +236,12 @@ test "ocean patch tracks transmission and waits for a missing water field withou
             assert b.finish_frame()
         }
         assert std.perf.heap_allocs() == heap && sgl.gpu_mock.Record.resources() == gpu
-        a.put(shader,b"// mycelium: (resources:[\"water_field\",\"unknown\"])")
+        a.put(shader,mock_shader("Material",16,"// mycelium: (resources:[\"water_field\",\"unknown\"])"))
         b.prepare(f,a,[],test_frame(),[])?
         assert b.status.failed_uploads == 1 && b.status.failed_asset == shader
-        a.put(shader,std.slice.to_vec<u8>(source))
+        a.put(shader,mock_shader("Material",16,source,COMBINED_INPUTS))
         field.active = true
         f.water = .Some(Placed {id,pose,value:field})
-        resource_reply(source,[5,4])
         b.render_frame(f,a,[],test_frame(),[])?
         assert b.finish_frame() && b.status.failed_uploads == 0 && b.water.ocean == spectrum
         assert b.scene.water.medium is .Some(m) && b.scene.material(m.surface)?.values.planar_reflector.is_some()
@@ -269,13 +258,12 @@ test "ocean patch renders and retires when quality switches off or the entity di
         let f = Presentation {}
         let id = mycelium.schema.EntityId.new(1,1).get()?
         let shader = mycelium.schema.AssetId {value:2}
-        let source = "// mycelium: (displacement_bound:3.0, resources:[\"ocean\"])\n$SURFACE"
-        a.put(shader,std.slice.to_vec<u8>(source))
+        let source = "// mycelium: (displacement_bound:3.0, resources:[\"ocean\"])"
+        a.put(shader,mock_shader("Material",16,source,OCEAN_INPUT))
         let pose = mycelium.api.WorldTransform3d {}
         let value = mycelium.api.Ocean3d {shader,extent:192.0}
         f.medium = .Some(Placed {id,pose,value:mycelium.api.WaterMedium3d {use_ocean:true,depth:6.0}})
         f.ocean = .Some(Placed {id,pose,value})
-        resource_reply(source,[5])
         b.render_frame(f,a,[],test_frame(),[])?
         assert b.finish_frame()
         let .Some(initial) = b.water.patch else { assert false; return }
@@ -316,19 +304,21 @@ test "ocean patch renders and retires when quality switches off or the entity di
         value.transmission = 0.7
         value.height = 2.0
         f.ocean = .Some(Placed {id,pose,value})
-        resource_reply(source,[5])
         b.prepare(f,a,[],test_frame(),[])?
         let .Some(m) = b.scene.water.medium else { assert false; return }
         assert b.scene.material(m.surface)?.values.shader is .Some(surface) && surface.displacement_bound >= 4.0
         b.register_displacement_bound(shader,5.0)
-        resource_reply(source,[5])
         b.prepare(f,a,[],test_frame(),[])?
         let .Some(overridden) = b.scene.water.medium else { assert false; return }
         assert b.scene.material(overridden.surface)?.values.shader is .Some(surface) && surface.displacement_bound == 5.0
+        // A procedural surface may ignore the spectrum. Its reflected
+        // signature has no bindings, including when used for an ocean patch.
+        a.put(shader,mock_shader("Material",16,"// mycelium: (kind:\"material\")"))
+        b.prepare(f,a,[],test_frame(),[])?
+        assert b.status.failed_uploads == 0 && b.water.patch is .Some(p) && p.instance != instance_id
         for off in [true,false] {
             f.graphics = .None
             f.ocean = .Some(Placed {id,pose,value})
-            resource_reply(source,[5])
             b.render_frame(f,a,[],test_frame(),[])?
             assert b.finish_frame() && b.status.failed_uploads == 0
             let .Some(patch) = b.water.patch else { assert false; return }
@@ -411,9 +401,8 @@ test "a displacement header drives ray positions and an explicit zero overrides 
         f.sprites.clear()
         let a = mycelium.render.AssetSource.new()
         let shader = mycelium.schema.AssetId {value:88}
-        let source = "// mycelium: (displacement_bound:0.25)\n$SURFACE"
-        a.put(shader,std.slice.to_vec<u8>(source))
-        validated(source)
+        let source = "// mycelium: (displacement_bound:0.25)"
+        a.put(shader,mock_shader("Material",16,source))
         f.actors[0].mesh.shader = shader
         b.prepare(f,a,[],test_frame(),[])?
         let id = f.actors[0].id
@@ -543,9 +532,9 @@ test "combined field and ocean medium raises patch displacement bound and failed
         let b = test_bridge()?
         defer b.release()
         let a = mycelium.render.AssetSource.new()
-        let shader = mycelium.schema.AssetId.from_path("ocean_combo.wgsl")
-        let source = "// mycelium: (displacement_bound: 3.0, resources: [\"ocean\"])\n$SURFACE"
-        a.put(shader,std.slice.to_vec<u8>(source))
+        let shader = mycelium.schema.AssetId.from_path("ocean_combo.slang")
+        let source = "// mycelium: (displacement_bound: 3.0, resources: [\"ocean\"])"
+        a.put(shader,mock_shader("Material",16,source,OCEAN_INPUT))
         let f = Presentation {}
         let id = mycelium.schema.EntityId.new(1,1).get()?
         let pose = mycelium.api.WorldTransform3d {}
@@ -553,12 +542,10 @@ test "combined field and ocean medium raises patch displacement bound and failed
         f.ocean = .Some(Placed {id,pose,value:mycelium.api.Ocean3d {height:1.0,extent:64.0,shader,active:true}})
         f.medium = .Some(Placed {id,pose,value:mycelium.api.WaterMedium3d {surface_shader:shader,depth:10.0,
             half_extents_xz:math.Vec2.splat(32.0),use_water_field:true,use_ocean:true}})
-        resource_reply(source,[3])
         b.prepare(f,a,[],test_frame(),[])?
         assert b.scene.water_medium().is_some()
         // Increasing ocean height from 1.0 to 2.0 requires 4.0 + 0.5 = 4.5 m combined bound.
         f.ocean = .Some(Placed {id,pose,value:mycelium.api.Ocean3d {height:2.0,extent:64.0,shader,active:true}})
-        resource_reply(source,[3])
         b.prepare(f,a,[],test_frame(),[])?
         assert b.water.patch is .Some(p) && p.meta.displacement >= 4.5
         assert b.scene.water_medium().is_some()

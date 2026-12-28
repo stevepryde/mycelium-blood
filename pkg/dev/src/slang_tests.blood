@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+test "shader reload reports the authored position, retains both compiled targets and publishes a repair" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        let path = "shaders/sky.slang"
+        let sky = r#"// mycelium: (kind: "sky")
+struct SkyLayerParams { float4 tint; };
+float3 sky_layer(float3 base, SkyLayerContext ctx, SkyLayerParams p) {
+    return base + p.tint.rgb * (ctx.sun_dir.y + ctx.phase);
+}"#
+        std.sys.Fs.write_atomic("$root/$path",sky)?
+        let compiler = Compiler.new(root)?
+        defer Compiler.release(move compiler)
+        assert compiler.build_status().asset_diagnostics.is_empty()
+        let initial = payloads(root,[path.clone()],snapshot(root)?)?
+        assert initial.len() == 1 && initial[0].bytes_base64.is_some()
+        std.sys.Fs.write_atomic("$root/$path",std.text.replace(sky,"ctx.sun_dir","ctx.missing"))?
+        assert compiler.sync_changes_detailed()?.content.files.is_empty()
+        let status = compiler.build_status()
+        assert status.diagnostics.any({ d => d.file == .Some(path.clone()) && d.line == .Some(4) && d.column == .Some(37) })
+        std.sys.Fs.write_atomic("$root/$path",std.text.replace(sky,"return base","discard; return base"))?
+        assert compiler.sync_changes_detailed()?.content.files.is_empty()
+        assert compiler.build_status().asset_diagnostics.any({ d =>
+            d.path == path && d.line == .Some(4) && d.column.is_none() && d.message.contains("shaders/sky.slang:4:")
+        })
+        assert payloads(root,[path.clone()],snapshot(root)?)?[0].bytes_base64 == initial[0].bytes_base64
+        std.sys.Fs.write_atomic("$root/$path",std.text.replace(sky,"ctx.phase","ctx.time"))?
+        let files = compiler.sync_changes_detailed()?.content.files
+        assert compiler.build_status().asset_diagnostics.is_empty()
+        assert files.len() == 1 && files[0].path == path && files[0].bytes_base64.is_some()
+        assert files[0].bytes_base64 != initial[0].bytes_base64
+    }
+}
+
+test "legacy WGSL and malformed Slang headers produce asset diagnostics without publishing source" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        std.sys.Fs.write_atomic("$root/shaders/legacy.wgsl","fn main() {}")?
+        let legacy = AssetDaemon.ingest_all(root)?
+        assert legacy.assets.is_empty() && legacy.diagnostics.any({ d => d.path == "shaders/legacy.wgsl" && d.message.contains(".slang") })
+        std.sys.Fs.remove("$root/shaders/legacy.wgsl")?
+        for header in ["// mycelium: (broken","// mycelium: (kind: Sky)","// mycelium: (resources: [])",
+            r#"// mycelium: (kind: "material", resources: ["bad"])"#,r#"// mycelium: (kind: "material", ior: false)"#] {
+            std.sys.Fs.write_atomic("$root/shaders/water.slang",header)?
+            let d = AssetDaemon.ingest_all(root)?
+            assert d.assets.is_empty() && d.diagnostics.len() == 1 && d.diagnostics[0].line == .Some(1)
+        }
+    }
+}
+
+test "out-of-range material settings leave the active shader in place" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        let file = "$root/shaders/glass.slang"
+        let glass = r#"// mycelium: (kind: "material", displacement_bound: 0, transmission: 1, ior: 1)
+struct ShaderParams { float4 tint; };
+MaterialVertex material_vertex(MaterialVertex v, VertexContext ctx, ShaderParams p) { return v; }
+MaterialSurface material_surface(MaterialSurface s, SurfaceContext ctx, ShaderParams p) {
+    s.base_color = p.tint;
+    return s;
+}"#
+        std.sys.Fs.write_atomic(file,glass)?
+        let initial = AssetDaemon.ingest_all(root)?
+        assert initial.assets.len() == 1 && initial.diagnostics.is_empty()
+        let good = asset_bytes(root,initial.assets[0].cache_path)?
+        for (setting,invalid) in [("displacement_bound: 0","displacement_bound: -1"),("ior: 1","ior: 0.8"),
+            ("transmission: 1","transmission: -0.1"),("transmission: 1","transmission: 1.1")] {
+            std.sys.Fs.write_atomic(file,std.text.replace(glass,setting,invalid))?
+            let result = AssetDaemon.ingest_all(root)?
+            assert result.diagnostics.any({ d => d.line == .Some(1) && d.severity == .Error })
+            assert result.changed.is_empty() && asset_bytes(root,result.assets[0].cache_path)? == good
+        }
+    }
+}
+
+test "wrong callback signatures and oversized emission layouts preserve the compiled artifact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        let file = "$root/shaders/rays.slang"
+        let rays = r#"// mycelium: (kind: "emission")
+struct RayEmissionParams { float4 gain; float4 a; float4 b; float4 c; };
+float3 ray_emission(float2 uv, RayEmissionContext ctx, RayEmissionParams p) {
+    return p.gain.rgb * (ctx.time + ctx.phase);
+}"#
+        std.sys.Fs.write_atomic(file,rays)?
+        let initial = AssetDaemon.ingest_all(root)?
+        assert initial.assets.len() == 1 && initial.diagnostics.is_empty()
+        let good = asset_bytes(root,initial.assets[0].cache_path)?
+        std.sys.Fs.write_atomic(file,std.text.replace(rays,"float4 c;","float4 c; float4 extra;"))?
+        let oversized = AssetDaemon.ingest_all(root)?
+        assert oversized.diagnostics.any({ d => d.severity == .Error && d.message.contains("80 bytes") })
+        assert oversized.changed.is_empty() && asset_bytes(root,oversized.assets[0].cache_path)? == good
+        for bad in [std.text.replace(rays,"float2 uv","float3 uv"),std.text.replace(rays,"(kind:","(broken:")] {
+            std.sys.Fs.write_atomic(file,bad)?
+            let result = AssetDaemon.ingest_all(root)?
+            assert result.diagnostics.len() == 1 && result.diagnostics[0].severity == .Error && result.changed.is_empty()
+            assert asset_bytes(root,result.assets[0].cache_path)? == good
+        }
+    }
+}

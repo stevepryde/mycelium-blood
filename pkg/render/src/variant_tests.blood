@@ -69,9 +69,6 @@ test "oversized sprite and mesh uploads each make progress on an empty frame" {
         assert b.status.upload_bytes > glb().len() && b.instance(f.actors[0].id).is_some()
     }
 }
-const SURFACE:str = r#"struct ShaderParams { offset:vec4f }
-fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {return v;}
-fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {return s;}"#
 test "live GLB surface edits commit on success and preserve the last variant on either shader failure" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
@@ -82,34 +79,33 @@ test "live GLB surface edits commit on success and preserve the last variant on 
         let id = f.actors[0].id
         let key = mycelium.schema.AssetId {value:2}
         f.actors[0].mesh.shader = key
-        let initial = "// mycelium: ()\n$SURFACE"
-        a.put(key,std.slice.to_vec<u8>(initial))
-        validated(initial)
+        a.put(key,mock_shader("Material",16,"// mycelium: ()"))
         b.prepare(f,a,[],test_frame(),[])?
         let .Some(first) = b.instance(id) else { assert false; return }
         b.deform(id,[],[0.5])?
         let posed = b.scene.instance(first)?.local_bounds
         let before = b.scene.instance(first)?.model
-        let edited = "$SURFACE\n// revised"
-        a.put(key,std.slice.to_vec<u8>(edited))
-        validated(edited)
+        let material = b.objects.models[0].ids.materials[0]
+        // A layout edit must reach the existing material, not just its revision counter.
+        assert (try b.scene.set_shader_parameters(material,[1u8;32])).is_err()
+        a.put(key,mock_shader("Material",32))
         b.prepare(f,a,[],test_frame(),[])?
         let .Some(second) = b.instance(id) else { assert false; return }
         let working = b.scene.instance(second)?.model
         assert b.scene.instance(second)?.local_bounds == posed
         assert working == before && second == first && b.status.upload_bytes == 0 && b.status.failed_uploads == 0
+        b.scene.set_shader_parameters(material,[1u8;32])?
         for shader in [key,mycelium.schema.AssetId {value:3}] {
-            a.put(shader,b"fn broken(")
+            a.put(shader,mock_shader("Hdr"))
             f.actors[0].mesh.shader = shader
             f.actors[0].pose.local.position.x += 2.0
             f.actors[0].lineage = mycelium.schema.LineageId {value:shader.value.to_u32()}
-            parse_failure()
             b.render_frame(f,a,[],test_frame(),[])?
             assert b.finish_frame() && b.instance(id) == .Some(second) && b.scene.instance(second)?.model == working
             assert b.scene.instance(second)?.pose.w_axis.x == f.actors[0].pose.local.position.x
             assert b.source(second) is .Some(hit) && hit.lineage == f.actors[0].lineage
             assert b.shader_diagnostics().len() == 1 && b.shader_diagnostics()[0].asset == shader
-            assert b.shader_diagnostics()[0].error is .Shader(.Parse {line:3,column:7,..})
+            assert b.shader_diagnostics()[0].error is .Shader(.Validate {..})
         }
         b.budget.max_upload_bytes_per_frame = 0
         f.actors[0].mesh.visible = false
@@ -151,14 +147,12 @@ test "procedural ray positions and live material displacement can be enabled and
         assert b.scene.ray_displacement(first)? != .Rest
         b.ray_positions(id,.None)?
         assert b.scene.ray_displacement(first)? == .Rest
-        a.put(shader,std.slice.to_vec<u8>(SURFACE))
-        validated(SURFACE)
+        a.put(shader,mock_shader("Material"))
         b.displacement_bound(shader,0.5)
         f.actors[0].mesh.shader = shader
         b.prepare(f,a,[],test_frame(),[])?
         let .Some(second) = b.instance(id) else { assert false; return }
         f.actors[0].mesh.gpu_ray_displacement = true
-        validated(SURFACE)
         b.prepare(f,a,[],test_frame(),[])?
         assert b.instance(id) == .Some(second) && b.scene.ray_displacement(second)? != .Rest
         f.actors[0].mesh.gpu_ray_displacement = false
@@ -178,9 +172,7 @@ test "ray emission separates previously shared actors and retires after unbindin
         let .Some(other) = b.instance(f.actors[1].id) else { assert false; return }
         let original = b.scene.instance(other)?.model
         let shader = mycelium.schema.AssetId {value:44}
-        let source = "struct RayEmissionParams { gain:vec4f } fn ray_emission(uv:vec2f,c:RayEmissionContext,p:RayEmissionParams)->vec3f {return p.gain.rgb;}"
-        a.put(shader,std.slice.to_vec<u8>(source))
-        validated(source)
+        a.put(shader,mock_shader("Emission"))
         let emission = b.load_emission(a,shader,[4,4])?
         b.bind_emission(id,.Some(emission))?
         b.prepare(f,a,[],test_frame(),[])?
@@ -271,16 +263,14 @@ test "displacement validation diagnoses both initial admission and a live toggle
         let a = mycelium.render.AssetSource.new()
         let f = asset_actor(mut a)?
         let shader = mycelium.schema.AssetId {value:3}
-        a.put(shader,std.slice.to_vec<u8>(SURFACE))
+        a.put(shader,mock_shader("Material"))
         f.actors[0].mesh.shader = shader
         f.actors[0].mesh.gpu_ray_displacement = true
-        validated(SURFACE)
         b.prepare(f,a,[],test_frame(),[])?
         assert b.instance(f.actors[0].id).is_none() && b.status.failed_uploads == 1
         assert b.shader_diagnostics().len() == 1 && b.shader_diagnostics()[0].asset == shader
         assert b.shader_diagnostics()[0].error is .InvalidRayDisplacement
         f.actors[0].mesh.gpu_ray_displacement = false
-        validated(SURFACE)
         b.prepare(f,a,[],test_frame(),[])?
         let .Some(id) = b.instance(f.actors[0].id) else { assert false; return }
         f.actors[0].mesh.gpu_ray_displacement = true
@@ -302,7 +292,7 @@ test "rejected material displacement still charges uploaded GLB texture writes a
         let key = mycelium.schema.AssetId {value:88}
         a.put(key,textured_triangle()?)
         let shader = mycelium.schema.AssetId {value:89}
-        a.put(shader,std.slice.to_vec<u8>(SURFACE))
+        a.put(shader,mock_shader("Material"))
         b.displacement_bound(shader,-1.0)
         let f = Presentation {}
         f.actors.push(Actor {
@@ -313,7 +303,6 @@ test "rejected material displacement still charges uploaded GLB texture writes a
         f.sprites.push(Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {}})
         // The staging budget covers geometry too. Only the texture writes survive a failed admission.
         b.budget.max_upload_bytes_per_frame = 10920+3*72+3*4
-        validated(SURFACE)
         b.prepare(f,a,[],test_frame(),[])?
         assert b.status.failed_uploads == 1 && b.status.upload_bytes == 10920+4
         assert b.status.pending == 0 && b.canvas.draws.screen.len() == 1

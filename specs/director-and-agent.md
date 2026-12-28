@@ -7,8 +7,8 @@
 ```text
 AI Agent(s) ──HTTP MCP──► mycelium.dev ◄──Loopback WS── standalone | server | client | web
    │                           │
-   └──edits .blood/.ron/.wgsl─►├── bg `blood build --dev --emit cdylib` -> SwapLogic
-                               ├── instant .ron / .wgsl / asset hot-patch notice
+   └──edits .blood/.ron/.slang─►├── bg `blood build --dev --emit cdylib` -> SwapLogic
+                               ├── instant .ron / .slang / asset hot-patch notice
                                └── T3 CLI for the selected project thread
 ```
 
@@ -48,7 +48,7 @@ The native `mycelium.client_dev` client draws `mycelium.director` with `sgl.r2d`
 Use `process` to select a supervised game. Native game tools use `target` for `"live"` (default) or a `fork_id`. Host annotation tools operate on the shared project store.
 
 - **AGT-1 — Process & export lifecycle:** `list_processes`, `start_process`, `stop_process`, `restart_process`, `read_logs`, `export_game`.
-- **AGT-2 — `build_status`:** Latest `dev-hot` build generation, compile duration, `.ron`/`.wgsl`/asset reload summary, structured compiler/content errors (`file:line:col`), and recent runtime traps.
+- **AGT-2 — `build_status`:** Latest `dev-hot` build generation, compile duration, `.ron`/`.slang`/asset reload summary, structured compiler/content errors (`file:line:col`), and recent runtime traps.
 - **AGT-3 — `get_director_focus` & Annotations:** Current mode, camera, tick, active `@pin`/`@zone`/`@clip` bookmarks with resolved `Lineage`, uncommitted `@tune` values, plus `list_annotations`, `add_annotation`, `update_annotation`, `delete_annotation` (with revision checks and per-thread FIFO delivery discipline).
 - **AGT-4 — `describe_schemas`, `present_tuners`, & `commit_tuners`:** Introspect registered `Component`, `Event`, `Tune`, `ProcGenStage`, `Prefab`, `Region`, and tactical action schemas; present and commit tuners.
 - **AGT-5 — ECS & causal trace queries:** `query_entities`, `inspect_entity`, `read_trace` (`ECS-12`).

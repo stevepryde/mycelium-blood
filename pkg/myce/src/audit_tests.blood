@@ -116,45 +116,39 @@ test "check and audit reject broken shaders and media before game compilation" {
         std.sys.Fs.make_dir_all("$root/assets")?
         std.sys.Fs.make_dir_all("$root/shaders")?
         std.sys.Fs.write_atomic("$root/assets/fx.wav","RIFF")?
-        std.sys.Fs.write_atomic("$root/shaders/fx.wgsl","// mycelium: (x:\nfn effect() {}")?
+        std.sys.Fs.write_atomic("$root/shaders/fx.slang","// mycelium: (kind:\nfloat3 hdr_effect() {}")?
         for command in ["check","audit"] {
             let errors = rejection(root,[command.clone()])
-            assert errors.contains("fx.wav") && errors.contains("fx.wgsl")
+            assert errors.contains("fx.wav") && errors.contains("fx.slang")
         }
-        for (bad,offset) in [("fn x() { this is not WGSL; }","1:10:"),("fn x() { let a: u32 = false; }","1:23:")] {
-            std.sys.Fs.write_atomic("$root/shaders/fx.wgsl",bad)?
-            let err = rejection(root,["check"])
-            assert err.contains("fx.wgsl") && err.contains(offset)
-        }
-        // SGL material and HDR effect snippets validate against SGL's contract prelude with user line numbers.
+        // The compiler must resolve both vertex and fragment resource contracts.
         std.sys.Fs.remove("$root/assets/fx.wav")?
-        std.sys.Fs.write_atomic("$root/shaders/water.wgsl",r#"// mycelium: (displacement_bound: 0.45, resources: ["water_field", "water_shore"])
-struct ShaderParams { reserved: vec4f, }
-fn material_vertex(v: MaterialVertex, ctx: VertexContext, params: ShaderParams) -> MaterialVertex {
-    let w = shader_vertex_0(ctx, 0u);
-    var out = v;
-    out.position.y += w.x;
-    return out;
+        std.sys.Fs.write_atomic("$root/shaders/water.slang",r#"// mycelium: (kind: "material", displacement_bound: 0.45, resources: ["water_field", "water_shore"])
+struct ShaderParams { float4 tint; };
+MaterialVertex material_vertex(MaterialVertex v, VertexContext ctx, ShaderParams p) {
+    v.position.y += shader_vertex_0(ctx, 0u).x;
+    return v;
 }
-fn material_surface(s: MaterialSurface, ctx: SurfaceContext, params: ShaderParams) -> MaterialSurface {
-    let shore = shader_input_1(vec2u(0u, 0u)).x;
-    var out = s;
-    out.roughness = shore;
-    return out;
+MaterialSurface material_surface(MaterialSurface s, SurfaceContext ctx, ShaderParams p) {
+    s.roughness = shader_input_1(uint2(0, 0)).x;
+    return s;
 }"#)?
-        std.sys.Fs.write_atomic("$root/shaders/fx.wgsl",r#"struct EffectParams { gain: vec4f, }
-fn hdr_effect(color: vec3<f32>, ctx: EffectContext, params: EffectParams) -> vec3<f32> {
-    return effect_color(ctx.uv) * params.gain.x;
-}"#)?
+        let effect = r#"// mycelium: (kind: "hdr")
+struct EffectParams { float4 gain; };
+float3 hdr_effect(float3 color, EffectContext ctx, EffectParams p) {
+    return effect_color(ctx.uv) * p.gain.x;
+}"#
+        std.sys.Fs.write_atomic("$root/shaders/fx.slang",effect)?
         std.sys.Fs.write_atomic("$root/assets/stone.mat.ron","(roughness_factor: 0.85, metallic_factor: 0.0)")?
         let ok_diag = mycelium.dev.AssetDaemon.ingest_all(root)?
         assert ok_diag.diagnostics.is_empty() && ok_diag.assets.any({ a => a.rel_path == "assets/stone.mat.ron" && a.kind == .Material })
         std.sys.Fs.write_atomic("$root/assets/stone.mat.ron","(broken")?
         assert rejection(root,["check"]).contains("stone.mat.ron")
         std.sys.Fs.remove("$root/assets/stone.mat.ron")?
-        std.sys.Fs.write_atomic("$root/shaders/fx.wgsl","struct EffectParams { gain: vec4f, }\nfn hdr_effect(color: vec3<f32>, ctx: EffectContext, params: EffectParams) -> vec3<f32> {\n    let bad: u32 = false;\n    return color;\n}")?
+        // Report the authored line even when SGL supplies the callback context.
+        std.sys.Fs.write_atomic("$root/shaders/fx.slang",effect.replace("ctx.uv","ctx.unknown_uv"))?
         let snippet_err = rejection(root,["check"])
-        assert snippet_err.contains("fx.wgsl") && snippet_err.contains("3:20:")
+        assert snippet_err.contains("fx.slang") && snippet_err.contains("4:") && snippet_err.contains("unknown_uv")
     }
 }
 
@@ -196,7 +190,7 @@ test "audit enforces scoped render budgets and asset references offline" {
         assert err.contains("render_health") && err.contains("light budget exceeded")
         let empty = dispatch(root,["audit","--chunks","1,0,0..1,0,0"])?
         assert empty.contains("headless") && empty.contains("0 errors")
-        std.sys.Fs.write_atomic(path,r#"(slug:"lamp",components:{"world_transform3d":(),"mesh3d":(shader:"shaders/missing.wgsl",asset:"assets/lamp.glb")})"#)?
+        std.sys.Fs.write_atomic(path,r#"(slug:"lamp",components:{"world_transform3d":(),"mesh3d":(shader:"shaders/missing.slang",asset:"assets/lamp.glb")})"#)?
         let refs = rejection(root,["audit"])
         assert refs.contains("invalid AssetKind.Shader") && refs.contains("invalid AssetKind.Model")
     }

@@ -24,7 +24,7 @@ globalThis.addEventListener = (event, cb) => handlers.set(event, cb);
 globalThis.requestAnimationFrame = cb => { schedule = cb; return 1; };
 globalThis.cancelAnimationFrame = () => { schedule = undefined; };
 globalThis.GPUTextureUsage = { COPY_DST: 2, RENDER_ATTACHMENT: 16 };
-const stats = { quads:0, passes:0, draws:0, submits:0, encoders:0 };
+const stats = { quads:0, passes:0, draws:0, submits:0, encoders:0, effects:0 };
 class GPUTexture {
   constructor(desc) { Object.assign(this,desc); }
   createView(desc) { return {texture:this,desc}; }
@@ -42,6 +42,7 @@ class GPURenderPassEncoder {
   setScissorRect() {} setViewport() {} setStencilReference() {} setBlendConstant() {}
   draw(count,instances = 1) {
     assert.ok(this.pipeline instanceof GPURenderPipeline && count > 0);
+    if (this.pipeline.fragment?.entryPoint === "hdr_effect_fs") this.encoder.effects++;
     if (count === 6) this.encoder.quads += instances;
     this.encoder.draws += instances;
   }
@@ -51,7 +52,7 @@ class GPURenderPassEncoder {
   end() { assert.equal(this.encoder.pass,this); this.encoder.pass = null; }
 }
 class GPUCommandEncoder {
-  draws = 0; quads = 0;
+  draws = 0; quads = 0; effects = 0;
   constructor() { stats.encoders++; }
   beginRenderPass(desc) {
     if (throwPass) throw Error("injected render failure");
@@ -71,6 +72,7 @@ class GPUQueue {
     commands.submitted = true;
     stats.submits++;
     stats.draws += commands.draws;
+    stats.effects += commands.effects;
     stats.quads += commands.quads;
   }
 }
@@ -113,10 +115,9 @@ globalThis.document = { body: {}, addEventListener, querySelector: () => canvas 
 const instantiate = WebAssembly.instantiate;
 let highest;
 WebAssembly.instantiate = async (bytes, imports) => {
-  if (!imports) return instantiate(bytes);
   highest = 0;
   for (const [key,fn] of Object.entries(imports.env)) {
-    if (key === "sgl_limit") continue;
+    if (key === "sgl_limit" || key === "sgl_shader_asset") continue;
     imports.env[key] = (...args) => {
       const result = fn(...args);
       if (typeof result === "bigint") highest = Math.max(highest, Number(result));
@@ -213,49 +214,13 @@ for (const [connect, expected] of [["host:9000", "wss://host:9000/game/ws"], ["w
     assert.equal(stats.submits,5);
     const api = game.instance.exports;
     const ptr = api.mycelium_alloc(4096);
-    const validate = text => {
-      const src = new TextEncoder().encode(text);
-      new Uint8Array(api.memory.buffer,ptr,src.length).set(src);
-      return api.mycelium_validate_wgsl(ptr,src.length);
-    };
-    assert.equal(validate("@compute @workgroup_size(1) fn main() { return; }"),0);
-    assert.notEqual(validate("fn divide() -> i32 { return 1 / 0; }"),0);
-    const tex = "@group(0) @binding(0) var t: texture_2d<f32>; fn load() -> vec4f { return ";
-    assert.equal(validate(tex+"textureLoad(t,vec2i(0),0); }"),0);
-    assert.notEqual(validate(tex+"textureLoad(t,vec2f(0),0); }"),0);
-    assert.equal(api.mycelium_validate_wgsl(api.memory.buffer.byteLength-1,2),1);
-    assert.notEqual(validate("fn bad() { break; }"),0);
-    const env = game.gpu.env;
-    const style = source => {
-      const data = new TextEncoder().encode(source);
+    // Query an actual SGL pass from each staged pack, including optional
+    // antialiasing modes the starter scene does not select.
+    for (const key of ["r2d_blit","r3d_ToneMap_vs_present","fidelity_PrepareInputs","post_fx_FullScreenTriangleVS"]) {
+      const data = new TextEncoder().encode(key);
       new Uint8Array(api.memory.buffer,ptr,data.length).set(data);
-      return data.length;
-    };
-    const len = style("fn good() -> f32 { return 1.; }");
-    assert.equal(env.sgl_validate(ptr,len,0),0);
-    assert.equal(env.sgl_validate(ptr,len,len+1),1);
-    assert.equal(env.sgl_validate(ptr,len,-1),1);
-    assert.equal(env.sgl_validate(ptr,style("fn broken( {"),0),1);
-    assert.equal(env.sgl_validate(ptr,style("fn repeat() { loop { break; } }"),0),2);
-    const prefix = "struct MaterialVertex { position:vec3f } struct MaterialSurface { clearcoat:f32 } " +
-      "struct VertexContext { previous:bool } struct SurfaceContext { sun_dir:vec3f }\n";
-    function material(source) {
-      let next = ptr;
-      function part(text) {
-        const data = new TextEncoder().encode(text), start = next;
-        new Uint8Array(api.memory.buffer,next,data.length).set(data);
-        next += data.length;
-        return [start,data.length];
-      }
-      const n = env.sgl_r3d_validate(0,0,...part(prefix),...part(source),
-        ...part(prefix+"// SGL game module here\nfn renderer_only() {}"),next,0,ptr+2048,2048);
-      assert.ok(n > 0 && n <= 2048,"missing validator result");
-      return new DataView(api.memory.buffer).getUint32(ptr+2048,true);
+      assert.ok(game.gpu.env.sgl_shader_asset(ptr,data.length,0,0) > 0n, "missing GPU shader " + key);
     }
-    assert.equal(material("struct ShaderParams { value:f32 }\n" +
-      "fn material_vertex(v:MaterialVertex,c:VertexContext,p:ShaderParams)->MaterialVertex{return v;}\n" +
-      "fn material_surface(s:MaterialSurface,c:SurfaceContext,p:ShaderParams)->MaterialSurface{return s;}"),0);
-    assert.notEqual(material("fn broken( {"),0);
     assert.equal(api.mycelium_mix_audio(ptr,512),0);
     api.mycelium_free(ptr,4096);
     checkStop(game);
@@ -358,7 +323,9 @@ assert.equal(opened.length,beforeLoss);
 navigator.gpu = gpu;
 for (const fault of ["lost","uncapturederror","pass"]) {
   const game = await boot();
+  const effects = stats.effects;
   await draw(0); await draw(20);
+  assert.ok(stats.effects > effects,"no submitted draw of the authored HDR effect");
   const {encoders,submits} = stats;
   canvas.clientWidth = 0;
   schedule(40);

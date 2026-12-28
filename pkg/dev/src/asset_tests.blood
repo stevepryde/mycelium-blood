@@ -296,28 +296,6 @@ test "asset media caches survive corrupt replacements and retain color-space war
     }
 }
 
-test "asset shader reload keeps the previous entry across malformed headers and delimiters" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move t)?
-        let root = t.path()
-        std.sys.Fs.make_dir_all("$root/shaders")?
-        let file = "$root/shaders/sky.wgsl"
-        let good = "// mycelium: (kind: Sky)\n/* { /* ) */ */ @compute @workgroup_size(1) fn main() {}"
-        std.sys.Fs.write_atomic(file,good)?
-        let initial = AssetDaemon.ingest_all(root)?
-        assert initial.assets.len() == 1 && initial.diagnostics.is_empty()
-        for bad in ["// mycelium: (broken\nfn main() {}","// fn fake() {}","fn broken( {) }","fn bad() { let x =; }"] {
-            std.sys.Fs.write_atomic(file,bad)?
-            let result = AssetDaemon.ingest_all(root)?
-            assert result.diagnostics.len() == 1 && result.diagnostics[0].severity == .Error
-            let fresh = snapshot(root)?
-            let files = payloads(root,["shaders/sky.wgsl"],fresh)?
-            assert files[0].bytes_base64 == .Some(std.enc.base64_str(good,.Standard))
-        }
-    }
-}
-
 test "asset hierarchy, decimated buffers and collision query partitions" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.new()?
@@ -408,64 +386,6 @@ test "asset box filtered PNG levels, explicit sRGB warning and RGBE convolution"
         for i in 0..(env.len()-12)/12 {
             assert std.f32.from_bits(std.bytes.load_u32_le(env,12+12*i)) == 1.0
             assert std.f32.from_bits(std.bytes.load_u32_le(env,20+12*i)) == 0.25
-        }
-    }
-}
-
-test "shader calls check argument types and arity before caching" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move t)?
-        let root = t.path()
-        std.sys.Fs.make_dir_all("$root/shaders")?
-        let file = "$root/shaders/fx.wgsl"
-        for (bad,col) in [("fn f(a: u32) {} fn x() { f(false); }",28u32),
-            ("fn f(a: u32) {} fn x() { f(); }",28),("fn f(a: u32) {} fn x() { f(1u,2u); }",31),
-            ("fn x() { f(false); } fn f(a: u32) {}",12)] {
-            std.sys.Fs.write_atomic(file,bad)?
-            let d = AssetDaemon.ingest_all(root)?
-            assert d.diagnostics.len() == 1 && d.diagnostics[0].line == .Some(1) && d.diagnostics[0].column == .Some(col)
-            assert asset_index(root)?.assets.is_empty()
-        }
-        let good = "fn f(a: u32) {} fn x() { f(1u); }"
-        std.sys.Fs.write_atomic(file,good)?
-        let d = AssetDaemon.ingest_all(root)?
-        assert d.diagnostics.is_empty() && std.sys.Fs.read_text("$root/${d.assets[0].cache_path}")? == good
-    }
-}
-
-test "asset shader declarations, control flow, and precise typed diagnostics" {
-    provide { std.sys.Host } {
-        let t = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move t)?
-        let root = t.path()
-        std.sys.Fs.make_dir_all("$root/shaders")?
-        let file = "$root/shaders/fx.wgsl"
-        let good = r#"struct Input { @location(0) point: vec3<f32>, }
-            @group(0) @binding(0) var<uniform> data: Input;
-            alias Index = u32;
-            const limit: Index = 8u;
-            override enabled: bool = true;
-            @compute @workgroup_size(8,1,1) fn main(@builtin(global_invocation_id) id: vec3u) {
-                var value = 0u;
-                for (var i = 0u; i < limit; i++) { if enabled { value += i; } else { continue; } }
-                while value > 10u { value--; }
-                loop { break; }
-                switch value { case 0u: { return; } default: { workgroupBarrier(); } }
-            }"#
-        std.sys.Fs.write_atomic(file,good)?
-        let h = Host.new(root,mycelium.protocol.EngineConfig {},"","")?
-        defer Host.release(move h)
-        assert h.compiler.build_status().asset_diagnostics.is_empty()
-        for (bad,col) in [("fn x() { this is not WGSL; }",10u32),("fn x() { let a: u32 = false; }",23),
-            ("fn x() -> f32 { return true; }",24),("fn x() { var b: Wrong; }",17),("fn x() { let a = 1 + ; }",22)] {
-            std.sys.Fs.write_atomic(file,"\n$bad")?
-            h.sync_from_watcher()
-            let status = h.compiler.build_status()
-            assert status.asset_diagnostics[0].line == .Some(2) && status.asset_diagnostics[0].column == .Some(col)
-            assert status.diagnostics.any({ d => d.line == .Some(2) && d.column == .Some(col) })
-            let index = asset_index(root)?
-            assert std.sys.Fs.read_text("$root/${index.assets[0].cache_path}")? == good
         }
     }
 }
