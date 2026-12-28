@@ -60,8 +60,8 @@ Use `process` to select a supervised game. Native game tools use `target` for `"
 - **AGT-8 — `audit_region` & `capture_clip`:** Deterministic QA checks for floating geometry (`> 0.02 m`), solid penetration (`> 0.05 m`), coplanar Z-fighting (`< 0.002 m`), NavMesh islands/reachability/choke points, and visual/GPU health (`sgl.r3d` stats + `GpuTiming`), plus deterministic fixed-`dt` MP4 + audio telemetry recording (`CAP-5`, `CAP-6`).
 - **AGT-9 — `fork_world`, `dispose_fork`, & `step_sim`:** Temporary isolated simulations on a bounded worker pool (`D-31`, 5-minute idle expiry, no write-back) stepping `1..=100_000` ticks with typed `watchpoints` halting early on predicate or trap.
 - **AGT-10 — `run_sequence`:** Zero-compile 60 Hz closed-loop tactical controller (`MoveTo`, `LookAt`, `HoldAction`, `TapAction`, `Interact`, `WaitTicks`, `WaitUntil`, `Assert`).
-- **AGT-11 — `run_probe` & `sim_batch`:** Run compiled Blood probe functions in `game_logic` (single or parallel Monte Carlo sweep over `std.tasks`).
-- **AGT-12 — `save_tape` & `replay_tape`:** Save and replay deterministic `.tape.ron` regression files (`(world_seed | base_snapshot, tick_inputs, checkpoint_digests)`), integrated with `myce test`.
+- **AGT-11 — `run_probe` & `sim_batch`:** Run compiled Blood probe functions in `game_logic` (single or parallel Monte Carlo sweep over `std.tasks`). In gameplay tests, `mycelium.sim.run_property_tape` draws input steps from `std.Tape` on a fresh standalone simulation and checks an invariant after every committed tick. Blood fuzz tests or the test-only `verify` package shrink failing sequences.
+- **AGT-12 — `save_tape` & `replay_tape`:** Save and replay deterministic `.tape.ron` regression files (`(world_seed | base_snapshot, tick_inputs, checkpoint_digests)`), integrated with `myce test`. [Shrunk property reports](../docs/gameplay-api.md#shrink-a-gameplay-failure) export the applied edges and aim samples through the first failure, with a BLAKE3 checkpoint at the last committed tick.
 
 ## Acceptance
 

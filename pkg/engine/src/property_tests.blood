@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.engine
+
+priv const TRIGGER: str = "fire \"left\"\\🍄\n\t\0"
+
+// The launcher should never fire into the ground. The shot changes
+// authoritative state so losing either input also breaks the checkpoint.
+priv fn launch(v: mycelium.ecs.SystemView, mut q: mycelium.ecs.CommandBuffer) -> Option<str> {
+    if !v.action_held(7, mycelium.schema.fnv1a_64(TRIGGER)) { return .None }
+    let entity = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let pose = mycelium.api.WorldTransform3d {}
+    pose.local.position.y = v.player_aim(7).pitch
+    mycelium.api.WorldTransform3d.ROWS.insert(v, mut q, entity, pose)
+    below_horizon(pose)
+}
+
+priv fn below_horizon(pose: mycelium.api.WorldTransform3d) -> Option<str> {
+    if pose.local.position.y < 0.0 { .Some("shot below horizon") } else { .None }
+}
+
+priv fn launch_trial(mut t: std.Tape) -> mycelium.sim.PropertyReport fails { mycelium.sim.PropertyError } {
+    let config = mycelium.sim.PropertyConfig {
+        seed: 734, tick_hz: 30, max_ticks: 8, max_steps: 5, player: 7, actions: [TRIGGER], allow_aim: true,
+    }
+    mycelium.sim.run_property_tape(mut t, config, game(), { _, _, _, mut v, mut q =>
+        let _ = launch(v, mut q)
+    }, { _, sim =>
+        let copy = sim.world.fork()
+        defer copy.release()
+        let violation: Option<str> = .None
+        copy.visit({ mut v, _ =>
+            mycelium.api.WorldTransform3d.ROWS.each(v, { _, pose =>
+                if violation.is_none() { violation = below_horizon(pose) }
+            })
+        })
+        move violation
+    })?
+}
+
+test "shrunk gameplay failure replays the same shot and BLAKE3 checkpoint" {
+    let proof = verify.check(seed: 71, trials: 100) { mut t =>
+        let report = launch_trial(mut t) ?? return false
+        report.passed
+    }
+    let .Violated { witness: .Tape { witness }, .. } = proof else { assert false; return }
+    let .Trial { draws, .. } = witness.origin else { assert false; return }
+    let t = std.Tape.replaying_strict(draws)
+    let r = launch_trial(mut t)?
+    assert std.tape.check_exact(t).is_none()
+    assert r.reason == "shot below horizon" && r.aims.len() == 1 && r.edges.len() == 1
+    let name = "shot\r\"\\🍄"
+    let text = r.to_tape_ron(name)
+    let tape = mycelium.protocol.ReplayTape.from_ron_str(text)?
+    assert tape.name == name && tape.inputs[0].action == TRIGGER
+    assert tape.aims[0].pitch < 0.0 && tape.aims[0].yaw == r.aims[0].yaw
+    let failure: Option<(u64, str)> = .None
+    let replay = replay_tape_with_module_ron(text, RuntimeManifest {}, .Standalone, game(), true,
+        { _, frame, _, mut v, mut q =>
+            if launch(v, mut q) is .Some(message) { failure = .Some((frame.tick, message.clone())) }
+        })?
+    assert failure == .Some((r.failed_tick.get()?, r.reason.clone()))
+    assert replay.verified_checkpoints == 1 && replay.final_digest == r.digest
+    let full = replay_simulation_tape_with_module_ron(text, RuntimeManifest {}, .Standalone, game(), true,
+        { _, _, _, mut v, mut q => let _ = launch(v, mut q) })?
+    assert full.verified_checkpoints == 1 && full.final_digest == r.digest
+}
+
+test "first-tick rollback exports a valid tick-zero checkpoint tape" {
+    let t = std.tape.zeros()
+    let r = mycelium.sim.run_property_tape(mut t, mycelium.sim.PropertyConfig { max_ticks: 4 }, game(),
+        { _, frame, _, mut v, _ => if frame.tick == 1 { v.abort_system() } }, { _, _ => .None })?
+    assert !r.passed && r.faulted && r.ticks_run == 0 && r.failed_tick == .Some(1)
+    let text = r.to_tape_ron("first_tick_fault")
+    let tape = mycelium.protocol.ReplayTape.from_ron_str(text)?
+    assert tape.total_ticks == 1 && tape.checkpoints.len() == 1 && tape.checkpoints[0].tick == 0
+    let rolled = try replay_simulation_tape_with_module_ron(text, RuntimeManifest {}, .Standalone, game(), true,
+        { _, frame, _, mut v, _ => if frame.tick == 1 { v.abort_system() } })
+    assert rolled is .Err(.Invalid(msg)) && msg.contains("rolled back tick 1")
+    let fixed = replay_simulation_tape_with_module_ron(text, RuntimeManifest {}, .Standalone, game(), true,
+        { _, _, _, _, _ => })?
+    assert fixed.verified_checkpoints == 1 && fixed.final_tick == 1
+}

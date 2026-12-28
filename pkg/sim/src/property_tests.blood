@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+priv fn weapon_module() -> mycelium.api.ModuleManifest {
+    mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "fire" }] }
+}
+
+// A weapon has one round. The bug lets a second trigger press bypass
+// the empty magazine. Each fired projectile becomes an authority entity.
+priv fn fire_trial(mut t: std.Tape, buggy: bool) -> PropertyReport fails { PropertyError } {
+    let config = PropertyConfig { actions: ["fire", "block"], max_ticks: 12, max_steps: 6, player: 3 }
+    let was_held = false
+    let loaded = true
+    run_property_tape(mut t, config, weapon_module(), { _, _, _, mut v, mut q =>
+        let held = v.action_held(3, mycelium.schema.fnv1a_64("fire"))
+        if held && !was_held && (loaded || buggy) {
+            let _ = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            loaded = false
+        }
+        was_held = held
+    }, { _, sim =>
+        if sim.world.entities().len() > 1 { .Some("empty magazine") } else { .None }
+    })?
+}
+
+test "a single round cannot fire twice" {
+    verify.property(seed: 89, trials: 100) { mut t =>
+        let report = fire_trial(mut t, false) ?? return false
+        report.passed && report.ticks_run == 12
+    }
+}
+
+test "a second press with no ammunition shrinks to press release press" {
+    let proof = verify.check(seed: 89, trials: 100) { mut t =>
+        let report = fire_trial(mut t, true) ?? return false
+        report.passed
+    }
+    let .Violated { witness: .Tape { witness }, .. } = proof else { assert false; return }
+    assert witness.shrink.draws_after < witness.shrink.draws_before
+    let .Trial { draws, .. } = witness.origin else { assert false; return }
+    let t = std.Tape.replaying_strict(draws)
+    let r = fire_trial(mut t, true)?
+    assert std.tape.check_exact(t).is_none()
+    assert !r.passed && !r.faulted && r.reason == "empty magazine"
+    assert r.ticks_run == 3 && r.failed_tick == .Some(3) && r.edges.len() == 3
+    for i in 0..3u64 {
+        let e = r.edges[i]
+        assert e.tick == i + 1 && e.action == "fire" && e.player == 3
+        assert e.held == (i != 1) && e.value == (if i == 1 { 0.0 } else { 1.0 })
+    }
+}
+
+test "system rollback stops before the invariant can inspect an uncommitted tick" {
+    let t = std.tape.zeros()
+    let observed = Vec.new<u64>()
+    let r = run_property_tape(mut t, PropertyConfig {}, weapon_module(), { _, frame, _, mut v, _ =>
+        if frame.tick == 2 { v.abort_system() }
+    }, { tick, _ => observed.push(tick); .None })?
+    assert !r.passed && r.faulted && r.reason == "system fault"
+    assert observed == [1u64] && r.ticks_run == 1 && r.failed_tick == .Some(2)
+}
+
+test "invalid property configs fail cleanly before constructing a simulation" {
+    for bad in [
+        PropertyConfig { tick_hz: 0 },
+        PropertyConfig { tick_hz: 2000000001 },
+        PropertyConfig { chunk_size: 0 },
+        PropertyConfig { chunk_size: 24 },
+        PropertyConfig { chunk_size: 256 },
+    ] {
+        let t = std.tape.zeros()
+        assert (try run_property_tape(mut t, bad, weapon_module(), { _, _, _, _, _ => }, { _, _ => .None })) is .Err(.InvalidConfig(_))
+    }
+}

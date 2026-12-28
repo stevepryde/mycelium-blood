@@ -221,6 +221,52 @@ pub fn dash_once<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
 
 Run `dash_once` with `max_ticks: 5` on a fresh fork. Step 0 runs after the actor spawns, so the input affects ticks 2–5. The default passes with `x_metres: 2`. Set `dash_rules.cooldown` to 2 before running again on a fresh fork. Two dashes now move four metres and the original expectation fails.
 
+## Shrink a gameplay failure
+
+After adding the dash example to a local starter, put these fields in `pkg/game_logic/package.blood` and run `blood pkg lock`.
+
+```blood
+    test_caps: []
+    test_deps: [Dep { name: "mycelium.sim" }, Dep { name: "verify", source: .Blood }]
+```
+
+Save this as `pkg/game_logic/src/dash_tests.blood` and run `blood test game_logic -k "dash limit"`. The property checks that the actor moves at most two metres in the first four ticks. Fork the world for a typed read through `visit` so the invariant leaves the trial untouched.
+
+```blood
+namespace game_logic
+
+test "dash limit" {
+    let config = mycelium.sim.PropertyConfig { seed: 7, actions: ["dash"], max_ticks: 4, max_steps: 4 }
+    let game = manifest()
+    verify.property(seed: 89, trials: 100) { mut t =>
+        let report = mycelium.sim.run_property_tape(mut t, config, game,
+            { i, f, ids, mut v, mut q => run_system(i, f, ids, mut v, mut q) },
+            { _, sim =>
+                let copy = sim.world.fork()
+                defer copy.release()
+                let x = 0.0f32
+                copy.visit({ mut v, _ =>
+                    SampleActor.each(v, { id, _ =>
+                        if mycelium.api.WorldTransform3d.ROWS.get(v, id) is .Some(pose) {
+                            x = pose.relative_to_chunk(mycelium.schema.ChunkCoord.ZERO, config.chunk_size).x
+                        }
+                    })
+                })
+                if x > 2.0 { .Some("second dash too early") } else { .None }
+            }) ?? return false
+        if !report.passed && t.tracing {
+            t.show("reason", report.reason)
+            t.show("tape", report.to_tape_ron("dash-limit"))
+        }
+        report.passed
+    }
+}
+```
+
+`verify` varies the input schedule while `config.seed` fixes the world. Each step waits, then toggles one action or changes aim if `allow_aim` is set. Inputs persist through `max_ticks`. The first failed invariant or system rollback ends the trial. The same runner accepts the tape from a Blood fuzz test with parameters `(seed: u64, mut t: std.Tape)`.
+
+To see a failure, change the default `DashRules.cooldown` to 2, run `myce gen` and repeat the test. The shrunk case holds dash from tick 1 and fails on tick 4. Save the RON record from the `tape` note in `tapes/dash-limit.tape.ron` and run `myce test dash-limit`. Replay checks the final BLAKE3 digest with the same game and chunk size. It does not run the invariant. After fixing the bug, rerun the property and update any changed checkpoint from the corrected replay.
+
 ## Registration and row layout
 
 [Scanner](../pkg/dev/src/gen_scan.blood) · [layout](../pkg/dev/src/gen_layout.blood) · [emitter](../pkg/dev/src/gen_emit.blood)
