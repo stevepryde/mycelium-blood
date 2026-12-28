@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+@derive(Copy, Eq, Hash)
+priv enum Screen { Playing, Director, HistoryPreview }
+@derive(Copy, Eq, Hash)
+priv struct FocusState {
+    screen: Screen = .Playing, focused: bool = true, modifiers: u8 = 0,
+    boost: bool = false, forward: bool = false, held: bool = false,
+    paused: bool = false, hidden: bool = false, hud: bool = true,
+}
+@derive(Copy, Eq, Hash, Show)
+priv enum InputStep { Focus(bool), Modifier(u64, bool), Tab, AltBlurTab, H, W(bool), Preview, Pause, Hud }
+priv const KEYS: [mycelium.schema.KeyToken; 8] = [
+    .ControlLeft, .ControlRight, .SuperLeft, .SuperRight, .AltLeft, .AltRight, .ShiftLeft, .ShiftRight,
+]
+@derive(Copy)
+priv struct FocusModel {}
+
+impl verify.Named<InputStep> for FocusModel {
+    fn action_name(_m: FocusModel, a: InputStep) -> str { "$a" }
+}
+impl verify.Model<FocusState, InputStep> for FocusModel {
+    fn init(_m: FocusModel, mut out: Vec<FocusState>) { out.push(FocusState {}) }
+    fn actions(_m: FocusModel, s: FocusState, mut out: Vec<InputStep>) {
+        out.push(.Focus(!s.focused))
+        out.push(.Tab)
+        // Cover every single modifier and every pair, including simultaneous
+        // left/right presses. Keep menu and pause combinations separate.
+        if s.hud && !s.hidden && !s.paused && !s.forward && !s.held {
+            for i in 0..8 {
+                let held = s.modifiers & (1u8 << i.to_u8()) != 0
+                if held || s.modifiers == 0 || s.modifiers & (s.modifiers-1) == 0 {
+                    out.push(.Modifier(i, !held))
+                }
+                if !s.focused { out.push(.Modifier(i, false)) }
+            }
+        }
+        if s.modifiers & 63 == 0 {
+            out.push(.W(!s.held && !s.forward))
+            if s.modifiers == 0 {
+                if s.focused { out.push(.AltBlurTab) }
+                out.push(.H)
+                if s.focused && s.screen == .Playing { out.push(.Pause) }
+                if s.focused && s.screen == .Director { out.push(.Preview) }
+                if s.focused && s.screen != .Playing && !s.hidden { out.push(.Hud) }
+            }
+        }
+    }
+    fn step(_m: FocusModel, s: FocusState, a: InputStep) -> Option<FocusState> {
+        let n = s
+        if !s.focused && !(a is .Focus(_)) { return .Some(n) }
+        match a {
+            .Focus(active) => {
+                n.focused = active
+                if !active { n.modifiers = 0; n.forward = false; n.held = false; n.boost = false }
+            },
+            .Modifier(i, down) => {
+                let bit = 1u8 << i.to_u8()
+                n.modifiers = if down { s.modifiers | bit } else { s.modifiers & ~bit }
+                n.boost = n.modifiers >= 64
+            },
+            .Tab => {
+                if s.modifiers % 64 != 0 { return .Some(n) }
+                n.forward = false
+                n.held = false
+                n.hidden = false
+                if s.screen == .Playing { n.screen = .Director; n.hud = true }
+                else { n.screen = .Playing }
+            },
+            .AltBlurTab => {
+                n.focused = false
+                n.modifiers = 0
+                n.forward = false
+                n.held = false
+                n.boost = false
+            },
+            .H => if s.screen != .Playing { n.hidden = !s.hidden },
+            .W(down) => if s.screen == .Playing { n.held = down } else { n.forward = down },
+            .Preview => n.screen = .HistoryPreview,
+            .Pause => n.paused = !s.paused,
+            .Hud => n.hud = !s.hud,
+        }
+        .Some(n)
+    }
+    fn check(_m: FocusModel, s: FocusState, mut broken: Vec<verify.FailureId>) {
+        if !s.focused && (s.modifiers != 0 || s.boost || s.forward || s.held) {
+            broken.push(verify.FailureId.invariant("blur", .Custom("latched input")))
+        }
+    }
+}
+
+priv fn observed(s: DevSession) -> FocusState {
+    let screen: Screen = match s.director.mode {
+        .Playing => .Playing, .Director => .Director, .HistoryPreview => .HistoryPreview,
+    }
+    FocusState { screen, focused: s.session.status().focused, modifiers: s.modifiers,
+        boost: s.director.flight.boost, forward: s.director.flight.forward,
+        held: s.session.sim.world.input().action(0, mycelium.schema.fnv1a_64("move_forward")).held,
+        paused: s.history().game_paused, hidden: s.director.hidden, hud: s.director.editor.game_hud }
+}
+
+priv fn dispatch_input(mut s: DevSession, a: InputStep, pause: mycelium.schema.EntityId)
+    needs { std.sys.Fs, std.sys.Clock, sgl.gpu.Driver, mycelium.loader.Native } fails { mycelium.director.Error } {
+    // Zero-sized host frames run real event dispatch without submitting draws.
+    let f = frame()
+    f.dt_seconds = 0.0
+    f.target.size = [0, 0]
+    let event: mycelium.client.Event = match a {
+        .Focus(focused) => .Focus { focused },
+        .Tab => .Key { token: .Tab, down: true, repeat: false },
+        .AltBlurTab => {
+            let _ = s.step_frame([
+                .Key { token: .AltLeft, down: true, repeat: false },
+                .Focus { focused: false },
+                .Key { token: .Tab, down: true, repeat: false },
+            ], .None, [], f, { _, _, _, _, _ => })?
+            return
+        },
+        .H => .Key { token: .KeyH, down: true, repeat: false },
+        .W(down) => .Key { token: .KeyW, down, repeat: false },
+        .Modifier(i, down) => .Key { token: KEYS[i], down, repeat: false },
+        .Preview => { s.scrub_history(s.tick(), { _, _, _, _, _ => })?; return },
+        .Pause => {
+            let cid = s.session.sim.world.resolve_id("gameplay_pause") ?? fail error("missing GameplayPause")
+            let row = [0u8; 1]
+            mycelium.api.GameplayPause { active: !s.session.status().paused }.write_bytes(mut row)
+            if !s.session.sim.world.insert_raw(pause, cid, row) { fail error("cannot set GameplayPause") }
+            s.session.advance_frame(0.0, { _, _, _, _, _ => }) ?? fail error("cannot advance pause")
+            return
+        },
+        .Hud => {
+            s.director.editor.menu = .Tools
+            for down in [true, false] {
+                let _ = s.step_frame([.MouseButton { button: 0, down, x: 51.0, y: 156.0 }], .None, [], f, { _, _, _, _, _ => })?
+            }
+            s.director.editor.menu = .Closed
+            return
+        },
+    }
+    let _ = s.step_frame([event], .None, [], f, { _, _, _, _, _ => })?
+}
+
+// Sut methods have no host effects and cannot own a linear DevSession.
+// Record each real edge after replaying its shortest prefix under gpu_mock.
+// The adapter can only follow observations, never a model-computed successor.
+@derive(Copy, Eq, Hash)
+priv struct Edge { from: FocusState, action: InputStep }
+priv struct FocusReplay {
+    edges: Map<Edge, FocusState> = Map.new<Edge, FocusState>(),
+    root: FocusState, current: FocusState,
+}
+impl verify.Sut<FocusState, InputStep> for FocusReplay {
+    fn reset(mut r: FocusReplay) { r.current = r.root }
+    fn apply(mut r: FocusReplay, a: InputStep) fails { verify.Refused } {
+        r.current = r.edges.get(Edge { from: r.current, action: a }) ?? fail verify.Refused {}
+    }
+    fn observe(r: FocusReplay) -> FocusState { r.current }
+}
+
+test "verify Director focus, switcher chords, gameplay pause and independent HUD controls" {
+    provide { std.sys.Host, sgl.gpu.Driver, sgl.gpu_mock.Record, sgl.audio.Driver, mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let pause = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert s.step_frame([], .None, [], frame(), { _, _, _, _, _ => })? == .LoadingGate
+        cycle(mut s, [])?
+        let sp = verify.spec<FocusModel, FocusState, InputStep>(FocusModel {})
+        let space = sp.explore(.{})
+        let sut = FocusReplay { root: observed(s), current: observed(s) }
+        for i in 0..space.states_len() {
+            let prefix = space.trace(verify.StateId.of(i))
+            let actions = Vec.new<InputStep>()
+            FocusModel {}.actions(space.get_cloned(i).get()?, mut actions)
+            for action in actions {
+                dispatch_input(mut s, .Focus(false), pause)?
+                dispatch_input(mut s, .Focus(true), pause)?
+                if s.director.mode != .Playing { s.toggle() }
+                if !s.director.editor.game_hud { s.toggle(); s.toggle() }
+                if s.session.status().paused { dispatch_input(mut s, .Pause, pause)? }
+                for step in prefix { dispatch_input(mut s, step, pause)? }
+                let from = observed(s)
+                dispatch_input(mut s, action, pause)?
+                sut.edges.insert(Edge { from, action }, observed(s))
+            }
+        }
+        sp.conform(space, mut sut, .{})
+        // Mutate the observed Alt+Tab edge into an unguarded Director entry.
+        let alt = FocusState { modifiers: 16 }
+        sut.edges.insert(Edge { from: alt, action: .Tab }, FocusState { screen: .Director, ..alt })
+        let proof = sp.try_conform(space, mut sut, .{})
+        verify.breaks("unguarded Alt+Tab", proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

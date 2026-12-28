@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.net
+
+// Intercept only the unreliable lane. Keep the memory connection, real ACKs,
+// input history and reliable spawn/baseline ordering intact.
+priv fn prediction_trial(mut tape: std.Tape) -> bool fails { sgl.net.SendError } {
+    let (client, server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(12, 60, 16.0, NetConfig { allowed_actions: .Some([17]) })
+    let c = NetClient.new(12, 60, 16.0, ClientHello {})
+    defer s.release()
+    defer c.release()
+    staircase(mut s.sim)
+    staircase(mut c.sim)
+    for i in 0..6 { memory_tick(mut s, mut c, mut server, mut client, i) }
+    let welcome = c.welcome ?? return false
+    let player = welcome.player_id
+    let remote = s.avatar(player) ?? return false
+    let local = c.avatar() ?? return false
+    if welcome.avatar_entity != .Some(remote) { return false }
+    set_pose(mut s.sim.world, remote, mycelium.api.WorldTransform3d {
+        local: mycelium.api.Transform3d.from_xyz(5.0, 2.0, 5.0) })
+    let row = [0u8; 72]
+    mycelium.api.Mover3d {}.write_bytes(mut row)
+    store(mut s.sim.world, remote, "mover3d", row)
+    let delayed = Vec.new<Vec<u8>>()
+    let bound = true
+    let correction = 12 + tape.pick(6)
+    let shift = 1.0 + tape.pick(8).to_f32()/8.0
+    let replayed = c.replayed
+    for tick in 6..40 {
+        let active = tick >= 9 && tick < 26
+        let speed = if tick == 9 { 6.0f32 } else if active { tape.pick(13).to_f32()-6.0 } else { 0.0f32 }
+        let input = PlayerInputFrame { count: 1 }
+        input.actions[0] = mycelium.ecs.Action { hash: 17, held: speed != 0.0, value: speed }
+        c.poll_and_step(mut client, tick, input, { index, _, _, mut v, mut q =>
+            if v.player_avatar(player) != .Some(local) { bound = false }
+            walk(index, .Some(local), player, mut v, mut q)
+        })
+        if !bound || c.avatar() != .Some(local) || c.local_entity(remote) != .Some(local) { return false }
+        // Before the server has received the first move, the client must
+        // already have advanced beyond its authoritative position.
+        if tick == 9 && pose_of(c.sim.world, local).local.position.x <= pose_of(s.sim.world, remote).local.position.x {
+            return false
+        }
+        if tick == correction {
+            replayed = c.replayed
+            let pose = pose_of(s.sim.world, remote)
+            pose.local.position.z += shift
+            set_pose(mut s.sim.world, remote, pose)
+        }
+        s.poll_and_step(mut server, tick, { index, _, _, mut v, mut q =>
+            walk(index, .Some(remote), player, mut v, mut q)
+        })
+        if s.sim.faulted || c.sim.faulted { return false }
+        if !active && delayed.is_empty() { continue }
+        let batch = Traffic {}
+        client.poll_each(tick, { event =>
+            if event is .Message { delivery, payload } {
+                if delivery == fast_lane() { batch.fast.push(payload.clone()) }
+                else { batch.reliable.push(payload.clone()) }
+            }
+        })
+        for b in batch.reliable { server.send(sgl.net.SOLO_CONNECTION, sgl.net.RELIABLE_ORDERED, b, tick)? }
+        // Lose the initial correction, then deliver a newer snapshot before
+        // its delayed predecessor. Other faults and movement shrink separately.
+        let fate = if tick == correction { 1u64 } else if tick == correction+1 { 2u64 }
+            else if !active || tick == correction+2 { 0u64 } else { tape.pick(4) }
+        for b in batch.fast {
+            if fate == 1 { continue }
+            if fate == 2 { delayed.push(b.clone()); continue }
+            server.send(sgl.net.SOLO_CONNECTION, fast_lane(), b, tick)?
+        }
+        if fate == 0 {
+            for b in delayed { server.send(sgl.net.SOLO_CONNECTION, fast_lane(), b, tick)? }
+            delayed.clear()
+        }
+        server.flush(tick)
+    }
+    let expected = pose_of(s.sim.world, remote)
+    let actual = pose_of(c.sim.world, local)
+    c.confirmed+1 == s.sim.world.tick() && c.replayed > replayed &&
+        actual.chunk == expected.chunk && actual.local.position.sub(expected.local.position).length() < 0.001 &&
+        mover_digest(c.sim.world, local) == mover_digest(s.sim.world, remote)
+}
+
+test "verify prediction converges after dropped, delayed and reordered corrections" {
+    verify.property(seed: 8921, trials: 16) { mut tape => prediction_trial(mut tape) ?? false }
+}

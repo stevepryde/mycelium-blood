@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ron
+
+// Positions do not participate in AST equality. Generate the tree independently
+// of the parser so a formatter and parser dropping the same field still fail.
+priv fn tree(mut t: std.Tape, depth: u64) -> Node {
+    let span = Span { start: 0, end: 0, line: 1, col: 1 }
+    let value: Value = match t.pick(if depth == 0 { 5 } else { 9 }) {
+        0 => .Unit,
+        1 => .Bool(t.pick(2) == 1),
+        2 => .I64(t.draw<i64>()),
+        3 => .U64(t.draw<u64>()),
+        4 => .Str(std.text.from_utf8_lossy(t.vec<u8>(24, { mut draw => draw.draw<u8>() }))),
+        5 => {
+            let items = Vec.new<Node>()
+            for _ in 0..t.pick(4) { items.push(tree(mut t, depth-1)) }
+            .List(move items)
+        },
+        6 => .Tuple { name: "Pair", items: [tree(mut t, depth-1), tree(mut t, depth-1)] },
+        7 => .Struct { name: "Row", fields: [Field { name: "item", span, value: tree(mut t, depth-1) }] },
+        _ => .Map([Entry { key: tree(mut t, depth-1), value: tree(mut t, depth-1) }]),
+    }
+    Node { span, value }
+}
+
+priv fn readable(source: str) -> bool {
+    match try parse(source) {
+        .Err(e) => e.span.start <= e.span.end && e.span.end <= source.len(),
+        .Ok(doc) => (try doc.to_ron_compact()) is .Ok(text) && (try parse(text)) is .Ok(other) && other == doc,
+    }
+}
+
+test "verify RON accepts or diagnoses noisy bytes and damaged structured input" {
+    verify.property(seed: 213, trials: 400) { mut t =>
+        let bytes = t.vec<u8>(96, { mut draw => draw.draw<u8>() })
+        // parse takes UTF-8. Exercise raw bytes through RON's byte escape decoder too.
+        let escaped = "\""
+        for b in bytes {
+            escaped.push("\\x")
+            std.text.push_hex_u64(mut escaped, b.to_u64(), 2)
+        }
+        escaped.push("\"")
+        let noise = std.text.from_utf8_lossy(bytes)
+        let .Ok(source) = try to_ron_compact(tree(mut t, 3)) else { return false }
+        let prefix = std.bytes.utf8_safe_prefix_len(source, t.pick(source.len()+1))
+        readable(noise) && readable(escaped) && readable("${source[..prefix]}$noise")
+    }
+}
+
+test "verify RON compact and pretty output preserve generated trees" {
+    verify.property(seed: 791, trials: 300) { mut t =>
+        let node = tree(mut t, 4)
+        let .Ok(a) = try to_ron_compact(node) else { return false }
+        let .Ok(b) = try to_ron_pretty(node) else { return false }
+        (try parse(a)) is .Ok(compact) && compact.root == node &&
+            (try parse(b)) is .Ok(pretty) && pretty.root == node
+    }
+}

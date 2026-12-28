@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+// A two-key map, independent of entity generations, archetypes and swap removal.
+// Both keys can share a page, move to different tables and reuse each other's slot.
+@derive(Copy, Eq, Hash)
+priv enum RowState { Absent, Empty, Off, On }
+@derive(Copy, Eq, Hash)
+priv struct Rows { at: [RowState; 2] = [RowState.Absent; 2] }
+@derive(Copy, Show)
+priv enum Edit { Spawn(u64), Despawn(u64), Insert(u64), Remove(u64), Flip, Fork, Abort, Rewind }
+@derive(Copy)
+priv struct RowModel {}
+
+impl verify.Named<Edit> for RowModel {
+    fn action_name(_m: RowModel, a: Edit) -> str { "$a" }
+}
+impl verify.Model<Rows, Edit> for RowModel {
+    fn init(_m: RowModel, mut out: Vec<Rows>) { out.push(Rows {}) }
+    fn actions(_m: RowModel, s: Rows, mut out: Vec<Edit>) {
+        for i in 0..2 {
+            if s.at[i] == .Absent { out.push(.Spawn(i)); continue }
+            out.push(.Despawn(i))
+            out.push(.Insert(i))
+            if s.at[i] != .Empty { out.push(.Remove(i)) }
+        }
+        if s.at[0] is .On | .Off || s.at[1] is .On | .Off {
+            out.push(.Flip)
+            out.push(.Fork)
+            out.push(.Abort)
+            out.push(.Rewind)
+        }
+    }
+    fn step(_m: RowModel, s: Rows, a: Edit) -> Option<Rows> {
+        let next = s
+        match a {
+            .Spawn(i) => next.at[i] = .Empty,
+            .Despawn(i) => next.at[i] = .Absent,
+            .Insert(i) => next.at[i] = .Off,
+            .Remove(i) => next.at[i] = .Empty,
+            .Flip => for i in 0..2 {
+                if s.at[i] == .On { next.at[i] = .Off }
+                if s.at[i] == .Off { next.at[i] = .On }
+            },
+            .Fork | .Abort | .Rewind => {},
+        }
+        .Some(next)
+    }
+}
+
+priv linear struct TestWorld {
+    world: World,
+    ids: [Option<mycelium.schema.EntityId>; 2] = [.None; 2],
+    cid: mycelium.schema.ComponentId,
+}
+priv fn table() -> TestWorld {
+    let w = World.new(17, 60, .Server)
+    let cid = w.resolve_id("gameplay_pause") ?? mycelium.schema.ComponentId.UNBOUND
+    TestWorld { world: move w, cid }
+}
+priv fn TestWorld.release(move t: TestWorld) { let TestWorld { world, .. } = move t; world.release() }
+
+priv fn flip_rows(mut v: SystemView, cid: mycelium.schema.ComponentId) {
+    v.write_pages(cid, { _, mut bytes => for i in 0..bytes.len() { bytes[i] ^= 1 } })
+}
+priv fn TestWorld.edit(mut t: TestWorld, a: Edit) -> bool {
+    let cid = t.cid
+    match a {
+        .Spawn(i) => t.ids[i] = .Some(t.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)),
+        .Despawn(i) => return t.world.despawn(t.ids[i] ?? return false),
+        .Insert(i) => return t.world.insert_raw(t.ids[i] ?? return false, cid, [0u8]),
+        .Remove(i) => return t.world.remove(t.ids[i] ?? return false, cid),
+        .Flip => t.world.visit({ mut v, _ => flip_rows(mut v, cid) }),
+        .Fork => {
+            let before = t.world.state_digest()
+            let child = t.world.fork()
+            defer child.release()
+            child.visit({ mut v, _ => flip_rows(mut v, cid) })
+            return child.state_digest() != before && t.world.state_digest() == before
+        },
+        .Abort => {
+            // Isolate fault quarantine so subsequent trials can run the same system.
+            let child = t.world.fork()
+            defer child.release()
+            let manifest = mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "fault" }] }
+            if (try child.apply_module_manifest(manifest)) is .Err(_) { return false }
+            let before = child.state_digest()
+            let ran = false
+            child.step_with({ _, _, _, mut v, mut q =>
+                ran = true
+                flip_rows(mut v, cid)
+                let _ = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+                v.abort_system()
+            })
+            return ran && child.state_digest() == before
+        },
+        .Rewind => {
+            let before = t.world.state_digest()
+            let saved = t.world.snapshot()
+            defer saved.release()
+            t.world.visit({ mut v, _ => flip_rows(mut v, cid) })
+            t.world.step_with({ _, _, _, _, _ => })
+            if t.world.tick() == saved.tick() { return false }
+            t.world.restore(saved)
+            return t.world.state_digest() == before
+        },
+    }
+    true
+}
+priv fn TestWorld.rows(t: TestWorld) -> Rows {
+    let out = Rows {}
+    for i in 0..2 {
+        let .Some(id) = t.ids[i] else { continue }
+        if t.world.header(id).is_none() { continue }
+        let b = [0u8; 1]
+        out.at[i] = if !t.world.read_raw(id, t.cid, mut b) { .Empty }
+            else if b[0] == 0 { .Off } else { .On }
+    }
+    out
+}
+
+// conform requires a discardable adapter. Replay the short path on a fresh
+// fork and release the linear world within apply, including on refusal.
+priv struct WorldReplay { root: view TestWorld, path: Vec<Edit> = [], observed: Rows }
+impl verify.Sut<Rows, Edit> for WorldReplay {
+    fn reset(mut r: WorldReplay) { r.path.clear(); r.observed = r.root.rows() }
+    fn apply(mut r: WorldReplay, a: Edit) fails { verify.Refused } {
+        r.path.push(a)
+        let t = TestWorld { world: r.root.world.fork(), cid: r.root.cid }
+        defer t.release()
+        for edit in r.path { if !t.edit(edit) { fail verify.Refused {} } }
+        r.observed = t.rows()
+    }
+    fn observe(r: WorldReplay) -> Rows { r.observed }
+}
+
+test "verify ECS conformance under structural edits, forks, aborts and rewind" {
+    let sp = verify.spec<RowModel, Rows, Edit>(RowModel {})
+    let space = sp.explore(.{})
+    let t = table()
+    defer t.release()
+    let sut = WorldReplay { root: t, observed: t.rows() }
+    sp.conform(space, mut sut, .{})
+}
+
+test "verify ECS deterministic histories against the logical entity map" {
+    verify.property(seed: 407, trials: 32) { mut tape =>
+        let first = table()
+        defer first.release()
+        let second = table()
+        defer second.release()
+        let model = RowModel {}
+        let rows = Rows {}
+        let edits = Vec.new<Edit>()
+        for _ in 0..32 {
+            edits.clear()
+            model.actions(rows, mut edits)
+            let a = edits[tape.pick(edits.len())]
+            rows = model.step(rows, a) ?? return false
+            if !first.edit(a) || !second.edit(a) || first.rows() != rows ||
+                first.world.state_digest() != second.world.state_digest() { return false }
+        }
+        true
+    }
+}

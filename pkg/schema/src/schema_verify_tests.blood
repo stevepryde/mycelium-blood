@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.schema
+
+// Independent natural C layouts for { u8 tag, T score, u16 lives }.
+// The schema codec consumes explicit offsets. Check the actual wire bytes,
+// including both alignment gaps, before exercising the reverse direction.
+priv fn verify_row(mut t: std.Tape) -> bool fails { CodecError } {
+    let (kind, width, size, score) = match t.pick(3) {
+        0 => (FieldKind.U16, 2u64, 6u64, t.draw<u16>().to_u64()),
+        1 => (FieldKind.U32, 4u64, 12u64, t.draw<u32>().to_u64()),
+        _ => (FieldKind.U64, 8u64, 24u64, t.draw<u64>()),
+    }
+    let tag = t.draw<u8>()
+    let lives = t.draw<u16>()
+    let d = Descriptor.new("player", width, [
+        FieldDescriptor.new("tag", .U8, 0), FieldDescriptor.new("score", kind.clone(), width),
+        FieldDescriptor.new("lives", .U16, width*2),
+    ], Vec.zeroed_u8(size))
+    d.validate()?
+    // Zero, non-power-of-two, and size-indivisible alignments must fail validation.
+    let zero_align = Descriptor.new("player", 0, [FieldDescriptor.new("tag", .U8, 0)], Vec.zeroed_u8(1))
+    if (try zero_align.validate()).is_ok() { return false }
+    let bad_align = Descriptor.new("player", 3, [FieldDescriptor.new("tag", .U8, 0)], Vec.zeroed_u8(3))
+    if (try bad_align.validate()).is_ok() { return false }
+    let bad_size = Descriptor.new("player", width, [FieldDescriptor.new("tag", .U8, 0)], Vec.zeroed_u8(width + 1))
+    if (try bad_size.validate()).is_ok() { return false }
+    let initial = d.layout_hash()
+    let symbols = SymbolTable.new()
+    let .Ok(doc) = try mycelium.ron.parse("(lives:$lives,score:$score,tag:$tag)") else { return false }
+    let row = Vec.zeroed_u8(size)
+    decode_component_ron_patch(d, doc.root, mut row.view_of_mut(), mut symbols)?
+    let expected = Vec.zeroed_u8(size)
+    expected[0] = tag
+    match width {
+        2 => expected.put_u16_le(2, score.to_u16()),
+        4 => expected.put_u32_le(4, score.to_u32()),
+        _ => expected.put_u64_le(8, score),
+    }
+    expected.put_u16_le(width*2, lives)
+    if !std.bytes.eq(row, expected) { return false }
+    let json = encode_component_json(d, row, symbols)?
+    if !((try json.get("tag")) is .Ok(x) && x.as_u64() == .Some(tag.to_u64()) &&
+        (try json.get("score")) is .Ok(y) && y.as_u64() == .Some(score) &&
+        (try json.get("lives")) is .Ok(z) && z.as_u64() == .Some(lives.to_u64())) { return false }
+
+    d.default_bytes = move expected
+    if d.layout_hash() != initial { return false }
+    // A signed field of identical size changes the layout identity.
+    d.fields[0].kind = .I8
+    d.validate()?
+    d.layout_hash() != initial
+}
+
+test "verify schema aligned rows and layout identity across default changes" {
+    verify.property(seed: 621, trials: 120) { mut t => verify_row(mut t) ?? false }
+}
+
+priv fn migrate_player(mut t: std.Tape) -> bool fails { CodecError } {
+    let old = Descriptor.new("player", 2, [
+        FieldDescriptor.new("hp", .U16, 0), FieldDescriptor.new("level", .U8, 2),
+    ], Vec.zeroed_u8(4))
+    let new = Descriptor.new("player", 4, [
+        FieldDescriptor.new("level", .U8, 0), FieldDescriptor.new("armor", .U16, 2),
+        FieldDescriptor.new("hp", .U32, 4),
+    ], Vec.zeroed_u8(8))
+    let before = Vec.zeroed_u8(4)
+    before.put_u16_le(0, t.draw<u16>())
+    before[2] = t.draw<u8>()
+    let live = before.clone()
+    let hit = t.pick(2) == 1
+    if hit { live[0] ^= 1 } else { live[2] ^= 1 }
+    let after = Vec.zeroed_u8(8)
+    after[0] = t.draw<u8>()
+    after.put_u16_le(2, t.draw<u16>())
+    after.put_u32_le(4, t.draw<u32>())
+    let overrides = t.pick(2) == 1
+    if !overrides { old.default_bytes = before.clone(); new.default_bytes = after.clone() }
+    old.validate()?
+    new.validate()?
+    let result = [0xffu8; 8]
+    MigrationPlan.compute(old, new).migrate_row(live, if overrides { .Some(before.view_of()) } else { .None },
+        if overrides { .Some(after.view_of()) } else { .None }, mut result)?
+    let expected = after.clone()
+    if hit { expected.put_u32_le(4, std.bytes.load_u16_le(live, 0).to_u32()) }
+    else { expected[0] = live[2] }
+    std.bytes.eq(result, expected)
+}
+
+test "verify three-way migration reorders, widens and adds authored fields" {
+    verify.property(seed: 733, trials: 128) { mut t => migrate_player(mut t) ?? false }
+}
