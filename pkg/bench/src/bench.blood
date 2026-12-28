@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.bench
+
+priv fn populate_actors(mut w: mycelium.ecs.World, cid: mycelium.schema.ComponentId) -> mycelium.schema.EntityId {
+    let row = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    let first = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    for i in 0..4096 {
+        let id = if i == 0 { first } else { w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR) }
+        let pose = mycelium.api.Transform3d {position:math.Vec3.X.scale(i.to_f32())}
+        pose.write_bytes(mut row)
+        assert w.insert_raw(id,cid,row)
+    }
+    first
+}
+
+pub fn bench_ecs_iterate(mut b: std.perf.Bencher) -> u64 {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer w.release()
+    let .Some(cid) = w.resolve_id("transform3d") else { assert false; return 0 }
+    let _ = populate_actors(mut w,cid)
+    let checksum = 0u64
+    while b.step() {
+        checksum = 0
+        w.visit({ v, _ =>
+            v.read_pages(cid,{ ids, rows =>
+                let n = mycelium.api.Transform3d.ROW_SIZE
+                for i in 0..ids.len() {
+                    let pose = mycelium.api.Transform3d.read_bytes(rows[i*n..(i+1)*n])
+                    checksum = checksum.wrapping_add(pose.position.x.to_bits().to_u64())
+                }
+            })
+        })
+        checksum = checksum.black_box()
+    }
+    checksum
+}
+
+pub fn bench_ecs_cow_fork(mut b: std.perf.Bencher) -> u64 {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer w.release()
+    let .Some(cid) = w.resolve_id("transform3d") else { assert false; return 0 }
+    let first = populate_actors(mut w,cid)
+    let row = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    mycelium.api.Transform3d {position:math.Vec3.X}.write_bytes(mut row)
+    let checksum = 0u64
+    while b.step() {
+        let child = w.fork()
+        defer child.release()
+        assert child.insert_raw(first,cid,row)
+        assert child.read_raw(first,cid,mut row.view_of_mut())
+        checksum = mycelium.api.Transform3d.read_bytes(row).position.x.to_bits().to_u64().black_box()
+    }
+    checksum
+}
+
+priv fn floor_fixture(chunk: mycelium.schema.ChunkCoord) -> mycelium.world.ChunkPhysicsData {
+    let d = mycelium.world.ChunkPhysicsData.new(chunk)
+    let half = math.Vec3.new(8.0,0.5,8.0)
+    let floor = sgl.physics.Collider.new(1,sgl.physics.Shape.Box(half),math.Vec3.new(8.0,0.0,8.0))
+    let _ = d.static_primitives.insert(floor.with_layers(mycelium.world.LAYER_WORLD_SOLID))
+    d
+}
+
+pub fn bench_physics_raycast(mut b: std.perf.Bencher) -> u64 {
+    let p = mycelium.world.PhysicsPartition.new(16.0)
+    let pos = mycelium.api.WorldPos3d {local:math.Vec3.new(2.0,1.0,3.0)}
+    let d = floor_fixture(pos.chunk)
+    let wall = sgl.physics.Collider.new(2,sgl.physics.Shape.Box(math.Vec3.new(0.5,2.0,4.0)),math.Vec3.new(5.5,2.0,4.0))
+    let _ = d.static_primitives.insert(wall.with_layers(mycelium.world.LAYER_WORLD_SOLID))
+    p.admit_chunk(pos.chunk,move d)
+    let cfg = sgl.physics.MoverConfig.new(sgl.physics.MoverSettings {
+        up:math.Vec3.Y, skin:0.01, snap_distance:0.2, normal_threshold:0.7, block_epsilon:0.00001 })
+    let state = sgl.physics.MoverState {position:pos.local,velocity:math.Vec3.new(10.0,-2.0,0.0)}
+    let checksum = 0u64
+    while b.step() {
+        let .Ok(.Some(hit)) = try p.raycast_3d(pos,math.Vec3.X,10.0,mycelium.world.LAYER_ALL,.None) else { assert false; return 0 }
+        let .Ok((next,_)) = try p.move_and_slide_3d(pos.chunk,state,.Ball(0.5),cfg,0.5,sgl.physics.MoverOptions {},mycelium.world.LAYER_ALL,.None)
+            else { assert false; return 0 }
+        checksum = (hit.t+next.position.x).to_bits().to_u64().black_box()
+    }
+    checksum
+}
+
+pub fn bench_navmesh_path(mut b: std.perf.Bencher) -> u64 {
+    let nav = mycelium.world.NavMeshWorld.new(16.0,mycelium.world.NavAgentProfile {})
+    let start = mycelium.api.WorldPos3d {local:math.Vec3.new(2.25,0.5,2.25)}
+    let end = start.add_offset(math.Vec3.X.scale(26.0),16.0)
+    for chunk in [start.chunk,end.chunk] {
+        let .Ok(tile) = try mycelium.world.bake_chunk_nav_tile(chunk,16.0,floor_fixture(chunk),nav.profile) else { assert false; return 0 }
+        nav.admit_tile(move tile)
+    }
+    nav.set_dynamic_obstacle(1,start.chunk,math.Vec3.new(12.0,0.5,0.0),math.Vec3.new(13.0,2.5,5.0))
+    let scratch = mycelium.world.NavSearchScratch.new(nav)
+    let path = [mycelium.api.WorldPos3d {}; 128]
+    assert nav.find_path(start,end,mut scratch,mut path) > 2
+    let checksum = 0u64
+    while b.step() {
+        checksum = nav.find_path(start,end,mut scratch,mut path).black_box()
+    }
+    checksum
+}
+
+pub fn bench_sim_tick(mut b: std.perf.Bencher) -> u64 {
+    let s = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+    defer s.release()
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    s.physics.admit_chunk(chunk,mycelium.world.ChunkPhysicsData.new(chunk))
+    let .Some(tid) = s.world.resolve_id("world_transform3d") else { assert false; return 0 }
+    let .Some(mid) = s.world.resolve_id("mover3d") else { assert false; return 0 }
+    let pose = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    let mover = Vec.zeroed_u8(mycelium.api.Mover3d.ROW_SIZE)
+    mycelium.api.Mover3d {velocity:math.Vec3.X.scale(0.015625)}.write_bytes(mut mover)
+    for i in 0..64 {
+        let id = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let t = mycelium.api.WorldTransform3d {}
+        t.local.position = math.Vec3.new(2.0+(i%8).to_f32()*2.0,2.0,2.0+(i/8).to_f32()*2.0)
+        t.write_bytes(mut pose)
+        assert s.world.insert_raw(id,tid,pose) && s.world.insert_raw(id,mid,mover)
+    }
+    s.prewarm(64,0,64)
+    for _ in 0..4 { s.step_tick({ _,_,_,_,_ => }) }
+    let checksum = 0u64
+    while b.step() {
+        let before = s.world.tick()
+        s.step_tick({ _,_,_,_,_ => })
+        checksum = (s.world.tick()-before).black_box()
+    }
+    assert !s.faulted
+    checksum
+}
+
+pub fn bench_net_delta_tick(mut b: std.perf.Bencher) -> u64 {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = mycelium.net.NetServer.new(1,60,16.0,mycelium.net.NetConfig {})
+    let c = mycelium.net.NetClient.new(1,60,16.0,mycelium.net.ClientHello {})
+    defer s.release()
+    defer c.release()
+    for t in 0..20 {
+        c.poll_and_step(mut client,t,mycelium.net.PlayerInputFrame {},{ _,_,_,_,_ => })
+        s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+    }
+    let .Some(cid) = s.sim.world.resolve_id("world_transform3d") else { assert false; return 0 }
+    let .Some(welcome) = c.welcome else { assert false; return 0 }
+    let .Some(avatar) = s.avatar(welcome.player_id) else { assert false; return 0 }
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    let pose = mycelium.api.WorldTransform3d {}
+    let now = 20u64
+    let checksum = 0u64
+    while b.step() {
+        let before = c.confirmed_tick()
+        c.poll_and_step(mut client,now,mycelium.net.PlayerInputFrame {},{ _,_,_,_,_ => })
+        pose.local.position.x = (now%128).to_f32()/16.0
+        pose.write_bytes(mut row)
+        assert s.sim.world.insert_raw(avatar,cid,row)
+        s.poll_and_step(mut server,now,{ _,_,_,_,_ => })
+        checksum = (c.confirmed_tick()-before).black_box()
+        now += 1
+    }
+    assert c.confirmed_tick() == now-1 && s.invalid_packets == 0
+    checksum
+}
+
+priv fn stage_row(mut w: mycelium.ecs.World, id: mycelium.schema.EntityId, slug: str, row: [u8]) {
+    assert w.resolve_id(slug) is .Some(cid) && w.insert_raw(id,cid,row)
+}
+
+pub fn bench_render_extract(mut b: std.perf.Bencher) -> u64 {
+    let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+    defer sim.release()
+    let f = mycelium.render.gpu.Presentation.new()
+    let mesh = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+    mycelium.api.Mesh3d {asset:mycelium.schema.AssetId {value:1}}.write_bytes(mut mesh)
+    let pose = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    let light = Vec.zeroed_u8(mycelium.api.PointSpotLight3d.ROW_SIZE)
+    mycelium.api.PointSpotLight3d {}.write_bytes(mut light)
+    let sprite = Vec.zeroed_u8(mycelium.api.Sprite2d.ROW_SIZE)
+    mycelium.api.Sprite2d {screen_space:true}.write_bytes(mut sprite)
+    let planar = Vec.zeroed_u8(mycelium.api.Transform2d.ROW_SIZE)
+    mycelium.api.Transform2d {}.write_bytes(mut planar)
+    for i in 0..512 {
+        let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let t = mycelium.api.WorldTransform3d {}
+        t.local.position = math.Vec3.new((i%32).to_f32(),1.0,(i/32).to_f32())
+        t.write_bytes(mut pose)
+        stage_row(mut sim.world,id,"world_transform3d",pose)
+        stage_row(mut sim.world,id,"mesh3d",mesh)
+        if i%16 == 0 { stage_row(mut sim.world,id,"light3d",light) }
+        if i%4 == 0 {
+            stage_row(mut sim.world,id,"sprite2d",sprite)
+            stage_row(mut sim.world,id,"transform2d",planar)
+        }
+    }
+    f.extract(mut sim,false)
+    assert f.actors.len() == 512 && f.lights.len() == 32 && f.sprites.len() == 128
+    let checksum = 0u64
+    while b.step() {
+        f.extract(mut sim,false)
+        checksum = (f.actors.len()+f.lights.len()+f.sprites.len()).black_box()
+    }
+    checksum
+}
