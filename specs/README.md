@@ -15,7 +15,7 @@ Every boundary has one owning contract below. Keep requirement and decision iden
 | Out-of-process `mycelium.dev` MCP host, Director Mode (`@pin`/`@zone`, rewind, `@tune`), `audit_region`, forks, and autonomous play | [Director and Agent Loop](director-and-agent.md) | `DEV-1`..`DEV-4`, `DIR-1`..`DIR-7`, `AGT-1`..`AGT-12` |
 | `standalone` / `server` / `client` roles, `sgl.core` prediction, and chunk-AOI quantized replication over `sgl.net` | [Multiplayer](multiplayer.md) | `NET-1`..`NET-10` |
 | Game workspace layout, `myce` CLI, automated asset daemon, `game.bundle`, licence notices, and release exports | [Projects and Export](projects-and-export.md) | `PROJ-1`..`PROJ-8` |
-| Durable architectural decisions and rationale | [Decisions](decisions.md) | `D-1`..`D-36` |
+| Durable architectural decisions and rationale | [Decisions](decisions.md) | `D-1`..`D-50` |
 
 ---
 

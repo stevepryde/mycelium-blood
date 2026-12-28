@@ -67,8 +67,7 @@ pub struct Spend { pub amount: u32 = 1 }
 
 // @system(phase=Gameplay, domain=Authority)
 pub fn create_reserve<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
-    frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId],
-    mut world: W, mut q: Q) {
+    frame: mycelium.api.SystemFrame, mut world: W, mut q: Q) {
     if frame.tick != 1 { return }
     let rules = ChargeRules.get(world) ?? ChargeRules {}
     let actor = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
@@ -188,13 +187,13 @@ pub struct Dashed { pub actor: mycelium.schema.EntityId }
 
 // @system(phase=PreSim)
 pub fn request_dash<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
-    _frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
+    _frame: mycelium.api.SystemFrame, mut world: W, mut q: Q) {
     if world.action_held(1,mycelium.schema.fnv1a_64("dash")) { Dash {}.send(1,mut q) }
 }
 
 // @system(phase=Gameplay)
 pub fn accept_dash<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
-    frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
+    frame: mycelium.api.SystemFrame, mut world: W, mut q: Q) {
     let requested = false
     Dash.each(world,{ player,_ => if player == 1 { requested = true } })
     if !requested { return }
@@ -210,7 +209,7 @@ pub fn accept_dash<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
 
 // @system(phase=Physics)
 pub fn move_dash<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
-    frame: mycelium.api.SystemFrame, _ids: [mycelium.schema.ComponentId], mut world: W, mut q: Q) {
+    frame: mycelium.api.SystemFrame, mut world: W, mut q: Q) {
     Dashed.each(world,{ event =>
         let pose = mycelium.api.WorldTransform3d.ROWS.get(world,event.actor) ?? mycelium.api.WorldTransform3d {}
         pose.local.position.x += 2.0
@@ -259,8 +258,8 @@ test "dash limit" {
     let game = manifest()
     verify.property(seed: 89, trials: 100) { mut t =>
         let report = mycelium.sim.run_property_tape(mut t, config, game,
-            { i, f, ctx, mut v, mut q =>
-                provide { mycelium.api.EmptySpatial } { run_system(i, f, ctx.ids, mut v, mut q) }
+            { i, f, _ctx, mut v, mut q =>
+                provide { mycelium.api.EmptySpatial } { run_system(i, f, mut v, mut q) }
             },
             { _, sim =>
                 let copy = sim.world.fork()
@@ -302,7 +301,7 @@ Every declaration accepts `slug="my_slug"`. Struct names default to snake case, 
 | `@schema_value` | Nested record with a codec. No standalone manifest slot. |
 | `@tune` | Global tuner row with the tuneable flag. |
 | `@event`, `@intent` | Event or player intent payload. No field tuning. |
-| `@system` | `phase=Gameplay`, `domain=Authority` by default. `before=["other"]` and `after=["other"]` are system slug lists, default `[]`. Use bare enum names. |
+| `@system` | Takes `(frame, mut world, mut q)`. `phase=Gameplay`, `domain=Authority` by default. `before=["other"]` and `after=["other"]` are system slug lists, default `[]`. Use bare enum names. |
 | `@probe` | Optional `description="..."`. Called after each completed tick, starting at step 0 in the [dev shell](../pkg/myce/src/control.blood). Return `.None` to continue or `.Some(ProbeOutcome { ... })` to finish. Supply `passed: bool` and `ticks_run: u64`, optionally `message: str` and `metrics: std.json.Value`. |
 | `@procgen` | Signed `priority` (i32, default 0). See [chunk generation](world-and-content.md). |
 
@@ -395,7 +394,7 @@ Use chunk and local coordinates throughout. Physics reads the last synchronized 
 | `overlap_sphere(center, radius, mask, ignore, mut hits)` | Number of ordered `OverlapHit3d` entries written. |
 | `nav_path(from, to, mut points)` | Number of `WorldPos3d` waypoints written. Zero for no route. Check the last point before treating a full buffer as a complete path. |
 
-Reuse buffers. Overlaps and paths write at most `mycelium.api.MAX_SPATIAL_QUERY_RESULTS` (4,096) entries, bounded by the slice length. Only the returned prefix is valid. Empty slices and invalid inputs return no results. Host scratch grows when a request or resident mesh exceeds its previous capacity. In custom simulation callbacks the third argument is `SystemContext`. Bind `provide { mycelium.world.WorldSpatial(ctx.spatial) }` around `run_system(i, frame, ctx.ids, mut v, mut q)`. For isolated tests without partitions, `mycelium.api.EmptySpatial` returns no hits, false visibility and zero counts.
+Reuse buffers. Overlaps and paths write at most `mycelium.api.MAX_SPATIAL_QUERY_RESULTS` (4,096) entries, bounded by the slice length. Only the returned prefix is valid. Empty slices and invalid inputs return no results. Host scratch grows when a request or resident mesh exceeds its previous capacity. In custom simulation callbacks the third argument is `SystemContext`. Bind `provide { mycelium.world.WorldSpatial(ctx.spatial) }` around `run_system(i, frame, mut v, mut q)`. For isolated tests without partitions, `mycelium.api.EmptySpatial` returns no hits, false visibility and zero counts.
 
 ## Built-in registry
 
