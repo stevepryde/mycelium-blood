@@ -36,11 +36,15 @@ Run from the repository root (`workspace.blood` pins Blood `0.0.25`):
 
 ```sh
 blood check                                     # Type-check & ownership verify workspace
+blood --json check                              # Read diagnostics as JSON
 blood lint                                      # Soundness, style & dead-code lints
+blood test --skip-tag slow                      # Fast loop without compiler and game builds
+blood test --failed                             # Rerun failures from the last Blood test run
 blood test                                      # Run all unit/integration tests
 blood test <package-name>                       # Run one package's tests (e.g. mycelium.ron)
 BLOOD_NO_VERDICT_CACHE=1 blood test <pkg>       # Bypass test verdict cache when debugging
-blood map 'mycelium.*' --sig                    # Inspect exact signatures across packages
+blood map --sig 'mycelium.*'                    # Inspect exact signatures across packages
+blood show --callers mycelium.ecs.World.spawn   # Find direct callers before changing an API
 blood guide list                                # Blood 0.0.25 language/std/ffi/traps reference
 ```
 

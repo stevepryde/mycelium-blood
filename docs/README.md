@@ -56,6 +56,12 @@ myce help
 - **Verify.** `check` covers configuration, world and tape data, assets, package boundaries, Blood checks and lint, and prefab loading. `test` runs Blood tests and replays matching tapes. A filter passes to Blood `-k` and matches tape filenames or names. `audit` selects affected region chunks or an inclusive box of at most 512 chunks, e.g. `myce audit --chunks -1,0,-1..1,0,1`. Use `audit_region` for a running simulation.
 - **Export.** Choose one [release target](world-and-content.md). `help`, `-h` and `--help` print the [command grammar](../pkg/myce/src/main.blood).
 
+## Navigate and debug
+
+From the game root, use `blood map --sig 'game_logic.*'` to inspect signatures and `blood show --callers game_logic.tick_actor` to trace calls to the starter system. Substitute the symbol you are editing.
+
+Use `blood --json check` for structured diagnostics, `blood test --skip-tag slow` for a fast test loop, and `blood test --failed` to rerun failures from the last Blood test run. Run `myce check` and `myce test` for project checks and tape replay.
+
 ## Generated layout
 
 | Path | Owner and use |

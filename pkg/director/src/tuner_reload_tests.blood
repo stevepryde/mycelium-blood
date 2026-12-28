@@ -20,13 +20,13 @@ priv fn stats_manifest(prefix:str,hp:u8,shifted:bool,resource:bool) -> mycelium.
 }
 
 test "tuner component conflict preserves the migrated edit and unrelated staged files until revert" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move tmp)?
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
         let w = mycelium.ecs.World.new(1,60,.Standalone)
         defer mycelium.ecs.World.release(move w)
-        let path = project_path(tmp.path(),"pkg/game_logic/src/stats.blood",true)?
-        let sky = project_path(tmp.path(),"world/tuning/sky.ron",true)?
+        let path = project_path(root,"pkg/game_logic/src/stats.blood",true)?
+        let sky = project_path(root,"world/tuning/sky.ron",true)?
         let prefix = "// @component\npub struct Stats {\n    // @tune(min=0,max=100,step=1)\n    pub hp:u32 = "
         let source = "${prefix}100u32 }"
         std.sys.Fs.write_atomic(path,source)?
@@ -36,7 +36,7 @@ test "tuner component conflict preserves the migrated edit and unrelated staged 
         let cid = w.resolve_id("stats").get()?
         assert w.insert_raw(id,cid,[25,0,0,0])
         let drawer = TunerDrawer {}
-        drawer.discover(tmp.path(),mut w)?
+        drawer.discover(root,mut w)?
         drawer.present_selection(w,.Some(id),["stats.hp"])?
         drawer.adjust(mut w,.Director,0,0.5)?
         scrub(mut w,.Director,"environment3d_tuner.exposure_stops",uint(2))?
@@ -49,7 +49,7 @@ test "tuner component conflict preserves the migrated edit and unrelated staged 
         let external = "${next}30u32 }"
         std.sys.Fs.write_atomic(path,external)?
         let _ = w.apply_module_manifest(stats_manifest(next,30,true,false))?
-        drawer.discover(tmp.path(),mut w)?
+        drawer.discover(root,mut w)?
         assert (try drawer.adjust(mut w,.Director,0,0.9)).is_err()
         drawer.sync_values(w)
         assert drawer.rows[0].dirty && drawer.rows[0].values[0] == 50.0
@@ -67,23 +67,23 @@ test "tuner component conflict preserves the migrated edit and unrelated staged 
 }
 
 test "tuner resource conflict survives rediscovery with a changed default and layout" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move tmp)?
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
         let w = mycelium.ecs.World.new(1,60,.Standalone)
         defer mycelium.ecs.World.release(move w)
-        let path = project_path(tmp.path(),"pkg/game_logic/src/stats.blood",true)?
+        let path = project_path(root,"pkg/game_logic/src/stats.blood",true)?
         let prefix = "// @tune(slug=\"stats\")\npub struct Character {\n    // @tune(min=0,max=100,step=1)\n    pub hp:u32 = "
         std.sys.Fs.write_atomic(path,"${prefix}100u32 }")?
         let _ = w.apply_module_manifest(stats_manifest(prefix,100,false,true))?
         let drawer = TunerDrawer {}
-        drawer.discover(tmp.path(),mut w)?
+        drawer.discover(root,mut w)?
         scrub(mut w,.Director,"stats.hp",uint(50))?
         let next = prefix.replace("Character {","Character { pub rank:u32 = 7u32,")
         let external = "${next}30u32 }"
         std.sys.Fs.write_atomic(path,external)?
         let _ = w.apply_module_manifest(stats_manifest(next,30,true,true))?
-        drawer.discover(tmp.path(),mut w)?
+        drawer.discover(root,mut w)?
         assert (try drawer.commit_tuners(mut w,.Director)).is_err() && std.sys.Fs.read_text(path)? == external
         let pending = drawer.dirty_values(w)
         assert pending.len() == 1 && pending[0].value.as_f64() == .Some(50.0)
@@ -99,27 +99,27 @@ test "tuner resource conflict survives rediscovery with a changed default and la
 }
 
 test "tuner RON conflict keeps dirty values, accepts clean siblings and refuses out of range game writes" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move tmp)?
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
         let w = mycelium.ecs.World.new(1,60,.Standalone)
         defer mycelium.ecs.World.release(move w)
-        let sky = project_path(tmp.path(),"world/tuning/sky.ron",true)?
+        let sky = project_path(root,"world/tuning/sky.ron",true)?
         std.sys.Fs.write_atomic(sky,"(exposure_stops:0.0,bloom_intensity:0.25)")?
         let drawer = TunerDrawer {}
-        drawer.discover(tmp.path(),mut w)?
+        drawer.discover(root,mut w)?
         scrub(mut w,.Director,"environment3d_tuner.exposure_stops",uint(2))?
-        let replacement = project_path(tmp.path(),"world/tuning/night.ron")?
+        let replacement = project_path(root,"world/tuning/night.ron")?
         std.sys.Fs.rename(sky,replacement)?
-        drawer.discover(tmp.path(),mut w)?
+        drawer.discover(root,mut w)?
         assert (try drawer.commit_tuners(mut w,.Director)).is_err()
         assert std.sys.Fs.read_text(replacement)? == "(exposure_stops:0.0,bloom_intensity:0.25)"
         std.sys.Fs.rename(replacement,sky)?
-        drawer.discover(tmp.path(),mut w)?
+        drawer.discover(root,mut w)?
         let external = "(exposure_stops:1.0,bloom_intensity:0.5)"
         std.sys.Fs.write_atomic(sky,external)?
         drawer.refresh(mut w,false)?
-        drawer.discover(tmp.path(),mut w)?
+        drawer.discover(root,mut w)?
         assert (try drawer.commit_tuners(mut w,.Director)).is_err() && std.sys.Fs.read_text(sky)? == external
         let hash = mycelium.schema.fnv1a_64("environment3d_tuner")
         let reg = w.tuners()
@@ -131,7 +131,7 @@ test "tuner RON conflict keeps dirty values, accepts clean siblings and refuses 
         drawer.commit_tuners(mut w,.Director)?
         assert drawer.dirty_values(w).is_empty() && std.sys.Fs.read_text(sky)? == resolved
         std.sys.Fs.write_atomic(sky,"(exposure_stops:2.0,ambient_occlusion_radius:1.0)")?
-        drawer.discover(tmp.path(),mut w)?
+        drawer.discover(root,mut w)?
         scrub(mut w,.Director,"environment3d_tuner.ambient_occlusion_radius",std.json.Value.from_f64(0.01))?
         drawer.commit_tuners(mut w,.Director)?
         drawer.refresh(mut w,true)?
@@ -149,12 +149,12 @@ test "tuner RON conflict keeps dirty values, accepts clean siblings and refuses 
 }
 
 test "tuner component colliding with a resource cannot overwrite or expose its control" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move tmp)?
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
         let w = mycelium.ecs.World.new(1,60,.Standalone)
         defer mycelium.ecs.World.release(move w)
-        let path = project_path(tmp.path(),"pkg/game_logic/src/light.blood",true)?
+        let path = project_path(root,"pkg/game_logic/src/light.blood",true)?
         let prefix = "// @component(slug=\"environment3d_tuner\")\npub struct Light {\n    // @tune(min=0,max=8)\n    pub exposure_stops:f32 = "
         let source = "${prefix}1.0 }"
         std.sys.Fs.write_atomic(path,source)?
@@ -169,7 +169,7 @@ test "tuner component colliding with a resource cannot overwrite or expose its c
         assert w.insert_raw(id,cid,[0,0,128,63])
         let before = w.state_digest()
         let drawer = TunerDrawer {}
-        assert (try drawer.discover(tmp.path(),mut w)).is_err()
+        assert (try drawer.discover(root,mut w)).is_err()
         assert (try drawer.present_selection(w,.Some(id),[key.clone()])).is_err()
         assert (try scrub(mut w,.Director,key,uint(2))).is_err()
         assert w.state_digest() == before && std.sys.Fs.read_text(path)? == source
@@ -177,10 +177,10 @@ test "tuner component colliding with a resource cannot overwrite or expose its c
 }
 
 test "tuner component widening preserves the instance baseline and respects later writes" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move tmp)?
-        let path = project_path(tmp.path(),"pkg/game_logic/src/stats.blood",true)?
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        let path = project_path(root,"pkg/game_logic/src/stats.blood",true)?
         let prefix = "// @component\npub struct Stats {\n    // @tune(min=0,max=100,step=1)\n    pub hp:u32 = "
         let next = prefix.replace("u32","u64")
         let wide = stats_manifest(next,100,false,false)
@@ -196,7 +196,7 @@ test "tuner component widening preserves the instance baseline and respects late
             let other = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
             let cid = w.resolve_id("stats").get()?
             let drawer = TunerDrawer {}
-            drawer.discover(tmp.path(),mut w)?
+            drawer.discover(root,mut w)?
             for entity in [id,other] {
                 assert w.insert_raw(entity,cid,[25,0,0,0])
                 drawer.present_selection(w,.Some(entity),["stats.hp"])?
@@ -204,7 +204,7 @@ test "tuner component widening preserves the instance baseline and respects late
             }
             std.sys.Fs.write_atomic(path,"${next}100u64 }")?
             let _ = w.apply_module_manifest(wide)?
-            drawer.discover(tmp.path(),mut w)?
+            drawer.discover(root,mut w)?
             drawer.sync_values(w)
             assert drawer.rows[0].dirty && drawer.rows[0].values[0] == 50.0
             if commit {

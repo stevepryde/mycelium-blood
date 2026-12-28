@@ -225,6 +225,21 @@ pub fn confirm_bonus<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
     good.get("last_dylib_path")?.encode()
 }
 
+// The temporary game is a different checkout from the invoking T3 thread.
+// Keep the toolchain environment for both the delegated host and later attaches.
+fn dispatch_test_dev(root: str, args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Error } {
+    let env = std.sys.Env.vars()
+    provide { std.sys.Env.Test } {
+        for (key, value) in env {
+            if key != "T3CODE_THREAD_ID" { std.sys.Env.Test.set(key, value) }
+        }
+        dispatch(root, args)?
+    }
+}
+
+@tag("slow")
+@timeout(ms: 360000)
 test "host-only delegation reuses the checkout host and runs a connected standalone until graceful stop" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
@@ -240,11 +255,11 @@ test "host-only delegation reuses the checkout host and runs a connected standal
             defer std.sys.Net.close_quiet(move fd)
             std.sys.Net.local_port(fd)?
         }
-        let _ = dispatch(root, ["dev", "--host-only", "--port", "$port"])?
+        let _ = dispatch_test_dev(root, ["dev", "--host-only", "--port", "$port"])?
         errdefer { let _ = try mycelium.dev.shutdown_session(root) }
         let s = mycelium.dev.read_session(root)?
         assert s.pid != std.sys.Process.pid() && processes(s.mcp_addr)?.len() == 0
-        let _ = dispatch(root, ["dev", "--headless", "--no-open"])?
+        let _ = dispatch_test_dev(root, ["dev", "--headless", "--no-open"])?
         let start = std.sys.Clock.now()
         loop {
             let list = processes(s.mcp_addr)?
@@ -292,7 +307,7 @@ test "host-only delegation reuses the checkout host and runs a connected standal
         let block = stepped.get("content")?.at(0)?.get("text")?
         let ticks = std.json.Value.parse(block.as_str() ?? "")?
         assert ticks.get("ticks_run")?.as_u64() == .Some(3) && ticks.get("faulted")? == .Bool(false)
-        let output = dispatch(root, ["dev", "--web", "--no-open"])?
+        let output = dispatch_test_dev(root, ["dev", "--web", "--no-open"])?
         let browser = std.sys.command("node")
         browser.cwd = root.clone()
         browser.args = ["--input-type=module","-e",DEV_BROWSER.clone(),output.split("\n")[1].clone(),TEST_HDR_SHADER.clone()]
