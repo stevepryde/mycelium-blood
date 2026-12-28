@@ -511,3 +511,68 @@ test "same-offset tuner rename rejects commit and refresh without losing pending
         assert std.sys.Fs.read_text(path)? == source.replace("100u32","42u32")
     }
 }
+
+test "first rewind tick queries keyframe colliders before moving them" {
+    let s = mycelium.sim.Simulation.new(1,60,.Standalone,16.0)
+    defer s.release()
+    let _ = s.apply_module_manifest(mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"move"}]})?
+    let floor = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    let actor = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    s.world.visit({ mut v,mut q =>
+        for id in [floor,actor] {
+            let y = if id == actor { 3.0f32 } else { 1.0f32 }
+            mycelium.api.WorldTransform3d.ROWS.insert(v,mut q,id,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(2.0,y,2.0)})
+            mycelium.api.Collider3d.ROWS.insert(v,mut q,id,mycelium.api.Collider3d {})
+        }
+    })
+    record_history(mut s)
+    for _ in 0..2 {
+        s.step_tick({ _,_,_,mut v,mut q =>
+            for id in [floor,actor] {
+                let .Some(t) = mycelium.api.WorldTransform3d.ROWS.get(v,id) else { assert false; return }
+                t.local.position.x += 3.0
+                mycelium.api.WorldTransform3d.ROWS.insert(v,mut q,id,t)
+            }
+        })
+    }
+    let .Some(ring) = s.recording else { assert false; return }
+    let calls = 0u64
+    let p = reconstruct(s,ring,1,{ _,_,ctx,mut v,mut q =>
+        calls += 1
+        provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+            let origin = mycelium.api.WorldPos3d {local:math.Vec3.new(2.0,5.0,2.0)}
+            let mask = mycelium.api.LAYER_ALL
+            assert mycelium.api.Spatial.raycast3d(origin,math.Vec3.NEG_Y,5.0,mask,.None) is .Some(hit) && hit.entity == .Some(actor)
+            assert mycelium.api.Spatial.ground_under(origin,5.0,mask,.Some(actor)) is .Some(g) && g.entity == .Some(floor)
+            assert mycelium.api.Spatial.raycast3d(origin.add_offset(math.Vec3.X.scale(6.0),16.0),math.Vec3.NEG_Y,5.0,mask,.None).is_none()
+        }
+        for id in [floor,actor] {
+            let .Some(t) = mycelium.api.WorldTransform3d.ROWS.get(v,id) else { assert false; return }
+            t.local.position.x += 3.0
+            mycelium.api.WorldTransform3d.ROWS.insert(v,mut q,id,t)
+        }
+    })?
+    defer p.release()
+    assert calls == 1 && p.world().tick() == 1
+}
+
+test "AgentView include_hud retains the anchored sprite for offscreen layout" {
+    let s = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+    defer s.release()
+    let id = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    s.world.visit({ mut v,mut q =>
+        mycelium.api.Transform2d.ROWS.insert(v,mut q,id,mycelium.api.Transform2d {})
+        mycelium.api.Sprite2d.ROWS.insert(v,mut q,id,mycelium.api.Sprite2d {screen_space:true})
+        mycelium.api.HudAnchor2d.ROWS.insert(v,mut q,id,mycelium.api.HudAnchor2d {anchor:mycelium.api.HudAnchor2d.CENTER})
+    })
+    for include_hud in [false,true] {
+        let r = ViewRequest {camera:mycelium.render.gpu.Camera3d {},width:320,height:180,include_hud}
+        let _ = capture_still(mut s,r,true,{ _,_,_,_ => true },{ frame,_,_ =>
+            let .Some(f) = frame.scene else { return .Err(invalid("no capture scene")) }
+            if include_hud {
+                assert f.sprites.len() == 1 && f.sprites[0].anchor is .Some(hud) && hud.anchor == mycelium.api.HudAnchor2d.CENTER
+            } else { assert f.sprites.is_empty() }
+            .Ok(Readback {rgba:[]})
+        })?
+    }
+}

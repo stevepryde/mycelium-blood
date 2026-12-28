@@ -109,7 +109,7 @@ fn DevSession.report_shaders(mut s:DevSession) {
     }
 }
 
-pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessage,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessage,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,capture: (mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     needs { std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native } {
@@ -213,7 +213,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
 // Closing its input without a replay cancels the reservation on error or a
 // zero-tick stop. Only the host runs the tactical controller.
 priv fn DevSession.sequence_clip(mut s:DevSession,id:u64,target:str,request:mycelium.director.Request,
-    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
     needs { mycelium.loader.Native } {
     s.pool.expire(request.now_seconds)
     let .Some(sender) = s.reserve_sequence(id,target) else { return }
@@ -230,16 +230,16 @@ priv fn DevSession.sequence_clip(mut s:DevSession,id:u64,target:str,request:myce
 }
 priv fn live_sequence(mut sim:mycelium.sim.Simulation,d:mycelium.director.Director,mut loader:mycelium.loader.LogicLoader,
     mut outgoing:Vec<mycelium.protocol.GameMessage>,request:mycelium.director.Request,
-    run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
     -> mycelium.director.SequenceReplay needs { mycelium.loader.Native } fails { mycelium.director.Error } {
     if !loader.is_loaded() { return request.record_live_sequence(mut sim,d,run)? }
-    request.record_live_sequence(mut sim,d,{ i,f,_,mut v,mut q =>
-        if loaded_step(mut loader,i,f,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
+    request.record_live_sequence(mut sim,d,{ i,f,ctx,mut v,mut q =>
+        if provide { mycelium.world.WorldSpatial(ctx.spatial) } { loaded_step(mut loader,i,f,mut v,mut q) } is .Some(msg) { outgoing.push(move msg) }
     })?
 }
 priv fn dispatch(mut tools: mycelium.director.ToolDispatcher,mut sim: mycelium.sim.Simulation,assets:mycelium.render.AssetSource,mut pool: mycelium.director.ForkPool,
     mut d: mycelium.director.Director,mut drawer: mycelium.director.TunerDrawer,mut loader: mycelium.loader.LogicLoader,
-    mut outgoing:Vec<mycelium.protocol.GameMessage>,request: mycelium.director.Request,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,
+    mut outgoing:Vec<mycelium.protocol.GameMessage>,request: mycelium.director.Request,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,capture: (mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process,mycelium.loader.Native } {
     if !loader.is_loaded() { return tools.dispatch(mut sim,mut pool,mut d,mut drawer,assets,request,run,probe,generate,{ world,r,mut pixels => capture(world,r,assets,mut pixels) }) }
@@ -252,8 +252,8 @@ priv fn dispatch(mut tools: mycelium.director.ToolDispatcher,mut sim: mycelium.s
         let restored = std.sync.Mutex.into_inner(move shared)
         mycelium.loader.LogicLoader.release(std.mem.replace(mut loader,move restored))
     }
-    tools.dispatch(mut sim,mut pool,mut d,mut drawer,assets,request,{ i,f,_,mut v,mut q =>
-        hot_system(shared,faults,i,f,mut v,mut q)
+    tools.dispatch(mut sim,mut pool,mut d,mut drawer,assets,request,{ i,f,ctx,mut v,mut q =>
+        hot_system(ctx,shared,faults,i,f,mut v,mut q)
     },{ mut sim,index,tick =>
 
         hot_probe(shared,faults,mut sim,index,tick)
@@ -261,7 +261,7 @@ priv fn dispatch(mut tools: mycelium.director.ToolDispatcher,mut sim: mycelium.s
         shared.with { active => generate_meshes(active,generate,i,ctx,seed,mut out) }
     },{ world,r,mut pixels => capture(world,r,assets,mut pixels) })
 }
-pub fn DevSession.pump(mut s: DevSession,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,
+pub fn DevSession.pump(mut s: DevSession,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>,
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,capture: (mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     needs { std.sys.Net,std.sys.Random,std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native }
     fails { std.sys.IoError } {
@@ -290,14 +290,25 @@ pub fn DevSession.pump(mut s: DevSession,run: (u64,mycelium.api.SystemFrame,[myc
 }
 
 
-priv fn hot_system(shared:std.sync.Mutex<mycelium.loader.LogicLoader>,faults:std.sync.Mutex<Vec<mycelium.protocol.GameMessage>>,i:u64,f:mycelium.api.SystemFrame,
+/// Tick, network and replay drivers all use the current simulation's partition.
+pub fn run_loaded_system(mut loader:mycelium.loader.LogicLoader,i:u64,f:mycelium.api.SystemFrame,
+    ctx:mycelium.sim.SystemContext,mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer)
+    needs { mycelium.loader.Native } {
+    provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+        if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
+    }
+}
+
+priv fn hot_system(ctx:mycelium.sim.SystemContext,shared:std.sync.Mutex<mycelium.loader.LogicLoader>,faults:std.sync.Mutex<Vec<mycelium.protocol.GameMessage>>,i:u64,f:mycelium.api.SystemFrame,
     mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) needs { mycelium.loader.Native } {
-    shared.with { mut active =>
-        if loaded_step(mut active,i,f,mut v,mut q) is .Some(msg) { faults.with { mut out => out.push(move msg) } }
+    provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+        shared.with { mut active =>
+            if loaded_step(mut active,i,f,mut v,mut q) is .Some(msg) { faults.with { mut out => out.push(move msg) } }
+        }
     }
 }
 priv fn loaded_step(mut active:mycelium.loader.LogicLoader,i:u64,f:mycelium.api.SystemFrame,
-    mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) -> Option<mycelium.protocol.GameMessage> needs { mycelium.loader.Native } {
+    mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) -> Option<mycelium.protocol.GameMessage> needs { mycelium.loader.Native, mycelium.api.Spatial } {
     if active.run_system(i,f,mut v,mut q) == .Ok { return .None }
     v.abort_system()
     if active.last_fault() is .Some(fault) {
@@ -310,7 +321,8 @@ priv fn hot_probe(shared:std.sync.Mutex<mycelium.loader.LogicLoader>,faults:std.
         let frame = mycelium.api.SystemFrame { tick:sim.world.tick(),fixed_dt:1.0/sim.world.tick_hz().to_f32(),
             chunk_size:sim.world.chunk_size(),role:sim.world.role(),phase:.Gameplay,system_index:index.to_u32(),lane:0 }
         shared.with { mut active =>
-            match try active.step_probe(mut sim.world,index,tick-1,frame) {
+            let spatial = mycelium.world.SpatialView { physics:sim.physics,nav:sim.nav,scratch:sim.spatial_scratch }
+            match provide { mycelium.world.WorldSpatial(spatial) } { try active.step_probe(mut sim.world,index,tick-1,frame) } {
                 .Ok(value) => move value,
                 .Err(e) => {
                     if e is .Trapped { message,.. } {

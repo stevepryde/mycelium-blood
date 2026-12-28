@@ -43,7 +43,7 @@ fn visit_dynamic(p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord, lo: mat
 fn intersects_tile(lo: math.Vec3, hi: math.Vec3, size: f32) -> bool {
     lo.x <= size && lo.y <= size && lo.z <= size && hi.x >= 0.0 && hi.y >= 0.0 && hi.z >= 0.0
 }
-fn chunk_candidates(w: LocalWorld, d: ChunkPhysicsData, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3, visit: (sgl.physics.Collider<math.Vec3>, ColliderOwner, mycelium.schema.ChunkCoord) -> ()) fails { sgl.physics.Unanswered } {
+fn static_chunk_candidates(w: LocalWorld, d: ChunkPhysicsData, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3, visit: (sgl.physics.Collider<math.Vec3>, ColliderOwner, mycelium.schema.ChunkCoord) -> ()) fails { sgl.physics.Unanswered } {
     let p = w.p
     let offset = mycelium.api.WorldPos3d { chunk: d.chunk }.relative_to(w.base, p.chunk_size)
     let a = lo.sub(offset)
@@ -56,10 +56,18 @@ fn chunk_candidates(w: LocalWorld, d: ChunkPhysicsData, lo: math.Vec3, hi: math.
             if !ignores(w, owner) { visit(sgl.physics.Collider { position: c.position.add(offset), ..c }, owner, d.chunk) }
         }?
     }
+}
+fn dynamic_chunk_candidates(w: LocalWorld, chunk: mycelium.schema.ChunkCoord, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3, visit: (sgl.physics.Collider<math.Vec3>, ColliderOwner, mycelium.schema.ChunkCoord) -> ()) {
+    let p = w.p
+    let offset = mycelium.api.WorldPos3d { chunk }.relative_to(w.base, p.chunk_size)
+    let a = lo.sub(offset)
+    let b = hi.sub(offset)
+    let lower = a.min(a.add(delta))
+    let upper = b.max(b.add(delta))
     if intersects_tile(lower.sub(p.padding), upper.add(p.padding), p.chunk_size) {
-        visit_dynamic(p, d.chunk, lower, upper) { body =>
+        visit_dynamic(p, chunk, lower, upper) { body =>
             if !ignores(w, body.owner) {
-                visit(sgl.physics.Collider { position: body.collider.position.add(offset), ..body.collider }, body.owner, d.chunk)
+                visit(sgl.physics.Collider { position: body.collider.position.add(offset), ..body.collider }, body.owner, chunk)
             }
         }
     }
@@ -76,14 +84,37 @@ fn candidates(w: LocalWorld, lo: math.Vec3, hi: math.Vec3, delta: math.Vec3, vis
     let volume = (b.x.to_f64() - a.x.to_f64() + 1.0) * (b.y.to_f64() - a.y.to_f64() + 1.0) *
         (b.z.to_f64() - a.z.to_f64() + 1.0)
     if volume > p.chunks.len().to_f64() {
-        for d in p.chunks { chunk_candidates(w, d, lo, hi, delta, visit)? }
-        return
+        for d in p.chunks { static_chunk_candidates(w, d, lo, hi, delta, visit)? }
+    } else {
+        for z in a.z.to_i64()..=b.z.to_i64() {
+            for y in a.y.to_i64()..=b.y.to_i64() {
+                for x in a.x.to_i64()..=b.x.to_i64() {
+                    let key = mycelium.schema.ChunkCoord.new(x.to_i32(), y.to_i32(), z.to_i32())
+                    if p.residents.lookup(key) is .Some(i) { static_chunk_candidates(w, p.chunks[i], lo, hi, delta, visit)? }
+                }
+            }
+        }
     }
-    for z in a.z.to_i64()..=b.z.to_i64() {
-        for y in a.y.to_i64()..=b.y.to_i64() {
-            for x in a.x.to_i64()..=b.x.to_i64() {
-                let key = mycelium.schema.ChunkCoord.new(x.to_i32(), y.to_i32(), z.to_i32())
-                if p.residents.lookup(key) is .Some(i) { chunk_candidates(w, p.chunks[i], lo, hi, delta, visit)? }
+    if p.bodies.is_empty() { return }
+    if volume > p.bodies.len().to_f64() {
+        for body in p.bodies {
+            if ignores(w, body.owner) { continue }
+            let offset = mycelium.api.WorldPos3d { chunk: body.chunk }.relative_to(w.base, p.chunk_size)
+            let c = sgl.physics.Collider { position: body.collider.position.add(offset), ..body.collider }
+            let h = c.shape.half_extents()
+            let clo = c.position.sub(h)
+            let chi = c.position.add(h)
+            if clo.x <= high.x && clo.y <= high.y && clo.z <= high.z && chi.x >= low.x && chi.y >= low.y && chi.z >= low.z {
+                visit(c, body.owner, body.chunk)
+            }
+        }
+    } else {
+        for z in a.z.to_i64()..=b.z.to_i64() {
+            for y in a.y.to_i64()..=b.y.to_i64() {
+                for x in a.x.to_i64()..=b.x.to_i64() {
+                    let key = mycelium.schema.ChunkCoord.new(x.to_i32(), y.to_i32(), z.to_i32())
+                    dynamic_chunk_candidates(w, key, lo, hi, delta, visit)
+                }
             }
         }
     }

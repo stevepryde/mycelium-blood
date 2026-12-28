@@ -555,3 +555,41 @@ test "Runtime snapshot replay matches Runtime.step_once for moving entities" {
         { _, _, _, mut _v, mut _q => {} })?
     assert report.verified_checkpoints == 1 && report.final_digest == rt.state_digest()
 }
+
+test "snapshot simulation replay hits the restored actor on its first gameplay tick" {
+    let sim = mycelium.sim.Simulation.new(1,60,.Standalone,16.0)
+    defer sim.release()
+    let _ = sim.apply_module_manifest(game())?
+    sim.step_tick({ _,_,_,mut v,mut q =>
+        for flags in [mycelium.schema.EntityFlags.DEFAULT_STATIC,mycelium.schema.EntityFlags.DEFAULT_ACTOR] {
+            let id = q.spawn(flags)
+            let y = if flags == mycelium.schema.EntityFlags.DEFAULT_STATIC { 1.0f32 } else { 3.0f32 }
+            mycelium.api.WorldTransform3d.ROWS.insert(v,mut q,id,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(4.0,y,4.0)})
+            mycelium.api.Collider3d.ROWS.insert(v,mut q,id,mycelium.api.Collider3d {})
+        }
+    })
+    let base = sim.world.snapshot()
+    defer base.release()
+    let origin = mycelium.api.WorldPos3d {local:math.Vec3.new(4.0,5.0,4.0)}
+    let actor:Option<mycelium.schema.EntityId> = .None
+    sim.step_tick({ _,_,ctx,_,mut q =>
+        provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+            if mycelium.api.Spatial.raycast3d(origin,math.Vec3.NEG_Y,2.0,1,.None) is .Some(hit) && hit.entity is .Some(id) {
+                actor = .Some(id)
+                q.despawn(id)
+            }
+        }
+    })
+    assert actor.is_some()
+    let text = r#"(name:"hit",base_snapshot:Some("scene.snap"),world_seed:1,
+        tick_hz:60,start_tick:1,total_ticks:1,inputs:[],checkpoints:[])"#
+    let report = replay_simulation_tape_from_snapshot(text,base,RuntimeManifest {chunk_size:16},.Standalone,true,
+        { _,_,ctx,_,mut q =>
+            provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+                let .Some(hit) = mycelium.api.Spatial.raycast3d(origin,math.Vec3.NEG_Y,2.0,1,.None) else { assert false; return }
+                assert hit.entity == actor
+                if hit.entity is .Some(id) { q.despawn(id) }
+            }
+        })?
+    assert report.final_digest == sim.world.state_digest()
+}

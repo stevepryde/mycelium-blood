@@ -50,9 +50,11 @@
   - A rider's velocity is relative to its platform. On an unobstructed departure, add the platform's linear and tangential velocity once.
 - **PHYS-5 — Hybrid 3D Picking.** `SpatialQuery.pick_ray` combines `sgl.physics` triangle/heightfield/hull ray tests with primitive/hitbox/trigger span tests, returning the nearest hit ordered by `t` and `EntityId`.
 
+- **PHYS-6 — In-logic queries (D-49).** Systems and probes borrow the current partition and tiled navigation mesh through `mycelium.api.Spatial`. Raycasts include matching sensors. Ground and visibility use solids. Ignore filters take full entity IDs. Overlap and path calls return the length of the deterministic prefix written, capped at the smaller of the slice length and `MAX_SPATIAL_QUERY_RESULTS` (4,096). Empty slices return zero. Non-finite coordinates, zero ray directions and negative or non-finite ranges yield no hit, false visibility or zero results. Each simulation owns reusable query scratch, independent of snapshots and forks. No query streams a chunk or mutates gameplay state.
+
 ## Tiled NavMesh & Spatial AI Queries
 
-- **NAV-1 — Automatic Off-Thread Tiled NavMesh (`D-19`).** During chunk `MeshingAndNavBaking`, `mycelium.world` extracts walkable polygons from chunk `TriangleSet`, `HeightField`, and static `ColliderSet` (with 1-voxel border overlap) parameterized by project `NavAgentProfile`s matching `Mover3d` metrics.
+- **NAV-1 — Automatic Off-Thread Tiled NavMesh (`D-19`).** During chunk `MeshingAndNavBaking`, `mycelium.world` extracts walkable polygons from chunk `TriangleSet`, `HeightField`, and static `ColliderSet` (with 1-voxel border overlap) parameterized by project `NavAgentProfile`s matching `Mover3d` metrics. For runtime ECS colliders the simulation synchronizes affected tiles at static admission, replacement and eviction. It includes floors ending on the lower boundary of a resident tile. Restored and predicted ticks refresh hierarchy, static geometry and dynamic bodies before gameplay dispatch.
 - **NAV-2 — Dynamic Obstacle Cutting & Tile Stitching.** Resident chunks and dynamic blockers (`Door`, barricade) stitch portal edges to cardinal neighbors in `<0.5 ms` without rebuilding neighbor tiles.
 - **NAV-3 — Hierarchical Pathfinding & Crowd Steering.** `NavQuery` exposes zero-steady-state-alloc `nav_find_path` (chunk-portal HPA\* + funnel string-pulling into caller slices), `nav_closest_point`, `nav_is_reachable`, `connected_islands` (for `audit_region`), and `NavAgent3d` steering with soft crowd separation.
 

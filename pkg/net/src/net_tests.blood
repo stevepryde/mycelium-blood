@@ -338,3 +338,48 @@ fn floor_chunk(mut s: mycelium.sim.Simulation, chunk: mycelium.schema.ChunkCoord
         math.Vec3.new(8.0, 0.5, 8.0)))
     s.physics.admit_chunk(chunk, move data)
 }
+
+test "joined prediction sees the replicated floor and corrected avatar before replay" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let m = mycelium.api.ModuleManifest {systems:[mycelium.api.SystemDescriptor {slug:"sense",domain:.Predicted}]}
+    let _ = s.sim.apply_module_manifest(m)?
+    let _ = c.sim.apply_module_manifest(m)?
+    let floor = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    let row = [0u8;64]
+    mycelium.api.Collider3d {half_extents:math.Vec3.new(7.0,0.5,7.0)}.write_bytes(mut row)
+    store(mut s.sim.world,floor,"collider3d",row)
+    set_pose(mut s.sim.world,floor,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(8.0,0.5,8.0)})
+    for t in 0..6 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let avatar = s.avatar(1).get()?
+    let local = c.avatar().get()?
+    mycelium.api.Collider3d {layers:mycelium.api.LAYER_ACTOR}.write_bytes(mut row)
+    store(mut s.sim.world,avatar,"collider3d",row)
+    let predicted = false
+    let corrected = false
+    for t in 6..24 {
+        if t == 6 || t == 14 {
+            let x = if t == 6 { 3.0f32 } else { 9.0f32 }
+            set_pose(mut s.sim.world,avatar,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(x,3.0,4.0)})
+        }
+        s.poll_and_step(mut server,t,{ _,_,_,_,_ => })
+        c.poll_and_step(mut client,t+1,PlayerInputFrame {},{ _,frame,ctx,mut v,_ =>
+            let .Some(pose) = mycelium.api.WorldTransform3d.ROWS.get(v,local) else { return }
+            let x = pose.local.position.x
+            if x < 2.0 { return }
+            provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+                let origin = mycelium.api.WorldPos3d {local:math.Vec3.new(x,6.0,4.0)}
+                assert mycelium.api.Spatial.ground_under(origin,6.0,mycelium.api.LAYER_WORLD_SOLID,.None) is .Some(g) && (g.distance-5.0).abs() < 0.001
+                assert mycelium.api.Spatial.raycast3d(origin,math.Vec3.NEG_Y,4.0,mycelium.api.LAYER_ACTOR,.None) is .Some(h) && h.entity == .Some(local)
+                if !frame.is_prediction_step && x < 4.0 { predicted = true }
+                if frame.is_prediction_step && x > 8.0 { corrected = true }
+            }
+        })
+    }
+    assert predicted && corrected
+}

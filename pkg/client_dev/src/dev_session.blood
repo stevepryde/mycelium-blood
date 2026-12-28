@@ -72,7 +72,7 @@ pub fn DevSession.leave_preview(mut s: DevSession) {
     if s.preview.take() is .Some(p) { mycelium.director.HistoryPreview.release(move p) }
     if s.director.mode == .HistoryPreview { s.director.mode = .Director; s.invalidate_observation(); s.picking = .None; s.focus_dirty = true }
 }
-pub fn DevSession.scrub_history(mut s: DevSession,tick: u64,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) fails { mycelium.director.Error } {
+pub fn DevSession.scrub_history(mut s: DevSession,tick: u64,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) fails { mycelium.director.Error } {
     if s.director.mode == .Playing { fail error("enter Director first") }
     let .Some(ring) = s.session.sim.recording else { fail error("no recording") }
     let p = mycelium.director.reconstruct(s.session.sim,ring,tick,run)?
@@ -173,7 +173,7 @@ priv fn DevSession.key_action(mut s:DevSession,k:mycelium.schema.KeyToken,down:b
     }
     .Ignore
 }
-priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
     -> mycelium.director.Action needs { std.sys.Fs,sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.director.Error } {
     if e is .Focus {focused} {
         if !focused { s.discard_game_input() }
@@ -283,14 +283,14 @@ priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycel
     .Ignore
 }
 pub fn DevSession.step_frame(mut s: DevSession,events: [mycelium.client.Event],pad: Option<view sgl.input.Gamepad>,
-    chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),network:bool = false)
+    chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),network:bool = false)
     -> mycelium.client.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Fs,std.sys.Clock } fails { mycelium.director.Error } {
     s.capture_enabled = false
     defer { s.capture_enabled = true }
     s.step_with_capture(events,pad,chunks,frame,run,network,{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("No capture source")) })?
 }
 pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.Event],pad: Option<view sgl.input.Gamepad>,
-    chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),network:bool,
+    chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),network:bool,
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     capture:(mycelium.render.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     -> mycelium.client.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Fs,std.sys.Clock } fails { mycelium.director.Error } {
@@ -396,7 +396,7 @@ priv fn present_game(mut session:mycelium.client.Session,loader:mycelium.loader.
 priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.LogicLoader,mut d: mycelium.director.Director,
     mut preview: Option<mycelium.director.HistoryPreview>,mut history: mycelium.render.gpu.Presentation,
     events: [mycelium.client.Event],pad: Option<view sgl.input.Gamepad>,chunks: [mycelium.api.ChunkVisualMesh],
-    frame: mycelium.client.Frame,dt:f64,network:bool,mut interactive: bool,run: (u64,mycelium.api.SystemFrame,[mycelium.schema.ComponentId],mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    frame: mycelium.client.Frame,dt:f64,network:bool,mut interactive: bool,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> mycelium.client.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.director.Error } {
     interactive = d.mode != .Playing && !session.is_loading()
@@ -406,7 +406,7 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
         if !network {
             let step = try session.advance_frame(frame.dt_seconds,{ i,f,ids,mut v,mut q =>
                 if loader.is_loaded() {
-                    if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
+                    run_loaded_system(mut loader,i,f,ids,mut v,mut q)
                 } else { run(i,f,ids,mut v,mut q) }
             })
             if session.sim.faulted { return .SkippedOccluded }
@@ -421,7 +421,7 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
     if !d.paused && !network && d.mode != .HistoryPreview {
         let result = try session.advance_frame(frame.dt_seconds,{ i,f,ids,mut v,mut q =>
             if loader.is_loaded() {
-                if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
+                run_loaded_system(mut loader,i,f,ids,mut v,mut q)
             } else { run(i,f,ids,mut v,mut q) }
         })
         if result.is_err() { fail error("director tick failed") }

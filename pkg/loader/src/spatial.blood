@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.loader
+
+fn spatial_call(mut reg: Registration, op: mycelium.api.HostOp, a: u64, b: u64,
+    src: [u8], mut dst: [u8]) -> mycelium.api.AbiHostResult needs { mycelium.api.Spatial } {
+    let ignore = mycelium.schema.EntityId.from_raw(a)
+    let second = mycelium.schema.EntityId.from_raw(b)
+    if src.len() != 56 || (a != 0 && ignore.is_none()) || (b != 0 && second.is_none()) { return reply(.BadArg) }
+    let r = mycelium.api.SpatialRequest.read_bytes(src)
+    if op == .LineOfSight {
+        if !r.origin.local.is_finite() || !r.target.local.is_finite() { return boolean(false) }
+        return boolean(mycelium.api.Spatial.line_of_sight(r.origin, r.target, r.mask, ignore, second))
+    }
+    if op == .OverlapSphere {
+        if dst.len() % 21 != 0 { return reply(.BadArg) }
+        let cap = std.num.min(dst.len() / 21, mycelium.api.MAX_SPATIAL_QUERY_RESULTS)
+        if cap == 0 || !r.origin.valid_range(r.distance) { return reply(.Ok) }
+        if reg.hits.len() < cap { reg.hits.reserve(cap - reg.hits.len()) }
+        while reg.hits.len() < cap { reg.hits.push(mycelium.api.OverlapHit3d {}) }
+        let n = mycelium.api.Spatial.overlap_sphere(r.origin, r.distance, r.mask, ignore, mut reg.hits[..cap])
+        for i in 0..n { reg.hits[i].write_bytes(mut dst[i*21..]) }
+        return sized(n*21, dst.len())
+    }
+    if op == .NavPath {
+        if dst.len() % 24 != 0 { return reply(.BadArg) }
+        let cap = std.num.min(dst.len() / 24, mycelium.api.MAX_SPATIAL_QUERY_RESULTS)
+        if cap == 0 || !r.origin.local.is_finite() || !r.target.local.is_finite() { return reply(.Ok) }
+        if reg.path.len() < cap { reg.path.reserve(cap - reg.path.len()) }
+        while reg.path.len() < cap { reg.path.push(mycelium.api.WorldPos3d {}) }
+        let n = mycelium.api.Spatial.nav_path(r.origin, r.target, mut reg.path[..cap])
+        for i in 0..n { reg.path[i].write_bytes(mut dst[i*24..]) }
+        return sized(n*24, dst.len())
+    }
+    if !r.origin.valid_range(r.distance) || (op == .Raycast3d && !r.origin.valid_ray(r.target.local, r.distance)) { return reply(.Ok) }
+    if dst.len() < 64 { return sized(64, dst.len()) }
+    if op == .Raycast3d {
+        let .Some(h) = mycelium.api.Spatial.raycast3d(r.origin, r.target.local, r.distance, r.mask, ignore) else { return reply(.Ok) }
+        mycelium.api.GroundHit3d { entity:h.entity, collider_id:h.collider_id, distance:h.distance,
+            point:h.point, normal:h.normal, lineage:h.lineage, material_id:0 }.write_bytes(mut dst)
+    } else {
+        let .Some(h) = mycelium.api.Spatial.ground_under(r.origin, r.distance, r.mask, ignore) else { return reply(.Ok) }
+        h.write_bytes(mut dst)
+    }
+    sized(64, dst.len())
+}

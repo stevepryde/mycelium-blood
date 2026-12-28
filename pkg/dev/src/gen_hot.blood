@@ -214,6 +214,59 @@ fn serve(bridge:std.ffi.Ptr<u8>,port:Port) needs { Bridge } {
         if port.replies.send(move req).is_err() { break }
     }
 }
+fn spatial_request(port:Port,op:mycelium.api.HostOp,r:mycelium.api.SpatialRequest,
+    a:Option<mycelium.schema.EntityId>,b:Option<mycelium.schema.EntityId>,mut dst:[u8]) -> mycelium.api.AbiHostResult {
+    let src = [0u8;56]
+    r.write_bytes(mut src)
+    let reply = call(port,op,mycelium.api.spatial_entity(a),mycelium.api.spatial_entity(b),src,mut dst)
+    assert reply.status == .Ok && reply.out_len <= dst.len()
+    reply
+}
+layer HotSpatial(port:Port): mycelium.api.Spatial {
+    fn raycast3d(origin:mycelium.api.WorldPos3d,dir:math.Vec3,max_dist:f32,layer_mask:u32,ignore:Option<mycelium.schema.EntityId>) -> Option<mycelium.api.RayHit3d> {
+        if !origin.valid_ray(dir, max_dist) { return .None }
+        let dst = [0u8;64]
+        let r = mycelium.api.SpatialRequest { origin,target:mycelium.api.WorldPos3d {local:dir},distance:max_dist,mask:layer_mask }
+        if spatial_request(port,.Raycast3d,r,ignore,.None,mut dst).out_len == 0 { return .None }
+        let h = mycelium.api.GroundHit3d.read_bytes(dst)
+        .Some(mycelium.api.RayHit3d { entity:h.entity,collider_id:h.collider_id,point:h.point,distance:h.distance,normal:h.normal,lineage:h.lineage })
+    }
+    fn ground_under(origin:mycelium.api.WorldPos3d,max_dist:f32,layer_mask:u32,ignore:Option<mycelium.schema.EntityId>) -> Option<mycelium.api.GroundHit3d> {
+        if !origin.valid_range(max_dist) { return .None }
+        let dst = [0u8;64]
+        let r = mycelium.api.SpatialRequest { origin,distance:max_dist,mask:layer_mask }
+        if spatial_request(port,.GroundUnder,r,ignore,.None,mut dst).out_len == 0 { return .None }
+        .Some(mycelium.api.GroundHit3d.read_bytes(dst))
+    }
+    fn line_of_sight(from:mycelium.api.WorldPos3d,to:mycelium.api.WorldPos3d,layer_mask:u32,ignore_a:Option<mycelium.schema.EntityId>,ignore_b:Option<mycelium.schema.EntityId>) -> bool {
+        if !from.local.is_finite() || !to.local.is_finite() { return false }
+        let dst:[u8;0] = []
+        let r = mycelium.api.SpatialRequest { origin:from,target:to,mask:layer_mask }
+        spatial_request(port,.LineOfSight,r,ignore_a,ignore_b,mut dst).value0 != 0
+    }
+    fn overlap_sphere(center:mycelium.api.WorldPos3d,radius:f32,layer_mask:u32,ignore:Option<mycelium.schema.EntityId>,mut out:[mycelium.api.OverlapHit3d]) -> u64 {
+        if out.is_empty() || !center.valid_range(radius) { return 0 }
+        let cap = std.num.min(out.len(), mycelium.api.MAX_SPATIAL_QUERY_RESULTS)
+        let rows = port.borrow_rows()
+        defer port.recycle(move rows)
+        rows.data.resize_u8(cap*21,0)
+        let r = mycelium.api.SpatialRequest { origin:center,distance:radius,mask:layer_mask }
+        let n = spatial_request(port,.OverlapSphere,r,ignore,.None,mut rows.data).out_len/21
+        for i in 0..n { out[i] = mycelium.api.OverlapHit3d.read_bytes(rows.data[i*21..]) }
+        n
+    }
+    fn nav_path(from:mycelium.api.WorldPos3d,to:mycelium.api.WorldPos3d,mut out:[mycelium.api.WorldPos3d]) -> u64 {
+        if out.is_empty() || !from.local.is_finite() || !to.local.is_finite() { return 0 }
+        let cap = std.num.min(out.len(), mycelium.api.MAX_SPATIAL_QUERY_RESULTS)
+        let rows = port.borrow_rows()
+        defer port.recycle(move rows)
+        rows.data.resize_u8(cap*24,0)
+        let r = mycelium.api.SpatialRequest { origin:from,target:to }
+        let n = spatial_request(port,.NavPath,r,.None,.None,mut rows.data).out_len/24
+        for i in 0..n { out[i] = mycelium.api.WorldPos3d.read_bytes(rows.data[i*24..]) }
+        n
+    }
+}
 fn send(b:Port,op:mycelium.api.HostOp,a:u64,b0:u64,src:[u8]) -> mycelium.api.AbiHostResult {
     let empty:[u8;0] = []
     call(b,op,a,b0,src,mut empty)
@@ -430,24 +483,33 @@ impl mycelium.api.CommandQueue for HotCommandQueue {
     fn request_scene_load(mut q:HotCommandQueue) { let _ = q.command(.RequestSceneLoad,0,0,[]) }
 }
 
+// Bind the service inside the worker's synchronous call. A fork must not
+// capture a layer holding borrowed channel state.
+fn run_logic(port:Port,arena:Arena,index:u64,step:u64,frame:mycelium.api.SystemFrame,
+    ids:[mycelium.schema.ComponentId],probe:bool) {
+    let w = HotWorldView { bridge:port,arena,presentation:!probe && game_logic.presentation_system(index) }
+    let q = HotCommandQueue { bridge:port }
+    provide { HotSpatial(port) } {
+        if !probe {
+            game_logic.run_system(index,frame,ids,mut w,mut q)
+        } else if game_logic.step_probe(index,step,frame,mut w,mut q) is .Some(result) {
+            let o = std.json.object()
+            o.push("passed",.Bool(result.passed))
+            o.push("ticks_run",std.json.Value.from_u64(result.ticks_run))
+            o.push("message",.Str(result.message.clone()))
+            o.push("metrics",result.metrics)
+            let _ = q.command(.SubmitProbeOutcome,0,0,o.finish().encode())
+        }
+    }
+}
+
 fn execute(c:Cache,bridge:std.ffi.Ptr<u8>,index:u64,step:u64,frame:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],probe:bool)
     -> u32 needs { Bridge,std.tasks.Tasks } {
     let port = Port { requests:c.requests,replies:c.replies,buffers:c.buffers }
     let arena = c.arena
     scope {
         let job = fork {
-            let w = HotWorldView { bridge:port,arena,presentation:!probe && game_logic.presentation_system(index) }
-            let q = HotCommandQueue { bridge:port }
-            if !probe {
-                game_logic.run_system(index,frame,ids,mut w,mut q)
-            } else if game_logic.step_probe(index,step,frame,mut w,mut q) is .Some(result) {
-                let o = std.json.object()
-                o.push("passed",.Bool(result.passed))
-                o.push("ticks_run",std.json.Value.from_u64(result.ticks_run))
-                o.push("message",.Str(result.message.clone()))
-                o.push("metrics",result.metrics)
-                let _ = q.command(.SubmitProbeOutcome,0,0,o.finish().encode())
-            }
+            run_logic(port,arena,index,step,frame,ids,probe)
             assert port.requests.send(Packet {}).is_ok()
         }
         serve(bridge,port)

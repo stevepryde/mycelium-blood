@@ -135,8 +135,9 @@ test "hiding the game HUD keeps world sprites and labels in the submitted 2D pas
         let f = Presentation {text_buffer:"A"}
         let pose = mycelium.api.Transform2d {position:math.Vec2.new(8.0,8.0)}
         for screen_space in [true,false] {
-            f.sprites.push(Sprite {pose,sprite:mycelium.api.Sprite2d {screen_space}})
-            f.texts.push(Text {pose,style:mycelium.api.Text2d {font,screen_space,font_size:12.0},start:0,end:1})
+            let anchor:Option<mycelium.api.HudAnchor2d> = if screen_space { .None } else { .Some(mycelium.api.HudAnchor2d {offset:math.Vec2.new(-50.0,-50.0)}) }
+            f.sprites.push(Sprite {pose,anchor,sprite:mycelium.api.Sprite2d {screen_space}})
+            f.texts.push(Text {pose,anchor,style:mycelium.api.Text2d {font,screen_space,font_size:12.0},start:0,end:1})
         }
         let frame = test_frame()
         frame.camera2d.center = pose.position
@@ -451,5 +452,115 @@ test "anisotropic Text2d scales width independently of height and oversized font
         a.put(font_id,label_face())
         b.prepare(f,a,[],frame,[])?
         assert b.canvas.assets.len() == assets_after_big
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn anchored_frame(mut b:RenderBridge,mut sim:mycelium.sim.Simulation,mut f:Presentation,
+    assets:mycelium.render.AssetSource,frame:Frame) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    f.extract(mut sim,false)
+    b.render_frame(f,assets,[],frame,[])?
+    assert b.finish_frame()
+}
+
+test "anchored HUD draws scaled sprite pivots and aligned text at both viewport sizes" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        defer b.release()
+        let assets = mycelium.render.AssetSource.new()
+        let font = mycelium.schema.AssetId {value:9}
+        assets.put(font,label_face())
+        let text = sim.world.intern_symbol("A")
+        let anchors = [mycelium.api.HudAnchor2d.TOP_LEFT,mycelium.api.HudAnchor2d.CENTER,mycelium.api.HudAnchor2d.BOTTOM_RIGHT]
+        let offsets = [math.Vec2.new(8.0,12.0),math.Vec2.ZERO,math.Vec2.new(-8.0,-12.0)]
+        for i in 0..3 {
+            let e = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            sim.world.visit({ mut v,mut q =>
+                mycelium.api.Transform2d.ROWS.insert(v,mut q,e,mycelium.api.Transform2d {position:math.Vec2.new(99.0,93.0),scale:math.Vec2.new(2.0,1.0)})
+                mycelium.api.Sprite2d.ROWS.insert(v,mut q,e,mycelium.api.Sprite2d {screen_space:true,size:math.Vec2.new(20.0,12.0)})
+                mycelium.api.Text2d.ROWS.insert(v,mut q,e,mycelium.api.Text2d {font,text,font_size:16.0,screen_space:true,align:i.to_u32()})
+                mycelium.api.HudAnchor2d.ROWS.insert(v,mut q,e,mycelium.api.HudAnchor2d {anchor:anchors[i],pivot:anchors[i],offset:offsets[i]})
+            })
+        }
+        let f = Presentation {}
+        let frame = test_frame()
+        for size in [[640u32,360],[1280,720]] {
+            frame.target.size = size
+            f.extract(mut sim,false)
+            // Use the existing absolute layout as the glyph-bearing and alignment oracle.
+            let small = size[0] == 640
+            let bases = if small { [math.Vec2.new(8.0,12.0),math.Vec2.new(320.0,180.0),math.Vec2.new(632.0,348.0)] }
+                else { [math.Vec2.new(8.0,12.0),math.Vec2.new(640.0,360.0),math.Vec2.new(1272.0,708.0)] }
+            for i in 0..3 {
+                f.texts[i].anchor = .None
+                f.texts[i].pose.position = bases[i]
+            }
+            for _ in 0..8 {
+                b.render_frame(f,assets,[],frame,[])?
+                assert b.finish_frame()
+            }
+            let draws = b.canvas.draws.screen.view_of()
+            assert draws.len() == 6
+            let glyphs = [draws[3].pos,draws[4].pos,draws[5].pos]
+            anchored_frame(mut b,mut sim,mut f,assets,frame)?
+            let result = b.canvas.draws.screen.view_of()
+            assert result.len() == 6 && result[0].pos == math.Vec2.new(28.0,18.0)
+            assert result[1].pos == bases[1]
+            assert result[2].pos == (if small { math.Vec2.new(612.0,342.0) } else { math.Vec2.new(1252.0,702.0) })
+            for i in 0..3 { assert result[i+3].pos == glyphs[i] }
+        }
+    }
+}
+
+test "loading and offscreen HUD reflow wrapped labels at their own target sizes" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let sim = mycelium.sim.Simulation.new(1,60,.Standalone,32.0)
+        defer sim.release()
+        let b = test_bridge()?
+        defer b.release()
+        let assets = mycelium.render.AssetSource.new()
+        let font = mycelium.schema.AssetId {value:9}
+        assets.put(font,label_face())
+        let text = sim.world.intern_symbol("A A")
+        let id = sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        sim.world.visit({ mut v,mut q =>
+            mycelium.api.Transform2d.ROWS.insert(v,mut q,id,mycelium.api.Transform2d {})
+            mycelium.api.Sprite2d.ROWS.insert(v,mut q,id,mycelium.api.Sprite2d {screen_space:true})
+            mycelium.api.Text2d.ROWS.insert(v,mut q,id,mycelium.api.Text2d {font,text,font_size:16.0,screen_space:true})
+            mycelium.api.HudAnchor2d.ROWS.insert(v,mut q,id,mycelium.api.HudAnchor2d {anchor:mycelium.api.HudAnchor2d.CENTER})
+        })
+        // Invalid incoming rows cannot replace a valid anchor.
+        let cid = sim.world.resolve_id("hud_anchor2d").get()?
+        for value in [std.f32.NAN,std.f32.INFINITY] {
+            let bad = math.Vec2.new(0.0,value)
+            for hud in [mycelium.api.HudAnchor2d {anchor:bad},mycelium.api.HudAnchor2d {offset:bad},mycelium.api.HudAnchor2d {pivot:bad}] {
+                let row = [0u8;24]
+                hud.write_bytes(mut row)
+                assert !sim.world.insert_raw(id,cid,row)
+            }
+        }
+        let f = Presentation {}
+        b.prepare_loading_hud(mut f,mut sim.world,assets,[40,100])?
+        let small = b.canvas.draws.screen.view_of()
+        assert small.len() >= 3 && small[0].pos == math.Vec2.new(20.0,50.0)
+        assert small[1].pos.x == small[small.len()-1].pos.x && small[1].pos.y < small[small.len()-1].pos.y
+        let first = small[1].pos
+        // Stills use a dedicated primary target with the requested Director camera.
+        let frame = test_frame()
+        frame.director = .Some(Camera3d {})
+        frame.picking = true
+        frame.target.size = [320,180]
+        f.extract(mut sim,true)
+        f.history_preview = true
+        b.render_frame(f,assets,[],frame,[])?
+        assert b.finish_frame()
+        let large = b.canvas.draws.screen.view_of()
+        assert large.len() >= 3 && large[0].pos == math.Vec2.new(160.0,90.0)
+        assert large[1].pos == first.add(math.Vec2.new(140.0,40.0))
+        assert large[large.len()-1].pos.y == large[1].pos.y && large[large.len()-1].pos.x > large[1].pos.x
     }
 }

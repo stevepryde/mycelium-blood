@@ -17,6 +17,12 @@ pub struct ChunkPhysicsData {
     pub static_mesh: Option<sgl.physics.TriangleSet> = .None,
     pub terrain_field: Option<sgl.physics.HeightField> = .None,
     pub static_primitives: sgl.physics.ColliderSet<math.Vec3> = sgl.physics.ColliderSet.new<math.Vec3>(4.0),
+    // Only chunks created for ECS primitives disappear with their last entity.
+    priv inserted: Vec<u64> = [],
+    priv authored: bool = false,
+    priv sources: Vec<BodySource> = [],
+    priv seen: u64 = 0,
+    priv changed: bool = false,
     priv overhang: math.Vec3 = math.Vec3.ZERO,
     pub metadata: Map<u64, ColliderOwner> = Map.new<u64, ColliderOwner>(),
 }
@@ -33,6 +39,7 @@ fn bucket(chunk: mycelium.schema.ChunkCoord, v: math.Vec3) -> BucketKey {
 }
 pub struct PhysicsPartition {
     pub chunk_size: f32,
+    priv nav_dirty: Vec<mycelium.schema.ChunkCoord> = [],
     priv chunks: Vec<ChunkPhysicsData> = [],
     priv residents: Map<mycelium.schema.ChunkCoord, u64> = Map.new<mycelium.schema.ChunkCoord, u64>(),
     priv bodies: Vec<DynamicBody> = [],
@@ -54,6 +61,7 @@ fn visit_primitives(source: sgl.physics.ColliderSet<math.Vec3>, lo: math.Vec3, h
 }
 pub fn PhysicsPartition.admit_chunk(mut p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord, move data: ChunkPhysicsData) {
     assert data.chunk == chunk
+    if p.has_chunk(chunk) || data.has_geometry() { p.dirty_nav(chunk) }
     let half = math.Vec3.splat(p.chunk_size * 0.5)
     let extra = math.Vec3.ZERO
     // Scan primitives, static mesh, and terrain field so any overhanging geometry expands static_padding.
@@ -88,6 +96,7 @@ pub fn PhysicsPartition.admit_chunk(mut p: PhysicsPartition, chunk: mycelium.sch
 }
 pub fn PhysicsPartition.evict_chunk(mut p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord) {
     let .Some(i) = p.residents.remove(chunk) else { return }
+    p.dirty_nav(chunk)
     p.chunks.swap(i, p.chunks.len() - 1)
     let _ = p.chunks.try_pop()
     if i < p.chunks.len() { p.residents.insert(p.chunks[i].chunk, i) }
@@ -165,11 +174,16 @@ fn read_mover(w: mycelium.ecs.World, id: mycelium.schema.EntityId) -> Option<myc
     let bytes = [0u8; 72]
     if w.read_raw(id, cid, mut bytes) { .Some(mycelium.api.Mover3d.read_bytes(bytes)) } else { .None }
 }
-fn entity_body(w: mycelium.ecs.World, slot: PoseSlot, size: f32) -> Option<DynamicBody> {
+@derive(Eq)
+struct BodySource {
+    id: mycelium.schema.EntityId, lineage: mycelium.schema.LineageId,
+    center: mycelium.api.WorldPos3d, matrix: math.Mat4, scale: math.Vec3,
+    collider: mycelium.api.Collider3d, velocity: math.Vec3,
+}
+fn body_source(w: mycelium.ecs.World, slot: PoseSlot, size: f32) -> Option<BodySource> {
     let id = slot.id.get()?
     let h = w.header(id)?
     if !slot.pose.valid || !h.flags.contains(mycelium.schema.EntityFlags.ENABLED) { return .None }
-    let scale = slot.pose.scale.abs()
     let mover = read_mover(w, id)
     let bytes = [0u8; 64]
     let c = mycelium.api.Collider3d {}
@@ -180,16 +194,25 @@ fn entity_body(w: mycelium.ecs.World, slot: PoseSlot, size: f32) -> Option<Dynam
         c = mycelium.api.Collider3d { shape_kind: 2, radius: m.radius, half_height: m.half_height, layers: LAYER_ACTOR }
     } else { return .None }
     let center = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(slot.pose.chunk, slot.pose.local_matrix.transform_point3(c.offset), size)
+    .Some(BodySource { id, lineage:h.lineage, center, matrix:slot.pose.local_matrix, scale:slot.pose.scale,
+        collider:c, velocity:if mover is .Some(m) { m.velocity } else { math.Vec3.ZERO } })
+}
+fn entity_body(w: mycelium.ecs.World, slot: PoseSlot, size: f32) -> Option<DynamicBody> {
+    let source = body_source(w, slot, size)?
+    source.body()
+}
+fn BodySource.body(src: BodySource) -> Option<DynamicBody> {
+    let c = src.collider
+    let scale = src.scale.abs()
     let radius = c.radius * std.f32.max(scale.x, scale.z)
     let shape: sgl.physics.Shape<math.Vec3> = match c.shape_kind {
         1 => .Ball(c.radius * std.f32.max(scale.y, std.f32.max(scale.x, scale.z))),
-        2 => .Capsule { radius, half_axis: slot.pose.local_matrix.mul_vec4(math.Vec3.Y.scale(c.half_height).extend(0.0)).truncate() },
-        _ => world_box(c, slot.pose)?,
+        2 => .Capsule { radius, half_axis: src.matrix.mul_vec4(math.Vec3.Y.scale(c.half_height).extend(0.0)).truncate() },
+        _ => world_box(c, CachedWorldPose { local_matrix:src.matrix, scale:src.scale })?,
     }
-    let col = sgl.physics.Collider.new(id.raw(), shape, center.local).with_layers(c.layers)
+    let col = sgl.physics.Collider.new(src.id.raw(), shape, src.center.local).with_layers(c.layers).with_velocity(src.velocity)
     if c.is_sensor { col = col.with_kind(.Sensor) }
-    if mover is .Some(m) { col = col.with_velocity(m.velocity) }
-    .Some(DynamicBody { chunk: center.chunk, collider: col, owner: ColliderOwner { entity: .Some(id), lineage: h.lineage } })
+    .Some(DynamicBody { chunk: src.center.chunk, collider: col, owner: ColliderOwner { entity: .Some(src.id), lineage: src.lineage } })
 }
 pub fn PhysicsPartition.sync_dynamic_colliders(mut p: PhysicsPartition, world: mycelium.ecs.World, hierarchy: HierarchyTransformCache) {
     let written = 0u64
@@ -198,7 +221,7 @@ pub fn PhysicsPartition.sync_dynamic_colliders(mut p: PhysicsPartition, world: m
             let .Some(id) = slot.id.get() else { continue }
             let .Some(h) = world.header(id) else { continue }
             if h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
-            if entity_body(world, slot, p.chunk_size) is .Some(b) && p.has_chunk(b.chunk) {
+            if entity_body(world, slot, p.chunk_size) is .Some(b) {
                 p.write_body(written, move b)
                 written += 1
             }
@@ -210,28 +233,86 @@ pub fn PhysicsPartition.sync_dynamic_colliders(mut p: PhysicsPartition, world: m
     }
 }
 
-// A game can spawn static colliders at startup without a streamed tile.
-// Group those bodies by their normalized centres. Already admitted chunks
-// retain their cooked geometry and ownership metadata.
-pub fn PhysicsPartition.admit_initial_statics(mut p:PhysicsPartition,world:mycelium.ecs.World,hierarchy:HierarchyTransformCache) -> Vec<mycelium.schema.ChunkCoord> {
-    let pending = std.BTreeMap.new<mycelium.schema.ChunkCoord,ChunkPhysicsData>()
-    for bank in [hierarchy.authority.view_of(),hierarchy.local.view_of()] {
+// Hierarchy slots have stable order. Compare within each normalized chunk
+// so moving, disabling or removing one static only invalidates affected tiles.
+fn ChunkPhysicsData.observe(mut data: ChunkPhysicsData, move source: BodySource) {
+    if data.seen == data.sources.len() {
+        data.sources.push(move source)
+        data.changed = true
+    } else if data.sources[data.seen] != source {
+        data.sources[data.seen] = move source
+        data.changed = true
+    }
+    data.seen += 1
+}
+pub fn PhysicsPartition.sync_statics(mut p: PhysicsPartition, world: mycelium.ecs.World, hierarchy: HierarchyTransformCache) {
+    for data in mut p.chunks { data.seen = 0 }
+    for bank in [hierarchy.authority.view_of(), hierarchy.local.view_of()] {
         for slot in bank {
             let .Some(id) = slot.id.get() else { continue }
             let .Some(h) = world.header(id) else { continue }
             if !h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
-            let .Some(b) = entity_body(world,slot,p.chunk_size) else { continue }
-            if p.has_chunk(b.chunk) { continue }
-            let data = pending.remove(b.chunk) ?? ChunkPhysicsData.new(b.chunk)
-            let _ = data.static_primitives.insert(b.collider)
-            data.metadata.insert(b.collider.id,b.owner)
-            pending.insert(b.chunk,move data)
+            let .Some(src) = body_source(world, slot, p.chunk_size) else { continue }
+            let chunk = src.center.chunk
+            let i = p.residents.lookup(chunk) ?? p.chunks.len()
+            if i == p.chunks.len() {
+                p.residents.insert(chunk, i)
+                p.chunks.push(ChunkPhysicsData { chunk, authored:true })
+            }
+            p.chunks[i].observe(move src)
         }
     }
-    let admitted = Vec.new<mycelium.schema.ChunkCoord>()
-    while pending.pop_first() is .Some((chunk,data)) {
-        admitted.push(chunk)
-        p.admit_chunk(chunk,move data)
+    let i = p.chunks.len()
+    while i > 0 {
+        i -= 1
+        let n = p.chunks[i].seen
+        if !p.chunks[i].changed && n == p.chunks[i].sources.len() { continue }
+        let chunk = p.chunks[i].chunk
+        if n == 0 && p.chunks[i].authored { p.evict_chunk(chunk); continue }
+        let data = std.mem.replace(mut p.chunks[i], ChunkPhysicsData.new(chunk))
+        data.sources.truncate(n)
+        data.changed = false
+        for id in data.inserted {
+            let _ = data.static_primitives.remove(id)
+            let _ = data.metadata.remove(id)
+        }
+        data.inserted.clear()
+        for src in data.sources {
+            let .Some(b) = src.body() else { continue }
+            if data.static_primitives.get(b.collider.id).is_some() || data.metadata.contains(b.collider.id) { continue }
+            data.inserted.push(b.collider.id)
+            let _ = data.static_primitives.insert(b.collider)
+            data.metadata.insert(b.collider.id, b.owner)
+        }
+        p.admit_chunk(chunk, move data)
     }
-    admitted
+}
+fn ChunkPhysicsData.has_geometry(data: ChunkPhysicsData) -> bool {
+    !data.static_primitives.is_empty() || data.static_mesh.is_some() || data.terrain_field.is_some()
+}
+fn PhysicsPartition.has_nav_source(p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord) -> bool {
+    if p.residents.lookup(chunk) is .Some(i) && p.chunks[i].has_geometry() { return true }
+    if chunk.y > std.i32.MIN && p.residents.lookup(mycelium.schema.ChunkCoord.new(chunk.x, chunk.y - 1, chunk.z)) is .Some(j) {
+        return p.chunks[j].has_geometry()
+    }
+    false
+}
+fn PhysicsPartition.dirty_nav(mut p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord) {
+    if !p.nav_dirty.contains(chunk) { p.nav_dirty.push(chunk) }
+    if chunk.y == std.i32.MAX { return }
+    let above = mycelium.schema.ChunkCoord.new(chunk.x, chunk.y + 1, chunk.z)
+    if !p.nav_dirty.contains(above) { p.nav_dirty.push(above) }
+}
+pub fn PhysicsPartition.sync_nav(mut p: PhysicsPartition, mut nav: NavMeshWorld) {
+    for chunk in p.nav_dirty {
+        if p.has_nav_source(chunk) &&
+            (try bake_chunk_nav_tile_in_partition(chunk, p, nav.profile)) is .Ok(tile) &&
+            tile.has_content() {
+            nav.admit_tile(move tile)
+        } else {
+            // Evicted, empty and unanswered tiles must not keep stale paths.
+            nav.evict_tile(chunk)
+        }
+    }
+    p.nav_dirty.clear()
 }

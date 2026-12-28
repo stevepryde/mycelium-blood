@@ -279,3 +279,34 @@ test "closed capsule sensor picks include side and end tangencies without alloca
     assert cap.t == 3.0 && cap.normal == math.Vec3.Y
     assert std.perf.heap_allocs() == before
 }
+
+test "dynamic colliders in chunks without static admission are hit by raycast and sphere overlap" {
+    let p = PhysicsPartition.new(8.0)
+    let world = mycelium.ecs.World.new(1, 60, .Standalone)
+    defer mycelium.ecs.World.release(move world)
+    let far = mycelium.schema.ChunkCoord.new(3, 0, -2)
+    let actor = world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    mycelium.api.WorldTransform3d {
+        chunk: far,
+        local: mycelium.api.Transform3d { position: math.Vec3.new(4.0, 1.5, 4.0) },
+    }.write_bytes(mut row.view_of_mut())
+    let transform = world.resolve_id("world_transform3d") ?? mycelium.schema.ComponentId.UNBOUND
+    assert world.insert_raw(actor, transform, row)
+    let bytes = Vec.zeroed_u8(mycelium.api.Collider3d.ROW_SIZE)
+    mycelium.api.Collider3d { half_extents: math.Vec3.new(0.5, 0.5, 0.5) }.write_bytes(mut bytes.view_of_mut())
+    let collider = world.resolve_id("collider3d") ?? mycelium.schema.ComponentId.UNBOUND
+    assert world.insert_raw(actor, collider, bytes)
+    let cache = HierarchyTransformCache.new()
+    cache.update(mut world, 8.0)
+    p.sync_dynamic_colliders(world, cache)
+    assert !p.has_chunk(far)
+    let start = mycelium.api.WorldPos3d { chunk: far, local: math.Vec3.new(1.0, 1.5, 4.0) }
+    let hit = p.raycast_3d(start, math.Vec3.X, 5.0, LAYER_ALL, .None)?.get()?
+    assert hit.entity == .Some(actor) && (hit.t - 2.5).abs() < 0.001
+    let out = [OverlapHit {}; 4]
+    let n = p.overlap_sphere_3d(
+        mycelium.api.WorldPos3d { chunk: far, local: math.Vec3.new(4.0, 1.5, 4.0) },
+        0.25, LAYER_ALL, .None, mut out)?
+    assert n == 1 && out[0].entity == .Some(actor)
+}

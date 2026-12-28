@@ -250,10 +250,10 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
         if name == "client" || name == "client_dev" {
             let host = if name == "client" { "host" } else { "host_dev" }
             deps.push(dependency(engine,host,", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"))
+            for member in ["world","api","ecs","sim"] { deps.push(dependency(engine,member)) }
             for member in ["host","gpu","audio","input"] { deps.push(sgl_dep(member,", allow_ffi: true")) }
             if name == "client_dev" {
-                for member in ["protocol","ecs","ron","schema","api"] { deps.push(dependency(engine,member)) }
-                deps.push(dependency(engine,"sim"))
+                for member in ["protocol","ron","schema"] { deps.push(dependency(engine,member)) }
                 p.create("shells/client_dev/src/replay.blood", REPLAY.clone())?
                 deps.push(dependency(engine, "loader", ", allow_ffi: true"))
             }
@@ -274,8 +274,8 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
                 p.create("shells/$name/src/director.blood", WEB_DIRECTOR.clone())?
             }
             p.create("shells/$name/state.c", STATE.clone())?
-            p.create("shells/$name/src/web.blood", web_shell(name,dev))?
-        } else { p.create("shells/$name/src/main.blood", shell_source(name))? }
+            p.create("shells/$name/src/web.blood", "${web_shell(name,dev)}$RUN_GAME")?
+        } else { p.create("shells/$name/src/main.blood", "${shell_source(name)}$RUN_GAME")? }
         p.create("shells/$name/package.blood", package_text(name, deps, !web))?
     }
     let dev = dependency(engine, "dev", ", allow_ffi: true, caps: $DEV_CAPS")
@@ -375,6 +375,15 @@ test "starter components have valid field layouts and default rows" {
 }
 "#
 
+const RUN_GAME: str = r#"
+fn run_game(i:u64,f:mycelium.api.SystemFrame,ctx:mycelium.sim.SystemContext,
+    mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+    provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+        game_logic.run_system(i,f,ctx.ids,mut v,mut q)
+    }
+}
+"#
+
 fn shell_source(name: str) -> str {
     if name == "client_dev" { return CONTROL.clone() }
     if name == "client" { return CLIENT.clone() }
@@ -389,7 +398,7 @@ fn find_descriptor(m: mycelium.api.ModuleManifest, slug: str) -> Option<mycelium
     .None
 }
 
-fn load_snapshot_entities(mut rt: mycelium.engine.Runtime, m: mycelium.api.ModuleManifest,
+fn load_snapshot_entities(mut rt: mycelium.sim.Simulation, m: mycelium.api.ModuleManifest,
     node: mycelium.ron.Node, bad: std.sys.IoError) fails { std.sys.IoError } {
     let items = node.as_list() ?? fail bad.clone()
     let symbols = mycelium.schema.SymbolTable.new()
@@ -461,21 +470,22 @@ fn snapshot_replay(path: str, tape: mycelium.protocol.ReplayTape, text: str,
     if !saw_tick { fail bad }
     if cfg.tick_hz > 2000000000 { fail std.sys.io(.Invalid, "invalid tick rate") }
     let m = game_logic.manifest()
-    let rt = mycelium.engine.Runtime.new(.Standalone, move cfg)
-    defer mycelium.engine.Runtime.release(move rt)
-    let _ = rt.apply_module_manifest(m)?
+    let rt = mycelium.sim.Simulation.new(cfg.world_seed, cfg.tick_hz, .Standalone, cfg.chunk_size.to_f32())
+    defer rt.release()
+    let _ = try { rt.world.apply_module_manifest(m)? } catch { cause => fail mycelium.engine.Error.Registration { cause } }
     if entities_node is .Some(list) {
-        for _ in 0..tape.start_tick { rt.step_once({ _, _, _, mut _v, mut _q => () }) }
+        for _ in 0..tape.start_tick { rt.step_tick({ _, _, _, mut _v, mut _q => () }) }
         load_snapshot_entities(mut rt, m, list, bad)?
     } else {
         for _ in 0..tape.start_tick {
-            rt.step_once({ i, frame, ids, mut v, mut q => game_logic.run_system(i, frame, ids, mut v, mut q) })
+            rt.step_tick(run_game)
+            if rt.faulted { fail bad }
         }
     }
-    let base = rt.world_snapshot()
+    let base = rt.world.snapshot()
     defer mycelium.ecs.WorldSnapshot.release(move base)
     mycelium.engine.replay_simulation_tape_from_snapshot(text, base, config, .Standalone, true,
-        { i, frame, ids, mut v, mut q => game_logic.run_system(i, frame, ids, mut v, mut q) })?
+        run_game)?
 }
 
 fn replay(dir: str, filter: str, config: mycelium.engine.RuntimeManifest)
@@ -494,7 +504,7 @@ fn replay(dir: str, filter: str, config: mycelium.engine.RuntimeManifest)
                 } else {
                     mycelium.engine.replay_simulation_tape_with_module_ron(text, config, .Standalone,
                         game_logic.manifest(), true,
-                        { i, frame, ids, mut v, mut q => game_logic.run_system(i, frame, ids, mut v, mut q) })?
+                        run_game)?
                 }
             } catch {
                 std.sys.IoError { path: source, kind } => fail std.sys.io(kind, "$path: $source"),

@@ -259,7 +259,9 @@ test "dash limit" {
     let game = manifest()
     verify.property(seed: 89, trials: 100) { mut t =>
         let report = mycelium.sim.run_property_tape(mut t, config, game,
-            { i, f, ids, mut v, mut q => run_system(i, f, ids, mut v, mut q) },
+            { i, f, ctx, mut v, mut q =>
+                provide { mycelium.api.EmptySpatial } { run_system(i, f, ctx.ids, mut v, mut q) }
+            },
             { _, sim =>
                 let copy = sim.world.fork()
                 defer copy.release()
@@ -267,7 +269,7 @@ test "dash limit" {
                 copy.visit({ mut v, _ =>
                     SampleActor.each(v, { id, _ =>
                         if mycelium.api.WorldTransform3d.ROWS.get(v, id) is .Some(pose) {
-                            x = pose.relative_to_chunk(mycelium.schema.ChunkCoord.ZERO, config.chunk_size).x
+                            x = pose.relative_to_chunk(mycelium.schema.ChunkCoord.ZERO, config.chunk_size.to_f32()).x
                         }
                     })
                 })
@@ -368,6 +370,33 @@ pub trait CommandQueue {
 }
 ```
 
+## Query resident geometry
+
+Add `needs { mycelium.api.Spatial }` to a system, probe or its helper. The generated shells bind the current simulation on native and WebGPU. Keep `caps: []`. Generation stages cannot query the resident world. This probe checks for a floor under the origin in a loaded scene.
+
+```blood
+// @probe
+pub fn floor_at_spawn<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
+    _step: u64, _frame: mycelium.api.SystemFrame, mut _world: W, mut _q: Q)
+    -> Option<mycelium.api.ProbeOutcome> needs { mycelium.api.Spatial } {
+    let start = mycelium.api.WorldPos3d { local: math.Vec3.new(0.0, 2.0, 0.0) }
+    let floor = mycelium.api.Spatial.ground_under(start, 4.0, mycelium.api.LAYER_WORLD_SOLID, .None)
+    .Some(mycelium.api.ProbeOutcome { passed: floor.is_some(), ticks_run: 1 })
+}
+```
+
+Use chunk and local coordinates throughout. Physics reads the last synchronized partition. A command queued in this system is invisible until the host applies and synchronizes it.
+
+| Call on `mycelium.api.Spatial` | Result |
+| --- | --- |
+| `raycast3d(origin, dir, max_dist, mask, ignore)` | Nearest hit, including matching sensors, or `.None`. |
+| `ground_under(origin, max_dist, mask, ignore)` | Downward solid hit or `.None`. Material ID is currently zero. |
+| `line_of_sight(from, to, mask, ignore_a, ignore_b)` | True for a clear segment. Pass optional entity IDs to skip the endpoints. |
+| `overlap_sphere(center, radius, mask, ignore, mut hits)` | Number of ordered `OverlapHit3d` entries written. |
+| `nav_path(from, to, mut points)` | Number of `WorldPos3d` waypoints written. Zero for no route. Check the last point before treating a full buffer as a complete path. |
+
+Reuse buffers. Overlaps and paths write at most `mycelium.api.MAX_SPATIAL_QUERY_RESULTS` (4,096) entries, bounded by the slice length. Only the returned prefix is valid. Empty slices and invalid inputs return no results. Host scratch grows when a request or resident mesh exceeds its previous capacity. In custom simulation callbacks the third argument is `SystemContext`. Bind `provide { mycelium.world.WorldSpatial(ctx.spatial) }` around `run_system(i, frame, ctx.ids, mut v, mut q)`. For isolated tests without partitions, `mycelium.api.EmptySpatial` returns no hits, false visibility and zero counts.
+
 ## Built-in registry
 
 Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/api.blood) lists the built-in components, independent tuner slots and events. Use `describe_schemas` to see the active fields, offsets and defaults.
@@ -409,6 +438,7 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `AudioEmitter3d` | `audio_emitter3d` | Persistent spatial `clip` with `bus`, `volume`, `range`, `looping` and `playing`. |
 | `AudioSettings` | `audio_settings` | Local mixer override. Global tuner uses `audio_settings_tuner`. |
 | `GameplayPause` | `gameplay_pause` | `active` flag. |
+| `HudAnchor2d` | `hud_anchor2d` | Optional screen-space position for sprites and text. See [HUD layout](#hud-layout). |
 | `Sprite2d` | `sprite2d` | `texture` asset, `size`, `color` and `screen_space` (default false). |
 | `Text2d` | `text2d` | Pair with `Transform2d`. Set interned `text`, `font_size`, `color` and `align` (0 left, 1 center, 2 right). Text wraps at the viewport edge and honors newlines. `screen_space` defaults to true. Leave `font` unset (`AssetId.NONE`) to use `RenderBridge.set_default_font` if configured (skipping text when that asset is missing), or embedded IBM Plex Sans Regular otherwise. An explicit TrueType `font` overrides both. |
 | `Environment3d` | `environment3d` | Environment override. Global tuner uses `environment3d_tuner`. |
@@ -421,6 +451,18 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `PlaySoundEvent` | `play_sound` | One-shot `clip`, `bus`, `chunk`, `local_position`, `volume`, `range`, `spatial` and `replicated` |
 
 Field definitions live in [spatial components](../pkg/api/src/builtins.blood), [rendering](../pkg/api/src/builtins_render.blood), [media and events](../pkg/api/src/builtins_media.blood), [particle pools and fog fields](../pkg/api/src/particle_pool.blood), [environment](../pkg/api/src/environment.blood) and [graphics](../pkg/api/src/graphics.blood).
+
+## HUD layout
+
+Keep `Transform2d` for rotation, scale and draw order. For a screen-space row, `HudAnchor2d` replaces its position with a normalized viewport anchor plus a pixel offset. Positive Y points down. Choose a `math.Vec2` preset on `HudAnchor2d` for either the anchor or sprite pivot.
+
+| Left | Middle | Right |
+| --- | --- | --- |
+| `TOP_LEFT` | `TOP_CENTER` | `TOP_RIGHT` |
+| `CENTER_LEFT` | `CENTER` | `CENTER_RIGHT` |
+| `BOTTOM_LEFT` | `BOTTOM_CENTER` | `BOTTOM_RIGHT` |
+
+For a sprite inset 12 pixels from the lower right, use `"hud_anchor2d": (anchor: (1,1), offset: (-12,-12), pivot: (1,1))`. The default anchor is top left and the default sprite pivot is the center. Text uses its own `align` at the anchor and ignores the pivot. World-space rows and rows without an anchor keep their transform position.
 
 ## Scene loading
 

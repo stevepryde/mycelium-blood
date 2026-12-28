@@ -59,11 +59,45 @@ fn NavTile.set_border(mut t: NavTile, side: u64, geometry: [sgl.physics.Collider
             if prior != t.cells[i].border { changed = true }
         }
     }
+    // Clear stale border bits beyond the new overhang width when obstacles shrink or vanish.
+    for row in rows..t.width {
+        let across = if side % 2 == 0 { row } else { t.width - 1 - row }
+        for k in 0..t.width {
+            let i = if side < 2 { k * t.width + across } else { across * t.width + k }
+            if t.cells[i].border & bit != 0 {
+                t.cells[i].border &= ~bit
+                changed = true
+            }
+        }
+    }
     changed
 }
+fn NavTile.has_content(t: NavTile) -> bool {
+    !t.border.is_empty() || t.cells.any({ c => c.surface })
+}
 pub fn bake_chunk_nav_tile_in_partition(chunk: mycelium.schema.ChunkCoord, physics: PhysicsPartition, profile: NavAgentProfile) -> NavTile fails { sgl.physics.Unanswered } {
-    let .Some(i) = physics.residents.lookup(chunk) else { fail sgl.physics.Unanswered {} }
-    let t = bake_chunk_nav_tile(chunk, physics.chunk_size, physics.chunks[i], profile)?
+    let below: Option<u64> = if chunk.y > std.i32.MIN {
+        physics.residents.lookup(mycelium.schema.ChunkCoord.new(chunk.x, chunk.y - 1, chunk.z))
+    } else { .None }
+    let resident = physics.residents.lookup(chunk)
+    if resident.is_none() && below.is_none() { fail sgl.physics.Unanswered {} }
+    // A floor ending at y=0 has its centre in the chunk below. Include
+    // its top face with this tile's obstacles and clearance geometry.
+    let size = physics.chunk_size
+    let t = if below is .Some(j) {
+        let merged = if resident is .Some(i) { physics.chunks[i].clone() } else { ChunkPhysicsData.new(chunk) }
+        let lo = math.Vec3.new(0.0, size, 0.0)
+        let hi = math.Vec3.new(size, size*2.0, size)
+        let id = std.u64.MAX
+        visit_static(physics.chunks[j], lo, hi, math.Vec3.ZERO) { c =>
+            if c.position.y + c.shape.half_extents().y < size { return }
+            while merged.static_primitives.get(id).is_some() { id -= 1 }
+            let _ = merged.static_primitives.insert(sgl.physics.Collider { id, position:c.position.sub(lo), ..c })
+        }?
+        bake_chunk_nav_tile(chunk, size, merged, profile)?
+    } else if resident is .Some(i) {
+        bake_chunk_nav_tile(chunk, size, physics.chunks[i], profile)?
+    } else { fail sgl.physics.Unanswered {} }
     let changed = false
     for side in 0..4 {
         let .Some(c) = cardinal(chunk, side) else { continue }

@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+pub struct SpatialScratch {
+    priv search: NavSearchScratch = NavSearchScratch {},
+    priv hits: Vec<OverlapHit> = [],
+}
+pub fn SpatialScratch.new() -> SpatialScratch { SpatialScratch {} }
+@derive(Copy)
+pub struct SpatialView {
+    pub physics: view PhysicsPartition,
+    pub nav: view NavMeshWorld,
+    pub scratch: view std.sync.Shared<std.sync.Mutex<SpatialScratch>>,
+}
+
+fn SpatialView.checkout(s: SpatialView) -> SpatialScratch {
+    std.sync.Shared.with_mutex(s.scratch, { mut pool => std.mem.replace(mut pool, SpatialScratch {}) })
+}
+fn SpatialView.checkin(s: SpatialView, move data: SpatialScratch) {
+    std.sync.Shared.with_mutex(s.scratch, { mut pool => std.mem.swap(mut pool, mut data) })
+}
+
+pub layer WorldSpatial(s: SpatialView): mycelium.api.Spatial {
+    fn raycast3d(origin: mycelium.api.WorldPos3d, dir: math.Vec3, max_dist: f32, layer_mask: u32, ignore: Option<mycelium.schema.EntityId>) -> Option<mycelium.api.RayHit3d> {
+        if !origin.valid_ray(dir, max_dist) { return .None }
+        let .Some(h) = s.physics.raycast_3d(origin, dir, max_dist, layer_mask, ignore) ?? .None else { return .None }
+        .Some(mycelium.api.RayHit3d { entity:h.entity, collider_id:h.collider_id, distance:h.t, point:h.point, normal:h.normal, lineage:h.lineage })
+    }
+    fn ground_under(origin: mycelium.api.WorldPos3d, max_dist: f32, layer_mask: u32, ignore: Option<mycelium.schema.EntityId>) -> Option<mycelium.api.GroundHit3d> {
+        if !origin.valid_range(max_dist) { return .None }
+        let .Some(h) = s.physics.ground_under_3d(origin, max_dist, layer_mask, ignore) ?? .None else { return .None }
+        .Some(mycelium.api.GroundHit3d { entity:h.entity, collider_id:h.collider_id, distance:h.distance, point:h.point, normal:h.normal, lineage:h.lineage, material_id:0 })
+    }
+    fn line_of_sight(from: mycelium.api.WorldPos3d, to: mycelium.api.WorldPos3d, layer_mask: u32, ignore_a: Option<mycelium.schema.EntityId>, ignore_b: Option<mycelium.schema.EntityId>) -> bool {
+        if !from.local.is_finite() || !to.local.is_finite() { return false }
+        s.physics.line_of_sight_3d(from, to, layer_mask, ignore_a, ignore_b) ?? false
+    }
+    fn overlap_sphere(center: mycelium.api.WorldPos3d, radius: f32, layer_mask: u32, ignore: Option<mycelium.schema.EntityId>, mut out: [mycelium.api.OverlapHit3d]) -> u64 {
+        if out.is_empty() || !center.valid_range(radius) { return 0 }
+        let cap = std.num.min(out.len(), mycelium.api.MAX_SPATIAL_QUERY_RESULTS)
+        let pool = s.checkout()
+        defer s.checkin(move pool)
+        if pool.hits.len() < cap { pool.hits.reserve(cap - pool.hits.len()) }
+        while pool.hits.len() < cap { pool.hits.push(OverlapHit {}) }
+        let n = s.physics.overlap_sphere_3d(center, radius, layer_mask, ignore, mut pool.hits[..cap]) ?? 0
+        for i in 0..n {
+            let h = pool.hits[i]
+            out[i] = mycelium.api.OverlapHit3d { entity:h.entity, collider_id:h.collider_id, lineage:h.lineage, is_sensor:h.is_sensor }
+        }
+        n
+    }
+    fn nav_path(from: mycelium.api.WorldPos3d, to: mycelium.api.WorldPos3d, mut out: [mycelium.api.WorldPos3d]) -> u64 {
+        if out.is_empty() || !from.local.is_finite() || !to.local.is_finite() { return 0 }
+        let cap = std.num.min(out.len(), mycelium.api.MAX_SPATIAL_QUERY_RESULTS)
+        let pool = s.checkout()
+        defer s.checkin(move pool)
+        pool.search.prewarm(s.nav)
+        s.nav.find_path(from, to, mut pool.search, mut out[..cap], true)
+    }
+}
