@@ -8,9 +8,12 @@ pub struct Column<T> { priv slug: str }
 pub trait ComponentRow {
     fn decode_row(bytes: [u8]) -> Self from {}
     fn encode_row(value: Self, mut bytes: [u8])
+    // Concrete impls construct an owned row so 0.0.26 generic view peeling
+    // cannot treat the decoded value as a byte-slice overlay.
+    fn edit_row(bytes: [u8], visit: (mut Self) -> ())
 }
 
-// Blood 0.0.25 requires literal array extents. Most builtins fit in two cache
+// Blood 0.0.26 requires literal array extents. Most builtins fit in two cache
 // lines. Use the larger scratch only for wide rows such as BonePose3d.
 priv fn with_builtin_row(size: u64, use_row: (mut [u8]) -> ()) {
     if size <= 128 {
@@ -22,14 +25,23 @@ priv fn with_builtin_row(size: u64, use_row: (mut [u8]) -> ()) {
     }
 }
 
+// Decode after the fill callback returns so 0.0.26 does not treat the row as
+// layer state escaping the closure (view_escapes).
+priv fn read_builtin_row<T: ComponentRow>(size: u64, fill: (mut [u8]) -> bool) -> Option<T> from {} {
+    if size <= 128 {
+        let bytes = [0u8;128]
+        if fill(mut bytes[..size]) { return .Some(T.decode_row(bytes[..size])) }
+        return .None
+    }
+    let bytes = [0u8;1024]
+    if fill(mut bytes[..size]) { return .Some(T.decode_row(bytes[..size])) }
+    .None
+}
+
 pub fn Column.get<T: ComponentRow,W: WorldView>(c: Column<T>, world: W,
     entity: mycelium.schema.EntityId) -> Option<T> from {} {
     let id = world.component_id(c.slug)?
-    let result: Option<T> = .None
-    with_builtin_row(std.mem.size_of<T>(), { mut bytes =>
-        if world.read_component(entity,id,mut bytes) { result = .Some(T.decode_row(bytes)) }
-    })
-    result
+    read_builtin_row(std.mem.size_of<T>(), { mut bytes => world.read_component(entity,id,mut bytes) })
 }
 
 pub fn Column.insert<T: ComponentRow,W: WorldView,Q: CommandQueue>(c: Column<T>,
@@ -65,9 +77,13 @@ pub fn Column.each_mut<T: ComponentRow,W: WorldView>(c: Column<T>, mut world: W,
     world.write_pages(id, { entities, mut rows =>
         for i in 0..entities.len() {
             let at = i * size
-            let value = T.decode_row(rows[at..at+size])
-            visit(entities[i],mut value)
-            value.encode_row(mut rows[at..at+size])
+            with_builtin_row(size, { mut scratch =>
+                std.slice.copy_bytes(mut scratch, rows[at..at+size])
+                T.edit_row(scratch, { mut value =>
+                    visit(entities[i],mut value)
+                    value.encode_row(mut rows[at..at+size])
+                })
+            })
         }
     })
 }
@@ -76,11 +92,9 @@ pub fn Column.each_mut<T: ComponentRow,W: WorldView>(c: Column<T>, mut world: W,
 pub struct Tuner<T> { priv slug: str }
 
 pub fn Tuner.get<T: ComponentRow,W: WorldView>(t: Tuner<T>, world: W) -> Option<T> from {} {
-    let result: Option<T> = .None
-    with_builtin_row(std.mem.size_of<T>(), { mut bytes =>
-        if world.read_tuner(mycelium.schema.fnv1a_64(t.slug),mut bytes) { result = .Some(T.decode_row(bytes)) }
+    read_builtin_row(std.mem.size_of<T>(), { mut bytes =>
+        world.read_tuner(mycelium.schema.fnv1a_64(t.slug),mut bytes)
     })
-    result
 }
 
 pub fn Tuner.write<T: ComponentRow,Q: CommandQueue>(t: Tuner<T>, mut q: Q, value: T) {
