@@ -615,7 +615,7 @@ test "fresh seed rebuilds stamped mesh collision and persisted tuning without li
         let branch = g.pool.checkout(string(fork,"fork_id"),20)?
         defer branch.release()
         assert branch.world.state_digest() == initial && branch.world.entities().len() == 1
-        assert branch.prefabs.slugs().contains("ramp") && branch.prefabs.instances().len == 1
+        assert branch.prefabs.slugs().contains("ramp") && branch.prefabs.instance_count() == 1
         branch.world.visit({ v,_ =>
             let .Some(row) = v.tuner_override("environment3d_tuner") else { assert false; return }
             assert mycelium.api.Environment3d.read_bytes(row).bloom_intensity == 0.08
@@ -665,4 +665,52 @@ priv fn first_hit(_i:u64,_frame:mycelium.api.SystemFrame,_ctx:mycelium.sim.Syste
     let id = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
     let text = q.intern_symbol("first hit")
     mycelium.api.Text2d.ROWS.insert(v,mut q,id,mycelium.api.Text2d {text})
+}
+
+test "get_director_focus binds saved dynamic pins on freshly forked simulations" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host,std.tasks.PoolTasks } {
+        let g = Game.new(".")?
+        defer Game.release(move g)
+        let tid = g.sim.world.resolve_id("world_transform3d").get()?
+        let a = g.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let b = g.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+        let near = mycelium.api.WorldTransform3d {}
+        near.local.position = math.Vec3.new(2.0,1.0,2.0)
+        near.write_bytes(mut row)
+        assert g.sim.world.insert_raw(a,tid,row)
+        let far = mycelium.api.WorldTransform3d {}
+        far.local.position = math.Vec3.new(20.0,1.0,20.0)
+        far.write_bytes(mut row)
+        assert g.sim.world.insert_raw(b,tid,row)
+        let pin = mycelium.protocol.DirectorPin {
+            name:"box",chunk:mycelium.schema.ChunkCoord.ZERO,local_pos:math.Vec3.new(2.0,1.0,2.0),entity:.Some(a.raw()),
+        }
+        g.d.pins.push(pin.clone())
+        g.d.annotations.push(mycelium.protocol.DirectorAnnotation {
+            id:"ann-1",text:"check box",pins:[pin],
+        })
+        g.d.saved_pins = 1
+        // Live hierarchy is still empty before sync_spatial; bind_anchors must sync it.
+        let live_focus = g.call("get_director_focus",obj([]))?
+        let live_pins = values(field(live_focus,"pins"))?
+        assert live_pins.len() == 1 && field(live_pins[0],"entity").as_u64() == .Some(a.raw())
+        // A raw Simulation.fork() starts with an empty hierarchy; bind_anchors must sync it too.
+        let unsynced = g.sim.fork()
+        defer unsynced.release()
+        g.d.pins[0].entity = .None
+        g.d.bind_anchors(mut unsynced)
+        assert g.d.pins[0].entity == .Some(a.raw())
+        // Fork while `a` is near the pin, then move `a` away on live so live unbinds to None.
+        // Dispatching get_director_focus to the named fork must rebind from saved annotations.
+        let fork = field(g.call("fork_world",obj([]))?,"fork_id")
+        far.write_bytes(mut row)
+        assert g.sim.world.insert_raw(a,tid,row)
+        let moved_focus = g.call("get_director_focus",obj([]))?
+        let moved_pins = values(field(moved_focus,"pins"))?
+        assert moved_pins.len() == 1 && field(moved_pins[0],"entity").is_null()
+        let focus = g.call("get_director_focus",obj([("target",fork)]))?
+        let pins = values(field(focus,"pins"))?
+        assert pins.len() == 1 && field(pins[0],"entity").as_u64() == .Some(a.raw())
+    }
 }

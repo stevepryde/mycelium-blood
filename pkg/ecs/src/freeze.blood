@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+// Handle indices are shared by every keyframe on this host. A frozen slot
+// keeps its index until the last reader is gone, including in sibling worlds.
+fn freeze_pages(mut store: PageStore, mut base: Vec<FrozenPage>) {
+    base.reserve(store.pages.len())
+    for i in 0..store.pages.len() {
+        if i == base.len() { base.push(FrozenPage {}) }
+        if store.pages[i].frozen {
+            // The old base was unwrapped exclusively. Reclaim only retired
+            // indices and reuse their buffers for future local detaches.
+            if store.pages[i].refs == 0 && !base[i].bytes.is_empty() {
+                base[i].entities.clear()
+                store.pages[i] = Page {
+                    bytes: std.mem.take(mut base[i].bytes),
+                    entities: std.mem.take(mut base[i].entities), refs: 0,
+                }
+                store.free_pages.push(i.to_u32())
+            }
+        } else if store.pages[i].refs > 0 {
+            base[i] = FrozenPage {
+                bytes: std.mem.take(mut store.pages[i].bytes),
+                entities: std.mem.take(mut store.pages[i].entities),
+            }
+            store.pages[i].frozen = true
+        }
+    }
+}
+fn freeze_pool<T: std.Storable>(mut pool: Pool<T>, mut base: Vec<T>, empty: () -> T, occupied: (view T) -> bool) {
+    base.reserve(pool.entries.len())
+    for i in 0..pool.entries.len() {
+        if i == base.len() { base.push(empty()) }
+        if pool.entries[i].frozen {
+            if pool.entries[i].refs == 0 && occupied(base[i]) {
+                pool.entries[i].data = std.mem.replace(mut base[i], empty())
+                pool.entries[i].frozen = false
+                pool.free.push(i)
+            }
+        } else if pool.entries[i].refs > 0 {
+            base[i] = std.mem.replace(mut pool.entries[i].data, empty())
+            pool.entries[i].frozen = true
+        }
+    }
+}
+fn LocalPools.freeze(mut p: LocalPools, mut b: FrozenBase) {
+    freeze_pages(mut p.pages, mut b.pages)
+    freeze_pages(mut p.blobs, mut b.blobs)
+    freeze_pool(mut p.slots, mut b.slots, { => [] }, { v => !v.is_empty() })
+    freeze_pool(mut p.baselines, mut b.baselines, { => AuthoredBaselineStore {} }, { x => !x.slots.is_empty() })
+    freeze_pool(mut p.events, mut b.events, { => EventRegistry {} }, { e => !e.streams.is_empty() })
+    freeze_pool(mut p.intents, mut b.intents, { => IntentRegistry {} }, { r => !r.streams.is_empty() })
+    freeze_pool(mut p.tuners, mut b.tuners, { => TunerRegistry {} }, { t => !t.rows.is_empty() })
+    for i in 0..p.generations.entries.len() {
+        if i == b.schemas.len() { b.schemas.push(GenerationSchema {}) }
+        if p.generations.entries[i].frozen {
+            if p.generations.entries[i].refs == 0 && !b.schemas[i].registry.rows.is_empty() {
+                b.schemas[i] = GenerationSchema {}
+                p.generations.entries[i].frozen = false
+                p.generations.free.push(i)
+            }
+        } else if p.generations.entries[i].refs > 0 {
+            b.schemas[i] = std.mem.replace(mut p.generations.entries[i].data.schema, GenerationSchema {})
+            p.generations.entries[i].frozen = true
+        }
+    }
+}
+fn LocalPools.unfrozen(p: LocalPools, s: State) -> u64 {
+    let n = 0u64
+    for t in s.storage.tables {
+        for h in t.pages { if !p.pages.pages[h.value.to_u64()].frozen { n += 1 } }
+    }
+    for h in p.arenas.entries[s.arena].data.pages { if !p.blobs.pages[h.value.to_u64()].frozen { n += 1 } }
+    for i in s.directory.authority.blocks { if !p.slots.entries[i].frozen { n += 1 } }
+    for i in s.directory.local.blocks { if !p.slots.entries[i].frozen { n += 1 } }
+    if !p.baselines.entries[s.baseline].frozen { n += 1 }
+    if !p.generations.entries[s.generation].frozen { n += 1 }
+    if !p.tuners.entries[s.tuners].frozen { n += 1 }
+    if !p.events.entries[s.events].frozen { n += 1 }
+    if !p.intents.entries[s.intents].frozen { n += 1 }
+    n
+}
+fn Pools.freeze(mut src: Pools, s: State) {
+    if src.base is .Some(b) {
+        if b.strong_count() > 1 || src.local.unfrozen(s) <= 8 { return }
+    }
+    let base = FrozenBase {}
+    if move src.base.take() is .Some(shared) {
+        match std.sync.Shared.try_unwrap(move shared) {
+            .Ok(value) => { base = move value },
+            .Err(other) => { restore_base(mut src, .Some(move other)); return },
+        }
+    }
+    src.local.freeze(mut base)
+    restore_base(mut src, .Some(std.sync.Shared.new(move base)))
+}
+fn copy_page(mut dst: PageStore, src: PageStore, h: PageHandle) -> PageHandle {
+    let page = src.pages[h.value.to_u64()]
+    if page.frozen { dst.retain(h); return h }
+    let fresh = PageHandle { value: dst.pages.len().to_u32() }
+    dst.pages.push(Page { bytes: page.bytes.clone(), entities: page.entities.clone() })
+    dst.allocations += 1
+    fresh
+}
+fn copy_cell<T: std.Clone>(mut dst: Pool<T>, src: Pool<T>, i: u64) -> u64 {
+    if src.entries[i].frozen { pool_retain(mut dst,i); return i }
+    pool_add(mut dst, src.entries[i].data.clone())
+}
+fn FrozenBase.shells(b: FrozenBase) -> LocalPools {
+    let dst = LocalPools {}
+    dst.pages.pages = Vec.filled<Page>(b.pages.len(), Page { bytes: [], refs:0, frozen:true })
+    dst.blobs.pages = Vec.filled<Page>(b.blobs.len(), Page { bytes: [], refs:0, frozen:true })
+    dst.slots.entries = Vec.filled<Cell<Vec<Slot>>>(b.slots.len(), Cell { data:[], refs:0, frozen:true })
+    dst.baselines.entries = Vec.filled<Cell<AuthoredBaselineStore>>(b.baselines.len(), Cell { data:AuthoredBaselineStore {}, refs:0, frozen:true })
+    dst.generations.entries = Vec.filled<Cell<Generation>>(b.schemas.len(), Cell { data:Generation {}, refs:0, frozen:true })
+    dst.tuners.entries = Vec.filled<Cell<TunerRegistry>>(b.tuners.len(), Cell { data:TunerRegistry {}, refs:0, frozen:true })
+    dst.events.entries = Vec.filled<Cell<EventRegistry>>(b.events.len(), Cell { data:EventRegistry {}, refs:0, frozen:true })
+    dst.intents.entries = Vec.filled<Cell<IntentRegistry>>(b.intents.len(), Cell { data:IntentRegistry {}, refs:0, frozen:true })
+    move dst
+}
+fn State.install(mut s: State, src: LocalPools, mut dst: LocalPools) {
+    for table in mut s.storage.tables {
+        for h in mut table.pages { h = copy_page(mut dst.pages, src.pages, h) }
+    }
+    for block in mut s.directory.authority.blocks { block = copy_cell(mut dst.slots, src.slots, block) }
+    for block in mut s.directory.local.blocks { block = copy_cell(mut dst.slots, src.slots, block) }
+    let arena = src.arenas.entries[s.arena].data.clone()
+    for h in mut arena.pages { h = copy_page(mut dst.blobs, src.blobs, h) }
+    s.arena = pool_add(mut dst.arenas, move arena)
+    s.generation = copy_cell(mut dst.generations, src.generations, s.generation)
+    if dst.generations.entries[s.generation].frozen {
+        let local = src.generations.entries[s.generation].data
+        dst.generations.entries[s.generation].data.schedule = local.schedule.clone()
+        dst.generations.entries[s.generation].data.ids = local.ids.clone()
+    }
+    s.baseline = copy_cell(mut dst.baselines, src.baselines, s.baseline)
+    s.events = copy_cell(mut dst.events, src.events, s.events)
+    s.tuners = copy_cell(mut dst.tuners, src.tuners, s.tuners)
+    s.intents = copy_cell(mut dst.intents, src.intents, s.intents)
+    s.reservations = pool_add(mut dst.reservations, src.reservations.entries[s.reservations].data.clone())
+    s.inputs = pool_add(mut dst.inputs, src.inputs.entries[s.inputs].data.clone())
+    s.sounds = pool_add(mut dst.sounds, src.sounds.entries[s.sounds].data.clone())
+    s.faults = pool_add(mut dst.faults, src.faults.entries[s.faults].data.clone())
+}
+/// Share one immutable base. Worker ticks use a private gate and private free lists.
+pub fn World.fork_isolated(w: World) -> World {
+    let s = w.state.snapshot_into(.None)
+    let src = checkout(w.host)
+    defer checkin(w.host, move src)
+    src.freeze(s)
+    let shared = loop {
+        if src.base is .Some(b) { break b.share() }
+        assert false
+    }
+    let dst = shared.with({ b => b.shells() })
+    s.install(src.local, mut dst)
+    World { host: Host.new(Pools { local:move dst, base:.Some(move shared) }), state:move s, committed:w.committed.clone() }
+}

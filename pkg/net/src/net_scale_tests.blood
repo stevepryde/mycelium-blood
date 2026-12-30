@@ -84,3 +84,65 @@ test "network starvation order and exact packet acknowledgments under a one-row 
         e.acknowledge(tick,1)
     }
 }
+
+fn compare_capture(mut live: AoiTracker, mut s: mycelium.sim.Simulation) {
+    s.sync_spatial()
+    live.sync(mut s)
+    let fresh = AoiTracker {}
+    s.hierarchy.clear()
+    s.sync_spatial()
+    fresh.sync(mut s)
+    let pose = s.world.resolve_id("world_transform3d") ?? return
+    for slot in 0..live.slots.len() {
+        let actual = live.slots[slot]
+        if slot >= fresh.slots.len() { assert actual.id.is_none(); continue }
+        let expected = fresh.slots[slot]
+        assert actual.id == expected.id
+        let .Some(id) = actual.id else { continue }
+        assert actual.chunk == expected.chunk
+        let a = Vec.new<u8>()
+        let b = Vec.new<u8>()
+        write_entity(mut a,id,actual,0,pose,16.0)
+        write_entity(mut b,id,expected,0,pose,16.0)
+        assert std.bytes.eq(a,b)
+    }
+    assert live.slots.len() >= fresh.slots.len()
+}
+test "incremental AOI follows a clean child and matches fresh wire rows after swap removal, reuse and rewind" {
+    let s = mycelium.sim.Simulation.new(42,60,.Server,16.0)
+    defer s.release()
+    let tracker = AoiTracker {}
+    let root = place(mut s.world,math.Vec3.X)
+    let spare = place(mut s.world,math.Vec3.Y)
+    let tail = place(mut s.world,math.Vec3.Z)
+    let child = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let local = [0u8;40]
+    mycelium.api.Transform3d.from_xyz(3.0,0.0,0.0).write_bytes(mut local)
+    store(mut s.world,child,"transform3d",local)
+    assert s.world.set_parent(child,.Some(root))
+    let clean = place(mut s.world,math.Vec3.ZERO)
+    put_rig(mut s.world,clean,0.5)
+    s.step_tick({ _,_,_,_,_ => })
+    compare_capture(mut tracker,mut s)
+    let snap = s.world.snapshot()
+    defer snap.release()
+    let digest = s.world.state_digest()
+    let seen = tracker.slots[clean.slot().to_u64()].seen
+    s.step_tick({ _,_,_,_,_ => })
+    set_pose(mut s.world,root,mycelium.api.WorldTransform3d { local:mycelium.api.Transform3d.from_xyz(15.0,0.0,0.0) })
+    compare_capture(mut tracker,mut s)
+    assert tracker.slots[clean.slot().to_u64()].seen == seen
+    assert tracker.slots[child.slot().to_u64()].chunk.x == 1
+    assert s.world.despawn(spare)
+    put_rig(mut s.world,tail,0.75)
+    assert s.world.set_parent(child,.Some(tail))
+    let replacement = place(mut s.world,math.Vec3.splat(2.0))
+    assert replacement.slot() == spare.slot()
+    compare_capture(mut tracker,mut s)
+    assert s.world.remove(tail,s.world.resolve_id("bone_pose3d").get()?)
+    assert s.world.remove(replacement,s.world.resolve_id("world_transform3d").get()?)
+    compare_capture(mut tracker,mut s)
+    s.world.restore(snap)
+    compare_capture(mut tracker,mut s)
+    assert s.world.state_digest() == digest
+}

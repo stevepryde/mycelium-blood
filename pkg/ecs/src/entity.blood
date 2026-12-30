@@ -45,79 +45,83 @@ fn Reservations.recycle(mut r: Reservations, id: mycelium.schema.EntityId) {
         if id.is_local() { r.local.free.push(next) } else { r.authority.free.push(next) }
     }
 }
-fn EntityDirectory.lookup(d: EntityDirectory, pool: Pool<Vec<Slot>>, id: mycelium.schema.EntityId) -> Option<Header> {
+fn EntityDirectory.lookup(d: EntityDirectory, pool: Pool<Vec<Slot>>, base: Option<view Vec<Vec<Slot>>>, id: mycelium.schema.EntityId) -> Option<Header> {
     if id.generation() == 0 { return .None }
     let n = id.table_slot().to_u64()
     let page = if id.is_local() { d.local.blocks.get_view(n / BLOCK)? } else { d.authority.blocks.get_view(n / BLOCK)? }
-    let slot = pool.entries[page].data[n % BLOCK]
+    let slot = pool_get(pool,base,page)[n % BLOCK]
     if slot.generation != id.generation() { return .None }
     .Some(slot.header)
 }
-fn Slots.put(mut slots: Slots, mut pool: Pool<Vec<Slot>>, n: u64, v: Slot) {
+fn Slots.put(mut slots: Slots, mut pool: Pool<Vec<Slot>>, base: Option<view Vec<Vec<Slot>>>, n: u64, v: Slot) {
     let i = n / BLOCK
     while slots.blocks.len() <= i {
         if pool.free.try_pop() is .Some(i) {
             pool.entries[i].refs = 1
-            std.slice.fill(mut pool.entries[i].data.view_of_mut(), Slot {})
+            // A refrozen worker can reclaim an index that was only a spare
+            // in its parent. Such a shell has no directory block to clear.
+            if pool.entries[i].data.is_empty() {
+                pool.entries[i].data = Vec.filled<Slot>(BLOCK, Slot {})
+            } else { std.slice.fill(mut pool.entries[i].data.view_of_mut(), Slot {}) }
             slots.blocks.push(i)
         } else {
             slots.blocks.push(pool_add(mut pool, Vec.filled<Slot>(BLOCK, Slot {})))
         }
     }
-    let handle = detach_reusing(mut pool, slots.blocks[i], [], { mut dst, src =>
+    let handle = detach_reusing_with(mut pool, base, slots.blocks[i], [], { mut dst, src =>
         dst.clear()
         dst.append_copy(src)
     })
     slots.blocks[i] = handle
     pool.entries[handle].data[n % BLOCK] = v
 }
-fn EntityDirectory.put(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, id: mycelium.schema.EntityId, slot: Slot) {
+fn EntityDirectory.put(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, base: Option<view Vec<Vec<Slot>>>, id: mycelium.schema.EntityId, slot: Slot) {
     let n = id.table_slot().to_u64()
-    if id.is_local() { d.local.put(mut pool, n, slot) }
-    else { d.authority.put(mut pool, n, slot) }
+    if id.is_local() { d.local.put(mut pool, base, n, slot) }
+    else { d.authority.put(mut pool, base, n, slot) }
 }
-fn EntityDirectory.set(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, id: mycelium.schema.EntityId, header: Header) {
+fn EntityDirectory.set(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, base: Option<view Vec<Vec<Slot>>>, id: mycelium.schema.EntityId, header: Header) {
     assert id.generation() != 0
-    d.put(mut pool, id, Slot { generation: id.generation(), header })
+    d.put(mut pool, base, id, Slot { generation: id.generation(), header })
 }
-fn EntityDirectory.edit(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, id: mycelium.schema.EntityId,
+fn EntityDirectory.edit(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, base: Option<view Vec<Vec<Slot>>>, id: mycelium.schema.EntityId,
     change: (mut Header) -> ()) -> bool {
-    let .Some(h) = d.lookup(pool, id) else { return false }
+    let .Some(h) = d.lookup(pool, base, id) else { return false }
     change(mut h)
-    d.set(mut pool, id, h)
+    d.set(mut pool, base, id, h)
     true
 }
-fn EntityDirectory.set_parent(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>,
+fn EntityDirectory.set_parent(mut d: EntityDirectory, mut pool: Pool<Vec<Slot>>, base: Option<view Vec<Vec<Slot>>>,
     id: mycelium.schema.EntityId, parent: Option<mycelium.schema.EntityId>) -> bool {
-    let .Some(h) = d.lookup(pool, id) else { return false }
+    let .Some(h) = d.lookup(pool, base, id) else { return false }
     if h.parent.get() == parent { return true }
     let cursor = parent
     while cursor is .Some(p) {
         if p == id || p.is_local() != id.is_local() { return false }
-        let .Some(ancestor) = d.lookup(pool, p) else { return false }
+        let .Some(ancestor) = d.lookup(pool, base, p) else { return false }
         cursor = ancestor.parent.get()
     }
     if h.prev_sibling.get() is .Some(prev) {
-        let _ = d.edit(mut pool, prev, { mut v => v.next_sibling = h.next_sibling })
+        let _ = d.edit(mut pool, base, prev, { mut v => v.next_sibling = h.next_sibling })
     } else if h.parent.get() is .Some(old) {
-        let _ = d.edit(mut pool, old, { mut v => v.first_child = h.next_sibling })
+        let _ = d.edit(mut pool, base, old, { mut v => v.first_child = h.next_sibling })
     }
     if h.next_sibling.get() is .Some(next) {
-        let _ = d.edit(mut pool, next, { mut v => v.prev_sibling = h.prev_sibling })
+        let _ = d.edit(mut pool, base, next, { mut v => v.prev_sibling = h.prev_sibling })
     }
     h.parent = mycelium.schema.PodEntityId.from_option(parent)
     h.prev_sibling = mycelium.schema.PodEntityId.NONE
     h.next_sibling = mycelium.schema.PodEntityId.NONE
     if parent is .Some(p) {
-        let _ = d.edit(mut pool, p, { mut v =>
+        let _ = d.edit(mut pool, base, p, { mut v =>
             h.next_sibling = v.first_child
             v.first_child = mycelium.schema.PodEntityId.some(id)
         })
         if h.next_sibling.get() is .Some(next) {
-            let _ = d.edit(mut pool, next, { mut v => v.prev_sibling = mycelium.schema.PodEntityId.some(id) })
+            let _ = d.edit(mut pool, base, next, { mut v => v.prev_sibling = mycelium.schema.PodEntityId.some(id) })
         }
     }
-    d.set(mut pool, id, h)
+    d.set(mut pool, base, id, h)
     true
 }
 

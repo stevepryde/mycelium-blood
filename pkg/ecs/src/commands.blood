@@ -26,6 +26,7 @@ pub struct CommandBuffer {
     priv reservations: Pool<Reservations>, priv ids: u64,
     priv domain: mycelium.api.SystemDomain = .Authority, priv role: mycelium.api.SimRole, priv list: CommandList,
     priv system: u32 = 0xffffffff, priv lane: u32 = 0,
+    priv predicted_avatar: Option<mycelium.schema.EntityId> = .None,
     priv load_requested: bool = false,
 }
 pub fn CommandBuffer.set_lane(mut q: CommandBuffer, lane: u32) { q.lane = lane }
@@ -51,23 +52,29 @@ fn HandleIndex.intern(index: HandleIndex, mut pending: PendingHandles, text: str
     assert index.next_symbol + i < LOCAL_SYMBOL_BIT.to_u64()
     mycelium.schema.SymbolId { value: (index.next_symbol + i).to_u32() | bit }
 }
+fn writable(domain: mycelium.api.SystemDomain, avatar: Option<mycelium.schema.EntityId>, id: mycelium.schema.EntityId) -> bool {
+    id.is_local() || (domain != .Presentation && (avatar.is_none() || avatar == .Some(id)))
+}
 impl mycelium.api.CommandQueue for CommandBuffer {
     fn spawn(mut q: CommandBuffer, flags: mycelium.schema.EntityFlags) -> mycelium.schema.EntityId {
-        let effective = if q.domain == .Presentation && q.role.has_presentation() { flags.with(mycelium.schema.EntityFlags.LOCAL_ONLY, true) } else { flags }
+        let effective = if (q.domain == .Presentation && q.role.has_presentation()) || q.predicted_avatar.is_some() { flags.with(mycelium.schema.EntityFlags.LOCAL_ONLY, true) } else { flags }
         q.ids = detach_ids(mut q.reservations, q.ids)
         let entity = q.reservations.entries[q.ids].data.reserve(effective)
         q.enqueue(.Spawn { entity, flags: effective }, [])
         entity
     }
     fn despawn(mut q: CommandBuffer, entity: mycelium.schema.EntityId) {
-        if q.domain != .Presentation || entity.is_local() { q.enqueue(.Despawn(entity), []) }
+        // Despawning the avatar could recursively destroy server-owned children.
+        if entity.is_local() || (q.domain != .Presentation && q.predicted_avatar.is_none()) {
+            q.enqueue(.Despawn(entity), [])
+        }
     }
     fn insert(mut q: CommandBuffer, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) {
-        if q.domain == .Presentation && !entity.is_local() { return }
+        if !writable(q.domain, q.predicted_avatar, entity) { return }
         q.enqueue(.Insert { entity, id }, row)
     }
     fn remove(mut q: CommandBuffer, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) {
-        if q.domain == .Presentation && !entity.is_local() { return }
+        if !writable(q.domain, q.predicted_avatar, entity) { return }
         q.enqueue(.Remove { entity, id }, [])
     }
     fn emit_event(mut q: CommandBuffer, slug_hash: u64, row: [u8]) { q.enqueue(.Emit(slug_hash), row) }
@@ -105,7 +112,7 @@ impl mycelium.api.CommandQueue for CommandBuffer {
     fn request_scene_load(mut q: CommandBuffer) { q.load_requested = true }
 }
 
-fn State.flush_handles(mut s: State, mut p: Pools, pending: PendingHandles, data: [u8], local: bool) {
+fn State.flush_handles(mut s: State, mut p: LocalPools, frozen: Option<view FrozenBase>, pending: PendingHandles, data: [u8], local: bool) {
     if pending.symbols.is_empty() && pending.blobs.is_empty() { return }
     s.detach_arena(mut p)
     for text in pending.symbols {
@@ -113,12 +120,12 @@ fn State.flush_handles(mut s: State, mut p: Pools, pending: PendingHandles, data
         else { let _ = p.arenas.entries[s.arena].data.authority.intern_symbol(text, 0) }
     }
     for span in pending.blobs {
-        let _ = p.arenas.entries[s.arena].data.alloc_blob(mut p.blobs, data[span.0..span.1], local)
+        let _ = p.arenas.entries[s.arena].data.alloc_blob(mut p.blobs, frozen_blobs(frozen), data[span.0..span.1], local)
     }
 }
-fn State.flush(mut s: State, mut p: Pools, mut q: CommandList, mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, schedule: SystemSchedule) {
-    s.flush_handles(mut p, q.authority, q.data, false)
-    s.flush_handles(mut p, q.local, q.data, true)
+fn State.flush(mut s: State, mut p: LocalPools, frozen: Option<view FrozenBase>, mut q: CommandList, mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, schedule: SystemSchedule) {
+    s.flush_handles(mut p, frozen, q.authority, q.data, false)
+    s.flush_handles(mut p, frozen, q.local, q.data, true)
     q.items.sort_unstable_by { a, b => a.order.cmp(b.order) }
     for cmd in q.items {
         let data = q.data[cmd.start..cmd.end]
@@ -128,14 +135,14 @@ fn State.flush(mut s: State, mut p: Pools, mut q: CommandList, mut trace: Causal
         } else { "" }
         match cmd.op {
             .Spawn { entity, flags } => {
-                s.spawn_reserved(mut p, entity, flags)
+                s.spawn_reserved(mut p, frozen, entity, flags)
                 trace.record(s.tick, phase, system, .Spawned, .Some(entity), "", [], [])
             },
-            .Despawn(entity) => { let _ = s.despawn(mut p, entity, mut trace, phase, system) },
-            .Insert { entity, id } => { let _ = s.change(mut p, entity, id, .Some(data), mut trace, phase, system) },
-            .Remove { entity, id } => { let _ = s.change(mut p, entity, id, .None, mut trace, phase, system) },
+            .Despawn(entity) => { let _ = s.despawn(mut p, frozen, entity, mut trace, phase, system) },
+            .Insert { entity, id } => { let _ = s.change(mut p, frozen, entity, id, .Some(data), mut trace, phase, system) },
+            .Remove { entity, id } => { let _ = s.change(mut p, frozen, entity, id, .None, mut trace, phase, system) },
             .Emit(hash) => {
-                s.events = detach_events(mut p.events, s.events)
+                s.events = detach_events(mut p.events, frozen_events(frozen), s.events)
                 if p.events.entries[s.events].data.emit_raw(hash, data) {
                     if hash == mycelium.schema.fnv1a_64("play_sound") {
                         let cue = mycelium.api.PlaySoundEvent.read_bytes(data)
@@ -156,11 +163,11 @@ fn State.flush(mut s: State, mut p: Pools, mut q: CommandList, mut trace: Causal
                 }
             },
             .Intent { player, hash } => {
-                s.intents = detach_intents(mut p.intents, s.intents)
+                s.intents = detach_intents(mut p.intents, frozen_intents(frozen), s.intents)
                 let _ = p.intents.entries[s.intents].data.push(player, hash, data)
             },
             .Tune(hash) => {
-                s.tuners = detach_tuners(mut p.tuners, s.tuners)
+                s.tuners = detach_tuners(mut p.tuners, frozen_tuners(frozen), s.tuners)
                 let _ = p.tuners.entries[s.tuners].data.write(hash, data)
             },
             .SetAction { player, action } => {

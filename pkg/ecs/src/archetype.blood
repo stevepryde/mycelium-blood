@@ -47,27 +47,27 @@ pub fn ArchetypeLayout.column_index(l: ArchetypeLayout, id: mycelium.schema.Comp
     }
     .None
 }
-pub struct DirtyTicks { priv stamps: Vec<u64> = [] }
+pub struct DirtyTicks { priv stamps: Vec<Stamp> = [] }
 pub struct ArchetypeTable {
     pub layout: ArchetypeLayout, priv pages: Vec<PageHandle> = [],
     pub dirty: DirtyTicks = DirtyTicks {}, pub count: u64 = 0,
 }
 pub fn ArchetypeTable.dirty_tick(t: ArchetypeTable, page: u64, col: u64) -> u64 {
-    t.dirty.stamps[page * t.layout.columns.len() + col]
+    t.dirty.stamps[page * t.layout.columns.len() + col].tick
 }
-fn ArchetypeTable.mark_row(mut t: ArchetypeTable, p: u64, tick: u64) {
+fn ArchetypeTable.mark_row(mut t: ArchetypeTable, p: u64, tick: Stamp) {
     let n = t.layout.columns.len()
     for c in 0..n { t.dirty.stamps[p * n + c] = tick }
 }
-fn ArchetypeTable.append(mut t: ArchetypeTable, mut store: PageStore, table: u64,
-    entity: mycelium.schema.EntityId, tick: u64) -> Location {
+fn ArchetypeTable.append(mut t: ArchetypeTable, mut store: PageStore, base: Option<view Vec<FrozenPage>>, table: u64,
+    entity: mycelium.schema.EntityId, tick: Stamp) -> Location {
     let p = t.count / t.layout.capacity
     if p == t.pages.len() {
         let h = store.acquire_for_copy(t.layout.page_bytes)
         t.pages.push(h)
         for c in t.layout.columns { t.dirty.stamps.push(tick) }
     } else {
-        store.ensure_unique(mut t.pages[p])
+        store.ensure_unique_with(base, mut t.pages[p])
         t.mark_row(p, tick)
     }
     let i = t.pages[p].value.to_u64()
@@ -81,30 +81,30 @@ fn Column.start(c: Column, loc: Location) -> u64 { c.offset + c.size * loc.row_i
 fn ArchetypeTable.page(t: ArchetypeTable, loc: Location) -> u64 {
     t.pages[loc.page_idx.to_u64()].value.to_u64()
 }
-fn ArchetypeTable.read(t: ArchetypeTable, store: PageStore, loc: Location, c: Column) -> [u8] from { store } {
+fn ArchetypeTable.read(t: ArchetypeTable, store: PageStore, base: Option<view Vec<FrozenPage>>, loc: Location, c: Column) -> [u8] from { store, base } {
     let start = c.start(loc)
-    store.pages[t.page(loc)].bytes[start..start + c.size]
+    store.read_with(base, t.pages[loc.page_idx.to_u64()])[start..start + c.size]
 }
-fn ArchetypeTable.write(mut t: ArchetypeTable, mut store: PageStore, loc: Location,
-    col: u64, tick: u64, data: [u8]) {
+fn ArchetypeTable.write(mut t: ArchetypeTable, mut store: PageStore, base: Option<view Vec<FrozenPage>>, loc: Location,
+    col: u64, tick: Stamp, data: [u8]) {
     let p = loc.page_idx.to_u64()
-    store.ensure_unique(mut t.pages[p])
+    store.ensure_unique_with(base, mut t.pages[p])
     t.dirty.stamps[p * t.layout.columns.len() + col] = tick
     let start = t.layout.columns[col].start(loc)
     store.pages[t.page(loc)].bytes.copy_from_slice(start, data, 0, data.len())
 }
-fn ArchetypeTable.erase(mut t: ArchetypeTable, mut store: PageStore, loc: Location,
-    tick: u64) -> Option<mycelium.schema.EntityId> {
+fn ArchetypeTable.erase(mut t: ArchetypeTable, mut store: PageStore, base: Option<view Vec<FrozenPage>>, loc: Location,
+    tick: Stamp) -> Option<mycelium.schema.EntityId> {
     let p = loc.page_idx.to_u64()
     let r = loc.row_idx.to_u64()
     let last = t.pages.len() - 1
     let tail = (t.count - 1) % t.layout.capacity
     let moved: Option<mycelium.schema.EntityId> = .None
     if p != last || r != tail {
-        store.ensure_unique(mut t.pages[p])
+        store.ensure_unique_with(base, mut t.pages[p])
         let dst = t.pages[p].value.to_u64()
         let src = t.pages[last].value.to_u64()
-        let id = store.pages[src].entities[tail]
+        let id = store.entities_with(base, t.pages[last])[tail]
         moved = .Some(id)
         store.pages[dst].entities[r] = id
         store.pages[dst].bytes.put_u64_le(r * 8, id.raw())
@@ -115,7 +115,7 @@ fn ArchetypeTable.erase(mut t: ArchetypeTable, mut store: PageStore, loc: Locati
         } else {
             let bytes = std.mem.take(mut store.pages[dst].bytes)
             for c in t.layout.columns {
-                bytes.copy_from_slice(c.start(loc), store.pages[src].bytes, c.offset + tail * c.size, c.size)
+                bytes.copy_from_slice(c.start(loc), store.read_with(base, t.pages[last]), c.offset + tail * c.size, c.size)
             }
             store.pages[dst].bytes = move bytes
         }
@@ -126,7 +126,7 @@ fn ArchetypeTable.erase(mut t: ArchetypeTable, mut store: PageStore, loc: Locati
         t.pages.truncate(last)
         t.dirty.stamps.truncate(last * t.layout.columns.len())
     } else {
-        store.ensure_unique(mut t.pages[last])
+        store.ensure_unique_with(base, mut t.pages[last])
         store.pages[t.pages[last].value.to_u64()].entities.truncate(tail)
         t.mark_row(last, tick)
     }
@@ -149,25 +149,25 @@ fn ArchetypeStorage.table_for(mut a: ArchetypeStorage, registry: ComponentRegist
     a.tables.push(move table)
     a.tables.len() - 1
 }
-fn ArchetypeStorage.read(a: ArchetypeStorage, store: PageStore, loc: Location,
-    id: mycelium.schema.ComponentId) -> Option<[u8]> from { store } {
+fn ArchetypeStorage.read(a: ArchetypeStorage, store: PageStore, base: Option<view Vec<FrozenPage>>, loc: Location,
+    id: mycelium.schema.ComponentId) -> Option<[u8]> from { store, base } {
     let table = a.tables[loc.archetype_id.to_u64()]
     let i = table.layout.column_index(id)?
-    .Some(table.read(store, loc, table.layout.columns[i]))
+    .Some(table.read(store, base, loc, table.layout.columns[i]))
 }
-fn ArchetypeStorage.transition(mut a: ArchetypeStorage, mut store: PageStore, registry: ComponentRegistry,
-    old: Location, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, data: Option<[u8]>, tick: u64,
+fn ArchetypeStorage.transition(mut a: ArchetypeStorage, mut store: PageStore, base: Option<view Vec<FrozenPage>>, registry: ComponentRegistry,
+    old: Location, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, data: Option<[u8]>, tick: Stamp,
     mut scratch: Vec<mycelium.schema.ComponentId>) -> Location {
     scratch.clear()
     let src = old.archetype_id.to_u64()
     for c in a.tables[src].layout.columns { if c.id != id { scratch.push(c.id) } }
     if data.is_some() { scratch.push(id); scratch.sort_unstable() }
     let dst = a.table_for(registry, scratch)
-    let loc = a.tables[dst].append(mut store, dst, entity, tick)
+    let loc = a.tables[dst].append(mut store, base, dst, entity, tick)
     let page = a.tables[dst].page(loc)
     let bytes = std.mem.take(mut store.pages[page].bytes)
     for c in a.tables[dst].layout.columns {
-        let row = if c.id == id { data } else { a.read(store, old, c.id) }
+        let row = if c.id == id { data } else { a.read(store, base, old, c.id) }
         if row is .Some(v) { bytes.copy_from_slice(c.start(loc), v, 0, c.size) }
     }
     store.pages[page].bytes = move bytes
@@ -234,8 +234,8 @@ pub fn AuthoredBaselineStore.get(a: AuthoredBaselineStore, entity: mycelium.sche
 }
 
 // Reuse the pooled buffers and hash table when a shared store is detached.
-fn detach_baseline(mut p: Pool<AuthoredBaselineStore>, i: u64) -> u64 {
-    detach_reusing(mut p, i, AuthoredBaselineStore {}, { mut dst, src =>
+fn detach_baseline(mut p: Pool<AuthoredBaselineStore>, base: Option<view Vec<AuthoredBaselineStore>>, i: u64) -> u64 {
+    detach_reusing_with(mut p, base, i, AuthoredBaselineStore {}, { mut dst, src =>
         dst.index.clear()
         dst.index.reserve(src.index.len())
         dst.slots.clear()

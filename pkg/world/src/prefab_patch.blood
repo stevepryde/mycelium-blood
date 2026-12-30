@@ -62,7 +62,7 @@ fn sync_lineage_remaps(table: LineageTable, since: u64, mut world: mycelium.ecs.
         }
     }
 }
-pub fn PrefabRegistry.instantiate(mut r: PrefabRegistry, slug: str, mut world: mycelium.ecs.World, mut lineage: LineageTable,
+fn PrefabCatalog.instantiate(r:PrefabCatalog, mut live:Vec<PrefabInstance>, slug: str, mut world: mycelium.ecs.World, mut lineage: LineageTable,
     parent_override: Option<mycelium.schema.EntityId>, pos_override: Option<mycelium.api.WorldPos3d>) -> PrefabInstance fails { Error } {
     let .Some(b) = find_def(r.defs,slug) else { fail Error { path: slug.clone(), line: 1, col: 1, message: "unknown prefab" } }
     let before = world.snapshot()
@@ -77,12 +77,12 @@ pub fn PrefabRegistry.instantiate(mut r: PrefabRegistry, slug: str, mut world: m
         if n.parent is .Some(i) { parent = .Some(nodes[i].entity); pos = .None }
         let step_mark = lineage.remaps().len()
         let spawned = spawn_node(b,n,mut world,mut lineage,parent,pos)?
-        sync_lineage_remaps(lineage,step_mark,mut world,mut r.live,mut nodes)
+        sync_lineage_remaps(lineage,step_mark,mut world,mut live,mut nodes)
         nodes.push(move spawned)
     }
     let _ = remap_mark
     let instance = PrefabInstance { root: nodes[0].entity, slug: slug.clone(), nodes }
-    r.live.push(instance.clone())
+    live.push(instance.clone())
     instance
 }
 fn previous(rows: [ComponentRow], slug: str) -> Option<[u8]> from { rows } {
@@ -197,11 +197,11 @@ fn patch_instance(mut instance: PrefabInstance, b: Blueprint, ds: [mycelium.sche
     }
     instance.nodes = move nodes
 }
-pub fn PrefabRegistry.reload_prefab_ron(mut r: PrefabRegistry, file: str, text: str, mut world: mycelium.ecs.World,
+fn PrefabCatalog.reload_prefab_ron(mut r:PrefabCatalog,mut instances:Vec<PrefabInstance>, file: str, text: str, mut world: mycelium.ecs.World,
     mut lineage: LineageTable, mut symbols: mycelium.schema.SymbolTable) -> PrefabPatchReport fails { Error } {
     let candidate = symbols.clone()
     let next = prepare(r.defs,file,text,r.descriptors,mut candidate)?
-    let live = r.live.clone()
+    let live = instances.clone()
     let before = world.snapshot()
     defer mycelium.ecs.WorldSnapshot.release(move before)
     let count = lineage.len()
@@ -216,8 +216,25 @@ pub fn PrefabRegistry.reload_prefab_ron(mut r: PrefabRegistry, file: str, text: 
     }
     let empty_nodes = Vec.new<PrefabLiveNode>()
     sync_lineage_remaps(lineage,mark,mut world,mut live,mut empty_nodes)
-    r.live = move live
+    instances = move live
     r.defs = move next
     symbols = move candidate
     report
+}
+
+pub fn PrefabRegistry.instantiate(mut r:PrefabRegistry,slug:str,mut world:mycelium.ecs.World,mut lineage:LineageTable,
+    parent_override:Option<mycelium.schema.EntityId>,pos_override:Option<mycelium.api.WorldPos3d>) -> PrefabInstance fails { Error } {
+    let live = take_catalog(mut r.live,{ => [] },{ value => value.clone() })
+    defer store_catalog(mut r.live,move live)
+    match r.read({ c => try c.instantiate(mut live,slug,mut world,mut lineage,parent_override,pos_override) }) {
+        .Ok(value) => move value, .Err(e) => fail e,
+    }
+}
+pub fn PrefabRegistry.reload_prefab_ron(mut r:PrefabRegistry,file:str,text:str,mut world:mycelium.ecs.World,
+    mut lineage:LineageTable,mut symbols:mycelium.schema.SymbolTable) -> PrefabPatchReport fails { Error } {
+    let c = take_catalog(mut r.catalog,{ => PrefabCatalog {} },{ value => value.clone() })
+    defer store_catalog(mut r.catalog,move c)
+    let live = take_catalog(mut r.live,{ => [] },{ value => value.clone() })
+    defer store_catalog(mut r.live,move live)
+    c.reload_prefab_ron(mut live,file,text,mut world,mut lineage,mut symbols)?
 }

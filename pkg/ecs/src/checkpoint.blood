@@ -14,11 +14,11 @@ struct Checkpoint {
     entities:Vec<SavedEntity> = [],tuners:Vec<SavedRow> = [],authority:SavedHandles,local:SavedHandles,
 }
 
-fn handles(a:Arena,p:PageStore,table:HandleTable,ids:IdSource,bit:u64) -> SavedHandles {
+fn handles(a:Arena,p:PageStore,base:Option<view Vec<FrozenPage>>,table:HandleTable,ids:IdSource,bit:u64) -> SavedHandles {
     let h = SavedHandles { symbols:table.symbols.clone() }
     for id in ids.free { h.free.push(id.raw()) }
     for i in 0..table.blobs.len() {
-        if a.read_blob(p,mycelium.schema.BlobId { value:bit | (i+1) }) is .Some(data) {
+        if a.read_blob(p,base,mycelium.schema.BlobId { value:bit | (i+1) }) is .Some(data) {
             h.blobs.push(std.enc.base64_str(data,.Standard))
         }
     }
@@ -27,26 +27,27 @@ fn handles(a:Arena,p:PageStore,table:HandleTable,ids:IdSource,bit:u64) -> SavedH
 pub fn World.checkpoint_json(w:World) -> str {
     let digest = w.state_digest().to_hex()
     let s = w.state
-    lease(w.host,{ mut p =>
+    lease_frozen(w.host,{ mut p, frozen =>
         let a = p.arenas.entries[s.arena].data
         let ids = p.reservations.entries[s.reservations].data
         let c = Checkpoint { tick:s.tick,rng:s.rng.cursor(),presentation_rng:s.presentation_rng.cursor(),digest:digest.clone(),
-            authority:handles(a,p.blobs,a.authority,ids.authority,0),local:handles(a,p.blobs,a.local,ids.local,LOCAL_BLOB_BIT) }
-        let registry = p.generations.entries[s.generation].data.registry
+            authority:handles(a,p.blobs,frozen_blobs(frozen),a.authority,ids.authority,0),local:handles(a,p.blobs,frozen_blobs(frozen),a.local,ids.local,LOCAL_BLOB_BIT) }
+        let registry: view ComponentRegistry = generation_schema(p.generations, frozen_schemas(frozen), s.generation).registry
         for table in s.storage.tables {
             for page in table.pages {
-                for id in p.pages.pages[page.value.to_u64()].entities {
-                    let .Some(h) = s.directory.lookup(p.slots,id) else { continue }
+                for id in p.pages.entities_with(frozen_pages(frozen), page) {
+                    let .Some(h) = s.directory.lookup(p.slots, frozen_slots(frozen),id) else { continue }
                     let e = SavedEntity { id:id.raw(),flags:h.flags.value,name:h.name.value,lineage:h.lineage.value,parent:h.parent.value }
                     for col in table.layout.columns {
                         let d = registry.rows[col.id.value.to_u64()].descriptor
-                        e.rows.push(SavedRow { slug:d.slug.clone(),layout:d.layout_hash().to_hex(),bytes:std.enc.base64_str(table.read(p.pages,h.location,col),.Standard) })
+                        e.rows.push(SavedRow { slug:d.slug.clone(),layout:d.layout_hash().to_hex(),bytes:std.enc.base64_str(table.read(p.pages, frozen_pages(frozen),h.location,col),.Standard) })
                     }
                     c.entities.push(move e)
                 }
             }
         }
-        for t in p.tuners.entries[s.tuners].data.rows {
+        let source = pool_get(p.tuners, frozen_tuners(frozen), s.tuners)
+        for t in source.rows {
             c.tuners.push(SavedRow { slug:t.schema.slug.clone(),layout:t.schema.layout_hash().to_hex(),bytes:std.enc.base64_str(t.live,.Standard) })
         }
         std.json.encode(c)
@@ -59,7 +60,7 @@ fn restore_handles(mut a:Arena,mut blobs:PageStore,h:SavedHandles,local:bool) ->
     }
     for value in h.blobs {
         let .Ok(data) = try std.enc.base64_decode_vec(value,.Standard) else { return false }
-        let _ = a.alloc_blob(mut blobs,data,local)
+        let _ = a.alloc_blob(mut blobs,.None,data,local)
     }
     true
 }
@@ -97,7 +98,8 @@ pub fn World.restore_checkpoint(mut w:World,text:str,tick:u64) -> bool {
     let .Ok(c) = try std.json.decode<Checkpoint>(text) else { return false }
     if c.tick != tick || w.tick() != 0 || !w.entities().is_empty() { return false }
     w.spatial_sync = .None
-    let ok = w.edit({ mut p,mut s,mut trace =>
+    w.state.changes.reset()
+    let ok = w.edit({ mut p, frozen,mut s,mut trace =>
         if !seek(mut s.rng,c.rng) || !seek(mut s.presentation_rng,c.presentation_rng) { return false }
         s.tick = tick
         let ids = Reservations {}
@@ -113,20 +115,20 @@ pub fn World.restore_checkpoint(mut w:World,text:str,tick:u64) -> bool {
             !restore_handles(mut p.arenas.entries[s.arena].data,mut p.blobs,c.local,true) { return false }
         for e in c.entities {
             let .Some(id) = mycelium.schema.EntityId.from_raw(e.id) else { return false }
-            s.spawn_reserved(mut p,id,mycelium.schema.EntityFlags { value:e.flags })
-            let _ = s.directory.edit(mut p.slots,id,{ mut h => h.name.value = e.name; h.lineage.value = e.lineage })
+            s.spawn_reserved(mut p, frozen,id,mycelium.schema.EntityFlags { value:e.flags })
+            let _ = s.directory.edit(mut p.slots, frozen_slots(frozen),id,{ mut h => h.name.value = e.name; h.lineage.value = e.lineage })
             for row in e.rows {
-                let .Some(cid) = p.generations.entries[s.generation].data.registry.resolve_id(row.slug) else { return false }
-                if p.generations.entries[s.generation].data.registry.rows[cid.value.to_u64()].descriptor.layout_hash().to_hex() != row.layout { return false }
+                let .Some(cid) = generation_schema(p.generations, frozen_schemas(frozen), s.generation).registry.resolve_id(row.slug) else { return false }
+                if generation_schema(p.generations, frozen_schemas(frozen), s.generation).registry.rows[cid.value.to_u64()].descriptor.layout_hash().to_hex() != row.layout { return false }
                 let .Ok(data) = try std.enc.base64_decode_vec(row.bytes,.Standard) else { return false }
-                if !s.change(mut p,id,cid,.Some(data.view_of()),mut trace,.PreSim,"") { return false }
+                if !s.change(mut p, frozen,id,cid,.Some(data.view_of()),mut trace,.PreSim,"") { return false }
             }
         }
         for e in c.entities {
             if e.parent == 0 { continue }
             let .Some(id) = mycelium.schema.EntityId.from_raw(e.id) else { return false }
             let .Some(parent) = mycelium.schema.EntityId.from_raw(e.parent) else { return false }
-            if !s.directory.set_parent(mut p.slots,id,.Some(parent)) { return false }
+            if !s.directory.set_parent(mut p.slots, frozen_slots(frozen),id,.Some(parent)) { return false }
         }
         true
     })

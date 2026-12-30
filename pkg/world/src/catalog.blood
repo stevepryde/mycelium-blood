@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+// Catalogs are edited only during admission and reload. Keep their shared
+// allocations intact while visiting, and copy only at the first branch edit.
+fn share_catalog<T:std.Portable + std.Shareable>(src:Option<std.sync.Shared<T>>) -> Option<std.sync.Shared<T>> {
+    if src is .Some(s) { .Some(s.share()) } else { .None }
+}
+fn release_catalog<T:std.Portable + std.Shareable>(move src:Option<std.sync.Shared<T>>) {
+    if move src is .Some(s) { std.sync.Shared.release(move s) }
+}
+fn take_catalog<T:std.Clone + std.Storable + std.Portable + std.Shareable>(mut src:Option<std.sync.Shared<T>>, empty:() -> T, copy:T -> T from { copy }) -> T {
+    if move src.take() is .Some(s) {
+        match std.sync.Shared.try_unwrap(move s) {
+            .Ok(value) => return move value,
+            .Err(shared) => {
+                defer std.sync.Shared.release(move shared)
+                return shared.with(copy)
+            },
+        }
+    }
+    empty()
+}
+fn store_catalog<T:std.Portable + std.Shareable>(mut dst:Option<std.sync.Shared<T>>,move value:T) {
+    release_catalog(std.mem.replace(mut dst,.Some(std.sync.Shared.new(move value))))
+}
+pub linear struct PrefabRegistry {
+    priv catalog:Option<std.sync.Shared<PrefabCatalog>> = .None,
+    priv live:Option<std.sync.Shared<Vec<PrefabInstance>>> = .None,
+}
+pub fn PrefabRegistry.new() -> PrefabRegistry { PrefabRegistry {} }
+pub fn PrefabRegistry.release(move r:PrefabRegistry) {
+    let PrefabRegistry { catalog, live } = move r
+    release_catalog(move catalog)
+    release_catalog(move live)
+}
+pub fn PrefabRegistry.fork(r:PrefabRegistry) -> PrefabRegistry {
+    PrefabRegistry { catalog:share_catalog(r.catalog), live:share_catalog(r.live) }
+}
+pub fn PrefabRegistry.definitions(r:PrefabRegistry) -> PrefabRegistry {
+    PrefabRegistry { catalog:share_catalog(r.catalog) }
+}
+pub fn PrefabRegistry.with_instances<R: ?Discard + std.Storable>(r:PrefabRegistry, visit:[PrefabInstance] -> R) -> R {
+    if r.live is .Some(shared) { shared.with({ rows => visit(rows.view_of()) }) } else { visit([]) }
+}
+pub fn PrefabRegistry.instance_count(r:PrefabRegistry) -> u64 { r.with_instances({ rows => rows.len() }) }
+fn PrefabRegistry.read<R:std.Storable>(r:PrefabRegistry,visit:PrefabCatalog -> R) -> R {
+    if r.catalog is .Some(shared) { shared.with(visit) } else { visit(PrefabCatalog {}) }
+}
+pub linear struct RegionRegistry {
+    priv catalog:Option<std.sync.Shared<RegionCatalog>> = .None,
+    priv admitted:std.BTreeSet<mycelium.schema.ChunkCoord> = std.BTreeSet.new<mycelium.schema.ChunkCoord>(),
+}
+pub fn RegionRegistry.new() -> RegionRegistry { RegionRegistry {} }
+pub fn RegionRegistry.release(move r:RegionRegistry) {
+    let RegionRegistry { catalog, .. } = move r
+    release_catalog(move catalog)
+}
+pub fn RegionRegistry.fork(r:RegionRegistry) -> RegionRegistry {
+    RegionRegistry { catalog:share_catalog(r.catalog), admitted:r.admitted.clone() }
+}
+pub fn RegionRegistry.definitions(r:RegionRegistry) -> RegionRegistry {
+    RegionRegistry { catalog:share_catalog(r.catalog) }
+}
+fn RegionRegistry.read<R:std.Storable>(r:RegionRegistry,visit:RegionCatalog -> R) -> R {
+    if r.catalog is .Some(shared) { shared.with(visit) } else { visit(RegionCatalog {}) }
+}

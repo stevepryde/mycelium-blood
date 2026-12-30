@@ -395,16 +395,32 @@ fn gameplay() -> mycelium.api.ModuleManifest {
         systems: [mycelium.api.SystemDescriptor { slug: "spawn", phase: .PreSim }, mycelium.api.SystemDescriptor { slug: "update" }],
     }
 }
+fn run_static(i:u64,frame:mycelium.api.SystemFrame,ids:[mycelium.schema.ComponentId],mut v:SystemView,mut q:CommandBuffer) {
+    let game = Game { world: SystemView {
+        pools:move v.pools, state:move v.state, trace:move v.trace, system:move v.system,
+        domain:v.domain, role:v.role, phase:v.phase, predicted_rng:v.predicted_rng,
+        fault_message:move v.fault_message, write_faulted:v.write_faulted, wrote_pages:v.wrote_pages,
+        frozen:v.frozen, pages:v.pages, blobs:v.blobs, schemas:v.schemas, tuners:v.tuners,
+    }, queue:move q }
+    game.run_system(i,frame,ids)
+    let Game { world, queue } = move game
+    let SystemView { pools, state, trace, system, predicted_rng, fault_message, write_faulted, wrote_pages, .. } = move world
+    v.pools = move pools
+    v.state = move state
+    v.trace = move trace
+    v.system = move system
+    v.predicted_rng = predicted_rng
+    v.fault_message = move fault_message
+    v.write_faulted = write_faulted
+    v.wrote_pages = wrote_pages
+    q = move queue
+}
 test "static game adapter observes deferred host writes in the next phase" {
     let w = World.new(1, 60, .Standalone)
     defer World.release(move w)
     let _ = w.apply_module_manifest(gameplay())?
     w.step_with({ i, frame, ids, mut v, mut q =>
-        let game = Game { world: move v, queue: move q }
-        game.run_system(i, frame, ids)
-        let Game { world, queue } = move game
-        v = move world
-        q = move queue
+        run_static(i, frame, ids, mut v, mut q)
     })
     let observed: u64 = 0
     w.visit({ mut v, mut _q =>
@@ -561,4 +577,48 @@ test "scrubbing 1200 ticks and replaying inputs returns to the live digest" {
 }
 fn roll(mut w: World) {
     w.step_with({ _, _, _, mut v, mut _q => if v.action_held(0, 13) { let _ = v.random_u64() } })
+}
+
+test "dirty page cursors distinguish writes inside one tick and invalidate across restores and migrations" {
+    let w = World.new(42,60,.Server)
+    defer w.release()
+    let pose = w.resolve_id("bone_pose3d").get()?
+    let row = [0u8;536]
+    mycelium.api.BonePose3d { mask:4, weight:0.5 }.write_bytes(mut row)
+    let ids = Vec.new<mycelium.schema.EntityId>()
+    for _ in 0..150 {
+        let id = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(id,pose,row)
+        ids.push(id)
+    }
+    let snap = w.snapshot()
+    defer snap.release()
+    let digest = w.state_digest()
+    let before = w.changes()
+    mycelium.api.BonePose3d { mask:4, weight:0.75 }.write_bytes(mut row)
+    assert w.insert_raw(ids[149],pose,row)
+    let touched = 0u64
+    w.read_view({ v =>
+        v.read_dirty_pages(pose,before,{ page,_ =>
+            assert page[0] != ids[0] && page[page.len()-1] == ids[149]
+            touched += 1
+        })
+    })
+    assert touched == 1
+    let second = w.changes()
+    assert w.despawn(ids[0])
+    w.read_view({ v =>
+        let moved = false
+        v.read_dirty_pages(pose,second,{ page,_ => if page[0] == ids[149] { moved = true } })
+        assert moved && v.header(ids[0]).is_none()
+    })
+    w.restore(snap)
+    assert w.state_digest() == digest
+    let restored = w.changes()
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {})?
+    for cursor in [second,restored] {
+        let count = 0u64
+        w.read_view({ v => v.read_dirty_pages(pose,cursor,{ page,_ => count += page.len() }) })
+        assert count == ids.len()
+    }
 }

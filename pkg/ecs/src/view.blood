@@ -3,38 +3,39 @@ namespace mycelium.ecs
 
 /// Borrow the host tables for a read-only pass. Do not reenter this world
 /// or a sibling fork until the callback returns.
+@derive(Copy)
 pub struct ReadView {
-    priv pools: view Pools, priv state: view State,
+    priv pools: view LocalPools, priv frozen: Option<view FrozenBase>, priv state: view State,
 }
-pub fn World.read_view<R>(w: World, visit: ReadView -> R) -> R {
-    let p = checkout(w.host)
-    defer checkin(w.host, move p)
-    visit(ReadView { pools:p, state:w.state })
+pub fn World.read_view<R: ?Discard + std.Storable>(w: World, visit: ReadView -> R) -> R {
+    lease_frozen(w.host, { mut p, frozen => visit(ReadView { pools:p, frozen, state:w.state }) })
 }
 fn SystemView.read_view(w: SystemView) -> ReadView from { w } {
-    ReadView { pools:w.pools, state:w.state }
+    ReadView { pools:w.pools, frozen:w.frozen, state:w.state }
 }
 pub fn ReadView.manifest_digest(v: ReadView) -> sgl.core.Digest {
-    v.pools.generations.entries[v.state.generation].data.digest
+    generation_schema(v.pools.generations, frozen_schemas(v.frozen), v.state.generation).digest
 }
 pub fn ReadView.bound_ids(v: ReadView) -> [mycelium.schema.ComponentId] from { v } {
     v.pools.generations.entries[v.state.generation].data.ids.view_of()
 }
 pub fn SystemView.manifest_digest(w: SystemView) -> sgl.core.Digest { w.read_view().manifest_digest() }
 pub fn ReadView.header(v: ReadView, id: mycelium.schema.EntityId) -> Option<Header> {
-    v.state.directory.lookup(v.pools.slots, id)
+    v.state.directory.lookup(v.pools.slots, frozen_slots(v.frozen), id)
 }
 pub fn ReadView.resolve_id(v: ReadView, slug: str) -> Option<mycelium.schema.ComponentId> {
-    v.pools.generations.entries[v.state.generation].data.registry.resolve_id(slug)
+    generation_schema(v.pools.generations, frozen_schemas(v.frozen), v.state.generation).registry.resolve_id(slug)
 }
 pub fn ReadView.read_raw(v: ReadView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, mut row: [u8]) -> bool {
-    v.state.read(v.pools.slots, v.pools.pages, entity, id, mut row)
+    v.state.read(v.pools.slots, frozen_slots(v.frozen), v.pools.pages, frozen_pages(v.frozen), entity, id, mut row)
 }
 
 /// Valid only during dispatch. The writable columns and RNG move into this
 /// adapter for the call, along with the host-owned lookup tables.
 pub struct SystemView {
-    priv pools: Pools, priv state: State, priv trace: CausalTraceRing,
+    priv pools: LocalPools, priv frozen: Option<view FrozenBase>,
+    priv pages: Option<view Vec<FrozenPage>>, priv blobs: Option<view Vec<FrozenPage>>,
+    priv tuners: Option<view Vec<TunerRegistry>>, priv schemas: Option<view Vec<GenerationSchema>>, priv state: State, priv trace: CausalTraceRing,
     priv domain: mycelium.api.SystemDomain = .Authority, priv role: mycelium.api.SimRole,
     priv phase: mycelium.api.SystemPhase, priv system: str = "",
     priv predicted_rng: sgl.core.SplitMix64 = sgl.core.SplitMix64.new(0),
@@ -45,15 +46,15 @@ pub struct SystemView {
 /// column before continuing if a callback left a unique page invalid.
 pub fn SystemView.write_faulted(w: SystemView) -> bool { w.write_faulted }
 pub fn SystemView.header(w: SystemView, entity: mycelium.schema.EntityId) -> Option<Header> {
-    w.state.directory.lookup(w.pools.slots, entity)
+    w.state.directory.lookup(w.pools.slots, frozen_slots(w.frozen), entity)
 }
 // Physics commits existing rows immediately, in entity order. Keep validation,
 // CoW, dirty stamps and tracing on the same path as World.insert_raw.
 fn SystemView.replace_row(mut v: SystemView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) -> bool {
-    if v.domain == .Presentation && !entity.is_local() { return false }
+    if !writable(v.domain, v.state.predicted_avatar, entity) { return false }
     if v.component_row(entity,id).is_none() { return false }
     v.wrote_pages = true
-    v.state.change(mut v.pools, entity, id, .Some(row), mut v.trace, v.phase, v.system)
+    v.state.change(mut v.pools, v.frozen, entity, id, .Some(row), mut v.trace, v.phase, v.system)
 }
 fn SystemView.visit_sounds_since(v: SystemView, cursor: u64, visit: mycelium.api.PlaySoundEvent -> ()) -> u64 {
     v.pools.sounds.entries[v.state.sounds].data.read_since(cursor, visit)
@@ -62,13 +63,14 @@ fn SystemView.visit_sounds_since(v: SystemView, cursor: u64, visit: mycelium.api
 pub fn SystemView.component_row(w: SystemView, entity: mycelium.schema.EntityId,
     id: mycelium.schema.ComponentId) -> Option<[u8]> from { w } {
     let h = w.header(entity)?
-    w.state.storage.read(w.pools.pages, h.location, id)
+    w.state.storage.read(w.pools.pages, w.pages, h.location, id)
 }
 /// Borrow a presentation override without cloning the registry. A pristine
 /// built-in row must not override the quality preset supplied by the host.
 pub fn SystemView.tuner_override(w: SystemView, slug: str) -> Option<[u8]> from { w } {
     let hash = mycelium.schema.fnv1a_64(slug)
-    for t in w.pools.tuners.entries[w.state.tuners].data.rows {
+    let source = pool_get(w.pools.tuners, w.tuners, w.state.tuners)
+    for t in source.rows {
         if t.schema.slug_hash != hash { continue }
         if !t.dirty && std.bytes.eq(t.live,t.schema.default_bytes) { return .None }
         return .Some(t.live.view_of())
@@ -77,14 +79,14 @@ pub fn SystemView.tuner_override(w: SystemView, slug: str) -> Option<[u8]> from 
 }
 
 impl mycelium.api.WorldView for SystemView {
-    fn is_alive(w: SystemView, entity: mycelium.schema.EntityId) -> bool { w.state.directory.lookup(w.pools.slots, entity).is_some() }
+    fn is_alive(w: SystemView, entity: mycelium.schema.EntityId) -> bool { w.state.directory.lookup(w.pools.slots, frozen_slots(w.frozen), entity).is_some() }
     fn entity_flags(w: SystemView, entity: mycelium.schema.EntityId) -> Option<mycelium.schema.EntityFlags> {
         let h = w.header(entity)?
         .Some(h.flags)
     }
-    fn component_id(w: SystemView, slug: str) -> Option<mycelium.schema.ComponentId> { w.pools.generations.entries[w.state.generation].data.registry.resolve_id(slug) }
+    fn component_id(w: SystemView, slug: str) -> Option<mycelium.schema.ComponentId> { generation_schema(w.pools.generations, w.schemas, w.state.generation).registry.resolve_id(slug) }
     fn component_id_hashed(w: SystemView, slug: str, hash: u64) -> Option<mycelium.schema.ComponentId> {
-        w.pools.generations.entries[w.state.generation].data.registry.resolve_hashed(slug, hash)
+        generation_schema(w.pools.generations, w.schemas, w.state.generation).registry.resolve_hashed(slug, hash)
     }
     fn read_component(w: SystemView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, mut row: [u8]) -> bool {
         let .Some(data) = w.component_row(entity, id) else { return false }
@@ -93,32 +95,25 @@ impl mycelium.api.WorldView for SystemView {
         true
     }
     fn read_pages(w: SystemView, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], [u8]) -> ()) {
-        for t in w.state.storage.tables {
-            let .Some(i) = t.layout.column_index(id) else { continue }
-            let c = t.layout.columns[i]
-            for h in t.pages {
-                let page = w.pools.pages.pages[h.value.to_u64()]
-                visit(page.entities, page.bytes[c.offset..c.offset + page.entities.len() * c.size])
-            }
-        }
+        w.read_view().read_dirty_pages(id, ChangeCursor {}, visit)
     }
     fn write_pages(mut w: SystemView, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], mut [u8]) -> ()) {
         let _ = w.edit_pages(id, .None, { _, entities, mut rows => visit(entities, mut rows) })
     }
     fn read_events(w: SystemView, slug_hash: u64, visit: [u8] -> ()) {
-        w.pools.events.entries[w.state.events].data.read_raw(slug_hash, { data => visit(data) })
+        pool_get(w.pools.events, frozen_events(w.frozen), w.state.events).read_raw(slug_hash, { data => visit(data) })
     }
     fn read_intents(w: SystemView, slug_hash: u64, visit: (u32, [u8]) -> ()) {
-        w.pools.intents.entries[w.state.intents].data.read(slug_hash, { player, data => visit(player, data) })
+        pool_get(w.pools.intents, frozen_intents(w.frozen), w.state.intents).read(slug_hash, { player, data => visit(player, data) })
     }
     fn read_tuner(w: SystemView, slug_hash: u64, mut row: [u8]) -> bool {
-        let .Some(data) = w.pools.tuners.entries[w.state.tuners].data.read(slug_hash) else { return false }
+        let .Some(data) = pool_get(w.pools.tuners, w.tuners, w.state.tuners).read(slug_hash) else { return false }
         if data.len() != row.len() { return false }
         let _ = std.slice.copy_bytes(mut row, data)
         true
     }
     fn resolve_symbol(w: SystemView, id: mycelium.schema.SymbolId) -> Option<view str> { w.pools.arenas.entries[w.state.arena].data.resolve_symbol(id) }
-    fn read_blob(w: SystemView, id: mycelium.schema.BlobId) -> Option<[u8]> { w.pools.arenas.entries[w.state.arena].data.read_blob(w.pools.blobs, id) }
+    fn read_blob(w: SystemView, id: mycelium.schema.BlobId) -> Option<[u8]> { w.pools.arenas.entries[w.state.arena].data.read_blob(w.pools.blobs, w.blobs, id) }
     fn players(w: SystemView) -> [u32] { w.pools.inputs.entries[w.state.inputs].data.ids.view_of() }
     fn player_avatar(w: SystemView, player: u32) -> Option<mycelium.schema.EntityId> {
         let input = w.pools.inputs.entries[w.state.inputs].data
@@ -150,9 +145,19 @@ pub fn SystemView.write_page_at(mut w: SystemView, id: mycelium.schema.Component
 // share CoW, local filtering, validation, trace diffs and dirty stamps.
 fn SystemView.edit_pages(mut w: SystemView, id: mycelium.schema.ComponentId, target: Option<(u64, u64)>,
     visit: (u64, [mycelium.schema.EntityId], mut [u8]) -> ()) -> mycelium.api.AbiStatus {
-    let .Some(d) = w.pools.generations.entries[w.state.generation].data.registry.descriptor(id) else { return .NotBound }
+    edit_columns(mut w.state, mut w.pools.pages, w.pages, mut w.trace, w.phase, w.domain, w.system,
+        mut w.write_faulted, mut w.wrote_pages, w.pools.generations, w.schemas, id, target, visit)
+}
+priv fn edit_columns(mut state: State, mut pages: PageStore, base: Option<view Vec<FrozenPage>>,
+    mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, domain: mycelium.api.SystemDomain,
+    system: str, mut write_faulted: bool, mut wrote_pages: bool, generations: Pool<Generation>, schemas: Option<view Vec<GenerationSchema>>,
+    id: mycelium.schema.ComponentId, target: Option<(u64, u64)>,
+    visit: (u64, [mycelium.schema.EntityId], mut [u8]) -> ()) -> mycelium.api.AbiStatus {
+    let .Some(d) = generation_schema(generations, schemas, state.generation).registry.descriptor(id) else { return .NotBound }
+    let avatar = state.predicted_avatar
+    let filtered = domain == .Presentation || avatar.is_some()
     let cursor = 0u64
-    for t in mut w.state.storage.tables {
+    for t in mut state.storage.tables {
         let .Some(i) = t.layout.column_index(id) else { continue }
         let c = t.layout.columns[i]
         let begin = 0u64
@@ -161,94 +166,97 @@ fn SystemView.edit_pages(mut w: SystemView, id: mycelium.schema.ComponentId, tar
             if page >= cursor + limit { cursor += limit; continue }
             begin = page - cursor
             limit = begin + 1
-            let old = t.pages[begin].value.to_u64()
-            if length != w.pools.pages.pages[old].entities.len() * c.size { return .BadArg }
+            if length != pages.entities_with(base, t.pages[begin]).len() * c.size { return .BadArg }
         }
         for j in begin..limit {
             let old = t.pages[j].value.to_u64()
-            if w.domain == .Presentation && !w.pools.pages.pages[old].entities.any({ e => e.is_local() }) { continue }
-            w.wrote_pages = true
-            w.pools.pages.ensure_unique(mut t.pages[j])
+            if filtered && !pages.entities_with(base, t.pages[j]).any({ e => writable(domain,avatar,e) }) {
+                if target.is_some() { return .Ok }
+                continue
+            }
+            wrote_pages = true
+            pages.ensure_unique_with(base, mut t.pages[j])
             let index = t.pages[j].value.to_u64()
-            let n = w.pools.pages.pages[index].entities.len()
+            let n = pages.pages[index].entities.len()
             let end = c.offset + n * c.size
             // Tracing alone needs a before-image on a unique page. On a
             // detached page the retained version already contains it.
-            if w.trace.enabled && old == index {
-                w.trace.before.clear()
-                w.trace.before.push_bytes(w.pools.pages.pages[index].bytes[c.offset..end])
+            if trace.enabled && old == index {
+                trace.before.clear()
+                trace.before.push_bytes(pages.pages[index].bytes[c.offset..end])
             }
-            let entities = w.pools.pages.pages[index].entities
+            let entities = pages.pages[index].entities
             let valid = true
-            if w.domain == .Presentation {
+            if filtered {
                 let at: u64 = 0
                 while at < n {
-                    if !entities[at].is_local() { at += 1; continue }
+                    if !writable(domain,avatar,entities[at]) { at += 1; continue }
                     let first = at
-                    while at < n && entities[at].is_local() { at += 1 }
+                    while at < n && writable(domain,avatar,entities[at]) { at += 1 }
                     let start = c.offset + first * c.size
                     let limit = c.offset + at * c.size
-                    visit(first * c.size, entities[first..at], mut w.pools.pages.pages[index].bytes[start..limit])
-                    valid = valid_column(d, w.pools.pages.pages[index].bytes[start..limit], at - first)
+                    visit(first * c.size, entities[first..at], mut pages.pages[index].bytes[start..limit])
+                    valid = valid_column(d, pages.pages[index].bytes[start..limit], at - first)
                     if !valid { break }
                 }
             } else {
-                visit(0, entities, mut w.pools.pages.pages[index].bytes[c.offset..end])
-                valid = valid_column(d, w.pools.pages.pages[index].bytes[c.offset..end], n)
+                visit(0, entities, mut pages.pages[index].bytes[c.offset..end])
+                valid = valid_column(d, pages.pages[index].bytes[c.offset..end], n)
             }
             if !valid {
                 if index != old {
                     let prior = PageHandle { value: old.to_u32() }
-                    w.pools.pages.retain(prior)
-                    w.pools.pages.release(t.pages[j])
+                    pages.retain(prior)
+                    pages.release(t.pages[j])
                     t.pages[j] = prior
                 }
-                w.write_faulted = true
-                w.state.rejected_pages += 1
-                w.trace.record(w.state.tick, w.phase, w.system, .InvalidWrite, .None, d.slug, [], [])
+                write_faulted = true
+                state.rejected_pages += 1
+                trace.record(state.tick, phase, system, .InvalidWrite, .None, d.slug, [], [])
                 return .BadArg
             }
-            if w.trace.enabled {
-                let data = w.pools.pages.pages[index].bytes[c.offset..end]
-                let saved = std.mem.take(mut w.trace.before)
-                let prior = if old == index { saved.view_of() } else { w.pools.pages.pages[old].bytes[c.offset..end] }
+            if trace.enabled {
+                let data = pages.pages[index].bytes[c.offset..end]
+                let saved = std.mem.take(mut trace.before)
+                let prior = if old == index { saved.view_of() } else { pages.read_with(base, PageHandle { value:old.to_u32() })[c.offset..end] }
                 for row in 0..n {
                     let off = row * c.size
                     let before = prior[off..off+c.size]
                     let after = data[off..off+c.size]
                     if !std.bytes.eq(before, after) {
-                        w.trace.record(w.state.tick, w.phase, w.system, .ComponentMutated, .Some(entities[row]), d.slug, before, after)
+                        trace.record(state.tick, phase, system, .ComponentMutated, .Some(entities[row]), d.slug, before, after)
                     }
                 }
-                w.trace.before = move saved
+                trace.before = move saved
             }
-            t.dirty.stamps[j * t.layout.columns.len() + i] = w.state.tick
+            state.changes.cursor.revision += 1
+            t.dirty.stamps[j * t.layout.columns.len() + i] = Stamp { tick:state.tick, revision:state.changes.cursor.revision }
         }
         if target.is_some() { return .Ok }
     }
     if target.is_some() { .OutOfBounds } else { .Ok }
 }
 
-fn State.paused(s: State, p: Pools) -> bool {
+fn State.paused(s: State, p: LocalPools, frozen: Option<view FrozenBase>) -> bool {
     if s.role != .Standalone { return false }
-    let registry = p.generations.entries[s.generation].data.registry
+    let registry: view ComponentRegistry = generation_schema(p.generations, frozen_schemas(frozen), s.generation).registry
     let .Some(id) = registry.resolve_id("gameplay_pause") else { return false }
     for t in s.storage.tables {
         let .Some(i) = t.layout.column_index(id) else { continue }
         let c = t.layout.columns[i]
         for h in t.pages {
-            let page = p.pages.pages[h.value.to_u64()]
-            for j in 0..page.entities.len() {
-                if !page.entities[j].is_local() && page.bytes[c.offset + j * c.size] != 0 { return true }
+            let entities = p.pages.entities_with(frozen_pages(frozen),h)
+            let bytes = p.pages.read_with(frozen_pages(frozen),h)
+            for j in 0..entities.len() {
+                if !entities[j].is_local() && bytes[c.offset + j * c.size] != 0 { return true }
             }
         }
     }
     false
 }
 
-priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, paused: bool,
+priv fn State.dispatch(mut s: State, mut p: LocalPools, frozen: Option<view FrozenBase>, mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, paused: bool,
     scheduled: bool, clear_aim: bool, run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> ()) -> Option<u64> {
-    let fault: Option<u64> = .None
     let reservations = std.mem.replace(mut p.reservations, Pool<Reservations> {})
     // Keep the original free lists and cursors until the barrier commits.
     // Only the first spawn detaches the queue's copy.
@@ -258,7 +266,7 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
     let commands = CommandBuffer {
         authority: p.arenas.entries[s.arena].data.authority.take_index(),
         local: p.arenas.entries[s.arena].data.local.take_index(),
-        reservations, ids: prior_ids, role: s.role, list,
+        reservations, ids: prior_ids, role: s.role, list, predicted_avatar: s.predicted_avatar,
     }
     let schedule = std.mem.replace(mut p.generations.entries[s.generation].data.schedule, SystemSchedule {})
     let bindings = std.mem.take(mut p.generations.entries[s.generation].data.ids)
@@ -266,48 +274,32 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
         tick: s.tick, fixed_dt: 1.0 / s.tick_hz.to_f32(), chunk_size: s.chunk_size,
         role: s.role, phase, system_index: 0, lane: 0, is_prediction_step: s.prediction,
     }
-    let state = std.mem.replace(mut s, State {
-        tick_hz: s.tick_hz, role: s.role, rng: s.rng, presentation_rng: s.presentation_rng, generation: 0, arena: 0, baseline: 0,
-    })
-    let system = std.mem.replace(mut trace.active_system, "")
-    let view_data = SystemView {
-        pools: std.mem.replace(mut p, Pools {}), state, phase, system, role: frame.role,
-        trace: std.mem.replace(mut trace, CausalTraceRing {}),
-    }
-    if view_data.trace.enabled { view_data.system.clear() }
+    let fault: Option<u64> = .None
+    if trace.enabled { trace.active_system.clear() }
     if scheduled {
         for i in 0..schedule.order.len() {
             let index = schedule.order[i]
             let sys = schedule.systems[index]
-            if sys.phase != phase || !sys.domain.runs_in_role(view_data.role, frame.is_prediction_step) { continue }
+            if sys.phase != phase || !sys.domain.runs_in_role(s.role, frame.is_prediction_step) { continue }
             if paused && sys.domain != .Presentation { continue }
-            if view_data.pools.faults.entries[view_data.state.faults].data.contains(index) { continue }
-            view_data.domain = sys.domain
-            // Prediction must not depend on authority-only draws or prior replay passes.
-            if sys.domain == .Predicted {
-                let seed = view_data.state.rng.stream_seed()
-                view_data.predicted_rng = sgl.core.SplitMix64.new(sgl.core.derive_stream_seed(seed,frame.tick,i.to_u32(),0))
-            }
+            if p.faults.entries[s.faults].data.contains(index) { continue }
             commands.domain = sys.domain
             commands.system = i.to_u32()
             commands.lane = 0
-            if view_data.trace.enabled {
-                view_data.system.clear()
-                view_data.system.push(sys.slug)
+            if trace.enabled {
+                trace.active_system.clear()
+                trace.active_system.push(sys.slug)
             }
-            run(index, mycelium.api.SystemFrame { system_index: i.to_u32(), ..frame }, bindings, mut view_data, mut commands)
-            if view_data.write_faulted { fault = .Some(index); break }
+            let current = mycelium.api.SystemFrame { system_index: i.to_u32(), ..frame }
+            if s.run_one(mut p, frozen, mut trace, index, current, bindings, mut commands, run) {
+                fault = .Some(index)
+                break
+            }
         }
-    } else {
-        run(0, frame, bindings, mut view_data, mut commands)
-        if view_data.write_faulted { fault = .Some(0) }
+    } else if s.run_one(mut p, frozen, mut trace, 0, frame, bindings, mut commands, run) {
+        fault = .Some(0)
     }
     let CommandBuffer { authority, local, reservations: sources, ids, list: pending, .. } = move commands
-    let SystemView { state: updated, pools, trace: recorded, system: label, .. } = move view_data
-    trace = move recorded
-    trace.active_system = move label
-    s = move updated
-    p = move pools
     p.arenas.entries[s.arena].data.authority.names = move authority.names
     p.arenas.entries[s.arena].data.local.names = move local.names
     p.generations.entries[s.generation].data.ids = move bindings
@@ -331,7 +323,7 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
                 }
             }
         }
-        s.flush(mut p, mut pending, mut trace, phase, schedule)
+        s.flush(mut p, frozen, mut pending, mut trace, phase, schedule)
     } else {
         let _ = pool_drop_ref(mut p.reservations, ids)
         s.reservations = prior_ids
@@ -347,16 +339,15 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
 pub fn World.visit(mut w: World, visit: (mut SystemView, mut CommandBuffer) -> ()) {
     let phase = w.visit_phase
     let changed = false
-    w.edit({ mut p, mut s, mut trace =>
-        let _ = s.dispatch(mut p, mut trace, phase, false, false, false, { _, _, _, mut v, mut q =>
+    w.edit({ mut p, frozen, mut s, mut trace =>
+        let _ = s.dispatch(mut p, frozen, mut trace, phase, false, false, false, { _, _, _, mut v, mut q =>
             visit(mut v, mut q)
             changed = v.wrote_pages || !q.list.items.is_empty()
         })
     })
     if changed { w.spatial_sync = .None }
 }
-/// Static adapters that own their world and queue can move the two arguments
-/// into their game, dispatch run_system, then move both fields back.
+/// Use SystemView.with_adapter for games that take their view by value.
 pub fn World.step_with(mut w: World,
     run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> ()) {
     w.step_with_hooks(run, { _ => true }, { _ => true }, false)
@@ -376,12 +367,12 @@ pub fn World.step_with_hooks(mut w: World,
     physics: (mut World) -> bool, post_validate: (mut World) -> bool, clear_aim: bool) {
     let context = ()
     w.step_with_context(mut context, { _, i, f, ids, mut v, mut q => run(i, f, ids, mut v, mut q) },
-        { _, mut world => physics(mut world) }, post_validate, clear_aim)
+        { _, mut world => physics(mut world) }, { _, mut world => post_validate(mut world) }, clear_aim)
 }
 /// The host borrows its partition for each dispatch and updates it at the Physics barrier.
-pub fn World.step_with_context<C>(mut w: World, mut context: C,
+pub fn World.step_with_context<C: ?Discard>(mut w: World, mut context: C,
     run: (C, u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> (),
-    physics: (mut C, mut World) -> bool, post_validate: (mut World) -> bool, clear_aim: bool) {
+    physics: (mut C, mut World) -> bool, post_validate: (mut C, mut World) -> bool, clear_aim: bool) {
     w.spatial_sync = .None
     w.committed.clear()
     w.load_requested = false
@@ -392,18 +383,22 @@ pub fn World.step_with_context<C>(mut w: World, mut context: C,
         let p = checkout(w.host)
         defer checkin(w.host, move p)
         let before = w.state.snapshot_into(std.mem.replace(mut w.rollback, .None))
-        before.references(mut p, true)
+        before.references(mut p.local, true)
         w.state.tick += 1
-        if p.events.entries[w.state.events].data.emitted > 0 {
-            w.state.events = detach_events(mut p.events, w.state.events)
-            p.events.entries[w.state.events].data.begin_step()
-        }
-        let paused = w.state.paused(p)
+        let paused = with_pools_frozen(mut p, { mut p, frozen =>
+            if pool_get(p.events, frozen_events(frozen), w.state.events).emitted > 0 {
+                w.state.events = detach_events(mut p.events, frozen_events(frozen), w.state.events)
+                p.events.entries[w.state.events].data.begin_step()
+            }
+            w.state.paused(p, frozen)
+        })
         for phase in PHASES {
-            let failed = w.state.dispatch(mut p, mut w.trace, phase, paused, true, clear_aim, { index, frame, ids, mut v, mut q =>
-                run(context, index, frame, ids, mut v, mut q)
-                if v.fault_message.is_some() { fault_message = v.fault_message.take() }
-                if q.load_requested { load_requested = true }
+            let failed = with_pools_frozen(mut p, { mut p, frozen =>
+                w.state.dispatch(mut p, frozen, mut w.trace, phase, paused, true, clear_aim, { index, frame, ids, mut v, mut q =>
+                    run(context, index, frame, ids, mut v, mut q)
+                    if v.fault_message.is_some() { fault_message = v.fault_message.clone() }
+                    if q.load_requested { load_requested = true }
+                })
             })
             if phase == .Physics && !paused && failed.is_none() {
                 // Return the pool while the hook uses ordinary World operations.
@@ -411,15 +406,15 @@ pub fn World.step_with_context<C>(mut w: World, mut context: C,
                 w.visit_phase = .Physics
                 let success = physics(mut context, mut w)
                 w.visit_phase = .PreSim
-                p = checkout(w.host)
+                Pools.release(std.mem.replace(mut p, checkout(w.host)))
                 if !success { failed = .Some(std.u64.MAX) }
             }
             if phase == .PostSim && failed.is_none() {
                 checkin(w.host, std.mem.replace(mut p, Pools {}))
                 w.visit_phase = .PostSim
-                let ok = post_validate(mut w)
+                let ok = post_validate(mut context,mut w)
                 w.visit_phase = .PreSim
-                p = checkout(w.host)
+                Pools.release(std.mem.replace(mut p, checkout(w.host)))
                 if !ok { failed = .Some(std.u64.MAX) }
             }
             if failed.is_some() {
@@ -429,25 +424,30 @@ pub fn World.step_with_context<C>(mut w: World, mut context: C,
                 fault = failed
                 break
             }
-            if p.events.entries[w.state.events].data.emitted > 0 {
-                for stream in p.events.entries[w.state.events].data.streams {
-                    if stream.count > 0 && !w.committed.contains(stream.schema.slug_hash) {
-                        w.committed.push(stream.schema.slug_hash)
+            with_pools_frozen(mut p, { mut p, frozen =>
+                if pool_get(p.events, frozen_events(frozen), w.state.events).emitted > 0 {
+                    let source = pool_get(p.events, frozen_events(frozen), w.state.events)
+                    for stream in source.streams {
+                        if stream.count > 0 && !w.committed.contains(stream.schema.slug_hash) {
+                            w.committed.push(stream.schema.slug_hash)
+                        }
                     }
+                    // Either world hook may have taken a snapshot after dispatch.
+                    w.state.events = detach_events(mut p.events, frozen_events(frozen), w.state.events)
+                    p.events.entries[w.state.events].data.advance_phase(phase)
                 }
-                // Either world hook may have taken a snapshot after dispatch.
-                w.state.events = detach_events(mut p.events, w.state.events)
-                p.events.entries[w.state.events].data.advance_phase(phase)
-            }
+            })
         }
         if fault.is_none() {
             w.load_requested = load_requested && !w.state.prediction && w.state.role.has_presentation()
-            if p.intents.entries[w.state.intents].data.streams.any({ stream => !stream.players.is_empty() }) {
-                w.state.intents = detach_intents(mut p.intents, w.state.intents)
-                p.intents.entries[w.state.intents].data.clear()
-            }
+            with_pools_frozen(mut p, { mut p, frozen =>
+                if pool_get(p.intents, frozen_intents(frozen), w.state.intents).streams.any({ stream => !stream.players.is_empty() }) {
+                    w.state.intents = detach_intents(mut p.intents, frozen_intents(frozen), w.state.intents)
+                    p.intents.entries[w.state.intents].data.clear()
+                }
+            })
         }
-        before.references(mut p, false)
+        before.references(mut p.local, false)
         w.rollback = .Some(move before)
     }
     if fault is .Some(index) {
@@ -461,7 +461,7 @@ pub fn World.step_with_module<M: mycelium.api.LogicModule>(mut w: World, mut mod
     w.step_with({ index, frame, ids, mut _v, mut _q => module.run_system(index, frame, ids) })
 }
 pub fn World.fault(mut w: World, index: u64, message: str) {
-    w.edit({ mut p, mut s, mut _trace =>
+    w.edit({ mut p, _, mut s, mut _trace =>
         if !p.faults.entries[s.faults].data.contains(index) {
             s.faults = detach_reusing(mut p.faults, s.faults, [], { mut dst, src =>
                 dst.clear()
@@ -471,7 +471,7 @@ pub fn World.fault(mut w: World, index: u64, message: str) {
         }
     })
     if w.trace.enabled {
-        w.edit({ mut p, mut s, mut trace =>
+        w.edit({ mut p, _, mut s, mut trace =>
             let systems = p.generations.entries[s.generation].data.schedule.systems
             if index == std.u64.MAX {
                 trace.record(s.tick, .Physics, "movers", .SystemPanicked, .None, "", [], message)
@@ -480,4 +480,53 @@ pub fn World.fault(mut w: World, index: u64, message: str) {
             }
         })
     }
+}
+
+
+// The callback can only borrow its frame for this invocation. Build the
+// adapter here so no frame loan survives into the next system.
+priv fn State.run_one(mut s: State, mut p: LocalPools, frozen: Option<view FrozenBase>, mut trace: CausalTraceRing,
+    index:u64, frame:mycelium.api.SystemFrame, bindings:[mycelium.schema.ComponentId], mut commands:CommandBuffer,
+    run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> ()) -> bool {
+    let state = std.mem.replace(mut s, State {
+        tick_hz: s.tick_hz, role: s.role, rng: s.rng, presentation_rng: s.presentation_rng, generation: 0, arena: 0, baseline: 0,
+    })
+    let system = std.mem.replace(mut trace.active_system, "")
+    let view_data = SystemView {
+        pages:frozen_pages(frozen), blobs:frozen_blobs(frozen), tuners:frozen_tuners(frozen), schemas:frozen_schemas(frozen),
+        pools: std.mem.replace(mut p, LocalPools {}), frozen, state, phase:frame.phase, domain:commands.domain, system, role: frame.role,
+        trace: std.mem.replace(mut trace, CausalTraceRing {}),
+    }
+    if commands.domain == .Predicted {
+        let seed = view_data.state.rng.stream_seed()
+        view_data.predicted_rng = sgl.core.SplitMix64.new(sgl.core.derive_stream_seed(seed,frame.tick,frame.system_index,0))
+    }
+    run(index, frame, bindings, mut view_data, mut commands)
+    let SystemView { state: updated, pools, trace: recorded, system: label, write_faulted, .. } = move view_data
+    trace = move recorded
+    trace.active_system = move label
+    s = move updated
+    p = move pools
+    write_faulted
+}
+
+/// Lend the adapter by value for a static game call. Only its owned state
+/// comes back, so a callback cannot replace the frozen storage loan.
+pub fn SystemView.with_adapter(mut v:SystemView, body:(mut SystemView) -> ()) {
+    let local = SystemView {
+        pools:move v.pools, state:move v.state, trace:move v.trace, system:move v.system,
+        domain:v.domain, role:v.role, phase:v.phase, predicted_rng:v.predicted_rng,
+        fault_message:move v.fault_message, write_faulted:v.write_faulted, wrote_pages:v.wrote_pages,
+        frozen:v.frozen, pages:v.pages, blobs:v.blobs, schemas:v.schemas, tuners:v.tuners,
+    }
+    body(mut local)
+    let SystemView { pools, state, trace, system, predicted_rng, fault_message, write_faulted, wrote_pages, .. } = move local
+    v.pools = move pools
+    v.state = move state
+    v.trace = move trace
+    v.system = move system
+    v.predicted_rng = predicted_rng
+    v.fault_message = move fault_message
+    v.write_faulted = write_faulted
+    v.wrote_pages = wrote_pages
 }

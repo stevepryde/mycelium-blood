@@ -121,26 +121,31 @@ fn local_owner(owner: ColliderOwner) -> bool {
 }
 fn audit_bodies(scope: AuditScope, physics: PhysicsPartition, mut items: Vec<PlacementItem>) -> Vec<DynamicBody> fails { sgl.physics.Unanswered } {
     let bodies = Vec.new<DynamicBody>()
-    for d in physics.chunks {
-        if !scope.contains(d.chunk) { continue }
-        let hi = math.Vec3.splat(physics.chunk_size)
-        visit_primitives(d.static_primitives, math.Vec3.ZERO, hi) { c =>
-            if c.kind != .Solid { return }
-            let owner = d.metadata.lookup(c.id) ?? ColliderOwner {}
-            if cached_entity_body(owner, c.id) || local_owner(owner) { return }
-            bodies.push(DynamicBody { chunk: d.chunk, collider: c, owner })
-        }
-        if d.static_mesh is .Some(mesh) {
-            mesh.visit_near(math.Vec3.ZERO, hi) { c =>
+    for resident in physics.chunks {
+        if !scope.contains(resident.chunk) { continue }
+        let ok = resident.read({ d =>
+            let hi = math.Vec3.splat(physics.chunk_size)
+            visit_primitives(d.static_primitives, math.Vec3.ZERO, hi) { c =>
+                if c.kind != .Solid { return }
                 let owner = d.metadata.lookup(c.id) ?? ColliderOwner {}
-                if !local_owner(owner) { bodies.push(DynamicBody { chunk: d.chunk, collider: c, owner }) }
-            }?
-        }
+                if cached_entity_body(owner, c.id) || local_owner(owner) { return }
+                bodies.push(DynamicBody { chunk: d.chunk, collider: c, owner })
+            }
+            if d.static_mesh is .Some(mesh) {
+                let result = try mesh.visit_near(math.Vec3.ZERO, hi) { c =>
+                    let owner = d.metadata.lookup(c.id) ?? ColliderOwner {}
+                    if !local_owner(owner) { bodies.push(DynamicBody { chunk: d.chunk, collider: c, owner }) }
+                }
+                return result.is_ok()
+            }
+            true
+        })
+        if !ok { fail sgl.physics.Unanswered {} }
     }
     for b in physics.bodies {
         if b.collider.kind != .Solid || cached_entity_body(b.owner, b.collider.id) || local_owner(b.owner) { continue }
         if !scope.contains(scope.position(b).chunk) { continue }
-        bodies.push(b.clone())
+        bodies.push(b)
     }
     // Presentation-only entities never participate in world QA. Collect
     // authoritative solids outside the selection only as possible supports.
@@ -158,7 +163,7 @@ fn audit_bodies(scope: AuditScope, physics: PhysicsPartition, mut items: Vec<Pla
             let support: Option<u64> = .None
             if b.collider.kind == .Solid {
                 support = .Some(bodies.len())
-                bodies.push(b.clone())
+                bodies.push(b)
             }
             if support.is_some() || feet.is_some() {
                 items.push(PlacementItem { id, lineage: h.lineage, position: pos, half, feet, support })
@@ -219,19 +224,22 @@ fn audit_terrain(scope: AuditScope, b: DynamicBody, physics: PhysicsPartition,
                 let chunk = mycelium.schema.ChunkCoord.new(x.to_i32(), y.to_i32(), z.to_i32())
                 if !scope.contains(chunk) { continue }
                 let .Some(i) = physics.residents.lookup(chunk) else { continue }
-                let d = physics.chunks[i]
-                let .Some(field) = d.terrain_field else { continue }
-                let center = pos.relative_to(chunk, size)
-                let local = sgl.physics.Collider { position: center, ..b.collider }
-                field.visit_near(center.sub(h), center.add(h)) { face =>
-                    let depth = solid_depth(local, face)
-                    if depth <= 0.05 { return }
-                    let ground = DynamicBody { chunk, collider: face, owner: d.metadata.lookup(face.id) ?? ColliderOwner {} }
-                    if local_owner(ground.owner) || skip_penetration(scope.world, ground.owner) { return }
-                    if owner_key(b.owner.entity) <= owner_key(ground.owner.entity) {
-                        pairs.record(b, ground, depth, scope, mut out)
-                    } else { pairs.record(ground, b, depth, scope, mut out) }
-                }?
+                let ok = physics.chunks[i].read({ d =>
+                    let .Some(field) = d.terrain_field else { return true }
+                    let center = pos.relative_to(chunk, size)
+                    let local = sgl.physics.Collider { position: center, ..b.collider }
+                    let result = try field.visit_near(center.sub(h), center.add(h)) { face =>
+                        let depth = solid_depth(local, face)
+                        if depth <= 0.05 { return }
+                        let ground = DynamicBody { chunk, collider: face, owner: d.metadata.lookup(face.id) ?? ColliderOwner {} }
+                        if local_owner(ground.owner) || skip_penetration(scope.world, ground.owner) { return }
+                        if owner_key(b.owner.entity) <= owner_key(ground.owner.entity) {
+                            pairs.record(b, ground, depth, scope, mut out)
+                        } else { pairs.record(ground, b, depth, scope, mut out) }
+                    }
+                    result.is_ok()
+                })
+                if !ok { fail sgl.physics.Unanswered {} }
             }
         }
     }
@@ -244,18 +252,18 @@ fn audit_navigation(nav: NavMeshWorld, range: ChunkRange, mut out: Vec<AuditFind
             metric: islands[i].cell_count.to_f32(), message: "Disconnected walkable island" })
     }
     for node in 0..nav.tiles.len() * nav.area() {
-        let tile = nav.tiles[node / nav.area()]
-        if !range.contains(tile.chunk) || tile.cells[node % nav.area()].region_id == 0 { continue }
+        let pitch = nav.with_tile(node/nav.area(),{ t => t.pitch() })
+        if !range.contains(nav.coord(node)) || nav.cell(node).region_id == 0 { continue }
         for side in [0u64, 2u64] {
             if nav.step(node, side).is_some() { continue }
             let along = 2 - side
             if nav.step(node, along).is_none() || nav.step(node, along + 1).is_none() { continue }
-            let width = tile.pitch()
+            let width = pitch
             let cur = node
             while width < 2.0 * nav.profile.radius {
                 let .Some(j) = nav.step(cur, side + 1) else { break }
                 cur = j
-                width += tile.pitch()
+                width += pitch
             }
             if width < 2.0 * nav.profile.radius {
                 let position = nav.position(node)

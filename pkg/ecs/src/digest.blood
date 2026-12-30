@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.ecs
 
-fn State.digest(s: State, mut p: Pools) -> sgl.core.Digest {
+fn State.digest(s: State, mut p: LocalPools, frozen: Option<view FrozenBase>) -> sgl.core.Digest {
     let hash = sgl.core.StateHasher.new()
     hash.u32(1)
     hash.u64(s.tick)
@@ -10,16 +10,16 @@ fn State.digest(s: State, mut p: Pools) -> sgl.core.Digest {
     p.sorted.clear()
     for t in s.storage.tables {
         for h in t.pages {
-            for id in p.pages.pages[h.value.to_u64()].entities {
+            for id in p.pages.entities_with(frozen_pages(frozen), h) {
                 if !id.is_local() { p.sorted.push(id) }
             }
         }
     }
     p.sorted.sort_unstable()
     hash.length(p.sorted.len())
-    let registry = p.generations.entries[s.generation].data.registry
+    let registry: view ComponentRegistry = generation_schema(p.generations, frozen_schemas(frozen), s.generation).registry
     for id in p.sorted {
-        let .Some(h) = s.directory.lookup(p.slots, id) else { assert false; continue }
+        let .Some(h) = s.directory.lookup(p.slots, frozen_slots(frozen), id) else { assert false; continue }
         hash.u64(id.raw())
         hash.u16(h.flags.value)
         hash.u32(h.name.value)
@@ -30,20 +30,21 @@ fn State.digest(s: State, mut p: Pools) -> sgl.core.Digest {
         for i in t.layout.digest_col_order {
             let c = t.layout.columns[i]
             let d = registry.rows[c.id.value.to_u64()].descriptor
-            let data = t.read(p.pages, h.location, c)
+            let data = t.read(p.pages, frozen_pages(frozen), h.location, c)
             hash.u64(d.slug_hash)
             hash_fields(mut hash, d.fields, data)
         }
     }
-    hash.length(p.tuners.entries[s.tuners].data.rows.len())
-    for t in p.tuners.entries[s.tuners].data.rows {
+    hash.length(pool_get(p.tuners, frozen_tuners(frozen), s.tuners).rows.len())
+    let source = pool_get(p.tuners, frozen_tuners(frozen), s.tuners)
+    for t in source.rows {
         hash.u64(t.schema.slug_hash)
         hash_fields(mut hash, t.schema.fields, t.live)
     }
     hash.finish()
 }
 pub fn World.state_digest(w: World) -> sgl.core.Digest {
-    lease(w.host, { mut p => w.state.digest(mut p) })
+    lease_frozen(w.host, { mut p, frozen => w.state.digest(mut p, frozen) })
 }
 
 // Follow the schema's canonical field order even when a low-level writer

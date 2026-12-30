@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+// Observation and invalidation never write to shared collision geometry.
+linear struct ResidentChunk {
+    chunk: mycelium.schema.ChunkCoord, authored: bool, overhang: math.Vec3,
+    seen:u64 = 0, changed:bool = false, staged:Option<Vec<BodySource>> = .None,
+    data:Option<std.sync.Shared<ChunkPhysicsData>>,
+}
+fn ResidentChunk.new(move data:ChunkPhysicsData) -> ResidentChunk {
+    ResidentChunk { chunk:data.chunk, authored:data.authored, overhang:data.overhang,
+        data:.Some(std.sync.Shared.new(move data)) }
+}
+fn ResidentChunk.release(move r:ResidentChunk) {
+    let ResidentChunk { data,.. } = move r
+    if move data is .Some(shared) { std.sync.Shared.release(move shared) }
+}
+fn ResidentChunk.read<R:std.Storable>(r:ResidentChunk, visit:ChunkPhysicsData -> R) -> R {
+    loop { if r.data is .Some(shared) { break shared.with(visit) }; assert false }
+}
+fn ResidentChunk.source_count(r:ResidentChunk) -> u64 {
+    if r.staged is .Some(rows) { return rows.len() }
+    r.read({ d => d.sources.len() })
+}
+fn ResidentChunk.sources<R:std.Storable>(r:ResidentChunk, visit:Vec<BodySource> -> R) -> R {
+    if r.staged is .Some(rows) { return visit(rows) }
+    r.read({ d => visit(d.sources) })
+}
+fn ResidentChunk.stage(mut r:ResidentChunk, edit:(mut Vec<BodySource>) -> ()) {
+    let rows = r.staged.take() ?? r.read({ d => d.sources.clone() })
+    edit(mut rows)
+    r.staged = .Some(move rows)
+    r.changed = true
+}
+fn ResidentChunk.observe(mut r:ResidentChunk, source:BodySource) {
+    let i = r.seen
+    if !r.sources({ rows => i < rows.len() && rows[i] == source }) {
+        r.stage({ mut rows => if i < rows.len() { rows[i] = source } else { rows.push(source) } })
+    }
+    r.seen += 1
+}
+fn ResidentChunk.detach(mut r:ResidentChunk) -> ChunkPhysicsData {
+    let data = loop {
+        if move r.data.take() is .Some(handle) {
+            match std.sync.Shared.try_unwrap(move handle) {
+                .Ok(value) => break move value,
+                .Err(shared) => {
+                    defer std.sync.Shared.release(move shared)
+                    break shared.with({ d => d.clone() })
+                },
+            }
+        }
+        assert false
+    }
+    if r.staged.take() is .Some(rows) { data.sources = move rows }
+    move data
+}
+pub fn PhysicsPartition.release(move p:PhysicsPartition) {
+    let PhysicsPartition { chunks, models,.. } = move p
+    Vec.drain_with(move chunks) { move r => r.release() }
+    if move models is .Some(m) { std.sync.Shared.release(move m) }
+}
+pub fn PhysicsPartition.fork(p: PhysicsPartition) -> PhysicsPartition {
+    let copy = PhysicsPartition {
+        chunk_size:p.chunk_size, residents:p.residents.clone(), nav_dirty:p.nav_dirty.clone(),
+        static_padding:p.static_padding, padding:p.padding, heads:p.heads.clone(),
+    }
+    copy.share_model_collisions_from(p)
+    copy.bodies.append_copy(p.bodies)
+    for r in p.chunks {
+        if r.data is .Some(shared) {
+            copy.chunks.push_linear(ResidentChunk { chunk:r.chunk, authored:r.authored, overhang:r.overhang,
+                changed:r.changed, data:.Some(shared.share()) })
+        }
+    }
+    move copy
+}
+pub fn PhysicsPartition.set_model_collisions(mut p:PhysicsPartition, move models:ModelCollisions) {
+    let old = std.mem.replace(mut p.models,.Some(std.sync.Shared.new(move models)))
+    if move old is .Some(m) { std.sync.Shared.release(move m) }
+}
+pub fn PhysicsPartition.share_model_collisions_from(mut p:PhysicsPartition, src:PhysicsPartition) {
+    let old = std.mem.replace(mut p.models,if src.models is .Some(m) { .Some(m.share()) } else { .None })
+    if move old is .Some(m) { std.sync.Shared.release(move m) }
+}
+pub fn PhysicsPartition.swap_model_collisions(mut a:PhysicsPartition, mut b:PhysicsPartition) {
+    std.mem.swap(mut a.models,mut b.models)
+}
+pub fn PhysicsPartition.edit_model_collisions<R:std.Storable>(mut p:PhysicsPartition,edit:(mut ModelCollisions) -> R) -> R {
+    let models = ModelCollisions.new()
+    if move p.models.take() is .Some(handle) {
+        match std.sync.Shared.try_unwrap(move handle) {
+            .Ok(value) => { models = move value },
+            .Err(shared) => {
+                defer std.sync.Shared.release(move shared)
+                models = shared.with({ d => d.clone() })
+            },
+        }
+    }
+    let result = edit(mut models)
+    p.set_model_collisions(move models)
+    move result
+}

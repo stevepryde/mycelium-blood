@@ -14,8 +14,8 @@ priv fn DevSession.reload(mut s: DevSession,cache:LiveAssetCache,path: str) need
     if path.starts_with("/") || path.contains("..") { fail error("invalid content path") }
     let ext = runtime_extension(path)
     if !ext.is_empty() {
-        if cache.install(s.tools.root,path,mut s.session.assets,s.session.sim.world.chunk_size(),
-            mut s.session.sim.physics.model_collisions) is .Some(message) { fail error(message.clone()) }
+        let size = s.session.sim.world.chunk_size()
+        if install_asset(cache,s.tools.root,path,mut s.session.assets,size,mut s.session.sim.physics) is .Some(message) { fail error(message.clone()) }
         if ext == "glb" || ext == "gltf" {
             s.session.sim.physics.invalidate_model(mycelium.schema.AssetId.from_path(path))
         }
@@ -305,9 +305,12 @@ pub fn run_loaded_system(mut loader:mycelium.loader.LogicLoader,i:u64,f:mycelium
 priv fn hot_system(ctx:mycelium.sim.SystemContext,shared:std.sync.Mutex<mycelium.loader.LogicLoader>,faults:std.sync.Mutex<Vec<mycelium.protocol.GameMessage>>,i:u64,f:mycelium.api.SystemFrame,
     mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) needs { mycelium.loader.Native } {
     provide { mycelium.world.WorldSpatial(ctx.spatial) } {
-        shared.with { mut active =>
-            if loaded_step(mut active,i,f,mut v,mut q) is .Some(msg) { faults.with { mut out => out.push(move msg) } }
+        let active = shared.with({ mut slot => slot.take() })
+        defer {
+            shared.with({ mut slot => std.mem.swap(mut slot,mut active) })
+            mycelium.loader.LogicLoader.release(move active)
         }
+        if loaded_step(mut active,i,f,mut v,mut q) is .Some(msg) { faults.with { mut out => out.push(move msg) } }
     }
 }
 priv fn loaded_step(mut active:mycelium.loader.LogicLoader,i:u64,f:mycelium.api.SystemFrame,
@@ -343,4 +346,9 @@ priv fn hot_probe(shared:std.sync.Mutex<mycelium.loader.LogicLoader>,faults:std.
 fn DevSession.discover_tuners(mut s:DevSession) needs { std.sys.Fs } {
     if (try s.drawer.discover(s.tools.root,mut s.session.sim.world)) is .Err(e) { s.diagnostic(e.message,.None) }
     else { s.session.sim.checkpoint(); s.publish_focus() }
+}
+
+fn install_asset(cache:LiveAssetCache,root:str,path:str,mut assets:mycelium.render.AssetSource,size:f32,
+    mut physics:mycelium.world.PhysicsPartition) -> Option<str> needs { std.sys.Fs } {
+    physics.edit_model_collisions({ mut models => cache.install(root,path,mut assets,size,mut models) })
 }

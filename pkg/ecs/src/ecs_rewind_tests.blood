@@ -126,6 +126,7 @@ test "isolated fork uses only referenced pages and runs while its parent pool is
     w.prewarm(8)
     let worker = w.fork_isolated()
     defer World.release(move worker)
+    lease(worker.host, { mut p => assert p.pages.allocations == 0 && p.blobs.allocations == 0 })
     let original = w.state_digest()
     lease(w.host, { mut _parent =>
         assert worker.state_digest() == original
@@ -134,7 +135,7 @@ test "isolated fork uses only referenced pages and runs while its parent pool is
             assert v.read_slice(blob) is .Some(data) && data[2] == 13
         })
         lease(worker.host, { mut p =>
-            assert p.pages.allocations == 1 && p.blobs.allocations == 1
+            assert p.pages.allocations == 1 && p.blobs.allocations == 0
         })
     })
     assert w.state_digest() == original && worker.state_digest() != original
@@ -277,4 +278,98 @@ test "rewound event markers discard abandoned ticks even when a fault is the fir
     w.fault(0, "rollback")
     w.trace.event_ticks_into(mut cursor, 0, mut ticks)
     assert ticks.is_empty()
+}
+
+test "isolated chains borrow megabytes across keyframes and detach only on write" {
+    let live = World.new(71,60,.Server)
+    defer live.release()
+    let pose = live.resolve_id("transform3d").get()?
+    let pause = live.resolve_id("gameplay_pause").get()?
+    let row = mycelium.api.Transform3d.schema().default_bytes
+    let first = live.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert live.insert_raw(first,pause,[0u8])
+    assert live.set_authored(first,pause,[0u8])
+    for i in 0..4096 {
+        let e = live.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert live.insert_raw(e,pose,row)
+    }
+    let block = Vec.filled<u8>(PAGE_BYTES,91)
+    for i in 0..16 { let _ = live.alloc_blob(block) }
+    let blob = live.alloc_blob([11u8,72])
+    let ring = RewindRing.new(60)
+    defer ring.release()
+    ring.record_keyframe(live)
+    let expected = live.state_digest()
+    let before = std.perf.heap_bytes()
+    let child = live.fork_isolated()
+    defer child.release()
+    let allocated = std.perf.heap_bytes()-before
+    assert allocated < PAGE_BYTES
+    let grandchild = child.fork_isolated()
+    defer grandchild.release()
+    assert child.state_digest() == expected && grandchild.state_digest() == expected
+    child.visit({ v,_ =>
+        assert v.component_row(first,pause) is .Some(data) && data[0] == 0
+        assert v.read_blob(blob) is .Some(bytes) && bytes[1] == 72
+    })
+    lease(child.host,{ mut p => assert p.pages.allocations == 0 && p.blobs.allocations == 0 })
+    lease(grandchild.host,{ mut p => assert p.pages.allocations == 0 && p.blobs.allocations == 0 })
+    assert child.insert_raw(first,pause,[1u8])
+    lease(child.host,{ mut p => assert p.pages.allocations == 1 && p.blobs.allocations == 0 })
+    assert child.state_digest() != expected
+    assert child.remove(first,pause)
+    assert child.insert_raw(first,pose,row)
+    assert child.despawn(first)
+    let old = ring.reconstruct_tick(0,{ _ => assert false }).get()?
+    defer old.release()
+    assert old.state_digest() == expected && grandchild.state_digest() == expected && live.state_digest() == expected
+}
+
+test "an exclusive worker can refreeze a prewarmed world then grow its local directory" {
+    let parent = World.new(71,60,.Standalone)
+    parent.prewarm(2)
+    let actor = parent.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let worker = parent.fork_isolated()
+    parent.release()
+    defer worker.release()
+    // The original spare slot has no payload in the worker. Growing the arena
+    // forces a new base after the parent releases its last shared handle.
+    let data = Vec.filled<u8>(PAGE_BYTES,39)
+    for _ in 0..9 { let _ = worker.alloc_blob(data) }
+    let snapshot = worker.fork_isolated()
+    defer snapshot.release()
+    let local = worker.spawn(mycelium.schema.EntityFlags.LOCAL_ONLY)
+    assert worker.header(local).is_some() && snapshot.header(local).is_none()
+    assert snapshot.header(actor).is_some() && worker.state_digest() == snapshot.state_digest()
+}
+
+test "prewarmed worker detaches a slot block with zero allocations after rebake" {
+    let live = World.new(71,60,.Standalone)
+    live.prewarm(4)
+    let actor = live.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let worker = live.fork_isolated()
+    live.release()
+    defer worker.release()
+    // Prewarm before refreezing: if freeze_pool pushes never-frozen placeholder
+    // shells onto LIFO p.slots.free, they land on top of this warm block.
+    worker.prewarm(1)
+    let data = Vec.filled<u8>(PAGE_BYTES,41)
+    for _ in 0..9 { let _ = worker.alloc_blob(data) }
+    let child = worker.fork_isolated()
+    child.release()
+    let before = std.perf.heap_allocs()
+    assert worker.set_name(actor,mycelium.schema.SymbolId { value: 1 })
+    assert std.perf.heap_allocs()-before == 0
+
+    // Independently verify World.prewarm repairs any undersized entry already in p.slots.free.
+    let snap = worker.snapshot()
+    defer snap.release()
+    lease(worker.host,{ mut p =>
+        p.slots.free.push(p.slots.entries.len())
+        p.slots.entries.push(Cell { refs: 0, data: [] })
+    })
+    worker.prewarm(1)
+    let before_repaired = std.perf.heap_allocs()
+    assert worker.set_name(actor,mycelium.schema.SymbolId { value: 2 })
+    assert std.perf.heap_allocs()-before_repaired == 0
 }

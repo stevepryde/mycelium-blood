@@ -22,32 +22,32 @@ fn place_root(mut rows: Vec<ComponentRow>,stamp: StampPlacement) {
     rows.push(ComponentRow { slug: "world_transform3d",bytes })
 }
 fn reconcile_chunk(r: RegionRegistry,chunk: mycelium.schema.ChunkCoord,size: f32,
-    mut kept: std.BTreeSet<mycelium.schema.EntityId>,mut prefabs: PrefabRegistry,mut w: mycelium.ecs.World,mut lineage: LineageTable) fails { Error } {
+    mut kept: std.BTreeSet<mycelium.schema.EntityId>,prefabs: PrefabCatalog,mut live:Vec<PrefabInstance>,mut w: mycelium.ecs.World,mut lineage: LineageTable) fails { Error } {
     for s in r.stamps_for_chunk(chunk) {
         let .SpawnPrefab { prefab,rotation } = s.stamp.op else { continue }
         let pos = stamp_owner(s.stamp.shape,size)
         if pos.chunk != chunk { continue }
         let placement = StampPlacement { region_slug: s.region_slug.clone(),key: s.stamp.key.clone(),pos,rotation }
-        let index = prefabs.live.len()
-        for i in 0..prefabs.live.len() {
-            if prefabs.live[i].placement is .Some(old) &&
+        let index = live.len()
+        for i in 0..live.len() {
+            if live[i].placement is .Some(old) &&
                 old.region_slug == placement.region_slug && old.key == placement.key { index = i; break }
         }
-        if index == prefabs.live.len() {
-            let _ = prefabs.instantiate(prefab,mut w,mut lineage,.None,.None)?
+        if index == live.len() {
+            let _ = prefabs.instantiate(mut live,prefab,mut w,mut lineage,.None,.None)?
         }
-        let _ = kept.insert(prefabs.live[index].root)
-        if prefabs.live[index].slug == prefab && prefabs.live[index].placement is .Some(old) && old == placement { continue }
+        let _ = kept.insert(live[index].root)
+        if live[index].slug == prefab && live[index].placement is .Some(old) && old == placement { continue }
         let .Some(b) = find_def(prefabs.defs,prefab) else {
             fail Error { path: s.file.clone(),line: 1,col: 1,message: "unknown stamped prefab $prefab" }
         }
-        let inst = prefabs.live[index].clone()
+        let inst = live[index].clone()
         inst.placement = .Some(move placement)
         let report = PrefabPatchReport {}
         let step_mark = lineage.remaps().len()
         patch_instance(mut inst,b,prefabs.descriptors,mut w,mut lineage,mut report)?
         let empty_nodes = Vec.new<PrefabLiveNode>()
-        sync_lineage_remaps(lineage,step_mark,mut w,mut prefabs.live,mut empty_nodes)
+        sync_lineage_remaps(lineage,step_mark,mut w,mut live,mut empty_nodes)
         for node_i in 0..inst.nodes.len() {
             let origin = if inst.nodes[node_i].entity == inst.root { stamp_origin(s,prefab) } else {
                 OriginKind.Prefab { file: b.def.file.clone(),prefab_slug: prefab.clone(),key_path: inst.nodes[node_i].key_path.clone() }
@@ -62,27 +62,33 @@ fn reconcile_chunk(r: RegionRegistry,chunk: mycelium.schema.ChunkCoord,size: f32
                         let _ = w.set_lineage(inst.nodes[prev_i].entity, inst.nodes[prev_i].lineage)
                     }
                 }
-                sync_lineage_remaps(lineage,reg_mark,mut w,mut prefabs.live,mut empty_nodes)
+                sync_lineage_remaps(lineage,reg_mark,mut w,mut live,mut empty_nodes)
             }
             inst.nodes[node_i].lineage = next_lin
             let _ = w.set_lineage(inst.nodes[node_i].entity,next_lin)
         }
         inst.slug = prefab.clone()
-        prefabs.live[index] = move inst
+        live[index] = move inst
     }
 }
 fn reconcile(r: RegionRegistry,coords: [mycelium.schema.ChunkCoord],size: f32,
     mut prefabs: PrefabRegistry,mut world: mycelium.ecs.World,mut lineage: LineageTable) fails { Error } {
+    let instances = take_catalog(mut prefabs.live,{ => [] },{ value => value.clone() })
+    defer store_catalog(mut prefabs.live,move instances)
+    if prefabs.read({ c => try reconcile_live(r,coords,size,c,mut instances,mut world,mut lineage) }) is .Err(e) { fail e }
+}
+fn reconcile_live(r:RegionRegistry,coords:[mycelium.schema.ChunkCoord],size:f32,prefabs:PrefabCatalog,mut live:Vec<PrefabInstance>,
+    mut world:mycelium.ecs.World,mut lineage:LineageTable) fails { Error } {
     let before = world.snapshot()
     defer mycelium.ecs.WorldSnapshot.release(move before)
-    let live = prefabs.live.clone()
+    let saved = live.clone()
     let count = lineage.len()
-    errdefer { world.restore(before); lineage.rollback(count); prefabs.live = move live }
-    prefabs.live.retain({ inst => world.header(inst.root).is_some() })
+    errdefer { world.restore(before); lineage.rollback(count); live = move saved }
+    live.retain({ inst => world.header(inst.root).is_some() })
     // Finish matching every destination before removing unclaimed sources.
     let kept = std.BTreeSet.new<mycelium.schema.EntityId>()
-    for chunk in coords { reconcile_chunk(r,chunk,size,mut kept,mut prefabs,mut world,mut lineage)? }
-    prefabs.live.retain({ inst =>
+    for chunk in coords { reconcile_chunk(r,chunk,size,mut kept,prefabs,mut live,mut world,mut lineage)? }
+    live.retain({ inst =>
         if inst.placement is .Some(old) && coords.any({ c => c == old.pos.chunk }) && !kept.contains(inst.root) {
             for node in inst.nodes { let _ = world.despawn(node.entity) }
             return false
@@ -103,8 +109,8 @@ pub fn RegionRegistry.forget_chunk(mut r: RegionRegistry,chunk: mycelium.schema.
 }
 pub fn RegionRegistry.reload_region_ron(mut r: RegionRegistry,file: str,text: str,chunk_size: f32,
     mut prefabs: PrefabRegistry,mut world: mycelium.ecs.World,mut lineage: LineageTable) -> Vec<mycelium.schema.ChunkCoord> fails { Error } {
-    let next = r.clone()
-    let changed = next.load_region_ron(file,text,chunk_size)?
+    let next = r.fork()
+    let changed = try { next.load_region_ron(file,text,chunk_size)? } catch { e => { next.release(); fail e } }
     r.apply_regions(move next,changed,chunk_size,mut prefabs,mut world,mut lineage)?
     changed
 }
@@ -113,13 +119,16 @@ pub fn RegionRegistry.reload_region_ron(mut r: RegionRegistry,file: str,text: st
 /// cell lists from the old registry, retaining the order of surviving entries.
 pub fn RegionRegistry.remove_region(mut r:RegionRegistry,file:str,mut prefabs:PrefabRegistry,
     mut world:mycelium.ecs.World,mut lineage:LineageTable) -> Vec<mycelium.schema.ChunkCoord> fails { Error } {
-    let index = for i in 0..r.regions.len() {
-        if r.regions[i].file == file { break i }
-    } else { return [] }
-    let next = r.clone()
+    let candidate = r.fork()
+    let next = take_catalog(mut candidate.catalog,{ => RegionCatalog {} },{ value => value.clone() })
+    let index = for i in 0..next.regions.len() {
+        if next.regions[i].file == file { break i }
+    } else { candidate.release(); return [] }
+    let coords = Vec.new<mycelium.schema.ChunkCoord>()
+    for c in next.index.keys_view() { coords.push(c) }
     next.regions.retain({ area => area.file != file })
     let changed = Vec.new<mycelium.schema.ChunkCoord>()
-    for c in r.index.keys_view() {
+    for c in coords {
         let .Some(refs) = next.index.remove(c) else { continue }
         let count = refs.len()
         refs.retain({ pair => pair.0 != index })
@@ -131,22 +140,24 @@ pub fn RegionRegistry.remove_region(mut r:RegionRegistry,file:str,mut prefabs:Pr
         if !refs.is_empty() { next.index.insert(c,move refs) }
     }
     changed.sort()
-    r.apply_regions(move next,changed,world.chunk_size(),mut prefabs,mut world,mut lineage)?
+    store_catalog(mut candidate.catalog,move next)
+    r.apply_regions(move candidate,changed,world.chunk_size(),mut prefabs,mut world,mut lineage)?
     changed
 }
 fn RegionRegistry.apply_regions(mut r:RegionRegistry,move next:RegionRegistry,changed:[mycelium.schema.ChunkCoord],
     chunk_size:f32,mut prefabs:PrefabRegistry,mut world:mycelium.ecs.World,mut lineage:LineageTable) fails { Error } {
+    errdefer next.release()
     let resident = Vec.new<mycelium.schema.ChunkCoord>()
     for c in changed { if r.admitted.contains(c) { resident.push(c) } }
     if !resident.is_empty() { reconcile(next,resident,chunk_size,mut prefabs,mut world,mut lineage)? }
-    r = move next
+    RegionRegistry.release(std.mem.replace(mut r,move next))
 }
 
 /// Rebuild in canonical chunk order, independent of file or hash-map order.
 pub fn RegionRegistry.admit_all_stamps(mut r:RegionRegistry,mut prefabs:PrefabRegistry,
     mut world:mycelium.ecs.World,mut lineage:LineageTable) fails { Error } {
     let coords = Vec.new<mycelium.schema.ChunkCoord>()
-    for c in r.index.keys_view() { coords.push(c) }
+    r.read({ cat => for c in cat.index.keys_view() { coords.push(c) } })
     coords.sort()
     for c in coords { r.admit_stamped_prefabs(c,mut prefabs,mut world,mut lineage)? }
 }

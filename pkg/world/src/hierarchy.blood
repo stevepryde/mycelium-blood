@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.world
 
+@derive(Copy)
 pub struct CachedWorldPose {
     pub chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
     pub local_matrix: math.Mat4 = math.Mat4.IDENTITY,
@@ -10,19 +11,22 @@ pub struct CachedWorldPose {
     pub generation: u32 = 0,
     pub valid: bool = false,
 }
+@derive(Copy)
 struct PoseSlot {
     id: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
     parent: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
     world: Option<mycelium.api.WorldTransform3d> = .None,
     local: Option<mycelium.api.Transform3d> = .None,
     pose: CachedWorldPose = CachedWorldPose {},
-    seen_world: bool = false, seen_local: bool = false, dirty: bool = false,
+    dirty: bool = false,
 }
 pub struct HierarchyTransformCache {
     spatial_sync: Option<u64> = .None,
     priv authority: Vec<PoseSlot> = [], priv local: Vec<PoseSlot> = [],
     priv dirty_roots: Vec<mycelium.schema.EntityId> = [], priv stack: Vec<mycelium.schema.EntityId> = [],
     priv size: f32 = 0.0,
+    priv cursor: mycelium.ecs.ChangeCursor = mycelium.ecs.ChangeCursor.start(),
+    priv previous: mycelium.ecs.ChangeCursor = mycelium.ecs.ChangeCursor.start(),
 }
 pub fn HierarchyTransformCache.new() -> HierarchyTransformCache { HierarchyTransformCache {} }
 fn grow_bank(mut bank: Vec<PoseSlot>, count: u64) {
@@ -42,6 +46,7 @@ fn HierarchyTransformCache.synced(c: HierarchyTransformCache, w: mycelium.ecs.Wo
 }
 pub fn HierarchyTransformCache.clear(mut c: HierarchyTransformCache) {
     c.spatial_sync = .None
+    c.cursor = mycelium.ecs.ChangeCursor.start()
     c.authority.clear()
     c.local.clear()
     c.dirty_roots.clear()
@@ -51,7 +56,7 @@ fn bank_pose(bank: [PoseSlot], id: mycelium.schema.EntityId) -> Option<CachedWor
     let i = id.table_slot().to_u64()
     if i >= bank.len() { return .None }
     let p = bank[i].pose
-    if p.valid && p.generation == id.generation() { .Some(p.clone()) } else { .None }
+    if p.valid && p.generation == id.generation() { .Some(p) } else { .None }
 }
 pub fn HierarchyTransformCache.pose(c: HierarchyTransformCache, id: mycelium.schema.EntityId) -> Option<CachedWorldPose> {
     if id.is_local() { bank_pose(c.local, id) } else { bank_pose(c.authority, id) }
@@ -61,22 +66,48 @@ pub fn HierarchyTransformCache.world_pos(c: HierarchyTransformCache, id: myceliu
     .Some(p.position)
 }
 
-fn observe(mut bank: Vec<PoseSlot>, id: mycelium.schema.EntityId, row: [u8], absolute: bool) {
+fn mark(mut slot: PoseSlot, id: mycelium.schema.EntityId, mut roots: Vec<mycelium.schema.EntityId>) {
+    if slot.dirty { return }
+    slot.dirty = true
+    roots.push(id)
+}
+fn observe(mut bank: Vec<PoseSlot>, mut roots: Vec<mycelium.schema.EntityId>, id: mycelium.schema.EntityId,
+    row: [u8], absolute: bool, v: mycelium.ecs.ReadView) {
     let i = id.table_slot().to_u64()
     grow_bank(mut bank, i + 1)
     if bank[i].id.get() != .Some(id) {
-        bank[i] = PoseSlot { id: mycelium.schema.PodEntityId.some(id), dirty: true }
+        let .Some(h) = v.header(id) else { return }
+        bank[i] = PoseSlot { id: mycelium.schema.PodEntityId.some(id), parent:h.parent }
     }
     if absolute {
-        let v = mycelium.api.WorldTransform3d.read_bytes(row)
-        if bank[i].world != .Some(v) { bank[i].dirty = true }
-        bank[i].world = .Some(v)
-        bank[i].seen_world = true
+        let value = mycelium.api.WorldTransform3d.read_bytes(row)
+        if bank[i].world == .Some(value) { return }
+        bank[i].world = .Some(value)
     } else {
-        let v = mycelium.api.Transform3d.read_bytes(row)
-        if bank[i].local != .Some(v) { bank[i].dirty = true }
-        bank[i].local = .Some(v)
-        bank[i].seen_local = true
+        let value = mycelium.api.Transform3d.read_bytes(row)
+        if bank[i].local == .Some(value) { return }
+        bank[i].local = .Some(value)
+    }
+    mark(mut bank[i], id, mut roots)
+}
+// Removed components have no destination row. Recheck their membership
+// and parent links before consuming the surviving dirty columns.
+fn refresh_header(mut bank: Vec<PoseSlot>, mut roots: Vec<mycelium.schema.EntityId>, id: mycelium.schema.EntityId,
+    v: mycelium.ecs.ReadView) {
+    let i = id.table_slot().to_u64()
+    if i >= bank.len() || bank[i].id.get() != .Some(id) { return }
+    let .Some(h) = v.header(id) else { bank[i] = PoseSlot {}; return }
+    if bank[i].parent != h.parent {
+        bank[i].parent = h.parent
+        mark(mut bank[i],id,mut roots)
+    }
+    if bank[i].world.is_some() && !v.has_component(id,"world_transform3d") {
+        bank[i].world = .None
+        mark(mut bank[i],id,mut roots)
+    }
+    if bank[i].local.is_some() && !v.has_component(id,"transform3d") {
+        bank[i].local = .None
+        mark(mut bank[i],id,mut roots)
     }
 }
 fn quat_from_basis(u0: math.Vec3, u1: math.Vec3, u2: math.Vec3) -> math.Quat {
@@ -119,7 +150,7 @@ fn compose(s: PoseSlot, parent: Option<CachedWorldPose>, size: f32, generation: 
     let base = CachedWorldPose {}
     let t = mycelium.api.Transform3d {}
     if parent is .Some(p) && s.local is .Some(local) {
-        base = p.clone()
+        base = p
         t = local
     } else if s.world is .Some(w) {
         base.chunk = w.chunk
@@ -137,47 +168,27 @@ fn compose(s: PoseSlot, parent: Option<CachedWorldPose>, size: f32, generation: 
 }
 
 fn refresh_bank(mut bank: Vec<PoseSlot>, mut roots: Vec<mycelium.schema.EntityId>, mut stack: Vec<mycelium.schema.EntityId>,
-    w: mycelium.ecs.SystemView, size: f32, resized: bool) {
-    roots.clear()
-    for s in mut bank {
-        let .Some(id) = s.id.get() else { continue }
-        if !s.seen_local && !s.seen_world {
-            s = PoseSlot {}
-            // A removed spatial component can still leave a live parent.
-            if w.header(id).is_some() { roots.push(id) }
-            continue
-        }
-        let .Some(h) = w.header(id) else { s = PoseSlot {}; continue }
-        if s.dirty || resized || s.parent != h.parent || s.seen_local != s.local.is_some() || s.seen_world != s.world.is_some() {
-            roots.push(id)
-            s.dirty = true
-        }
-        s.parent = h.parent
-        if !s.seen_local { s.local = .None }
-        if !s.seen_world { s.world = .None }
-        s.seen_local = false
-        s.seen_world = false
-    }
-    // Mark each descendant once, even when several ancestors changed.
-    for root in roots {
-        stack.push(root)
-        while stack.try_pop() is .Some(e) {
-            let .Some(h) = w.header(e) else { continue }
-            let child = h.first_child.get()
-            while child is .Some(id) {
-                let .Some(ch) = w.header(id) else { break }
-                child = ch.next_sibling.get()
-                let i = id.table_slot().to_u64()
-                if i < bank.len() && bank[i].id.get() == .Some(id) && !bank[i].dirty {
-                    bank[i].dirty = true
-                    stack.push(id)
-                }
-            }
+    w: mycelium.ecs.ReadView, size: f32, local: bool) {
+    // Grow the work list in place so descendants are visited only once.
+    let at = 0u64
+    while at < roots.len() {
+        let e = roots[at]
+        at += 1
+        if e.is_local() != local { continue }
+        let .Some(h) = w.header(e) else { continue }
+        let child = h.first_child.get()
+        while child is .Some(id) {
+            let .Some(ch) = w.header(id) else { break }
+            child = ch.next_sibling.get()
+            let i = id.table_slot().to_u64()
+            if i < bank.len() && bank[i].id.get() == .Some(id) { mark(mut bank[i],id,mut roots) }
         }
     }
     // Resolve dirty ancestors before their children. Clearing dirty on entry
     // bounds traversal even for malformed cyclic parent chains.
-    for i in 0..bank.len() {
+    for id in roots {
+        if id.is_local() != local { continue }
+        let i = id.table_slot().to_u64()
         if !bank[i].dirty { continue }
         let cursor = bank[i].id.get()
         while cursor is .Some(e) {
@@ -197,21 +208,33 @@ fn refresh_bank(mut bank: Vec<PoseSlot>, mut roots: Vec<mycelium.schema.EntityId
     }
 }
 pub fn HierarchyTransformCache.update(mut c: HierarchyTransformCache, mut w: mycelium.ecs.World, chunk_size: f32) {
-    w.visit({ mut v, _ =>
+    if c.cursor == w.changes() && c.size == chunk_size { return }
+    w.read_view({ v =>
+        if !v.covers(c.cursor) || c.size != chunk_size { c.clear() }
+        let since = c.cursor
+        c.previous = since
+        c.dirty_roots.clear()
+        if v.covers(since) {
+            v.visit_structural(since,{ id =>
+                if id.is_local() { refresh_header(mut c.local,mut c.dirty_roots,id,v) }
+                else { refresh_header(mut c.authority,mut c.dirty_roots,id,v) }
+            })
+        }
         for absolute in [true, false] {
             let slug = if absolute { "world_transform3d" } else { "transform3d" }
             let width = if absolute { mycelium.api.WorldTransform3d.ROW_SIZE } else { mycelium.api.Transform3d.ROW_SIZE }
-            let .Some(cid) = v.component_id(slug) else { continue }
-            v.read_pages(cid, { ids, rows =>
+            let .Some(cid) = v.resolve_id(slug) else { continue }
+            v.read_dirty_pages(cid,since,{ ids, rows =>
                 for i in 0..ids.len() {
                     let row = rows[i * width..(i + 1) * width]
-                    if ids[i].is_local() { observe(mut c.local, ids[i], row, absolute) }
-                    else { observe(mut c.authority, ids[i], row, absolute) }
+                    if ids[i].is_local() { observe(mut c.local,mut c.dirty_roots,ids[i],row,absolute,v) }
+                    else { observe(mut c.authority,mut c.dirty_roots,ids[i],row,absolute,v) }
                 }
             })
         }
-        refresh_bank(mut c.authority, mut c.dirty_roots, mut c.stack, v, chunk_size, c.size != chunk_size)
-        refresh_bank(mut c.local, mut c.dirty_roots, mut c.stack, v, chunk_size, c.size != chunk_size)
+        refresh_bank(mut c.authority, mut c.dirty_roots, mut c.stack, v, chunk_size, false)
+        refresh_bank(mut c.local, mut c.dirty_roots, mut c.stack, v, chunk_size, true)
+        c.cursor = v.changes()
     })
     if c.size != chunk_size || w.spatial_sync != c.spatial_sync { c.spatial_sync = .None }
     c.size = chunk_size

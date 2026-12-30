@@ -71,27 +71,27 @@ pub fn manifest_digest(m: mycelium.api.ModuleManifest) -> sgl.core.Digest {
 }
 
 // Prepare and validate the complete candidate before changing any live handles.
-fn prepare(old: Generation, p: Pools, s: State, m: mycelium.api.ModuleManifest) -> Upgrade fails { RegistrationError } {
+fn prepare(old: GenerationSchema, p: LocalPools, frozen: Option<view FrozenBase>, s: State, m: mycelium.api.ModuleManifest) -> Upgrade fails { RegistrationError } {
     if (try m.header.verify_compatible(old.header)).is_err() { fail .Incompatible }
     let next = Generation {
-        registry: old.registry.clone(), schedule: SystemSchedule.build(m.systems)?, header: m.header,
-        digest: manifest_digest(m), manifest: m.clone(),
+        schedule: SystemSchedule.build(m.systems)?, schema: GenerationSchema { registry: old.registry.clone(), header: m.header,
+        digest: manifest_digest(m), manifest: m.clone() },
     }
-    for b in mut next.registry.rows { if b.source == .Game { b.active = false } }
+    for b in mut next.schema.registry.rows { if b.source == .Game { b.active = false } }
     for d in m.components {
-        if next.registry.resolve_hash(d.slug_hash) is .Some(id) {
-            let b = next.registry.rows[id.value.to_u64()]
+        if next.schema.registry.resolve_hash(d.slug_hash) is .Some(id) {
+            let b = next.schema.registry.rows[id.value.to_u64()]
             if b.source != .Builtin || b.descriptor.slug != d.slug || b.descriptor.layout_hash() != d.layout_hash() ||
                 next.ids.contains(id) || (try d.validate()).is_err() { fail .Collision }
             next.ids.push(id)
         } else {
-            let id = next.registry.register(d, .Game)?
+            let id = next.schema.registry.register(d, .Game)?
             next.ids.push(id)
         }
     }
     let u = Upgrade { generation: move next }
-    for i in 0..u.generation.registry.rows.len() {
-        let b = u.generation.registry.rows[i]
+    for i in 0..u.generation.schema.registry.rows.len() {
+        let b = u.generation.schema.registry.rows[i]
         u.plans.push(.None)
         u.refresh.push(false)
         if b.source == .Builtin { continue }
@@ -110,7 +110,7 @@ fn prepare(old: Generation, p: Pools, s: State, m: mycelium.api.ModuleManifest) 
             u.refresh[i] = true
         }
     }
-    u.events.max_events_per_step = p.events.entries[s.events].data.max_events_per_step
+    u.events.max_events_per_step = pool_get(p.events, frozen_events(frozen), s.events).max_events_per_step
     let events = mycelium.api.builtin_event_descriptors()
     for d in events { let _ = u.events.register(d) }
     for i in 0..m.events.len() {
@@ -125,7 +125,8 @@ fn prepare(old: Generation, p: Pools, s: State, m: mycelium.api.ModuleManifest) 
         if !u.tuners.register(m.tuners[i]) { fail .Collision }
     }
     for t in mut u.tuners.rows {
-        for previous in p.tuners.entries[s.tuners].data.rows {
+        let source = pool_get(p.tuners, frozen_tuners(frozen), s.tuners)
+        for previous in source.rows {
             if t.schema.slug != previous.schema.slug { continue }
             if previous.schema.layout_hash() == t.schema.layout_hash() &&
                 std.bytes.eq(previous.schema.default_bytes, t.schema.default_bytes) {
@@ -173,35 +174,34 @@ fn AuthoredBaselineStore.migrate(mut a: AuthoredBaselineStore, entity: mycelium.
 
 // The schema plan compares individual fields, so damage to one field never
 // prevents another untouched field from inheriting its new authored value.
-fn State.refresh_defaults(mut s: State, mut p: Pools, mut u: Upgrade, overrides: AuthoredBaselineStore, replace: bool) {
-    let previous = p.baselines.entries[s.baseline].data
+fn State.refresh_defaults(mut s: State, mut p: LocalPools, frozen: Option<view FrozenBase>, mut u: Upgrade, overrides: AuthoredBaselineStore, replace: bool) {
+    let previous = pool_get(p.baselines, frozen_baselines(frozen), s.baseline)
     if replace {
         u.mark_overrides(previous, overrides)
         u.mark_overrides(overrides, previous)
     }
     let migrated_baseline = Vec.new<u8>()
     for i in 0..u.refresh.len() {
-        if !u.refresh[i] || u.plans[i].is_some() || !u.generation.registry.rows[i].active { continue }
+        if !u.refresh[i] || u.plans[i].is_some() || !u.generation.schema.registry.rows[i].active { continue }
         let id = mycelium.schema.ComponentId { value: i.to_u16() }
-        let .Some(old) = p.generations.entries[s.generation].data.registry.descriptor(id) else { continue }
-        let next = u.generation.registry.rows[i].descriptor
+        let .Some(old) = generation_schema(p.generations, frozen_schemas(frozen), s.generation).registry.descriptor(id) else { continue }
+        let next = u.generation.schema.registry.rows[i].descriptor
         let plan = mycelium.schema.MigrationPlan.compute(old, next)
         let out = Vec.zeroed_u8(next.size)
-        if !replace { s.baseline = detach_baseline(mut p.baselines, s.baseline) }
+        s.baseline = detach_baseline(mut p.baselines, frozen_baselines(frozen), s.baseline)
         for t in mut s.storage.tables {
             let .Some(col) = t.layout.column_index(id) else { continue }
             let c = t.layout.columns[col]
             for j in 0..t.pages.len() {
-                let n = p.pages.pages[t.pages[j].value.to_u64()].entities.len()
+                let n = p.pages.entities_with(frozen_pages(frozen), t.pages[j]).len()
                 for k in 0..n {
-                    let page = p.pages.pages[t.pages[j].value.to_u64()]
-                    let entity = page.entities[k]
+                    let entity = p.pages.entities_with(frozen_pages(frozen), t.pages[j])[k]
                     let at = c.offset + k * c.size
-                    let live = page.bytes[at..at+c.size]
+                    let live = p.pages.read_with(frozen_pages(frozen), t.pages[j])[at..at+c.size]
                     p.baselines.entries[s.baseline].data.migrate(entity, id, plan, overrides, replace,
                         live, mut out.view_of_mut(), mut migrated_baseline)
                     if std.bytes.eq(live, out) { continue }
-                    t.write(mut p.pages, Location { page_idx: j.to_u32(), row_idx: k.to_u32() }, col, s.tick, out)
+                    t.write(mut p.pages, frozen_pages(frozen), Location { page_idx: j.to_u32(), row_idx: k.to_u32() }, col, Stamp { tick:s.tick, revision:s.changes.cursor.revision }, out)
                     u.report.rewritten_rows += 1
                 }
             }
@@ -211,11 +211,11 @@ fn State.refresh_defaults(mut s: State, mut p: Pools, mut u: Upgrade, overrides:
 fn Upgrade.affected(u: Upgrade, t: ArchetypeTable) -> bool {
     for c in t.layout.columns {
         let i = c.id.value.to_u64()
-        if !u.generation.registry.rows[i].active || u.plans[i].is_some() { return true }
+        if !u.generation.schema.registry.rows[i].active || u.plans[i].is_some() { return true }
     }
     false
 }
-fn State.rewrite(mut s: State, mut p: Pools, mut u: Upgrade, overrides: AuthoredBaselineStore, replace: bool) {
+fn State.rewrite(mut s: State, mut p: LocalPools, frozen: Option<view FrozenBase>, mut u: Upgrade, overrides: AuthoredBaselineStore, replace: bool) {
     let old = Vec.new<ArchetypeTable>()
     for t in mut s.storage.tables {
         if u.affected(t) {
@@ -223,20 +223,19 @@ fn State.rewrite(mut s: State, mut p: Pools, mut u: Upgrade, overrides: Authored
         }
     }
     if old.is_empty() { return }
-    s.baseline = detach_baseline(mut p.baselines, s.baseline)
+    s.baseline = detach_baseline(mut p.baselines, frozen_baselines(frozen), s.baseline)
     let migrated_baseline = Vec.new<u8>()
     for src in old {
         let ids = Vec.new<mycelium.schema.ComponentId>()
         for c in src.layout.columns {
-            if u.generation.registry.rows[c.id.value.to_u64()].active { ids.push(c.id) }
+            if u.generation.schema.registry.rows[c.id.value.to_u64()].active { ids.push(c.id) }
         }
-        let dst = s.storage.table_for(u.generation.registry, ids)
+        let dst = s.storage.table_for(u.generation.schema.registry, ids)
         for h in src.pages {
-            let source = h.value.to_u64()
-            let n = p.pages.pages[source].entities.len()
+            let n = p.pages.entities_with(frozen_pages(frozen), h).len()
             for j in 0..n {
-                let entity = p.pages.pages[source].entities[j]
-                let loc = s.storage.tables[dst].append(mut p.pages, dst, entity, s.tick)
+                let entity = p.pages.entities_with(frozen_pages(frozen), h)[j]
+                let loc = s.storage.tables[dst].append(mut p.pages, frozen_pages(frozen), dst, entity, s.stamp())
                 let target = s.storage.tables[dst].page(loc)
                 let bytes = std.mem.take(mut p.pages.pages[target].bytes)
                 for c in src.layout.columns {
@@ -246,7 +245,7 @@ fn State.rewrite(mut s: State, mut p: Pools, mut u: Upgrade, overrides: Authored
                     }
                     let out = s.storage.tables[dst].layout.columns[k]
                     let start = c.offset + c.size * j
-                    let live = p.pages.pages[source].bytes[start..start + c.size]
+                    let live = p.pages.read_with(frozen_pages(frozen), h)[start..start + c.size]
                     let pos = out.start(loc)
                     if u.plans[c.id.value.to_u64()] is .Some(plan) {
                         p.baselines.entries[s.baseline].data.migrate(entity, c.id, plan, overrides, replace,
@@ -256,7 +255,7 @@ fn State.rewrite(mut s: State, mut p: Pools, mut u: Upgrade, overrides: Authored
                     }
                 }
                 p.pages.pages[target].bytes = move bytes
-                let _ = s.directory.edit(mut p.slots, entity, { mut header => header.location = loc })
+                let _ = s.directory.edit(mut p.slots, frozen_slots(frozen), entity, { mut header => header.location = loc })
                 u.report.rewritten_rows += 1
             }
             p.pages.release(h)
@@ -264,12 +263,12 @@ fn State.rewrite(mut s: State, mut p: Pools, mut u: Upgrade, overrides: Authored
     }
 }
 pub fn World.set_authored(mut w: World, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, bytes: [u8]) -> bool {
-    w.edit({ mut p, mut s, mut _trace =>
-        let .Some(h) = s.directory.lookup(p.slots, entity) else { return false }
-        if s.storage.read(p.pages, h.location, id).is_none() { return false }
-        let d = p.generations.entries[s.generation].data.registry.rows[id.value.to_u64()].descriptor
+    w.edit({ mut p, frozen, mut s, mut _trace =>
+        let .Some(h) = s.directory.lookup(p.slots, frozen_slots(frozen), entity) else { return false }
+        if s.storage.read(p.pages, frozen_pages(frozen), h.location, id).is_none() { return false }
+        let d = generation_schema(p.generations, frozen_schemas(frozen), s.generation).registry.rows[id.value.to_u64()].descriptor
         if (try mycelium.schema.validate_finite_bytes(d, bytes)).is_err() { return false }
-        s.baseline = detach_baseline(mut p.baselines, s.baseline)
+        s.baseline = detach_baseline(mut p.baselines, frozen_baselines(frozen), s.baseline)
         p.baselines.entries[s.baseline].data.set(entity, id, bytes)
         true
     })
@@ -281,36 +280,45 @@ pub fn World.apply_authored(mut w: World, m: mycelium.api.ModuleManifest, overri
     w.upgrade(m, overrides, true)?
 }
 fn World.upgrade(mut w: World, m: mycelium.api.ModuleManifest, overrides: AuthoredBaselineStore, replace: bool) -> MigrationReport fails { RegistrationError } {
-    let result = lease(w.host, { mut p => try prepare(p.generations.entries[w.state.generation].data, p, w.state, m) })
+    let result = lease_frozen(w.host, { mut p, frozen =>
+        try prepare(generation_schema(p.generations, frozen_schemas(frozen), w.state.generation), p, frozen, w.state, m)
+    })
     let u = match move result { .Ok(value) => move value, .Err(e) => fail e }
+    let valid = lease_frozen(w.host, { mut p, frozen =>
+        for s in overrides.slots {
+            if !s.live { continue }
+            let .Some(h) = w.state.directory.lookup(p.slots, frozen_slots(frozen), s.key.entity) else { return false }
+            if w.state.storage.read(p.pages, frozen_pages(frozen), h.location, s.key.id).is_none() { return false }
+            let .Some(d) = u.generation.schema.registry.descriptor(s.key.id) else { return false }
+            let row = overrides.bytes[s.start..s.start + s.len]
+            if (try mycelium.schema.validate_finite_bytes(d, row)).is_err() { return false }
+        }
+        true
+    })
+    if !valid { fail .InvalidDescriptor }
+    w.spatial_sync = .None
+    w.state.changes.reset()
+    w.edit({ mut p, frozen, mut state, mut _trace =>
+        state.refresh_defaults(mut p, frozen, mut u, overrides, replace)
+        if u.report.changed + u.report.removed > 0 { state.rewrite(mut p, frozen, mut u, overrides, replace) }
+    })
     let p = checkout(w.host)
     defer checkin(w.host, move p)
-    for s in overrides.slots {
-        if !s.live { continue }
-        let .Some(h) = w.state.directory.lookup(p.slots, s.key.entity) else { fail .InvalidDescriptor }
-        if w.state.storage.read(p.pages, h.location, s.key.id).is_none() { fail .InvalidDescriptor }
-        let .Some(d) = u.generation.registry.descriptor(s.key.id) else { fail .InvalidDescriptor }
-        let row = overrides.bytes[s.start..s.start + s.len]
-        if (try mycelium.schema.validate_finite_bytes(d, row)).is_err() { fail .InvalidDescriptor }
-    }
-    w.spatial_sync = .None
-    w.state.refresh_defaults(mut p, mut u, overrides, replace)
-    if u.report.changed + u.report.removed > 0 { w.state.rewrite(mut p, mut u, overrides, replace) }
     if replace && u.refresh.contains(true) {
-        let _ = pool_drop_ref(mut p.baselines, w.state.baseline)
-        w.state.baseline = pool_add(mut p.baselines, overrides.clone())
+        let _ = pool_drop_ref(mut p.local.baselines, w.state.baseline)
+        w.state.baseline = pool_add(mut p.local.baselines, overrides.clone())
     }
-    let _ = pool_drop_ref(mut p.generations, w.state.generation)
-    w.state.generation = pool_add(mut p.generations, move u.generation)
-    let _ = pool_drop_ref(mut p.events, w.state.events)
-    w.state.events = pool_add(mut p.events, move u.events)
-    let _ = pool_drop_ref(mut p.tuners, w.state.tuners)
-    w.state.tuners = pool_add(mut p.tuners, move u.tuners)
-    let _ = pool_drop_ref(mut p.intents, w.state.intents)
-    w.state.intents = pool_add(mut p.intents, move u.intents)
-    let _ = pool_drop_ref(mut p.faults, w.state.faults)
-    w.state.faults = pool_add(mut p.faults, [])
-    w.trace.reserve_generation(p.generations.entries[w.state.generation].data)
+    drop_generation(mut p.local.generations, w.state.generation)
+    w.state.generation = pool_add(mut p.local.generations, move u.generation)
+    let _ = pool_drop_ref(mut p.local.events, w.state.events)
+    w.state.events = pool_add(mut p.local.events, move u.events)
+    let _ = pool_drop_ref(mut p.local.tuners, w.state.tuners)
+    w.state.tuners = pool_add(mut p.local.tuners, move u.tuners)
+    let _ = pool_drop_ref(mut p.local.intents, w.state.intents)
+    w.state.intents = pool_add(mut p.local.intents, move u.intents)
+    let _ = pool_drop_ref(mut p.local.faults, w.state.faults)
+    w.state.faults = pool_add(mut p.local.faults, [])
+    w.trace.reserve_generation(p.local.generations.entries[w.state.generation].data.schema)
     w.trace.record(w.state.tick, .PreSim, "", .LogicSwapped, .None, "", [], [])
 
     move u.report

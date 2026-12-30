@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.net
+
+// Exercise server forks here because game-logic test dependencies (including
+// ECS and simulation) must remain capability-free, even in test builds.
+@timeout(ms: 10000)
+test "a sibling parks behind a checked out host and resumes on checkin" {
+    provide { std.tasks.PoolTasks } {
+        let w = mycelium.ecs.World.new(71,60,.Server)
+        let _ = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let expected = w.state_digest()
+        let other = std.sync.Mutex.new(w.fork())
+        defer mycelium.ecs.World.release(std.sync.Mutex.into_inner(move other))
+        let parent = std.sync.Mutex.new(move w)
+        defer mycelium.ecs.World.release(std.sync.Mutex.into_inner(move parent))
+        let ready = std.sync.Channel.new<u64>(0)
+        defer ready.release()
+        let done = std.sync.Channel.new<u64>(0)
+        defer done.release()
+        scope {
+            let holder = fork {
+                parent.with({ mut live =>
+                    live.read_view({ _ =>
+                        let _ = ready.try_send(std.perf.thread_id())
+                        let _ = done.recv_timeout(3000000000)
+                    })
+                })
+            }
+            let thread = ready.recv_timeout(3000000000)
+            let reader = fork {
+                let _ = ready.try_send(std.perf.thread_id())
+                let value = other.with({ mut sibling => sibling.state_digest() })
+                let _ = ready.try_send(0)
+                value
+            }
+            let second = ready.recv_timeout(3000000000)
+            let early = ready.recv_timeout(10000000)
+            done.close()
+            std.tasks.Task.join_ok(move holder)
+            assert thread is .Ok(id) && second is .Ok(next) && id != next
+            assert early.is_err()
+            assert std.tasks.Task.join_ok(move reader) == expected
+            assert ready.try_recv() is .Ok(0)
+        }
+    }
+}
+
+fn roll_branch(mut s:mycelium.sim.Simulation) -> sgl.core.Digest {
+    for _ in 0..16 { s.step_tick({ _,_,_,_,_ => }) }
+    s.world.state_digest()
+}
+@timeout(ms: 10000)
+test "parallel simulation workers advance independently with identical digests" {
+    provide { std.tasks.PoolTasks } {
+        let s = mycelium.sim.Simulation.new(123,60,.Server,16.0)
+        defer s.release()
+        let id = place(mut s.world,math.Vec3.ONE)
+        let row = [0u8;72]
+        mycelium.api.Mover3d { velocity:math.Vec3.X }.write_bytes(mut row)
+        store(mut s.world,id,"mover3d",row)
+        let first = std.sync.Mutex.new(s.fork())
+        defer mycelium.sim.Simulation.release(std.sync.Mutex.into_inner(move first))
+        let second = std.sync.Mutex.new(s.fork())
+        defer mycelium.sim.Simulation.release(std.sync.Mutex.into_inner(move second))
+        scope {
+            let left = fork { first.with({ mut worker => roll_branch(mut worker) }) }
+            let right = fork { second.with({ mut worker => roll_branch(mut worker) }) }
+            let expected = roll_branch(mut s)
+            assert std.tasks.Task.join_ok(move left) == expected
+            assert std.tasks.Task.join_ok(move right) == expected
+        }
+        assert s.world.tick() == 16 && pose_of(s.world,id).local.position.x > 1.0
+    }
+}

@@ -22,13 +22,12 @@ pub struct ChunkPhysicsData {
     priv inserted: Vec<u64> = [],
     priv authored: bool = false,
     priv sources: Vec<BodySource> = [],
-    priv seen: u64 = 0,
-    priv changed: bool = false,
     priv overhang: math.Vec3 = math.Vec3.ZERO,
     pub metadata: Map<u64, ColliderOwner> = Map.new<u64, ColliderOwner>(),
 }
 pub fn ChunkPhysicsData.new(chunk: mycelium.schema.ChunkCoord) -> ChunkPhysicsData { ChunkPhysicsData { chunk } }
 
+@derive(Copy)
 struct DynamicBody {
     // Only a body built from ECS rows is reusable. Platform velocity and
     // soft-push overrides replace the whole body and clear this source.
@@ -41,12 +40,17 @@ fn bucket(chunk: mycelium.schema.ChunkCoord, v: math.Vec3) -> BucketKey {
     let cell = v.scale(0.25).floor()
     BucketKey { chunk, x: cell.x.to_i32(), y: cell.y.to_i32(), z: cell.z.to_i32() }
 }
-pub struct PhysicsPartition {
-    pub model_collisions:ModelCollisions = ModelCollisions {},
+pub linear struct PhysicsPartition {
+    priv models:Option<std.sync.Shared<ModelCollisions>> = .None,
     pub chunk_size: f32,
     spatial_sync: Option<u64> = .None,
+    priv static_cursor: mycelium.ecs.ChangeCursor = mycelium.ecs.ChangeCursor.start(),
+    priv dynamic_cursor: mycelium.ecs.ChangeCursor = mycelium.ecs.ChangeCursor.start(),
+    priv changed_ids: Vec<mycelium.schema.EntityId> = [],
+    priv overrides: Vec<mycelium.schema.EntityId> = [],
+    priv static_chunks: Map<mycelium.schema.EntityId,mycelium.schema.ChunkCoord> = Map.new<mycelium.schema.EntityId,mycelium.schema.ChunkCoord>(),
     priv nav_dirty: Vec<mycelium.schema.ChunkCoord> = [],
-    priv chunks: Vec<ChunkPhysicsData> = [],
+    priv chunks: Vec<ResidentChunk> = Vec.new_linear<ResidentChunk>(),
     priv residents: Map<mycelium.schema.ChunkCoord, u64> = Map.new<mycelium.schema.ChunkCoord, u64>(),
     priv bodies: Vec<DynamicBody> = [],
     priv heads: Map<BucketKey, u64> = Map.new<BucketKey, u64>(),
@@ -57,7 +61,6 @@ pub fn PhysicsPartition.new(chunk_size: f32) -> PhysicsPartition {
     assert chunk_size.is_finite() && chunk_size > 0.0
     PhysicsPartition { chunk_size }
 }
-pub fn PhysicsPartition.fork(p: PhysicsPartition) -> PhysicsPartition { p.clone() }
 pub fn PhysicsPartition.has_chunk(p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord) -> bool {
     p.residents.contains(chunk)
 }
@@ -67,6 +70,7 @@ fn visit_primitives(source: sgl.physics.ColliderSet<math.Vec3>, lo: math.Vec3, h
 }
 pub fn PhysicsPartition.admit_chunk(mut p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord, move data: ChunkPhysicsData) {
     p.spatial_sync = .None
+    p.static_cursor = mycelium.ecs.ChangeCursor.start()
     assert data.chunk == chunk
     if p.has_chunk(chunk) || data.has_geometry() { p.dirty_nav(chunk) }
     let half = math.Vec3.splat(p.chunk_size * 0.5)
@@ -98,16 +102,22 @@ pub fn PhysicsPartition.admit_chunk(mut p: PhysicsPartition, chunk: mycelium.sch
     }
     data.overhang = extra
     p.static_padding = p.static_padding.max(extra)
-    if p.residents.lookup(chunk) is .Some(i) { p.chunks[i] = move data; return }
+    let resident = ResidentChunk.new(move data)
+    if p.residents.lookup(chunk) is .Some(i) {
+        ResidentChunk.release(std.mem.replace(mut p.chunks[i], move resident))
+        return
+    }
     p.residents.insert(chunk, p.chunks.len())
-    p.chunks.push(move data)
+    p.chunks.push_linear(move resident)
 }
 pub fn PhysicsPartition.evict_chunk(mut p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord) {
     p.spatial_sync = .None
+    p.static_cursor = mycelium.ecs.ChangeCursor.start()
+    p.dynamic_cursor = mycelium.ecs.ChangeCursor.start()
     let .Some(i) = p.residents.remove(chunk) else { return }
     p.dirty_nav(chunk)
     p.chunks.swap(i, p.chunks.len() - 1)
-    let _ = p.chunks.try_pop()
+    if p.chunks.try_pop() is .Some(d) { d.release() }
     if i < p.chunks.len() { p.residents.insert(p.chunks[i].chunk, i) }
     p.static_padding = math.Vec3.ZERO
     for c in p.chunks { p.static_padding = p.static_padding.max(c.overhang) }
@@ -164,6 +174,7 @@ pub fn PhysicsPartition.remove_dynamic(mut p: PhysicsPartition, entity: mycelium
     p.spatial_sync = .None
     for i in 0..p.bodies.len() {
         if p.bodies[i].owner.entity != .Some(entity) { continue }
+        p.dynamic_cursor = mycelium.ecs.ChangeCursor.start()
         p.unlink(i)
         let last = p.bodies.len() - 1
         if last != i { p.unlink(last); p.bodies.swap(i, last); p.link(i) }
@@ -177,6 +188,8 @@ pub fn PhysicsPartition.upsert_dynamic(mut p: PhysicsPartition, chunk: mycelium.
     for i in 0..p.bodies.len() {
         if p.bodies[i].owner.entity == .Some(entity) { index = i; break }
     }
+    if index == p.bodies.len() { p.dynamic_cursor = mycelium.ecs.ChangeCursor.start() }
+    else if p.bodies[index].source.is_some() { p.overrides.push(entity) }
     let pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(chunk, collider.position, p.chunk_size)
     p.write_body(index, DynamicBody { chunk: pos.chunk, collider: sgl.physics.Collider { position: pos.local, ..collider }, owner: ColliderOwner { entity: .Some(entity), lineage } })
 }
@@ -187,7 +200,7 @@ fn read_mover_row(w: mycelium.ecs.ReadView, id: mycelium.schema.EntityId, cid: m
     let bytes = [0u8; 72]
     if w.read_raw(id, cid, mut bytes) { .Some(mycelium.api.Mover3d.read_bytes(bytes)) } else { .None }
 }
-@derive(Eq)
+@derive(Copy, Eq)
 struct BodySource {
     id: mycelium.schema.EntityId, lineage: mycelium.schema.LineageId,
     center: mycelium.api.WorldPos3d, matrix: math.Mat4, scale: math.Vec3,
@@ -240,8 +253,12 @@ pub fn PhysicsPartition.sync_dynamic_colliders(mut p: PhysicsPartition, world: m
 }
 fn PhysicsPartition.sync_dynamic_colliders_view(mut p: PhysicsPartition, world: mycelium.ecs.ReadView, hierarchy: HierarchyTransformCache) {
     p.spatial_sync = .None
-    let written = 0u64
     let columns = body_columns(world)
+    let updated = p.refresh_dynamic(world,hierarchy,columns)
+    p.dynamic_cursor = hierarchy.cursor
+    p.overrides.clear()
+    if updated { return }
+    let written = 0u64
     for bank in [hierarchy.authority.view_of(), hierarchy.local.view_of()] {
         for slot in bank {
             let .Some(id) = slot.id.get() else { continue }
@@ -266,48 +283,43 @@ fn PhysicsPartition.sync_dynamic_colliders_view(mut p: PhysicsPartition, world: 
 
 // Hierarchy slots have stable order. Compare within each normalized chunk
 // so moving, disabling or removing one static only invalidates affected tiles.
-fn ChunkPhysicsData.observe(mut data: ChunkPhysicsData, move source: BodySource) {
-    if data.seen == data.sources.len() {
-        data.sources.push(move source)
-        data.changed = true
-    } else if data.sources[data.seen] != source {
-        data.sources[data.seen] = move source
-        data.changed = true
-    }
-    data.seen += 1
-}
 pub fn PhysicsPartition.sync_statics(mut p: PhysicsPartition, world: mycelium.ecs.World, hierarchy: HierarchyTransformCache) {
     world.read_view({ v => p.sync_statics_view(v, hierarchy) })
 }
 fn PhysicsPartition.sync_statics_view(mut p: PhysicsPartition, world: mycelium.ecs.ReadView, hierarchy: HierarchyTransformCache) {
     p.spatial_sync = .None
-    for data in mut p.chunks { data.seen = 0 }
     let columns = body_columns(world)
-    for bank in [hierarchy.authority.view_of(), hierarchy.local.view_of()] {
-        for slot in bank {
-            let .Some(id) = slot.id.get() else { continue }
-            let .Some(h) = world.header(id) else { continue }
-            if !h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
-            let .Some(src) = body_source(world, slot, p.chunk_size, columns, id, h) else { continue }
-            let chunk = src.center.chunk
-            let i = p.residents.lookup(chunk) ?? p.chunks.len()
-            if i == p.chunks.len() {
-                p.residents.insert(chunk, i)
-                p.chunks.push(ChunkPhysicsData { chunk, authored:true })
+    let incremental = p.refresh_statics(world,hierarchy,columns)
+    if !incremental {
+        p.static_chunks.clear()
+        for i in 0..p.chunks.len() { p.chunks[i].seen = 0 }
+        for bank in [hierarchy.authority.view_of(), hierarchy.local.view_of()] {
+            for slot in bank {
+                let .Some(id) = slot.id.get() else { continue }
+                let .Some(h) = world.header(id) else { continue }
+                if !h.flags.contains(mycelium.schema.EntityFlags.STATIC) { continue }
+                let .Some(src) = body_source(world, slot, p.chunk_size, columns, id, h) else { continue }
+                let chunk = src.center.chunk
+                let i = p.residents.lookup(chunk) ?? p.chunks.len()
+                if i == p.chunks.len() {
+                    p.residents.insert(chunk, i)
+                    p.chunks.push_linear(ResidentChunk.new(ChunkPhysicsData { chunk, authored:true }))
+                }
+                p.static_chunks.insert(id,chunk)
+                p.chunks[i].observe(src)
             }
-            p.chunks[i].observe(move src)
         }
     }
     let i = p.chunks.len()
     while i > 0 {
         i -= 1
-        let n = p.chunks[i].seen
-        if !p.chunks[i].changed && n == p.chunks[i].sources.len() { continue }
+        let n = if incremental { p.chunks[i].source_count() } else { p.chunks[i].seen }
+        if !p.chunks[i].changed && n == p.chunks[i].source_count() { continue }
         let chunk = p.chunks[i].chunk
         if n == 0 && p.chunks[i].authored { p.evict_chunk(chunk); continue }
-        let data = std.mem.replace(mut p.chunks[i], ChunkPhysicsData.new(chunk))
+        let data = p.chunks[i].detach()
         data.sources.truncate(n)
-        data.changed = false
+        if incremental { data.sources.sort_unstable_by { a,b => a.id.slot().cmp(b.id.slot()) } }
         for id in data.inserted {
             let _ = data.static_primitives.remove(id)
             let _ = data.metadata.remove(id)
@@ -315,9 +327,9 @@ fn PhysicsPartition.sync_statics_view(mut p: PhysicsPartition, world: mycelium.e
         data.inserted.clear()
         data.models.clear()
         for j in 0..data.sources.len() {
-            let src = data.sources[j].clone()
+            let src = data.sources[j]
             if data.static_primitives.get(src.id.raw()).is_some() || data.metadata.contains(src.id.raw()) { continue }
-            if src.collider.mesh_asset != mycelium.schema.AssetId.NONE && p.model_collisions.place(src,p.chunk_size,mut data) { continue }
+            if src.collider.mesh_asset != mycelium.schema.AssetId.NONE && p.models is .Some(models) && models.with({ m => m.place(src,p.chunk_size,mut data) }) { continue }
             let .Some(b) = src.body() else { continue }
             data.inserted.push(b.collider.id)
             let _ = data.static_primitives.insert(b.collider)
@@ -325,14 +337,15 @@ fn PhysicsPartition.sync_statics_view(mut p: PhysicsPartition, world: mycelium.e
         }
         p.admit_chunk(chunk, move data)
     }
+    p.static_cursor = hierarchy.cursor
 }
 fn ChunkPhysicsData.has_geometry(data: ChunkPhysicsData) -> bool {
     !data.static_primitives.is_empty() || !data.models.is_empty() || data.static_mesh.is_some() || data.terrain_field.is_some()
 }
 fn PhysicsPartition.has_nav_source(p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord) -> bool {
-    if p.residents.lookup(chunk) is .Some(i) && p.chunks[i].has_geometry() { return true }
+    if p.residents.lookup(chunk) is .Some(i) && p.chunks[i].read({ d => d.has_geometry() }) { return true }
     if chunk.y > std.i32.MIN && p.residents.lookup(mycelium.schema.ChunkCoord.new(chunk.x, chunk.y - 1, chunk.z)) is .Some(j) {
-        return p.chunks[j].has_geometry()
+        return p.chunks[j].read({ d => d.has_geometry() })
     }
     false
 }

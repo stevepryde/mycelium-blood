@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+// Tick numbers can repeat after reconciliation and between dispatch barriers.
+// Revisions order writes within one world. A new epoch forces a full read.
+@derive(Copy, Eq)
+pub struct ChangeCursor { priv epoch: u64 = 0, priv revision: u64 = 0 }
+@derive(Copy)
+struct Stamp { tick: u64, revision: u64 }
+@derive(Copy)
+struct StructuralEdit { revision: u64, id: mycelium.schema.EntityId }
+struct Changes {
+    cursor: ChangeCursor = ChangeCursor {}, edits: Vec<StructuralEdit> = [],
+    retired: u64 = 0,
+}
+fn Changes.reset(mut c: Changes) {
+    c.cursor.epoch = std.sync.next_unique_id()
+    c.edits.clear()
+    c.retired = c.cursor.revision
+}
+fn Changes.record(mut c: Changes, id: mycelium.schema.EntityId) {
+    // A client may receive arbitrarily many AOI exits without stepping.
+    // Bound the journal to one ECS page, falling back to a full read only
+    // for consumers that actually missed a discarded edit.
+    let capacity = PAGE_BYTES / std.mem.size_of<StructuralEdit>()
+    if c.edits.len() == capacity {
+        c.retired = c.edits[capacity-1].revision
+        c.edits.clear()
+    }
+    if c.edits.is_empty() { c.edits.reserve(capacity) }
+    c.cursor.revision += 1
+    c.edits.push(StructuralEdit { revision:c.cursor.revision, id })
+}
+fn Changes.covers(c: Changes, since: ChangeCursor) -> bool {
+    c.cursor.epoch == since.epoch && since.revision >= c.retired && since.revision <= c.cursor.revision
+}
+pub fn World.changes(w: World) -> ChangeCursor { w.state.changes.cursor }
+pub fn ReadView.changes(v: ReadView) -> ChangeCursor { v.state.changes.cursor }
+pub fn ReadView.covers(v: ReadView, since: ChangeCursor) -> bool { v.state.changes.covers(since) }
+pub fn ReadView.visit_structural(v: ReadView, since: ChangeCursor, visit: mycelium.schema.EntityId -> ()) {
+    let edits = v.state.changes.edits
+    let start = edits.len()
+    while start > 0 && edits[start-1].revision > since.revision { start -= 1 }
+    for i in start..edits.len() { visit(edits[i].id) }
+}
+pub fn ReadView.read_dirty_pages(v: ReadView, id: mycelium.schema.ComponentId, since: ChangeCursor,
+    visit: ([mycelium.schema.EntityId], [u8]) -> ()) {
+    let full = !v.covers(since)
+    if !full && since == v.changes() { return }
+    for t in v.state.storage.tables {
+        let .Some(i) = t.layout.column_index(id) else { continue }
+        let c = t.layout.columns[i]
+        for j in 0..t.pages.len() {
+            if !full && t.dirty.stamps[j*t.layout.columns.len()+i].revision <= since.revision { continue }
+            let ids = v.pools.pages.entities_with(frozen_pages(v.frozen), t.pages[j])
+            let bytes = v.pools.pages.read_with(frozen_pages(v.frozen), t.pages[j])
+            visit(ids.view_of(), bytes[c.offset..c.offset + ids.len()*c.size])
+        }
+    }
+}
+pub fn ReadView.has_component(v: ReadView, entity: mycelium.schema.EntityId, slug: str) -> bool {
+    let .Some(h) = v.header(entity) else { return false }
+    let .Some(cid) = v.resolve_id(slug) else { return false }
+    v.state.storage.tables[h.location.archetype_id.to_u64()].layout.column_index(cid).is_some()
+}
+pub fn ChangeCursor.start() -> ChangeCursor { ChangeCursor {} }
+pub fn ReadView.changed(v: ReadView, since: ChangeCursor, slugs: [str]) -> bool {
+    if !v.covers(since) { return true }
+    if since == v.changes() { return false }
+    let edits = v.state.changes.edits
+    if !edits.is_empty() && edits[edits.len()-1].revision > since.revision { return true }
+    for slug in slugs {
+        let .Some(id) = v.resolve_id(slug) else { continue }
+        for t in v.state.storage.tables {
+            let .Some(i) = t.layout.column_index(id) else { continue }
+            for j in 0..t.pages.len() {
+                if t.dirty.stamps[j*t.layout.columns.len()+i].revision > since.revision { return true }
+            }
+        }
+    }
+    false
+}

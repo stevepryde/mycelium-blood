@@ -50,7 +50,7 @@ pub fn Simulation.stream_visuals(mut s:Simulation,anchor:mycelium.schema.ChunkCo
         s.visuals.anchors = if max_jobs == 0 && s.visuals.failure.is_some() { .None } else { .Some(anchors) }
     }
     s.visuals.persistent_origins = s.lineage.len()
-    let before = s.visual_meshes.len()
+    let staged = Vec.new<mycelium.api.ChunkVisualMesh>()
     let incoming = Vec.new<mycelium.world.OriginKind>()
     let scratch = Vec.new<u8>()
     let remaining = if blocked { 0u64 } else { max_jobs }
@@ -73,17 +73,48 @@ pub fn Simulation.stream_visuals(mut s:Simulation,anchor:mycelium.schema.ChunkCo
             let .Some(origin) = local.origin(mesh.lineage) else { return false }
             mesh.identify_surface(mut scratch)
             incoming.push(origin.to_owned())
-            s.visual_meshes.push(move mesh)
+            staged.push(move mesh)
         }
     }
     let streamer = s.streamer
-    s.visual_meshes.retain({ m =>
-        streamer.state(m.chunk) != .Unloaded && (streamer.state(m.chunk) != .Resident || streamer.generation(m.chunk) == m.generation)
+    let retire = s.with_visual_meshes({ meshes =>
+        for m in meshes {
+            if streamer.state(m.chunk) == .Unloaded ||
+                (streamer.state(m.chunk) == .Resident && streamer.generation(m.chunk) != m.generation) { return true }
+        }
+        false
     })
-    let changed = !incoming.is_empty() || before != s.visual_meshes.len()
-    if changed || (rebind && !s.visual_meshes.is_empty()) {
-        let remapped = s.lineage.bind_visuals(mut s.visual_meshes.view_of_mut(),move incoming) ?? return false
+    let changed = retire || !staged.is_empty()
+    if changed || (rebind && s.visual_mesh_count() > 0) {
+        let meshes = s.take_visual_meshes()
+        defer s.store_visual_meshes(move meshes)
+        if retire {
+            meshes.retain({ m => streamer.state(m.chunk) != .Unloaded &&
+                (streamer.state(m.chunk) != .Resident || streamer.generation(m.chunk) == m.generation) })
+        }
+        meshes.append_move(move staged)
+        let remapped = s.lineage.bind_visuals(mut meshes.view_of_mut(),move incoming) ?? return false
         if changed || remapped { s.visual_revision += 1 }
     }
     s.visuals.failure.is_none()
+}
+pub fn Simulation.with_visual_meshes<R: ?Discard + std.Storable>(s:Simulation,visit:[mycelium.api.ChunkVisualMesh] -> R) -> R {
+    if s.visual_meshes is .Some(shared) { shared.with({ meshes => visit(meshes.view_of()) }) } else { visit([]) }
+}
+pub fn Simulation.visual_mesh_count(s:Simulation) -> u64 { s.with_visual_meshes({ meshes => meshes.len() }) }
+fn Simulation.take_visual_meshes(mut s:Simulation) -> Vec<mycelium.api.ChunkVisualMesh> {
+    if move s.visual_meshes.take() is .Some(handle) {
+        match std.sync.Shared.try_unwrap(move handle) {
+            .Ok(value) => return move value,
+            .Err(shared) => {
+                defer std.sync.Shared.release(move shared)
+                return shared.with({ meshes => meshes.clone() })
+            },
+        }
+    }
+    []
+}
+fn Simulation.store_visual_meshes(mut s:Simulation,move meshes:Vec<mycelium.api.ChunkVisualMesh>) {
+    let previous = std.mem.replace(mut s.visual_meshes,.Some(std.sync.Shared.new(move meshes)))
+    if move previous is .Some(old) { std.sync.Shared.release(move old) }
 }

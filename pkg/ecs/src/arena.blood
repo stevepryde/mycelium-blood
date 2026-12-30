@@ -67,7 +67,7 @@ fn Arena.resolve_asset_path(a: Arena, id: mycelium.schema.AssetId) -> Option<vie
     let value = a.authority.assets.lookup(id) ?? a.local.assets.lookup(id)?
     a.resolve_symbol(mycelium.schema.SymbolId { value })
 }
-fn Arena.alloc_blob(mut a: Arena, mut store: PageStore, data: [u8], local: bool) -> mycelium.schema.BlobId {
+fn Arena.alloc_blob(mut a: Arena, mut store: PageStore, base: Option<view Vec<FrozenPage>>, data: [u8], local: bool) -> mycelium.schema.BlobId {
     if data.is_empty() { return mycelium.schema.BlobId.EMPTY }
     let size = data.len()
     let offset = (a.used + 15) & ~15u64
@@ -81,7 +81,7 @@ fn Arena.alloc_blob(mut a: Arena, mut store: PageStore, data: [u8], local: bool)
         a.tail = page
         a.used = offset + size
     }
-    store.write(mut a.pages[page], { mut bytes =>
+    store.write_with(base, mut a.pages[page], { mut bytes =>
         let _ = std.slice.copy_bytes(mut bytes[offset..offset + size], data)
     })
     let blob = Blob { page, offset, size }
@@ -92,29 +92,29 @@ fn Arena.alloc_blob(mut a: Arena, mut store: PageStore, data: [u8], local: bool)
     a.authority.blobs.push(blob)
     mycelium.schema.BlobId { value: a.authority.blobs.len() }
 }
-fn Arena.read_blob(a: Arena, store: PageStore, id: mycelium.schema.BlobId) -> Option<[u8]> from { store } {
+fn Arena.read_blob(a: Arena, store: PageStore, base: Option<view Vec<FrozenPage>>, id: mycelium.schema.BlobId) -> Option<[u8]> from { store, base } {
     if id.value == 0 { return .Some([]) }
     let n = id.value & ~LOCAL_BLOB_BIT
     if n == 0 { return .None }
     let b = if id.value & LOCAL_BLOB_BIT != 0 { a.local.blobs.get_view(n - 1)? }
         else { a.authority.blobs.get_view(n - 1)? }
-    .Some(store.read(a.pages[b.page])[b.offset..b.offset + b.size])
+    .Some(store.read_with(base, a.pages[b.page])[b.offset..b.offset + b.size])
 }
-fn Arena.alloc_slice(mut a: Arena, mut store: PageStore, data: [u8]) -> mycelium.schema.SliceId {
-    mycelium.schema.SliceId { raw: a.alloc_blob(mut store, data, false).value }
+fn Arena.alloc_slice(mut a: Arena, mut store: PageStore, base: Option<view Vec<FrozenPage>>, data: [u8]) -> mycelium.schema.SliceId {
+    mycelium.schema.SliceId { raw: a.alloc_blob(mut store, base, data, false).value }
 }
-fn Arena.read_slice(a: Arena, store: PageStore, id: mycelium.schema.SliceId) -> Option<[u8]> from { store } {
-    a.read_blob(store, mycelium.schema.BlobId { value: id.raw })
+fn Arena.read_slice(a: Arena, store: PageStore, base: Option<view Vec<FrozenPage>>, id: mycelium.schema.SliceId) -> Option<[u8]> from { store, base } {
+    a.read_blob(store, base, mycelium.schema.BlobId { value: id.raw })
 }
 
 pub fn World.alloc_slice(mut w: World, data: [u8]) -> mycelium.schema.SliceId {
-    w.edit({ mut p, mut s, mut _trace =>
+    w.edit({ mut p, frozen, mut s, mut _trace =>
         s.detach_arena(mut p)
-        p.arenas.entries[s.arena].data.alloc_slice(mut p.blobs, data)
+        p.arenas.entries[s.arena].data.alloc_slice(mut p.blobs, frozen_blobs(frozen), data)
     })
 }
 pub fn SystemView.read_slice(w: SystemView, id: mycelium.schema.SliceId) -> Option<[u8]> from { w } {
-    w.pools.arenas.entries[w.state.arena].data.read_slice(w.pools.blobs, id)
+    w.pools.arenas.entries[w.state.arena].data.read_slice(w.pools.blobs, w.blobs, id)
 }
 pub fn SystemView.resolve_asset_path(w: SystemView, id: mycelium.schema.AssetId) -> Option<view str> from { w } {
     w.pools.arenas.entries[w.state.arena].data.resolve_asset_path(id)

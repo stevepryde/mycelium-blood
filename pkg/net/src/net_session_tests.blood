@@ -197,3 +197,69 @@ test "network warmed AOI exits and reentries reuse client rows and snapshots" {
     warmed_entries(mut c,id,mut leave,mut enter)
     assert std.perf.heap_allocs() == before
 }
+
+fn mixed_page_writes(mut v: mycelium.ecs.SystemView, mut q: mycelium.ecs.CommandBuffer,
+    avatar: mycelium.schema.EntityId, peer: mycelium.schema.EntityId) {
+    let .Some(cid) = v.component_id("world_transform3d") else { assert false; return }
+    let .Some(rig_id) = v.component_id("bone_pose3d") else { assert false; return }
+    let page = 0u64
+    let target = std.u64.MAX
+    let image = [0u8;104]
+    v.read_pages(cid,{ ids,_ =>
+        if ids.len() == 2 {
+            assert (ids[0] == avatar && ids[1] == peer) || (ids[1] == avatar && ids[0] == peer)
+            target = page
+            for i in 0..2 {
+                let x = if ids[i] == avatar { 7.0f32 } else { 9.0f32 }
+                mycelium.api.WorldTransform3d { local:mycelium.api.Transform3d.from_xyz(x,0.0,0.0) }.write_bytes(mut image[i*52..i*52+52])
+            }
+        }
+        page += 1
+    })
+    assert v.write_page_at(cid,target,image) == .Ok
+    let row = [0u8;52]
+    assert v.read_component(peer,cid,mut row) && mycelium.api.WorldTransform3d.read_bytes(row).local.position.x == 2.0
+    assert v.read_component(avatar,cid,mut row) && mycelium.api.WorldTransform3d.read_bytes(row).local.position.x == 7.0
+    v.write_pages(cid,{ ids,_ => assert ids.len() == 1 && ids[0] == avatar })
+    v.write_pages(rig_id,{ _,_ => assert false })
+    q.insert(peer,cid,row)
+    q.remove(peer,cid)
+    q.despawn(peer)
+    q.despawn(avatar)
+}
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn replay_mixed(mut c: NetClient, tick: u64, avatar: mycelium.schema.EntityId, peer: mycelium.schema.EntityId) {
+    c.reconcile(tick,{ _,frame,_,mut v,mut q =>
+        assert frame.is_prediction_step
+        mixed_page_writes(mut v,mut q,avatar,peer)
+    })
+}
+test "prediction filters mixed and remote pages before writes and leaves remote rows clean through replay" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(42,60,16.0,NetConfig {})
+    let c = NetClient.new(42,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let m = mycelium.api.ModuleManifest { systems:[mycelium.api.SystemDescriptor {slug:"simulate",domain:.Predicted}] }
+    let _ = install(mut s.sim,m)
+    let _ = install(mut c.sim,m)
+    let peer = place(mut s.sim.world,math.Vec3.X.scale(2.0))
+    let actor = place(mut s.sim.world,math.Vec3.Z)
+    put_rig(mut s.sim.world,actor,0.5)
+    for t in 0..16 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let avatar = c.avatar().get()?
+    let remote = c.local_entity(peer).get()?
+    let rig_id = c.sim.world.resolve_id("bone_pose3d").get()?
+    let before = c.sim.world.changes()
+    for _ in 0..5 {
+        c.prepare_input(PlayerInputFrame {})
+        c.predict(c.local_tick,false,{ _,_,_,mut v,mut q => mixed_page_writes(mut v,mut q,avatar,remote) })
+        assert !c.sim.world.edited && pose_of(c.sim.world,remote).local.position.x == 2.0
+    }
+    let replayed = c.replayed
+    replay_mixed(mut c,c.local_tick-4,avatar,remote)
+    assert c.replayed == replayed+4 && pose_of(c.sim.world,remote).local.position.x == 2.0
+    c.sim.world.read_view({ v => v.read_dirty_pages(rig_id,before,{ _,_ => assert false }) })
+}

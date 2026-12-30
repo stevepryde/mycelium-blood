@@ -2,7 +2,7 @@
 namespace mycelium.ecs
 
 pub linear struct WorldSnapshot { priv world: World, priv checkpoint: bool = false }
-fn State.references(s: State, mut p: Pools, retain: bool) {
+fn State.references(s: State, mut p: LocalPools, retain: bool) {
     for t in s.storage.tables {
         for h in t.pages { if retain { p.pages.retain(h) } else { p.pages.release(h) } }
     }
@@ -34,15 +34,21 @@ fn State.references(s: State, mut p: Pools, retain: bool) {
         if pool_drop_ref(mut p.arenas, s.arena) {
             for h in p.arenas.entries[s.arena].data.pages { p.blobs.release(h) }
         }
-        let _ = pool_drop_ref(mut p.generations, s.generation)
+        drop_generation(mut p.generations, s.generation)
         let _ = pool_drop_ref(mut p.baselines, s.baseline)
     }
 }
 // Spare states own only vector capacity. The live handles are released before
 // recycling, so neither the host nor any pages are pinned by a spare.
 fn State.snapshot_into(src: State, move spare: Option<State>) -> State {
-    let .Some(dst) = move spare else { return src.clone() }
-    let State { directory, storage, .. } = move dst
+    let directory = EntityDirectory {}
+    let storage = ArchetypeStorage {}
+    if move spare is .Some(dst) {
+        directory = move dst.directory
+        storage = move dst.storage
+    }
+    let changes = Changes { cursor:src.changes.cursor }
+    changes.reset()
     directory.authority.blocks.clear()
     directory.authority.blocks.append_copy(src.directory.authority.blocks)
     directory.local.blocks.clear()
@@ -64,7 +70,7 @@ fn State.snapshot_into(src: State, move spare: Option<State>) -> State {
         storage.tables[i].layout.digest_col_order.append_copy(t.layout.digest_col_order)
     }
     State {
-        directory, storage, tick: src.tick, tick_hz: src.tick_hz, role: src.role, rng: src.rng,
+        directory, storage, changes, tick: src.tick, tick_hz: src.tick_hz, role: src.role, rng: src.rng,
         chunk_size: src.chunk_size, prediction: src.prediction, presentation_rng: src.presentation_rng,
         generation: src.generation, arena: src.arena, baseline: src.baseline, reservations: src.reservations,
         events: src.events, sounds: src.sounds, tuners: src.tuners, intents: src.intents,
@@ -74,11 +80,11 @@ fn State.snapshot_into(src: State, move spare: Option<State>) -> State {
 pub fn World.release(move w: World) {
     lease(w.host, { mut p => w.state.references(mut p, false) })
     let World { host, .. } = move w
-    std.sync.Shared.release_mutex(move host)
+    Host.release(move host)
 }
 pub fn World.fork(w: World) -> World {
     lease(w.host, { mut p => w.state.references(mut p, true) })
-    World { host: w.host.share(), state: w.state.clone() }
+    World { host: w.host.share(), state: w.state.snapshot_into(.None) }
 }
 pub fn World.snapshot(w: World) -> WorldSnapshot { WorldSnapshot { world: w.fork() } }
 pub fn WorldSnapshot.fork(snap: WorldSnapshot) -> World { snap.world.fork() }
@@ -112,7 +118,7 @@ fn RewindRing.recycle(mut r: RewindRing, move snap: WorldSnapshot) {
     let WorldSnapshot { world, .. } = move snap
     let World { host, state, .. } = move world
     lease(host, { mut p => state.references(mut p, false) })
-    std.sync.Shared.release_mutex(move host)
+    Host.release(move host)
     r.spare.push(move state)
 }
 fn RewindRing.drop_first(mut r: RewindRing) {
@@ -243,4 +249,8 @@ pub fn RewindRing.apply_next_input(r: RewindRing, mut w: World) -> bool {
     let .Some(recorded) = r.input_at(tick) else { return false }
     w.edit_input({ mut input => input.refill(recorded) })
     true
+}
+
+fn drop_generation(mut pool: Pool<Generation>, i: u64) {
+    if pool_drop_ref(mut pool, i) && pool.entries[i].frozen { pool.entries[i].data = Generation {} }
 }

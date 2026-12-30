@@ -16,7 +16,7 @@ pub linear struct Simulation {
     pub hierarchy: mycelium.world.HierarchyTransformCache = mycelium.world.HierarchyTransformCache.new(),
     pub physics: mycelium.world.PhysicsPartition, pub nav: mycelium.world.NavMeshWorld,
     pub streamer: mycelium.world.ChunkStreamer,
-    pub visual_meshes: Vec<mycelium.api.ChunkVisualMesh> = [],
+    priv visual_meshes: Option<std.sync.Shared<Vec<mycelium.api.ChunkVisualMesh>>> = .None,
     pub visual_revision: u64 = 0,
     priv visuals: VisualChunks = VisualChunks {},
     pub lineage: mycelium.world.LineageTable = mycelium.world.LineageTable.new(),
@@ -28,12 +28,13 @@ pub linear struct Simulation {
     pub faulted: bool = false,
     priv fraction_ns: f64 = 0.0,
     pub replication: Vec<Binding> = [], priv schema_digest: [u8;32] = [0;32],
-    pub descriptors: Vec<mycelium.schema.Descriptor>,
+    pub descriptors: std.sync.Shared<Vec<mycelium.schema.Descriptor>>,
     priv scratch: Scratch = Scratch {},
 }
 struct Scratch {
     // Remote movers remain collision targets but only the owner integrates.
     predicted_avatar: Option<mycelium.schema.EntityId> = .None,
+    validated: mycelium.ecs.ChangeCursor = mycelium.ecs.ChangeCursor.start(),
     ids: Vec<mycelium.schema.EntityId> = [],
     platforms: Vec<Platform> = [],
     planar: Planar = Planar {},
@@ -51,7 +52,7 @@ pub fn Simulation.with_header(seed:u64,tick_hz:u32,role:mycelium.api.SimRole,chu
     w.configure(chunk_size, false)
     let streamer = mycelium.world.ChunkStreamer.new(mycelium.world.StreamConfig { chunk_size })
     let s = Simulation {
-        seed, world: move w, descriptors: [],
+        seed, world: move w, descriptors: std.sync.Shared.new(Vec.new<mycelium.schema.Descriptor>()),
         clock: sgl.core.FixedClock.with_catch_up(tick_hz.to_f32(), sgl.core.CatchUp { max_steps_per_frame: 8, max_debt_steps: 0 }),
         physics: mycelium.world.PhysicsPartition.new(chunk_size),
         nav: mycelium.world.NavMeshWorld.new(chunk_size, mycelium.world.NavAgentProfile {}),
@@ -73,30 +74,42 @@ pub fn Simulation.refresh_bindings(mut s: Simulation) {
     s.visuals.stages = m.procgen_stages.clone()
     s.invalidate_visuals()
     s.streamer.deltas.set_game_components(m.components)
-    s.descriptors = mycelium.api.builtin_component_descriptors()
+    let rows = mycelium.api.builtin_component_descriptors()
     for d in m.components {
-        if !s.descriptors.any({ known => known.slug_hash == d.slug_hash }) { s.descriptors.push(d.clone()) }
+        if !rows.any({ known => known.slug_hash == d.slug_hash }) { rows.push(d.clone()) }
     }
-    s.bind_replication()
+    s.bind_replication(rows)
+    std.sync.Shared.release(std.mem.replace(mut s.descriptors, std.sync.Shared.new(move rows)))
 }
 pub fn Simulation.release(move s: Simulation) {
-    let Simulation { world, recording, spatial_scratch, .. } = move s
+    let Simulation { world, recording, spatial_scratch, nav, physics, prefabs, regions, descriptors, visual_meshes, .. } = move s
+    std.sync.Shared.release(move descriptors)
+    if move visual_meshes is .Some(m) { std.sync.Shared.release(move m) }
+    prefabs.release()
+    regions.release()
+    physics.release()
+    nav.release()
     std.sync.Shared.release_mutex(move spatial_scratch)
     if move recording is .Some(ring) { mycelium.ecs.RewindRing.release(move ring) }
     mycelium.ecs.World.release(move world)
 }
+/// The fork borrows immutable assets immediately. The first spatial barrier
+/// rebuilds the pose cache against the branch's independent world epoch.
 pub fn Simulation.fork(s: Simulation) -> Simulation {
     Simulation {
         seed: s.seed, fraction_ns: s.fraction_ns, world: s.world.fork_isolated(), clock: s.clock,
         content_manifest_hash: s.content_manifest_hash,
-        hierarchy: s.hierarchy.clone(), physics: s.physics.fork(), nav: s.nav.fork(),
-        visual_meshes: s.visual_meshes.clone(), visual_revision: s.visual_revision, visuals: s.visuals.clone(),
-        streamer: s.streamer.clone(), lineage: s.lineage.clone(), prefabs: s.prefabs.clone(),
-        regions: s.regions.clone(), replication: s.replication.clone(), schema_digest: s.schema_digest, descriptors: s.descriptors.clone(),
-        teleport_clamp_distance: s.teleport_clamp_distance, faulted: s.faulted, scratch: s.scratch.clone(),
+        physics: s.physics.fork(), nav: s.nav.fork(),
+        visual_meshes: if s.visual_meshes is .Some(m) { .Some(m.share()) } else { .None },
+        visual_revision:s.visual_revision, visuals:s.visuals.clone(),
+        streamer:s.streamer.clone(), lineage:s.lineage.clone(),
+        prefabs: s.prefabs.fork(),
+        regions: s.regions.fork(), replication: s.replication.clone(), schema_digest: s.schema_digest, descriptors: s.descriptors.share(),
+        teleport_clamp_distance: s.teleport_clamp_distance, faulted: s.faulted, scratch: Scratch { floors2:s.scratch.floors2.clone() },
     }
 }
 pub fn Simulation.prewarm(mut s: Simulation, auth_slots: u64, local_slots: u64, mover_cap: u64) {
+    s.world.prewarm_movers()
     s.hierarchy.prewarm(auth_slots, local_slots)
     s.scratch.ids.reserve(mover_cap)
     s.scratch.platforms.reserve(mover_cap)
@@ -140,6 +153,9 @@ pub fn Simulation.sync_spatial(mut s: Simulation) {
     s.physics.sync_nav(mut s.nav)
     s.physics.sync_dynamic_colliders(s.world, s.hierarchy)
     refresh_soft_bodies(mut s.world, mut s.physics, s.hierarchy, mut s.scratch)
+    s.mark_synced()
+}
+fn Simulation.mark_synced(mut s: Simulation) {
     // Pair the three owners only after the final soft-body overrides.
     // A world swap, restore, hierarchy clear or partition edit breaks the pair.
     let stamp = std.sync.next_unique_id()
@@ -149,7 +165,8 @@ pub fn Simulation.sync_spatial(mut s: Simulation) {
 }
 pub fn Simulation.step_predicted(mut s: Simulation, avatar: mycelium.schema.EntityId, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) {
     s.scratch.predicted_avatar = .Some(avatar)
-    defer { s.scratch.predicted_avatar = .None }
+    s.world.predict_for(.Some(avatar))
+    defer { s.scratch.predicted_avatar = .None; s.world.predict_for(.None) }
     s.step_tick(run_game_system)
 }
 pub fn Simulation.step_tick(mut s: Simulation, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) {
@@ -166,10 +183,16 @@ pub fn Simulation.step_tick(mut s: Simulation, run_game_system: (u64, mycelium.a
     snapshot_colliders(mut s.world, s.hierarchy, mut s.scratch)
     let tick = s.world.tick()
     let dt = 1.0 / s.world.tick_hz().to_f32()
-    let ran = dispatch(mut s.world, mut s.hierarchy, mut s.physics, mut s.nav, s.spatial_scratch, mut s.scratch, s.teleport_clamp_distance, dt, run_game_system)
+    let (ran,barrier) = dispatch(mut s.world, mut s.hierarchy, mut s.physics, mut s.nav, s.spatial_scratch, mut s.scratch, s.teleport_clamp_distance, dt, run_game_system)
     s.faulted = s.world.tick() == tick
     if !s.faulted && ran { std.mem.swap(mut s.scratch.pending2, mut s.scratch.floors2) }
-    s.sync_spatial()
+    // Moving platforms temporarily replace their ECS velocity. Discard
+    // these overrides even if no system wrote after the Physics barrier.
+    if s.faulted || spatial_changes(s.world,barrier) || s.scratch.platforms.any({ p => p.collider.is_some() }) {
+        s.sync_spatial()
+    } else if s.hierarchy.spatial_sync.is_some() && s.hierarchy.spatial_sync == s.physics.spatial_sync {
+        s.world.spatial_sync = s.hierarchy.spatial_sync
+    } else { s.mark_synced() }
     s.world.edited = false
 }
 pub fn Simulation.advance(mut s: Simulation, dt_s: f64, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> u64 {
@@ -190,14 +213,20 @@ pub fn Simulation.advance(mut s: Simulation, dt_s: f64, run_game_system: (u64, m
 }
 
 fn nonnegative(n: f32) -> bool { n.is_finite() && n >= 0.0 }
-fn valid_movers(mut w: mycelium.ecs.World) -> bool {
+fn spatial_changes(w: mycelium.ecs.World, since: mycelium.ecs.ChangeCursor) -> bool {
+    if w.changes() == since { return false }
+    w.read_view({ v => v.changed(since,["world_transform3d","transform3d","mover3d","collider3d"]) })
+}
+fn valid_movers(w: mycelium.ecs.World, mut validated: mycelium.ecs.ChangeCursor) -> bool {
+    if w.changes() == validated { return true }
+    let since = validated
     let valid = true
-    w.visit({ mut v, _ =>
-        if v.component_id("mover3d") is .Some(cid) {
-            v.read_pages(cid, { ids, rows =>
+    w.read_view({ v =>
+        if v.resolve_id("mover3d") is .Some(cid) {
+            v.read_dirty_pages(cid,since, { ids, rows =>
                 let size = mycelium.api.Mover3d.ROW_SIZE
                 for i in 0..ids.len() {
-                    if !(v.entity_flags(ids[i]) is .Some(flags) && flags.contains(mycelium.schema.EntityFlags.ENABLED)) { continue }
+                    if !(v.header(ids[i]) is .Some(h) && h.flags.contains(mycelium.schema.EntityFlags.ENABLED)) { continue }
                     let m = mycelium.api.Mover3d.read_bytes(rows[i * size..(i + 1) * size])
                     if !(m.velocity.is_finite() && m.radius.is_finite() && m.radius > 0.0 && nonnegative(m.half_height)
                         && nonnegative(m.skin) && nonnegative(m.step_height) && nonnegative(m.snap_distance)
@@ -206,10 +235,10 @@ fn valid_movers(mut w: mycelium.ecs.World) -> bool {
                 }
             })
         }
-        if v.component_id("mover2d") is .Some(cid) {
-            v.read_pages(cid, { ids, rows =>
+        if v.resolve_id("mover2d") is .Some(cid) {
+            v.read_dirty_pages(cid,since, { ids, rows =>
                 for i in 0..ids.len() {
-                    if !(v.entity_flags(ids[i]) is .Some(flags) && flags.contains(mycelium.schema.EntityFlags.ENABLED)) { continue }
+                    if !(v.header(ids[i]) is .Some(h) && h.flags.contains(mycelium.schema.EntityFlags.ENABLED)) { continue }
                     let m = mycelium.api.Mover2d.read_bytes(rows[i * 56..i * 56 + 56])
                     if !(m.velocity.is_finite() && nonnegative(m.radius) && m.half_extents.is_finite()
                         && (m.radius > 0.0 || (m.half_extents.x > 0.0 && m.half_extents.y > 0.0))
@@ -219,35 +248,45 @@ fn valid_movers(mut w: mycelium.ecs.World) -> bool {
             })
         }
     })
+    if valid { validated = w.changes() }
     valid
 }
 
-struct SpatialState { physics: mycelium.world.PhysicsPartition, nav: mycelium.world.NavMeshWorld }
+linear struct SpatialState { validated: mycelium.ecs.ChangeCursor, physics: mycelium.world.PhysicsPartition, nav: mycelium.world.NavMeshWorld }
 
 fn dispatch(mut world: mycelium.ecs.World, mut hierarchy: mycelium.world.HierarchyTransformCache,
     mut physics: mycelium.world.PhysicsPartition, mut nav: mycelium.world.NavMeshWorld,
     pool: std.sync.Shared<std.sync.Mutex<mycelium.world.SpatialScratch>>, mut scratch: Scratch, clamp: f32, dt: f32,
-    run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> bool {
+    run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> (bool,mycelium.ecs.ChangeCursor) {
     let ran = false
+    let barrier = world.changes()
     // Both query sources cross the Physics barrier as a single owner.
     let size = physics.chunk_size
     let profile = nav.profile
     let state = SpatialState {
+        validated:scratch.validated,
         physics: std.mem.replace(mut physics, mycelium.world.PhysicsPartition.new(size)),
         nav: std.mem.replace(mut nav, mycelium.world.NavMeshWorld.new(size, profile)),
     }
+    defer { let SpatialState { nav:unused, physics:empty, .. } = move state; empty.release(); unused.release() }
     defer std.mem.swap(mut physics, mut state.physics)
     defer std.mem.swap(mut nav, mut state.nav)
     world.step_with_context(mut state, { data, index, frame, ids, mut v, mut q =>
         let spatial = mycelium.world.SpatialView { physics:data.physics, nav:data.nav, scratch:pool }
-        run_game_system(index, frame, SystemContext { ids, spatial }, mut v, mut q)
+        let ctx = SystemContext { ids, spatial }
+        v.with_adapter({ mut local =>
+            run_game_system(index, frame, ctx, mut local, mut q)
+        })
     }, { mut data, mut w =>
         ran = true
-        if !valid_movers(mut w) { return false }
-        hierarchy.update(mut w, data.physics.chunk_size)
-        data.physics.sync_statics(w, hierarchy)
-        data.physics.sync_nav(mut data.nav)
-        data.physics.sync_dynamic_colliders(w, hierarchy)
+        if !valid_movers(w,mut data.validated) { return false }
+        if spatial_changes(w,barrier) {
+            hierarchy.update(mut w, data.physics.chunk_size)
+            data.physics.sync_statics(w, hierarchy)
+            data.physics.sync_nav(mut data.nav)
+            data.physics.sync_dynamic_colliders(w, hierarchy)
+        }
+        barrier = w.changes()
         let ok = false
         w.visit({ mut v, mut q =>
             update_platforms(v.read_view(), hierarchy, mut data.physics, mut scratch, clamp, dt)
@@ -259,8 +298,9 @@ fn dispatch(mut world: mycelium.ecs.World, mut hierarchy: mycelium.world.Hierarc
         if !ok { return false }
         w.visit({ mut v, _ => ok = step_movers_2d(mut v, mut scratch, dt) })
         ok
-    }, { mut w => valid_movers(mut w) }, true)
-    ran
+    }, { mut data,w => valid_movers(w,mut data.validated) }, true)
+    scratch.validated = state.validated
+    (ran,barrier)
 }
 
 pub fn Simulation.checkpoint(mut s:Simulation) {

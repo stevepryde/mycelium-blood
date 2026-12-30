@@ -3,16 +3,56 @@ namespace mycelium.world
 
 @derive(Copy, Eq)
 struct NavObstacle { id: u64, chunk: mycelium.schema.ChunkCoord, lo: math.Vec3, hi: math.Vec3 }
-pub struct NavMeshWorld {
+pub linear struct NavMeshWorld {
     pub chunk_size: f32, pub profile: NavAgentProfile,
     priv indices: Map<mycelium.schema.ChunkCoord, u64> = Map.new<mycelium.schema.ChunkCoord, u64>(),
-    priv width: u64, priv tiles: Vec<NavTile> = [], priv obstacles: Vec<NavObstacle> = [],
+    priv width: u64, priv tiles: Vec<Option<std.sync.Shared<NavTile>>> = Vec.new_linear<Option<std.sync.Shared<NavTile>>>(), priv obstacles: Vec<NavObstacle> = [],
 }
 pub fn NavMeshWorld.new(chunk_size: f32, profile: NavAgentProfile) -> NavMeshWorld {
     assert profile.valid() && chunk_size.is_finite() && chunk_size > 0.0
     NavMeshWorld { chunk_size, profile, width: std.f32.ceil(chunk_size / profile.cell_size).to_u64() }
 }
-pub fn NavMeshWorld.fork(w: NavMeshWorld) -> NavMeshWorld { w.clone() }
+pub fn NavMeshWorld.fork(w: NavMeshWorld) -> NavMeshWorld {
+    let copy = NavMeshWorld { chunk_size:w.chunk_size, profile:w.profile, width:w.width,
+        indices:w.indices.clone(), obstacles:w.obstacles.clone() }
+    for t in w.tiles {
+        if t is .Some(tile) { copy.tiles.push_linear(.Some(tile.share())) }
+    }
+    move copy
+}
+pub fn NavMeshWorld.release(move w: NavMeshWorld) {
+    let NavMeshWorld { tiles, .. } = move w
+    Vec.drain_with(move tiles) { move slot => release_tile(move slot) }
+}
+fn release_tile(move slot: Option<std.sync.Shared<NavTile>>) {
+    if move slot is .Some(tile) { std.sync.Shared.release(move tile) }
+}
+fn NavMeshWorld.with_tile<R: std.Storable>(w: NavMeshWorld, i: u64, f: NavTile -> R) -> R {
+    loop { if w.tiles[i] is .Some(tile) { break tile.with(f) }; assert false }
+}
+fn NavMeshWorld.take_tile(mut w: NavMeshWorld, i:u64) -> NavTile {
+    loop {
+        if move w.tiles[i].take() is .Some(tile) {
+            match std.sync.Shared.try_unwrap(move tile) {
+                .Ok(t) => return move t,
+                .Err(shared) => {
+                    defer std.sync.Shared.release(move shared)
+                    return shared.with({ t => t.clone() })
+                },
+            }
+        }
+        assert false
+    }
+}
+fn NavMeshWorld.store_tile(mut w: NavMeshWorld, i:u64, move t:NavTile) {
+    release_tile(std.mem.replace(mut w.tiles[i], .Some(std.sync.Shared.new(move t))))
+}
+fn NavMeshWorld.cell(w:NavMeshWorld,node:u64) -> NavCell {
+    w.with_tile(node / w.area(), { t => t.cells[node % w.area()] })
+}
+fn NavMeshWorld.coord(w:NavMeshWorld,node:u64) -> mycelium.schema.ChunkCoord {
+    w.with_tile(node / w.area(), { t => t.chunk })
+}
 fn NavMeshWorld.area(w: NavMeshWorld) -> u64 { w.width * w.width }
 fn NavMeshWorld.tile_index(w: NavMeshWorld, chunk: mycelium.schema.ChunkCoord) -> Option<u64> {
     w.indices.lookup(chunk)
@@ -25,24 +65,21 @@ fn cardinal(c: mycelium.schema.ChunkCoord, side: u64) -> Option<mycelium.schema.
     .Some(mycelium.schema.ChunkCoord.new(x.to_i32(), c.y, z.to_i32()))
 }
 fn NavMeshWorld.connected(w: NavMeshWorld, a: u64, i: u64, b: u64, j: u64) -> bool {
-    let first = w.tiles[a].cells[i]
-    let second = w.tiles[b].cells[j]
+    let first = w.with_tile(a,{ t => t.cells[i] })
+    let second = w.with_tile(b,{ t => t.cells[j] })
     first.region_id != 0 && second.region_id != 0 && (first.height - second.height).abs() <= w.profile.step_height
 }
 fn NavMeshWorld.stitch(mut w: NavMeshWorld, a: u64) {
-    for k in 0..w.tiles[a].portals.len() {
-        let edge = w.tiles[a].portals[k]
-        let linked = if w.tiles[a].neighbors[edge.side] is .Some(b) {
-            w.connected(a, edge.cell, b, edge.adjacent)
+    let tile = w.take_tile(a)
+    for k in 0..tile.portals.len() {
+        let edge = tile.portals[k]
+        let first = tile.cells[edge.cell]
+        tile.portals[k].linked = if tile.neighbors[edge.side] is .Some(b) {
+            let second = w.with_tile(b,{ t => t.cells[edge.adjacent] })
+            first.region_id != 0 && second.region_id != 0 && (first.height - second.height).abs() <= w.profile.step_height
         } else { false }
-        w.tiles[a].portals[k].linked = linked
     }
-}
-// Stable indices except for the last tile moved into an eviction hole.
-// Portals store local cell numbers, so that move only repairs backlinks.
-fn NavMeshWorld.link(mut w: NavMeshWorld, a: u64, side: u64, b: Option<u64>) {
-    w.tiles[a].neighbors[side] = b
-    if b is .Some(j) { w.tiles[j].neighbors[side ^ 1] = .Some(a) }
+    w.store_tile(a,move tile)
 }
 pub fn NavMeshWorld.admit_tile(mut w: NavMeshWorld, move tile: NavTile) {
     assert tile.profile == w.profile && tile.size == w.chunk_size
@@ -52,34 +89,45 @@ pub fn NavMeshWorld.admit_tile(mut w: NavMeshWorld, move tile: NavTile) {
     for side in 0..4 {
         let .Some(c) = cardinal(chunk, side) else { continue }
         let .Some(j) = w.tile_index(c) else { continue }
-        let _ = tile.set_border(side, w.tiles[j].border)
-        if w.tiles[j].set_border(side ^ 1, tile.border) { w.tiles[j].regions() }
+        let neighbor = w.take_tile(j)
+        let _ = tile.set_border(side, neighbor.border)
+        if neighbor.set_border(side ^ 1, tile.border) { neighbor.regions() }
         tile.neighbors[side] = .Some(j)
-        w.tiles[j].neighbors[side ^ 1] = .Some(index)
+        neighbor.neighbors[side ^ 1] = .Some(index)
+        w.store_tile(j,move neighbor)
     }
     tile.regions()
     if index == w.tiles.len() {
         w.indices.insert(chunk, index)
-        w.tiles.push(move tile)
-    } else { w.tiles[index] = move tile }
+        w.tiles.push_linear(.Some(std.sync.Shared.new(move tile)))
+    } else { w.store_tile(index,move tile) }
     w.stitch(index)
-    let adjacent = w.tiles[index].neighbors
+    let adjacent = w.with_tile(index,{ t => t.neighbors })
     for next in adjacent { if next is .Some(j) { w.stitch(j) } }
 }
 pub fn NavMeshWorld.evict_tile(mut w: NavMeshWorld, chunk: mycelium.schema.ChunkCoord) {
     let .Some(i) = w.indices.remove(chunk) else { return }
     for side in 0..4 {
-        let .Some(j) = w.tiles[i].neighbors[side] else { continue }
-        w.tiles[j].neighbors[side ^ 1] = .None
-        if w.tiles[j].set_border(side ^ 1, []) { w.tiles[j].regions() }
+        let .Some(j) = w.with_tile(i,{ t => t.neighbors[side] }) else { continue }
+        let neighbor = w.take_tile(j)
+        neighbor.neighbors[side ^ 1] = .None
+        if neighbor.set_border(side ^ 1, []) { neighbor.regions() }
+        w.store_tile(j, move neighbor)
         w.stitch(j)
     }
     w.tiles.swap(i, w.tiles.len() - 1)
-    let _ = w.tiles.try_pop()
+    if w.tiles.try_pop() is .Some(tile) { release_tile(move tile) }
     if i < w.tiles.len() {
-        w.indices.insert(w.tiles[i].chunk, i)
-        let adjacent = w.tiles[i].neighbors
-        for side in 0..4 { w.link(i, side, adjacent[side]) }
+        let moved = w.with_tile(i,{ t => t.chunk })
+        w.indices.insert(moved, i)
+        let adjacent = w.with_tile(i,{ t => t.neighbors })
+        for side in 0..4 {
+            if adjacent[side] is .Some(j) {
+                let neighbor = w.take_tile(j)
+                neighbor.neighbors[side ^ 1] = .Some(i)
+                w.store_tile(j,move neighbor)
+            }
+        }
     }
 }
 // Count overlapping blockers independently. Only transitions across zero
@@ -119,10 +167,13 @@ fn NavMeshWorld.apply_obstacle(mut w: NavMeshWorld, obstacle: NavObstacle, add: 
         for y in a.y.to_i64()..=b.y.to_i64() {
             for x in a.x.to_i64()..=b.x.to_i64() {
                 let .Some(i) = w.tile_index(mycelium.schema.ChunkCoord.new(x.to_i32(), y.to_i32(), z.to_i32())) else { continue }
-                if !stamp_cells(mut w.tiles[i], obstacle, add) { continue }
-                w.tiles[i].regions()
+                let tile = w.take_tile(i)
+                let changed = stamp_cells(mut tile, obstacle, add)
+                if changed { tile.regions() }
+                w.store_tile(i,move tile)
+                if !changed { continue }
                 w.stitch(i)
-                let adjacent = w.tiles[i].neighbors
+                let adjacent = w.with_tile(i,{ t => t.neighbors })
                 for neighbor in adjacent { if neighbor is .Some(j) { w.stitch(j) } }
             }
         }
@@ -148,40 +199,42 @@ fn NavMeshWorld.step(w: NavMeshWorld, node: u64, side: u64) -> Option<u64> {
     let a = node / w.area()
     let i = node % w.area()
     let (j, border) = cell_step(i, side, w.width)
-    let b = if border { w.tiles[a].neighbors[side]? } else { a }
+    let b = if border { w.with_tile(a,{ t => t.neighbors[side] })? } else { a }
     if w.connected(a, i, b, j) { .Some(b * w.area() + j) } else { .None }
 }
 fn NavMeshWorld.position(w: NavMeshWorld, node: u64) -> mycelium.api.WorldPos3d {
-    w.tiles[node / w.area()].center(node % w.area())
+    w.with_tile(node / w.area(),{ t => t.center(node % w.area()) })
 }
 fn NavMeshWorld.locate(w: NavMeshWorld, pos: mycelium.api.WorldPos3d) -> Option<u64> {
     if pos.local.x < 0.0 || pos.local.z < 0.0 { return .None }
     let tile = w.tile_index(pos.chunk)?
-    let pitch = w.tiles[tile].pitch()
+    let pitch = w.with_tile(tile,{ t => t.pitch() })
     let x = (pos.local.x / pitch).to_u64()
     let z = (pos.local.z / pitch).to_u64()
     if x >= w.width || z >= w.width { return .None }
     let i = z * w.width + x
-    if w.tiles[tile].cells[i].region_id == 0 { return .None }
+    if w.with_tile(tile,{ t => t.cells[i].region_id }) == 0 { return .None }
     .Some(tile * w.area() + i)
 }
 pub fn NavMeshWorld.closest_point(w: NavMeshWorld, pos: mycelium.api.WorldPos3d) -> Option<mycelium.api.WorldPos3d> {
     let best: Option<mycelium.api.WorldPos3d> = .None
     let distance = std.f32.MAX
-    for tile in w.tiles {
-        let local = pos.relative_to(tile.chunk, w.chunk_size)
-        let r = tile.pitch() * 0.5
-        let half = math.Vec3.new(r - tile.pitch() * 0.0001, 0.0, r - tile.pitch() * 0.0001)
-        for i in 0..tile.cells.len() {
-            if tile.cells[i].region_id == 0 { continue }
-            let center = tile.center(i).local
-            let point = local.clamp(center.sub(half), center.add(half))
-            let d = point.sub(local).length_sq()
-            if d < distance || (d == distance && best is .Some(prev) && tile.chunk < prev.chunk) {
-                distance = d
-                best = .Some(mycelium.api.WorldPos3d { chunk: tile.chunk, local: point })
+    for index in 0..w.tiles.len() {
+        w.with_tile(index,{ tile =>
+            let local = pos.relative_to(tile.chunk, w.chunk_size)
+            let r = tile.pitch() * 0.5
+            let half = math.Vec3.new(r - tile.pitch() * 0.0001, 0.0, r - tile.pitch() * 0.0001)
+            for i in 0..tile.cells.len() {
+                if tile.cells[i].region_id == 0 { continue }
+                let center = tile.center(i).local
+                let point = local.clamp(center.sub(half), center.add(half))
+                let d = point.sub(local).length_sq()
+                if d < distance || (d == distance && best is .Some(prev) && tile.chunk < prev.chunk) {
+                    distance = d
+                    best = .Some(mycelium.api.WorldPos3d { chunk: tile.chunk, local: point })
+                }
             }
-        }
+        })
     }
     best
 }
@@ -193,8 +246,7 @@ pub fn NavMeshWorld.connected_islands(w: NavMeshWorld, range: ChunkRange) -> Vec
     let seen = Vec.filled<bool>(n, false)
     let queue = Vec.new<u64>()
     for node in 0..n {
-        let tile = w.tiles[node / w.area()]
-        if seen[node] || !range.contains(tile.chunk) || tile.cells[node % w.area()].region_id == 0 { continue }
+        if seen[node] || !range.contains(w.coord(node)) || w.cell(node).region_id == 0 { continue }
         seen[node] = true
         queue.push(node)
         let count = 0u64
@@ -202,7 +254,7 @@ pub fn NavMeshWorld.connected_islands(w: NavMeshWorld, range: ChunkRange) -> Vec
             count += 1
             for side in 0..4 {
                 let .Some(j) = w.step(i, side) else { continue }
-                if seen[j] || !range.contains(w.tiles[j / w.area()].chunk) { continue }
+                if seen[j] || !range.contains(w.coord(j)) { continue }
                 seen[j] = true
                 queue.push(j)
             }

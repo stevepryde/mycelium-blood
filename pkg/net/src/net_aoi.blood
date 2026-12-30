@@ -6,7 +6,7 @@ pub struct AoiConfig {
     pub radius_chunks: i32 = 2, pub max_unreliable_bytes: u64 = 1168, pub max_spawns_per_tick: u64 = 64,
 }
 struct RepRow {
-    slot: u16, cid: mycelium.schema.ComponentId, bytes: Vec<u8> = [], seen: u64 = 0, changed: u64 = 0,
+    slot: u16, cid: mycelium.schema.ComponentId, bytes: Vec<u8> = [], changed: u64 = 0,
 }
 struct Indexed {
     id: Option<mycelium.schema.EntityId> = .None, chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
@@ -17,6 +17,10 @@ struct Indexed {
 // Intrusive chunk lists use one-based links. A global entity belongs to
 // exactly one list, regardless of whether its chunk is also in range.
 pub struct AoiTracker {
+    priv schema: [u8;32] = [0;32],
+    priv cursor: mycelium.ecs.ChangeCursor = mycelium.ecs.ChangeCursor.start(),
+    priv expanded: Vec<u64> = [], priv pass: u64 = 0,
+    priv descendants: Vec<mycelium.schema.EntityId> = [],
     priv heads: Map<mycelium.schema.ChunkCoord,u64> = Map.new<mycelium.schema.ChunkCoord,u64>(),
     priv scratch: Vec<u8> = [], priv global: u64 = 0, priv slots: Vec<Indexed> = [],
 }
@@ -57,7 +61,6 @@ fn AoiTracker.index(mut a: AoiTracker, id: mycelium.schema.EntityId, chunk: myce
 fn Indexed.record(mut e: Indexed, slot: u16, cid: mycelium.schema.ComponentId, bytes: [u8], tick: u64) {
     for row in mut e.rows {
         if row.cid != cid { continue }
-        row.seen = tick
         if !std.bytes.eq(row.bytes,bytes) {
             row.bytes.clear()
             row.bytes.push_bytes(bytes)
@@ -66,50 +69,102 @@ fn Indexed.record(mut e: Indexed, slot: u16, cid: mycelium.schema.ComponentId, b
         }
         return
     }
-    e.rows.push(RepRow { slot, cid, bytes: bytes.to_vec(), seen: tick, changed: tick })
+    e.rows.push(RepRow { slot, cid, bytes: bytes.to_vec(), changed: tick })
     e.changed = tick
 }
-// The ECS exposes page visitors, not a change stream. Walk replicated
-// columns once globally and relink only on membership changes.
 fn AoiTracker.sync(mut a: AoiTracker, mut s: mycelium.sim.Simulation) {
-    a.capture(mut s.world,s.hierarchy,s.descriptors,s.replication)
+    let schema = s.replication_schema_digest()
+    if schema != a.schema { a = AoiTracker { schema } }
+    a.capture_shared(mut s.world,s.hierarchy,s.descriptors,s.replication)
+}
+fn AoiTracker.refresh_header(mut a: AoiTracker, v: mycelium.ecs.SystemView, hierarchy: mycelium.world.HierarchyTransformCache,
+    id: mycelium.schema.EntityId, tick: u64) {
+    let .Some(h) = v.header(id) else { return }
+    let pos = hierarchy.world_pos(id) ?? mycelium.api.WorldPos3d {}
+    a.index(id,pos.chunk,h.flags,tick)
+    let slot = id.slot().to_u64()
+    if a.slots[slot].parent != h.parent {
+        a.slots[slot].parent = h.parent
+        a.slots[slot].changed = tick
+    }
+}
+fn AoiTracker.reconcile_slot(mut a: AoiTracker, v: mycelium.ecs.SystemView, hierarchy: mycelium.world.HierarchyTransformCache,
+    id: mycelium.schema.EntityId, tick: u64) {
+    let i = id.slot().to_u64()
+    if id.is_local() || i >= a.slots.len() || a.slots[i].id != .Some(id) { return }
+    let present = false
+    for row in mut a.slots[i].rows {
+        if v.component_row(id,row.cid).is_some() { present = true; continue }
+        if !row.bytes.is_empty() {
+            row.bytes.clear()
+            row.changed = tick
+            a.slots[i].changed = tick
+        }
+    }
+    if !present { a.unlink(i); return }
+    a.refresh_header(v,hierarchy,id,tick)
 }
 fn AoiTracker.capture(mut a: AoiTracker, mut world: mycelium.ecs.World, hierarchy: mycelium.world.HierarchyTransformCache, descriptors: [mycelium.schema.Descriptor], bindings: [mycelium.sim.Binding]) {
     let tick = world.tick()
-    world.visit({ mut v, _ =>
+    let since = a.cursor
+    if since == world.changes() { return }
+    world.visit({ v, _ =>
+        let view = v.read_view()
+        let full = !view.covers(since)
         for wire in 0..bindings.len() {
             let cid = bindings[wire].cid
             let d = descriptors[bindings[wire].index]
-            v.read_pages(cid,{ ids, rows =>
+            view.read_dirty_pages(cid,since,{ ids, rows =>
                 for i in 0..ids.len() {
                     let id = ids[i]
                     if id.is_local() { continue }
                     let slot = id.slot().to_u64()
-                    if slot >= a.slots.len() || a.slots[slot].seen != tick {
-                        let .Some(h) = v.header(id) else { continue }
-                        let pos = hierarchy.world_pos(id) ?? mycelium.api.WorldPos3d {}
-                        a.index(id,pos.chunk,h.flags,tick)
-                        if a.slots[slot].parent != h.parent {
-                            a.slots[slot].parent = h.parent
-                            a.slots[slot].changed = tick
-                        }
+                    if slot >= a.slots.len() || a.slots[slot].id != .Some(id) || a.slots[slot].seen != tick {
+                        a.refresh_header(v,hierarchy,id,tick)
                     }
-                    let bytes = rows[i*d.size..(i+1)*d.size]
-                    encode_handles(v,d,bytes,mut a.scratch)
+                    encode_handles(v,d,rows[i*d.size..(i+1)*d.size],mut a.scratch)
                     a.slots[slot].record(wire.to_u16(),cid,a.scratch,tick)
                 }
             })
         }
-    })
-    for i in 0..a.slots.len() {
-        if a.slots[i].id.is_none() { continue }
-        if a.slots[i].seen != tick { a.unlink(i); continue }
-        let removed = false
-        for row in mut a.slots[i].rows {
-            if row.seen != tick && !row.bytes.is_empty() { row.bytes.clear(); row.changed = tick; removed = true }
+        if full {
+            for i in 0..a.slots.len() {
+                if a.slots[i].id is .Some(id) { a.reconcile_slot(v,hierarchy,id,tick) }
+            }
+        } else {
+            view.visit_structural(since,{ id =>
+                a.reconcile_slot(v,hierarchy,id,tick)
+                if !id.is_local() { a.descendants.push(id) }
+            })
+            // A clean child can cross a chunk boundary with its parent.
+            // Ancestors need not have a replicated component themselves.
+            for slug in ["world_transform3d","transform3d"] {
+                let .Some(cid) = v.component_id(slug) else { continue }
+                view.read_dirty_pages(cid,since,{ ids,_ =>
+                    for id in ids { if !id.is_local() { a.descendants.push(id) } }
+                })
+            }
+            a.pass += 1
+            while a.descendants.try_pop() is .Some(id) {
+                let .Some(h) = v.header(id) else { continue }
+                let slot = id.slot().to_u64()
+                if a.expanded.len() <= slot {
+                    a.expanded.reserve(slot+1-a.expanded.len())
+                    while a.expanded.len() <= slot { a.expanded.push(0) }
+                }
+                if a.expanded[slot] == a.pass { continue }
+                a.expanded[slot] = a.pass
+                if slot < a.slots.len() && a.slots[slot].id == .Some(id) { a.refresh_header(v,hierarchy,id,tick) }
+                let child = h.first_child.get()
+                while child is .Some(e) {
+                    a.descendants.push(e)
+                    let .Some(ch) = v.header(e) else { break }
+                    child = ch.next_sibling.get()
+                }
+            }
         }
-        if removed { a.slots[i].changed = tick }
-    }
+        a.cursor = view.changes()
+    })
 }
 fn AoiTracker.visit(a: AoiTracker, center: mycelium.schema.ChunkCoord, radius: i32, add: mycelium.schema.EntityId -> ()) {
     let link = a.global
@@ -159,4 +214,9 @@ fn Interest.leave(mut p: Interest, id: mycelium.schema.EntityId) {
     let .Some(i) = p.lookup.remove(id) else { return }
     let _ = p.active.swap_remove(i) ?? return
     if i < p.active.len() { p.lookup.insert(p.active[i].id,i) }
+}
+
+fn AoiTracker.capture_shared(mut a:AoiTracker,mut world:mycelium.ecs.World,hierarchy:mycelium.world.HierarchyTransformCache,
+    descriptors:std.sync.Shared<Vec<mycelium.schema.Descriptor>>,bindings:[mycelium.sim.Binding]) {
+    descriptors.with({ rows => a.capture(mut world,hierarchy,rows,bindings) })
 }

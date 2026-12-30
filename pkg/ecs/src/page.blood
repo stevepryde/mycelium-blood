@@ -8,9 +8,49 @@ pub struct PageHandle { pub value: u32 }
 
 // The first SoA column is packed little-endian u64. A reusable typed index
 // lets the API borrow those IDs as a slice without casts or per-visit decoding.
+struct FrozenPage {
+    bytes: Vec<u8> = [],
+    entities: Vec<mycelium.schema.EntityId> = [],
+}
+struct FrozenBase {
+    pages: Vec<FrozenPage> = [],
+    blobs: Vec<FrozenPage> = [],
+    slots: Vec<Vec<Slot>> = [],
+    baselines: Vec<AuthoredBaselineStore> = [],
+    schemas: Vec<GenerationSchema> = [],
+    tuners: Vec<TunerRegistry> = [],
+    events: Vec<EventRegistry> = [],
+    intents: Vec<IntentRegistry> = [],
+}
 struct Page {
-    bytes: Vec<u8>, entities: Vec<mycelium.schema.EntityId> = [],
+    bytes: Vec<u8>,
+    entities: Vec<mycelium.schema.EntityId> = [],
     refs: u32 = 1,
+    frozen: bool = false,
+}
+fn frozen_pages(f: Option<view FrozenBase>) -> Option<view Vec<FrozenPage>> from { f } {
+    if f is .Some(b) { .Some(b.pages) } else { .None }
+}
+fn frozen_blobs(f: Option<view FrozenBase>) -> Option<view Vec<FrozenPage>> from { f } {
+    if f is .Some(b) { .Some(b.blobs) } else { .None }
+}
+fn frozen_slots(f: Option<view FrozenBase>) -> Option<view Vec<Vec<Slot>>> from { f } {
+    if f is .Some(b) { .Some(b.slots) } else { .None }
+}
+fn frozen_baselines(f: Option<view FrozenBase>) -> Option<view Vec<AuthoredBaselineStore>> from { f } {
+    if f is .Some(b) { .Some(b.baselines) } else { .None }
+}
+fn frozen_schemas(f: Option<view FrozenBase>) -> Option<view Vec<GenerationSchema>> from { f } {
+    if f is .Some(b) { .Some(b.schemas) } else { .None }
+}
+fn frozen_tuners(f: Option<view FrozenBase>) -> Option<view Vec<TunerRegistry>> from { f } {
+    if f is .Some(b) { .Some(b.tuners) } else { .None }
+}
+fn frozen_events(f: Option<view FrozenBase>) -> Option<view Vec<EventRegistry>> from { f } {
+    if f is .Some(b) { .Some(b.events) } else { .None }
+}
+fn frozen_intents(f: Option<view FrozenBase>) -> Option<view Vec<IntentRegistry>> from { f } {
+    if f is .Some(b) { .Some(b.intents) } else { .None }
 }
 pub struct PageStore {
     priv pages: Vec<Page> = [],
@@ -19,9 +59,6 @@ pub struct PageStore {
 }
 pub fn PageStore.pooled_count(s: PageStore) -> u64 { s.free_pages.len() }
 pub fn PageStore.refcount(s: PageStore, h: PageHandle) -> u32 { s.pages[h.value.to_u64()].refs }
-pub fn PageStore.read(s: PageStore, h: PageHandle) -> [u8] from { s } {
-    s.pages[h.value.to_u64()].bytes.view_of()
-}
 fn PageStore.grow(mut s: PageStore, size: u64) -> PageHandle {
     let h = PageHandle { value: s.pages.len().to_u32() }
     s.pages.push(Page { bytes: Vec.zeroed_u8(size) })
@@ -60,38 +97,58 @@ pub fn PageStore.acquire(mut s: PageStore) -> PageHandle {
 pub fn PageStore.retain(mut s: PageStore, h: PageHandle) {
     s.pages[h.value.to_u64()].refs += 1
 }
+pub fn PageStore.read(s: PageStore, h: PageHandle) -> [u8] from { s } {
+    assert !s.pages[h.value.to_u64()].frozen
+    s.pages[h.value.to_u64()].bytes.view_of()
+}
+fn PageStore.read_with(s: PageStore, base: Option<view Vec<FrozenPage>>, h: PageHandle) -> [u8] from { s, base } {
+    let i = h.value.to_u64()
+    if s.pages[i].frozen {
+        let .Some(b) = base else { assert false; return [] }
+        return b[i].bytes.view_of()
+    }
+    s.pages[i].bytes.view_of()
+}
+fn PageStore.entities_with(s: PageStore, base: Option<view Vec<FrozenPage>>, h: PageHandle) -> view Vec<mycelium.schema.EntityId> from { s, base } {
+    let i = h.value.to_u64()
+    if s.pages[i].frozen {
+        if base is .Some(b) { return b[i].entities }
+        assert false
+    }
+    s.pages[i].entities
+}
 pub fn PageStore.release(mut s: PageStore, h: PageHandle) {
     let i = h.value.to_u64()
     s.pages[i].refs -= 1
-    if s.pages[i].refs == 0 {
+    if s.pages[i].refs == 0 && !s.pages[i].frozen {
         s.pages[i].entities.clear()
         s.free_pages.push(h.value)
     }
 }
-pub fn PageStore.ensure_unique(mut s: PageStore, mut h: PageHandle) {
-    if s.refcount(h) == 1 { return }
+fn PageStore.ensure_unique_with(mut s: PageStore, base: Option<view Vec<FrozenPage>>, mut h: PageHandle) {
     let old = h.value.to_u64()
-    let size = s.pages[old].bytes.len()
+    if !s.pages[old].frozen && s.pages[old].refs == 1 { return }
+    let size = s.read_with(base, h).len()
     let fresh = s.acquire_for_copy(size)
     let i = fresh.value.to_u64()
     let page = std.mem.replace(mut s.pages[i], Page { bytes: [] })
-    let _ = std.slice.copy_bytes(mut page.bytes.view_of_mut(), s.pages[old].bytes)
-    page.entities.append_copy(s.pages[old].entities)
+    let _ = std.slice.copy_bytes(mut page.bytes.view_of_mut(), s.read_with(base, h))
+    page.entities.append_copy(s.entities_with(base, h))
+    page.frozen = false
     s.pages[i] = move page
     s.release(h)
     h = fresh
     s.cow_copies += 1
 }
-pub fn PageStore.write(mut s: PageStore, mut h: PageHandle, edit: (mut [u8]) -> ()) {
-    s.ensure_unique(mut h)
+fn PageStore.write_with(mut s: PageStore, base: Option<view Vec<FrozenPage>>, mut h: PageHandle, edit: (mut [u8]) -> ()) {
+    s.ensure_unique_with(base, mut h)
     edit(mut s.pages[h.value.to_u64()].bytes.view_of_mut())
 }
+pub fn PageStore.ensure_unique(mut s: PageStore, mut h: PageHandle) { s.ensure_unique_with(.None, mut h) }
+pub fn PageStore.write(mut s: PageStore, mut h: PageHandle, edit: (mut [u8]) -> ()) { s.write_with(.None, mut h, edit) }
 
 // Slot blocks and immutable registration data use typed handles. Released
 // blocks remain allocated for the next detach.
-@derive(Copy)
-struct Cell<T> { refs: u32 = 1, data: T }
-struct Pool<T> { entries: Vec<Cell<T>> = [], free: Vec<u64> = [] }
 fn pool_add<T>(mut p: Pool<T>, move data: T) -> u64 {
     if p.free.try_pop() is .Some(i) {
         p.entries[i] = Cell { data }
@@ -101,24 +158,50 @@ fn pool_add<T>(mut p: Pool<T>, move data: T) -> u64 {
     p.entries.len() - 1
 }
 fn pool_retain<T>(mut p: Pool<T>, i: u64) { p.entries[i].refs += 1 }
+@derive(Copy)
+struct Cell<T> { refs: u32 = 1, frozen: bool = false, data: T }
+struct Pool<T> { entries: Vec<Cell<T>> = [], free: Vec<u64> = [] }
+fn pool_get<T>(p: Pool<T>, base: Option<view Vec<T>>, i: u64) -> view T from { p, base } {
+    if p.entries[i].frozen {
+        if base is .Some(b) { return b[i] }
+        assert false
+    }
+    p.entries[i].data
+}
+fn generation_schema(p: Pool<Generation>, base: Option<view Vec<GenerationSchema>>, i: u64) -> view GenerationSchema from { p, base } {
+    if p.entries[i].frozen {
+        if base is .Some(b) { return b[i] }
+        assert false
+    }
+    p.entries[i].data.schema
+}
 fn pool_drop_ref<T>(mut p: Pool<T>, i: u64) -> bool {
     p.entries[i].refs -= 1
     if p.entries[i].refs > 0 { return false }
-    p.free.push(i)
+    if !p.entries[i].frozen { p.free.push(i) }
     true
 }
-// Recycle the actual backing storage, not just its index in the pool.
-fn detach_reusing<T: std.Storable>(mut p: Pool<T>, i: u64, move empty: T, refill: (mut T, T) -> ()) -> u64 {
-    if p.entries[i].refs == 1 { return i }
+fn detach_reusing_with<T: std.Storable>(
+    mut p: Pool<T>,
+    base: Option<view Vec<T>>,
+    i: u64,
+    move empty: T,
+    refill: (mut T, T) -> (),
+) -> u64 {
+    if !p.entries[i].frozen && p.entries[i].refs == 1 { return i }
     let .Some(j) = p.free.try_pop() else {
-        refill(mut empty, p.entries[i].data)
+        refill(mut empty, pool_get(p, base, i))
         p.entries[i].refs -= 1
         return pool_add(mut p, move empty)
     }
     p.entries[i].refs -= 1
     p.entries[j].refs = 1
+    p.entries[j].frozen = false
     let dst = std.mem.replace(mut p.entries[j].data, move empty)
-    refill(mut dst, p.entries[i].data)
+    refill(mut dst, pool_get(p, base, i))
     p.entries[j].data = move dst
     j
+}
+fn detach_reusing<T: std.Storable>(mut p: Pool<T>, i: u64, move empty: T, refill: (mut T, T) -> ()) -> u64 {
+    detach_reusing_with(mut p, .None, i, move empty, refill)
 }

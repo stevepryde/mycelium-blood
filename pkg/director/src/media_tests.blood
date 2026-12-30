@@ -15,9 +15,9 @@ priv fn add_hill(mut s:mycelium.sim.Simulation) fails { mycelium.world.Error } {
     let _ = s.regions.load_region_ron("hill.region.ron",stamp,32.0)?
 }
 priv fn has_hill(shot:CaptureFrame) -> bool {
-    shot.sim.visual_meshes.any({ mesh =>
+    shot.sim.with_visual_meshes({ meshes => meshes.any({ mesh =>
         mesh.chunk == mycelium.schema.ChunkCoord.new(23,0,0) && mesh.positions.contains(math.Vec3.new(16.0,5.0,16.0))
-    })
+    }) })
 }
 
 test "AgentView fresh seed picks retain the distant chunk's origin outside the player stream" {
@@ -45,11 +45,12 @@ test "AgentView fresh seed picks retain the distant chunk's origin outside the p
         defer b.release()
         let _ = observe(branch,Director {},args,mut previous,ridge,{ shot,r,_ =>
             let .Some(f) = shot.scene else { return .Err(invalid("no scene")) }
-            let chunks = shot.sim.visual_meshes
-            assert chunks.len() == 1 && chunks[0].chunk.x == 20 && chunks[0].positions[2].y == 9.0
-            let target = sgl.r3d.ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm}
-            let frame = mycelium.render.gpu.Frame {encoder:1,target,director:.Some(r.camera.clone()),picking:true}
-            assert (try b.render_frame(f,mycelium.render.AssetSource.new(),chunks,frame,[])).is_ok()
+            shot.sim.with_visual_meshes({ chunks =>
+                assert chunks.len() == 1 && chunks[0].chunk.x == 20 && chunks[0].positions[2].y == 9.0
+                let target = sgl.r3d.ViewTarget {view_id:51,size:[64;2],format:.Rgba8Unorm}
+                let frame = mycelium.render.gpu.Frame {encoder:1,target,director:.Some(r.camera.clone()),picking:true}
+                assert (try b.render_frame(f,mycelium.render.AssetSource.new(),chunks,frame,[])).is_ok()
+            })
             assert b.finish_frame() && b.render_status().primary.counters.opaque_draws > 0
             // Publishing a new reflection here would change subsequent angles.
             assert f.live_probes.len() == 1 && b.published_probe_count() == 0
@@ -67,11 +68,11 @@ test "AgentView fresh seed picks retain the distant chunk's origin outside the p
         let map = json(r#"{"width":64,"height":64,"eye_chunk":[23,0,0],"eye_local":[16,2,21],"preset":"ortho_top_map"}"#)?
         let _ = observe(branch,Director {},map,mut previous,ridge,{ shot,r,_ =>
             assert has_hill(shot) && r.camera.pose.chunk.y == 1
-            assert shot.sim.visual_meshes.any({ mesh => mesh.chunk.y == 1 && mesh.positions[2].y == 9.0 })
+            assert shot.sim.with_visual_meshes({ meshes => meshes.any({ mesh => mesh.chunk.y == 1 && mesh.positions[2].y == 9.0 }) })
             .Ok(Readback {rgba:Vec.zeroed_u8(64*64*4)})
         })?
-        assert branch.visual_meshes.is_empty() && branch.world.state_digest() == before
-        assert live.visual_meshes.len() == 1 && live.visual_meshes[0].chunk.x == 0
+        assert branch.visual_mesh_count() == 0 && branch.world.state_digest() == before
+        assert live.visual_mesh_count() == 1 && live.with_visual_meshes({ meshes => meshes[0].chunk.x }) == 0
     }
 }
 
@@ -108,7 +109,7 @@ test "AgentView aimed shots and every turntable angle retain the stamped subject
         recaptured = has_hill(shot)
         .Ok(Readback {rgba:[]})
     })?
-    assert recaptured && s.world.state_digest() == before && s.visual_meshes.is_empty()
+    assert recaptured && s.world.state_digest() == before && s.visual_mesh_count() == 0
 }
 
 test "AgentView clips follow the game camera across distant chunks unless a pose was supplied" {
@@ -141,16 +142,48 @@ test "AgentView clips follow the game camera across distant chunks unless a pose
                 pose.write_bytes(mut bytes)
                 q.insert(actor,transform,bytes)
             },{ _,_,_ => .None },ridge,{ shot,r,mut pixels =>
-                let chunks = shot.sim.visual_meshes
-                assert chunks.any({ mesh => mesh.chunk == r.camera.pose.chunk })
-                if fixed { assert has_hill(shot) && r.camera.pose.chunk.y == 1 }
-                else { assert chunks.len() == 1 }
+                shot.sim.with_visual_meshes({ chunks =>
+                    assert chunks.any({ mesh => mesh.chunk == r.camera.pose.chunk })
+                    if fixed { assert has_hill(shot) && r.camera.pose.chunk.y == 1 }
+                    else { assert chunks.len() == 1 }
+                })
                 seen.push(r.camera.pose.chunk.x)
                 std.slice.fill(mut pixels,0u8)
                 .Ok(Readback {rgba:[]})
             })?
             if fixed { assert seen == [23,23] } else { assert seen == [-12,6] }
-            assert s.world.state_digest() == before && s.visual_meshes[0].chunk.x == 0
+            assert s.world.state_digest() == before && s.with_visual_meshes({ meshes => meshes[0].chunk.x }) == 0
         }
+    }
+}
+
+test "capture_clip resolves entity targets in sequences on unsynced forks" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+        defer s.release()
+        let tid = s.world.resolve_id("world_transform3d").get()?
+        let cam = s.world.resolve_id("camera3d").get()?
+        let actor = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let target = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+        let p0 = mycelium.api.WorldTransform3d {}
+        p0.local.position = math.Vec3.new(2.0,1.0,2.0)
+        p0.write_bytes(mut row)
+        assert s.world.insert_raw(actor,tid,row)
+        let p1 = mycelium.api.WorldTransform3d {}
+        p1.local.position = math.Vec3.new(6.0,1.0,2.0)
+        p1.write_bytes(mut row)
+        assert s.world.insert_raw(target,tid,row)
+        let crow = Vec.zeroed_u8(mycelium.api.Camera3d.ROW_SIZE)
+        mycelium.api.Camera3d {}.write_bytes(mut crow)
+        assert s.world.insert_raw(actor,cam,crow)
+        let args = json("{\"width\":64,\"height\":64,\"duration_ticks\":2,\"fps\":60,\"include_audio\":false,\"sequence\":[{\"step\":\"look_at\",\"entity\":${actor.raw()},\"target\":{\"kind\":\"entity\",\"id\":${target.raw()}}},{\"step\":\"wait_ticks\",\"ticks\":1}]}")?
+        let _ = clip(s,[],Director {},args,tmp.path(),mycelium.render.AssetSource.new(),
+            { _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,mut pixels =>
+                std.slice.fill(mut pixels,0u8)
+                .Ok(Readback {rgba:[]})
+            })?
     }
 }

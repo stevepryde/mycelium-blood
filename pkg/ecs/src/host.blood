@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+struct Gate {
+    sem: std.sync.Semaphore = std.sync.Semaphore.new(1),
+    leased: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    owner: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+}
+linear struct Host {
+    gate: std.sync.Shared<Gate>,
+    pools: std.sync.Shared<std.sync.Mutex<Pools>>,
+}
+fn Host.new(move p: Pools) -> Host {
+    Host {
+        gate: std.sync.Shared.new(Gate {}),
+        pools: std.sync.Shared.new_mutex(move p),
+    }
+}
+fn Host.share(h: Host) -> Host {
+    Host {
+        gate: h.gate.share(),
+        pools: h.pools.share(),
+    }
+}
+fn Host.strong_count(h: Host) -> u64 { h.gate.strong_count() }
+fn Host.release(move h: Host) {
+    let Host { gate, pools } = move h
+    std.sync.Shared.release(move gate)
+    std.sync.Shared.release_mutex_with(move pools, { move p => Pools.release(move p) })
+}
+fn checkout(host: Host) -> Pools {
+    let thread = std.perf.thread_id()
+    std.sync.Shared.with(host.gate, { g =>
+        assert !g.leased.load(.Acquire) || g.owner.load(.Acquire) != thread
+        g.sem.acquire(1)
+        g.owner.store(thread, .Relaxed)
+        g.leased.store(true, .Release)
+    })
+    std.sync.Shared.with_mutex(host.pools, { mut p => std.mem.replace(mut p, Pools {}) })
+}
+fn checkin(host: Host, move local: Pools) {
+    std.sync.Shared.with_mutex(host.pools, { mut p => std.mem.swap(mut p, mut local) })
+    Pools.release(move local)
+    std.sync.Shared.with(host.gate, { g =>
+        g.leased.store(false, .Release)
+        g.sem.release(1)
+    })
+}
+fn restore_base(mut p: Pools, move base: Option<std.sync.Shared<FrozenBase>>) {
+    let old = std.mem.replace(mut p.base, move base)
+    if move old is .Some(b) { std.sync.Shared.release(move b) }
+}
+fn with_frozen<R: ?Discard + std.Storable>(
+    base: Option<std.sync.Shared<FrozenBase>>,
+    body: Option<view FrozenBase> -> R,
+) -> R {
+    if base is .Some(shared) {
+        std.sync.Shared.with(shared, { f => body(.Some(f)) })
+    } else {
+        body(.None)
+    }
+}
+fn with_pools_frozen<R: ?Discard + std.Storable>(
+    mut p: Pools,
+    body: (mut LocalPools, Option<view FrozenBase>) -> R,
+) -> R {
+    let base = p.base.take()
+    defer restore_base(mut p, move base)
+    with_frozen(base, { frozen => body(mut p.local, frozen) })
+}
+fn lease<R: ?Discard + std.Storable>(host: Host, body: (mut LocalPools) -> R) -> R {
+    let local = checkout(host)
+    defer checkin(host, move local)
+    body(mut local.local)
+}
+fn lease_frozen<R: ?Discard + std.Storable>(
+    host: Host,
+    body: (mut LocalPools, Option<view FrozenBase>) -> R,
+) -> R {
+    let local = checkout(host)
+    defer checkin(host, move local)
+    with_pools_frozen(mut local, body)
+}
+fn World.edit<R: ?Discard + std.Storable>(
+    mut w: World,
+    body: (mut LocalPools, Option<view FrozenBase>, mut State, mut CausalTraceRing) -> R,
+) -> R {
+    let owned = checkout(w.host)
+    defer checkin(w.host, move owned)
+    with_pools_frozen(mut owned, { mut local, frozen => body(mut local, frozen, mut w.state, mut w.trace) })
+}

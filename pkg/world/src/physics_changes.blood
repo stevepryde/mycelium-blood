@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+// Both partitions consume the same pose delta independently. If another
+// hierarchy update intervened, rebuild from the current pose bank.
+fn changed_bodies(mut ids: Vec<mycelium.schema.EntityId>, since: mycelium.ecs.ChangeCursor,
+    world: mycelium.ecs.ReadView, hierarchy: HierarchyTransformCache, columns: BodyColumns) -> bool {
+    ids.clear()
+    if !world.covers(since) {
+        // A pose can appear through its transform, collider, mover, one
+        // structural edit and one temporary body override in a single pass.
+        ids.reserve(5*(hierarchy.authority.len()+hierarchy.local.len()))
+        return false
+    }
+    if hierarchy.cursor != since {
+        if hierarchy.previous != since { return false }
+        ids.append_copy(hierarchy.dirty_roots)
+    }
+    world.visit_structural(since,{ id => ids.push(id) })
+    for column in [columns.collider,columns.mover] {
+        if column is .Some(cid) { world.read_dirty_pages(cid,since,{ entities,_ => for id in entities { ids.push(id) } }) }
+    }
+    true
+}
+fn source_for(world: mycelium.ecs.ReadView, hierarchy: HierarchyTransformCache, columns: BodyColumns,
+    size: f32, id: mycelium.schema.EntityId, fixed: bool) -> Option<BodySource> {
+    let h = world.header(id)?
+    if h.flags.contains(mycelium.schema.EntityFlags.STATIC) != fixed { return .None }
+    let bank: [PoseSlot] = if id.is_local() { hierarchy.local } else { hierarchy.authority }
+    let i = id.table_slot().to_u64()
+    if i >= bank.len() || bank[i].id.get() != .Some(id) { return .None }
+    body_source(world,bank[i],size,columns,id,h)
+}
+// Dynamic bodies are in authority/local slot order after a full sync.
+// An override may replace a body without changing that ordering.
+fn PhysicsPartition.refresh_dynamic(mut p: PhysicsPartition, world: mycelium.ecs.ReadView,
+    hierarchy: HierarchyTransformCache, columns: BodyColumns) -> bool {
+    if !changed_bodies(mut p.changed_ids,p.dynamic_cursor,world,hierarchy,columns) { return false }
+    p.changed_ids.append_copy(p.overrides)
+    p.changed_ids.sort_unstable()
+    p.changed_ids.dedup()
+    let reindex = false
+    for id in p.changed_ids {
+        let lo = 0u64
+        let hi = p.bodies.len()
+        while lo < hi {
+            let mid = (lo+hi)/2
+            let .Some(e) = p.bodies[mid].owner.entity else { return false }
+            if e.slot() < id.slot() { lo = mid+1 } else { hi = mid }
+        }
+        let exists = lo < p.bodies.len() && p.bodies[lo].owner.entity == .Some(id)
+        let source = source_for(world,hierarchy,columns,p.chunk_size,id,false)
+        if source is .Some(src) {
+            if exists && p.bodies[lo].source is .Some(old) && old == src { continue }
+            if src.body() is .Some(value) {
+                let body = value
+                body.source = .Some(src)
+                if !exists {
+                    assert (try p.bodies.insert(lo,move body)).is_ok()
+                    reindex = true
+                } else if reindex { p.bodies[lo] = move body }
+                else { p.write_body(lo,move body) }
+                continue
+            }
+        }
+        if exists {
+            assert (try p.bodies.remove(lo)).is_ok()
+            reindex = true
+        }
+    }
+    // A membership change shifts dense indices. Rebuild links once after
+    // all edits, without decoding the rest of the world's ECS rows.
+    if reindex { p.reindex() }
+    true
+}
+fn PhysicsPartition.refresh_statics(mut p: PhysicsPartition, world: mycelium.ecs.ReadView,
+    hierarchy: HierarchyTransformCache, columns: BodyColumns) -> bool {
+    if !changed_bodies(mut p.changed_ids,p.static_cursor,world,hierarchy,columns) { return false }
+    p.changed_ids.sort_unstable()
+    p.changed_ids.dedup()
+    for id in p.changed_ids {
+        let old = p.static_chunks.lookup(id)
+        let src = source_for(world,hierarchy,columns,p.chunk_size,id,true)
+        if old is .Some(chunk) {
+            let .Some(i) = p.residents.lookup(chunk) else { return false }
+            let prior:Option<(u64,BodySource)> = p.chunks[i].sources({ rows =>
+                for j in 0..rows.len() { if rows[j].id == id { return .Some((j, rows[j])) } }
+                .None
+            })
+            let .Some((j,old_source)) = prior else { return false }
+            if src is .Some(next) && next == old_source { continue }
+            p.chunks[i].stage({ mut rows => assert (try rows.remove(j)).is_ok() })
+            let _ = p.static_chunks.remove(id)
+        }
+        if move src is .Some(next) {
+            let chunk = next.center.chunk
+            let i = p.residents.lookup(chunk) ?? p.chunks.len()
+            if i == p.chunks.len() {
+                p.residents.insert(chunk,i)
+                p.chunks.push_linear(ResidentChunk.new(ChunkPhysicsData { chunk, authored:true }))
+            }
+            p.static_chunks.insert(id,chunk)
+            p.chunks[i].stage({ mut rows => rows.push(next) })
+        }
+    }
+    true
+}
