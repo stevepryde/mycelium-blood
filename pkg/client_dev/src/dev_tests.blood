@@ -445,3 +445,116 @@ test "Director owns clicks and restores the game menu on each entry from play or
         }
     }
 }
+
+@tag("slow")
+@timeout(ms: 120000)
+test "Director pauses and reports hot traps during setup and unpaused play" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let library = mycelium.loader.fixture(dir,"SYSTEM_TRAP")?
+        for setup in [true,false] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let s = session(.Standalone,setup)?
+            defer s.release()
+            if !setup { assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate }
+            s.handle_host(.SwapLogic {generation:1,dylib_path:library.clone()},{ _,_,_,_,_ => },{ _,_,_ => .None },
+                { _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })
+            let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            let cid = s.session.sim.world.resolve_id("health").get()?
+            assert s.session.sim.world.insert_raw(actor,cid,[44u8,0,0,0])
+            let f = frame()
+            let enter:Vec<mycelium.client.Event> = [key(.Tab),key(.Space)]
+            f.dt_seconds = 0.0
+            if !setup {
+                // Publish the unpaused state on an earlier frame so no input
+                // event can trigger a focus update on the faulting tick.
+                assert s.step_frame(enter,.None,[],f,{ _,_,_,_,_ => assert false })? == .Rendered && s.settle_frame(true)
+                s.outgoing.clear()
+                enter.clear()
+                f = frame()
+            }
+            let before = s.session.sim.world.state_digest()
+            let result = s.step_frame(enter,.None,[],f,{ _,_,_,_,_ => assert false })?
+            assert result == .SkippedOccluded && s.director.mode == .Director
+            assert s.session.sim.world.tick() == 0 && s.session.sim.world.state_digest() == before
+            assert s.outgoing.any({ m => m is .SystemPanicked {rolled_back:true,tick:0,system_slug:"damage",..} })
+            assert s.director.paused && !s.director.error.is_empty()
+            assert s.outgoing.any({ m => m is .DirectorFocus {inner} && inner.paused && inner.tick == 0 })
+            if !setup {
+                // Resume with a system that requests a scene load mid-frame.
+                let next = mycelium.loader.fixture(dir,"LOAD_SCENE")?
+                s.handle_host(.SwapLogic {generation:2,dylib_path:next},{ _,_,_,_,_ => },{ _,_,_ => .None },
+                    { _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })
+                assert s.step_frame([key(.Space)],.None,[],f,{ _,_,_,_,_ => assert false })? == .LoadingGate
+                assert s.session.is_loading() && s.tick() == 1
+            }
+        }
+    }
+}
+
+priv fn move_across_view(i:u64,f:mycelium.api.SystemFrame,ids:mycelium.sim.SystemContext,
+    mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+    let .Some(cid) = v.component_id("world_transform3d") else { return }
+    v.write_pages(cid,{ _,mut bytes =>
+        let x = (f.tick.to_f32()-1.0)*2.5
+        mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(x,0.0,-5.0)}.write_bytes(mut bytes)
+    })
+}
+
+test "Director playback discards earlier GPU hits before the final click in history and tape review" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        for archived in [false,true] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let s = session(.Standalone)?
+            defer s.release()
+            let _ = s.session.sim.apply_module_manifest(mycelium.api.ModuleManifest {
+                systems:[mycelium.api.SystemDescriptor {slug:"move_across_view"}] })?
+            assert s.step_frame([],.None,[],frame(),move_across_view)? == .LoadingGate
+            let actor = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            let cid = s.session.sim.world.resolve_id("world_transform3d").get()?
+            let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+            mycelium.api.WorldTransform3d {}.write_bytes(mut row)
+            assert s.session.sim.world.insert_raw(actor,cid,row)
+            // Leave tick 5 in history. Reaching the live tick exits preview.
+            for _ in 0..6 { s.session.sim.step_tick(move_across_view) }
+            s.toggle()
+            s.scrub_history(1,move_across_view)?
+            s.director.camera = mycelium.render.gpu.Camera3d {}
+            if archived {
+                let dir = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close(move dir)?
+                let tape = mycelium.schema.ReplayTape {name:"move",world_seed:7,tick_hz:60,start_tick:1,
+                    total_ticks:4,inputs:[],checkpoints:[],base_snapshot:.Some("base.json")}
+                let .Some(base) = s.preview else { fail error("missing preview") }
+                std.sys.Fs.write_atomic(dir.join("base.json")?,base.world().checkpoint_json())?
+                let path = dir.join("move.tape.ron")?
+                std.sys.Fs.write_atomic(path,tape.to_ron_pretty()?)?
+                let (player,preview) = mycelium.director.open_tape(s.session.sim,dir.path(),path)?
+                if std.mem.replace(mut s.preview,.Some(move preview)) is .Some(old) { old.release() }
+                s.review = .Some(move player)
+            }
+            s.play_until = 5
+            let pick = mycelium.render.gpu.Pick {entity:.Some(actor),lineage:mycelium.schema.LineageId.DYNAMIC}
+            s.picking = .Some(mycelium.director.Observation {
+                request:mycelium.director.ViewRequest {camera:s.director.camera.clone(),width:320,height:180},
+                frame:mycelium.director.Readback {rgba:[],ids:Vec.filled(320*180,1u32),depth:Vec.filled(320*180,5.0f32),sources:[.Some(pick)]}})
+            cycle(mut s,[key(.Space)])?
+            let f = frame()
+            f.dt_seconds = 4.0/60.0
+            let click = [mycelium.client.Event.MouseButton {button:0,down:true,x:160.0,y:90.0},
+                mycelium.client.Event.MouseButton {button:0,down:false,x:160.0,y:90.0}]
+            assert s.step_frame(click,.None,[],f,move_across_view)? == .Rendered && s.settle_frame(true)
+            assert s.tick() == 5 && s.preview is .Some(p) && p.world().read_raw(actor,cid,mut row)
+            assert mycelium.api.WorldTransform3d.read_bytes(row).local.position.x == 10.0
+            assert s.director.pins.is_empty()
+            assert s.picking.is_none()
+            // The next GPU readback must be able to refill the retired buffers.
+            let depth = Vec.zeroed_u8(320*180*4)
+            let heap = std.perf.heap_allocs()
+            let pixels = s.take_pick_buffer()
+            mycelium.render.gpu.unpack_depth32f_linear(depth,320,180,320*4,s.director.camera,mut pixels.depth)?
+            assert std.perf.heap_allocs() == heap
+        }
+    }
+}

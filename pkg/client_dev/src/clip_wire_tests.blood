@@ -263,3 +263,50 @@ test "clip worker draws resident chunk kits, repairs missing maps and retires de
         assert bridge.render_status().primary.counters.opaque_draws > 0 && bridge.render_status().material_fallbacks == 0
     }
 }
+
+test "capture worker rejects stdout noise before reading a body" {
+    let header = Vec.zeroed_u8(CAPTURE_HEADER_BYTES)
+    let _ = std.slice.copy_bytes(mut header,b"[0] warning\n")
+    assert (try reply_lengths(header)) is .Err(e) && e.kind == .Invalid && e.path == "capture worker stdout corrupted"
+    header.put_u64_le(0,CAPTURE_REPLY_MAGIC)
+    assert (try reply_lengths(header[..header.len()-1])) is .Err(e) && e.kind == .UnexpectedEof
+}
+
+test "capture worker rejects invalid UTF-8 spans and absent motion rows" {
+    let packet = Packet {}
+    let a = mycelium.render.AssetSource.new()
+    let remote = mycelium.render.AssetSource.new()
+    let chunks = Vec.new<mycelium.api.ChunkVisualMesh>()
+    let f = mycelium.render.gpu.Presentation.new()
+    let dst = mycelium.render.gpu.Presentation.new()
+    let request = mycelium.director.ViewRequest {camera:mycelium.render.gpu.Camera3d {},width:48,height:32}
+    let id = mycelium.schema.EntityId.new(3,4).get()?
+    f.actors.push(mycelium.render.gpu.Actor {id,mesh:mycelium.api.Mesh3d {},socket:.Some(0)})
+    f.text_buffer = "🔥"
+    f.texts.push(mycelium.render.gpu.Text {pose:mycelium.api.Transform2d {},style:mycelium.api.Text2d {},start:0,end:4})
+    f.clip_names = "🔥"
+    f.sockets.push(mycelium.render.gpu.Socket {actor:0,value:mycelium.api.BoneAttachment3d {},name:[0,4]})
+    // Mutate one wire field at a time through the encoder, independent of packet offsets.
+    packet.encode(f,request,a)?
+    assert decode_frame(packet.bytes[8..],mut dst,mut remote,mut chunks).is_some()
+    f.texts[0].end = 1
+    packet.encode(f,request,a)?
+    assert decode_frame(packet.bytes[8..],mut dst,mut remote,mut chunks).is_none()
+    f.texts[0].end = 4
+    f.actors[0].motion = .Some(99)
+    packet.encode(f,request,a)?
+    assert decode_frame(packet.bytes[8..],mut dst,mut remote,mut chunks).is_none()
+    f.actors[0].motion = .Some(0)
+    f.motions.push(mycelium.render.gpu.Motion {})
+    f.motions[0].clips[0] = [0,5]
+    packet.encode(f,request,a)?
+    assert decode_frame(packet.bytes[8..],mut dst,mut remote,mut chunks).is_none()
+    f.motions[0].clips[0] = [0,4]
+    f.motions[0].roots[0] = [4,0]
+    packet.encode(f,request,a)?
+    assert decode_frame(packet.bytes[8..],mut dst,mut remote,mut chunks).is_none()
+    f.motions[0].roots[0] = [0,4]
+    f.sockets[0].name = [1,4]
+    packet.encode(f,request,a)?
+    assert decode_frame(packet.bytes[8..],mut dst,mut remote,mut chunks).is_none()
+}

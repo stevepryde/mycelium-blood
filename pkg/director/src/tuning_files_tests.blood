@@ -35,3 +35,80 @@ test "tuner discovery only admits the regular files used by the loose host" {
         }
     }
 }
+
+test "tuning file rediscovery preserves shifted Blood defaults until the manifest changes" {
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        let path = "pkg/game_logic/src/lib.blood"
+        let code = project_path(root,path,true)?
+        let ron = project_path(root,"world/tuning/extra.ron",true)?
+        let first = "// @tune\npub struct First {\n    // @tune(min=0,max=200)\n    pub a: f32 = "
+        let second = " }\n// @tune\npub struct Second {\n    // @tune(min=0,max=200)\n    pub b: f32 = "
+        let start = first.len()+3+second.len()
+        let original = "${first}1.0${second}2.0 }"
+        std.sys.Fs.write_atomic(code,original)?
+        std.sys.Fs.write_atomic(ron,"(c: 3.0)")?
+        let w = mycelium.ecs.World.new(1,60,.Standalone)
+        defer w.release()
+        let manifest = mycelium.api.ModuleManifest { tuner_sources:[
+            mycelium.api.TunerSourceSpan {key:"first.a",path:path.clone(),start:first.len(),end:first.len()+3},
+            mycelium.api.TunerSourceSpan {key:"second.b",path:path.clone(),start,end:start+3},
+        ] }
+        for (slug,name,value) in [("first","a",1.0f32),("second","b",2.0),("third","c",3.0)] {
+            let field = mycelium.schema.FieldDescriptor.new(name.clone(),.F32,0)
+            field.tune = .Some(mycelium.schema.TuneRange {min:0.0,max:200.0,step:1.0,unit:""})
+            let bytes = Vec.zeroed_u8(4)
+            bytes.put_u32_le(0,value.to_bits())
+            manifest.tuners.push(mycelium.schema.Descriptor.new(slug.clone(),4,[field],move bytes))
+        }
+        let _ = w.apply_module_manifest(manifest)?
+        let drawer = TunerDrawer {}
+        drawer.discover(root,mut w)?
+        scrub(mut w,.Director,"first.a",uint(125))?
+        scrub(mut w,.Director,"third.c",uint(9))?
+        drawer.commit_tuners(mut w,.Director)?
+        assert std.sys.Fs.read_text(ron)? == "(c: 9.0)"
+        assert (try drawer.discover(root,mut w)).is_ok()
+        scrub(mut w,.Director,"second.b",uint(8))?
+        drawer.commit_tuners(mut w,.Director)?
+        assert std.sys.Fs.read_text(code)? == "${first}125.0${second}8.0 }"
+
+        // The editor reverted both changes before the next build. A new
+        // installation of the identical manifest must discard our rebasing.
+        std.sys.Fs.write_atomic(code,original)?
+        let _ = w.apply_module_manifest(manifest)?
+        assert (try drawer.discover(root,mut w)).is_ok()
+        scrub(mut w,.Director,"second.b",uint(7))?
+        drawer.commit_tuners(mut w,.Director)?
+        assert std.sys.Fs.read_text(code)? == "${first}1.0${second}7.0 }"
+    }
+}
+
+test "tuner component commits use the new default after a same-length hot swap" {
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        let path = "pkg/game_logic/src/stats.blood"
+        let code = project_path(root,path,true)?
+        let prefix = "// @component\npub struct Stats {\n    // @tune(min=0,max=250)\n    pub hp: u32 = "
+        let hp = mycelium.schema.FieldDescriptor.new("hp",.U32,0)
+        hp.tune = .Some(mycelium.schema.TuneRange {min:0.0,max:250.0,step:1.0,unit:""})
+        let span = mycelium.api.TunerSourceSpan {key:"stats.hp",path,start:prefix.len(),end:prefix.len()+6}
+        let w = mycelium.ecs.World.new(1,60,.Standalone)
+        defer w.release()
+        let drawer = TunerDrawer {}
+        for value in [100u8,200u8] {
+            std.sys.Fs.write_atomic(code,"${prefix}${value}u32 }")?
+            let stats = mycelium.schema.Descriptor.new("stats",4,[hp.clone()],[value,0,0,0])
+            let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {components:[stats],tuner_sources:[span.clone()]})?
+            drawer.discover(root,mut w)?
+        }
+        let actor = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(actor,w.resolve_id("stats").get()?,[25,0,0,0])
+        drawer.present_selection(w,.Some(actor),["stats.hp"])?
+        drawer.adjust(mut w,.Director,0,0.5)?
+        assert (try drawer.commit_tuners(mut w,.Director)).is_ok()
+        assert std.sys.Fs.read_text(code)? == "${prefix}125u32 }"
+    }
+}

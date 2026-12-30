@@ -17,6 +17,14 @@ fn ClipWorker.release(move w:ClipWorker) needs { std.sys.Process } {
         else { c.abort() }
     }
 }
+fn reply_lengths(reply:[u8]) -> (u64,u64) fails { std.sys.IoError } {
+    if reply.len() < CAPTURE_HEADER_BYTES { fail std.sys.io(.UnexpectedEof,"capture worker stopped") }
+    if std.bytes.load_u64_le(reply,0) != CAPTURE_REPLY_MAGIC { fail std.sys.io(.Invalid,"capture worker stdout corrupted") }
+    let n = std.bytes.load_u32_le(reply,8).to_u64()
+    let length = if n == 0 { std.bytes.load_u64_le(reply,56) } else { n }
+    if n > MAX_CAPTURE_ERROR_BYTES || length > MAX_CLIP_PACKET_BYTES { fail std.sys.io(.Invalid,"capture reply too large") }
+    (n,length)
+}
 fn ClipWorker.exchange(mut w:ClipWorker,frame:mycelium.director.CaptureFrame,r:mycelium.director.ViewRequest,
     a:mycelium.render.AssetSource,mut pixels:[u8]) -> mycelium.director.Readback
     needs { std.sys.Process } fails { std.sys.IoError } {
@@ -39,9 +47,7 @@ fn ClipWorker.exchange(mut w:ClipWorker,frame:mycelium.director.CaptureFrame,r:m
     while w.reply.len() < header {
         if c.read_stdout_within(mut w.reply,15000000000)? == 0 { fail std.sys.io(.UnexpectedEof,"capture worker stopped") }
     }
-    let n = std.bytes.load_u32_le(w.reply,0).to_u64()
-    let length = if n == 0 { std.bytes.load_u64_le(w.reply,48) } else { n }
-    if length > MAX_CLIP_PACKET_BYTES { fail std.sys.io(.Invalid,"capture reply too large") }
+    let (n,length) = reply_lengths(w.reply)?
     while w.reply.len() < header+length {
         if c.read_stdout_within(mut w.reply,15000000000)? == 0 { fail std.sys.io(.UnexpectedEof,"capture readback") }
     }
@@ -56,10 +62,10 @@ fn ClipWorker.exchange(mut w:ClipWorker,frame:mycelium.director.CaptureFrame,r:m
     }
     let old = std.mem.replace(mut w.child,.Some(move c))
     if move old is .Some(previous) { previous.abort() }
-    let ms = std.f64.from_bits(std.bytes.load_u64_le(w.reply,40))
-    result.telemetry = .Some(mycelium.director.GpuTelemetry {draws:std.bytes.load_u32_le(w.reply,4),frame:std.bytes.load_u64_le(w.reply,8),
-        triangles:std.bytes.load_u64_le(w.reply,16),instances:std.bytes.load_u64_le(w.reply,24),
-        chunks:std.bytes.load_u64_le(w.reply,32),gpu_ms:if ms < 0.0 { .None } else { .Some(ms) }})
+    let ms = std.f64.from_bits(std.bytes.load_u64_le(w.reply,48))
+    result.telemetry = .Some(mycelium.director.GpuTelemetry {draws:std.bytes.load_u32_le(w.reply,12),frame:std.bytes.load_u64_le(w.reply,16),
+        triangles:std.bytes.load_u64_le(w.reply,24),instances:std.bytes.load_u64_le(w.reply,32),
+        chunks:std.bytes.load_u64_le(w.reply,40),gpu_ms:if ms < 0.0 { .None } else { .Some(ms) }})
     move result
 }
 fn ClipWorker.render(mut w:ClipWorker,frame:mycelium.director.CaptureFrame,r:mycelium.director.ViewRequest,

@@ -15,6 +15,7 @@ pub linear struct DevSession {
     priv load_blocker:Option<(mycelium.schema.AssetId,mycelium.render.gpu.UploadKind,u64)> = .None,
     pub ticket: str = "", priv capture_enabled:bool = true, pub outgoing: Vec<mycelium.protocol.GameMessage> = [],
     pub picking: Option<mycelium.director.Observation> = .None,
+    priv pick_scratch:Option<mycelium.director.Readback> = .None,
     priv jobs:Option<std.sync.Sink<Experiment>> = .None, priv completed:std.sync.Channel<Completion>, priv results:std.sync.Sink<Completion>,
     priv batches:Vec<Batch> = [], priv observations:Vec<PendingView> = [],
     priv instructions:Vec<PendingInstruction> = [],
@@ -299,12 +300,13 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
     s.events.clear()
     let old_pose = s.director.camera.pose
     let old_fov = s.director.camera.lens.fov_y_degrees
+    let refresh_hover = s.picking.is_some() || s.playing_back
     if s.playing_back && (try s.play_history(frame.dt_seconds,run)) is .Err(e) {
         s.playing_back = false
         s.director.editor.error = e.message.clone()
     }
-    // A new readback can change the target under a stationary pointer.
-    if s.director.mode != .Playing && s.picking.is_some() && !s.pointer_held && !s.scrubbing && !s.director.flight.look && !s.hud.over {
+    // After a seek, a stationary pointer needs a ray against the new preview.
+    if s.director.mode != .Playing && refresh_hover && !s.pointer_held && !s.scrubbing && !s.director.flight.look && !s.hud.over {
         s.update_hover(s.director.cursor.x,s.director.cursor.y)
     }
     for e in events {
@@ -361,6 +363,7 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
 pub fn DevSession.report_rollback(mut s:DevSession,start:u64) {
     if !s.session.sim.faulted { return }
     s.session.sim.faulted = false
+    if s.director.mode != .Playing { s.focus_dirty = true }
     for msg in s.outgoing[start..] {
         if msg is .SystemPanicked { message,.. } { s.director.error = message.clone(); return }
     }
@@ -398,6 +401,25 @@ priv fn present_game(mut session:mycelium.client.Session,loader:mycelium.loader.
         .None,.None,mycelium.client.PresentOptions {recover_visuals:true})?
 }
 
+// Every tick, including a zero-dt setup tick, must run the current generation.
+// Leave a rollback for step_with_capture to report before returning to the host.
+priv fn advance_dev(mut session:mycelium.client.Session,mut loader:mycelium.loader.LogicLoader,
+    mut outgoing:Vec<mycelium.protocol.GameMessage>,mut d:mycelium.director.Director,dt:f64,
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    failure:str) -> bool needs { mycelium.loader.Native } fails { mycelium.director.Error } {
+    let result = try session.advance_frame(dt,{ i,f,ids,mut v,mut q =>
+        if loader.is_loaded() {
+            if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
+        } else { run(i,f,ids,mut v,mut q) }
+    })
+    if session.sim.faulted {
+        if d.mode == .Director { d.paused = true }
+        return false
+    }
+    if result.is_err() { fail error(failure.clone()) }
+    true
+}
+
 priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.LogicLoader,mut outgoing:Vec<mycelium.protocol.GameMessage>,mut d: mycelium.director.Director,
     mut preview: Option<mycelium.director.HistoryPreview>,mut history: mycelium.render.gpu.Presentation,
     events: [mycelium.client.Event],pad: Option<view sgl.input.Gamepad>,chunks: [mycelium.api.ChunkVisualMesh],
@@ -408,33 +430,24 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
     if !interactive {
         let active_pad: Option<view sgl.input.Gamepad> = if d.mode == .Playing && !d.locked { pad } else { .None }
         session.apply_events(events,active_pad,frame.dt_seconds)
+    } else {
+        d.fly(dt.to_f32(),session.sim.world.chunk_size())
+        if !d.paused && !network && d.mode != .HistoryPreview {
+            if !advance_dev(mut session,mut loader,mut outgoing,mut d,frame.dt_seconds,run,"director tick failed")? { return .SkippedOccluded }
+        }
+    }
+    // A load requested during a Director tick joins the same setup and
+    // presentation path as a load already in progress at frame start.
+    if !interactive || (session.is_loading() && preview.is_none()) {
         if !network {
-            let step = try session.advance_frame(frame.dt_seconds,{ i,f,ids,mut v,mut q =>
-                if loader.is_loaded() {
-                    if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
-                } else { run(i,f,ids,mut v,mut q) }
-            })
-            if session.sim.faulted { return .SkippedOccluded }
-            if step.is_err() { fail error("client tick failed") }
+            let step_dt = if session.is_loading() { 0.0 } else { frame.dt_seconds }
+            let failure = if interactive { "director load tick failed" } else { "client tick failed" }
+            if !advance_dev(mut session,mut loader,mut outgoing,mut d,step_dt,run,failure)? { return .SkippedOccluded }
         }
         let outcome = try present_game(mut session,loader,chunks,frame,generate)
-        d.camera = session.presentation.primary.clone()
+        if !interactive { d.camera = session.presentation.primary.clone() }
         if outcome is .Ok(value) { return value }
-        fail error("client frame failed")
-    }
-    d.fly(dt.to_f32(),session.sim.world.chunk_size())
-    if !d.paused && !network && d.mode != .HistoryPreview {
-        let result = try session.advance_frame(frame.dt_seconds,{ i,f,ids,mut v,mut q =>
-            if loader.is_loaded() {
-                if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
-            } else { run(i,f,ids,mut v,mut q) }
-        })
-        if session.sim.faulted { return .SkippedOccluded }
-        if result.is_err() { fail error("director tick failed") }
-    }
-    if session.is_loading() && preview.is_none() {
-        session.advance_frame(0.0,run) ?? fail error("director load tick failed")
-        return present_game(mut session,loader,chunks,frame,generate) ?? fail error("director load failed")
+        fail error(if interactive { "director load failed" } else { "client frame failed" })
     }
     // Native hover indexes the ID and depth capture in backing pixels.
     // Keep this Director view at 1x even on a scaled gameplay display.
@@ -460,6 +473,12 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
         if (try mycelium.client.draw_residents(mut session.bridge,session.presentation,session.assets,session.sim,chunks,render,false)).is_err() { fail error("director render failed") }
     }
     .Rendered
+}
+
+/// The native host refills these buffers after the next GPU submission.
+pub fn DevSession.take_pick_buffer(mut s:DevSession) -> mycelium.director.Readback {
+    if s.picking.take() is .Some(previous) { return move previous.frame }
+    s.pick_scratch.take() ?? mycelium.director.Readback {rgba:[]}
 }
 
 /// The host feeds the last completed ID/depth/normal copy, paired with the

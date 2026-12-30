@@ -308,6 +308,13 @@ fn Packet.encode(mut p:Packet,f:mycelium.render.gpu.Presentation,r:mycelium.dire
     p.bytes.put_u64_le(0,size)
 }
 
+priv fn read_span(mut b:std.bytes.Reader,text:str) -> Option<[u64;2]> {
+    let start = b.u64_le()?
+    let end = b.u64_le()?
+    if start > end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) { return .None }
+    .Some([start,end])
+}
+
 pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycelium.render.AssetSource,
     mut chunks:Vec<mycelium.api.ChunkVisualMesh>) -> Option<DecodedFrame> {
     let b = std.bytes.Reader.new(data)
@@ -380,7 +387,8 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
         let anchor:Option<mycelium.api.HudAnchor2d> = if b.u8()? == 1 { .Some(mycelium.api.HudAnchor2d.read_bytes(b.take(mycelium.api.HudAnchor2d.ROW_SIZE)?)) } else { .None }
         let pose = mycelium.api.Transform2d.read_bytes(b.take(mycelium.api.Transform2d.ROW_SIZE)?)
         let style = mycelium.api.Text2d.read_bytes(b.take(mycelium.api.Text2d.ROW_SIZE)?)
-        f.texts.push(mycelium.render.gpu.Text {pose,anchor,style,start:b.u64_le()?,end:b.u64_le()?})
+        let span = read_span(mut b,f.text_buffer)?
+        f.texts.push(mycelium.render.gpu.Text {pose,anchor,style,start:span[0],end:span[1]})
     }
     f.paused = b.u8()? == 1
     std.text.clear(mut f.clip_names)
@@ -390,16 +398,19 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
     for _ in 0..b.u64_le()? {
         let state = mycelium.api.AnimationState3d.read_bytes(b.take(mycelium.api.AnimationState3d.ROW_SIZE)?)
         let motion = mycelium.render.gpu.Motion {state}
-        for span in mut motion.clips { span = [b.u64_le()?,b.u64_le()?] }
-        for span in mut motion.roots { span = [b.u64_le()?,b.u64_le()?] }
+        for span in mut motion.clips { span = read_span(mut b,f.clip_names)? }
+        for span in mut motion.roots { span = read_span(mut b,f.clip_names)? }
         motion.bones = mycelium.api.BonePose3d.read_bytes(b.take(mycelium.api.BonePose3d.ROW_SIZE)?)
         f.motions.push(motion)
+    }
+    for actor in f.actors {
+        if actor.motion is .Some(index) && index >= f.motions.len() { return .None }
     }
     f.sockets.clear()
     for i in 0..b.u64_le()? {
         let actor = b.u64_le()?
-        let name = [b.u64_le()?,b.u64_le()?]
-        if actor >= f.actors.len() || f.actors[actor].socket != .Some(i) || name[0] > name[1] || name[1] > names { return .None }
+        let name = read_span(mut b,f.clip_names)?
+        if actor >= f.actors.len() || f.actors[actor].socket != .Some(i) { return .None }
         let value = mycelium.api.BoneAttachment3d.read_bytes(b.take(mycelium.api.BoneAttachment3d.ROW_SIZE)?)
         f.sockets.push(mycelium.render.gpu.Socket {actor,value,name})
     }
@@ -428,9 +439,12 @@ pub fn decode_frame(data:[u8],mut f:mycelium.render.gpu.Presentation,mut a:mycel
     .Some(DecodedFrame {size,still,frame_time_ms,elapsed_seconds,reset})
 }
 
+pub const CAPTURE_REPLY_MAGIC:u64 = 0x50494c434543594d // MYCECLIP, little endian
+pub const CAPTURE_HEADER_BYTES:u64 = 64
+pub const MAX_CAPTURE_ERROR_BYTES:u64 = 65536
+
 // A still returns a full source table, including holes. GPU IDs are one-based
 // indices into this exact table, even if a different scene is already active.
-pub const CAPTURE_HEADER_BYTES:u64 = 56
 pub fn encode_still(mut data:Vec<u8>,frame:mycelium.director.Readback,size:[u32;2]) fails { std.sys.IoError } {
     let n = size[0].to_u64()*size[1].to_u64()
     if n > MAX_CLIP_PACKET_BYTES/24 || frame.rgba.len() != n*4 || frame.ids.len() != n ||

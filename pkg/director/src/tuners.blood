@@ -7,6 +7,7 @@ pub struct TunerSource {
 }
 struct ResourceBaseline { key:str, path:str, kind:mycelium.schema.FieldKind, bytes:Vec<u8> }
 pub struct TunerDrawer {
+    manifest_identity:Option<(u64,[u8;32])> = .None,
     baselines:Vec<ResourceBaseline> = [],
     pub root:str = ".",
     selected:Option<mycelium.schema.EntityId> = .None, requested:Vec<str> = [], pending:Vec<ComponentEdit> = [],
@@ -125,7 +126,10 @@ pub fn TunerDrawer.commit_tuners(mut drawer: TunerDrawer, mut w: mycelium.ecs.Wo
     // A watcher can report duplicate or moved sources while the panel is
     // open. Recheck ownership at Commit without replacing pending baselines
     // or the byte spans adjusted by earlier writes in this generation.
-    let current = if drawer.sources.any({ src => src.managed }) { drawer.owners(drawer.root,w)? } else { [] }
+    let current = if drawer.sources.any({ src => src.managed }) {
+        let (owners,_) = drawer.owners(drawer.root,w)?
+        move owners
+    } else { [] }
     for n in 0..items.len() {
         let item = items[n]
         let key = "${item.target}.${item.field}"
@@ -181,7 +185,11 @@ pub fn TunerDrawer.commit_tuners(mut drawer: TunerDrawer, mut w: mycelium.ecs.Wo
     for i in 0..stages.len() {
         let st = stages[i]
         if (read(st.path) ?? "") != st.before || (!st.edits.is_empty() && (try write(st.path,st.after)).is_err()) {
-            for prev in stages[..i] { if !prev.edits.is_empty() { write(prev.path,prev.before)? } }
+            let incomplete = false
+            for prev in stages[..i] {
+                if !prev.edits.is_empty() && (try write(prev.path,prev.before)).is_err() { incomplete = true }
+            }
+            if incomplete { fail invalid("could not replace ${st.path} (rollback incomplete)") }
             fail invalid("could not replace ${st.path}")
         }
     }
@@ -328,11 +336,20 @@ pub fn TunerDrawer.revert_tuners(mut drawer:TunerDrawer,mut w:mycelium.ecs.World
     drawer.refresh(mut w,true)?
     drawer.revert_components(mut w)?
 }
-priv fn TunerDrawer.owners(drawer:TunerDrawer,root:str,w:mycelium.ecs.World) -> Vec<TunerSource> needs { std.sys.Fs } fails { Error } {
+priv fn TunerDrawer.owners(drawer:TunerDrawer,root:str,w:mycelium.ecs.World)
+    -> (Vec<TunerSource>,(u64,[u8;32])) needs { std.sys.Fs } fails { Error } {
     let sources = Vec.new<TunerSource>()
     for src in drawer.sources { if !src.managed { sources.push(src.clone()) } }
+    // File events can precede a rebuild. Reuse rebased spans and defaults
+    // only within the same installation, even if a rebuild reverts the file.
     let manifest = w.manifest()
+    let identity = (w.manifest_revision(),std.hash.blake3(manifest.to_json().encode()))
+    let reuse = drawer.root == root && drawer.manifest_identity == .Some(identity)
     for src in manifest.tuner_sources {
+        if reuse && drawer.sources.find({ old => old.managed && old.key == src.key && old.path == src.path }) is .Some(old) {
+            sources.push(move old)
+            continue
+        }
         let source = TunerSource { managed:true,key:src.key.clone(),path:src.path.clone(),literal:.Some((src.start,src.end)) }
         // Instance values may be authored overrides, independent of the literal
         // in the component declaration. Commit checks the declaration default.
@@ -364,11 +381,12 @@ priv fn TunerDrawer.owners(drawer:TunerDrawer,root:str,w:mycelium.ecs.World) -> 
             }
         }
     }
-    move sources
+    (move sources,identity)
 }
 
 pub fn TunerDrawer.discover(mut drawer:TunerDrawer,root:str,mut w:mycelium.ecs.World) needs { std.sys.Fs } fails { Error } {
-    let sources = drawer.owners(root,w)?
+    let (sources,identity) = drawer.owners(root,w)?
+    drawer.manifest_identity = .Some(identity)
     drawer.root = root.clone()
     drawer.sources = move sources
     drawer.refresh(mut w,false)?
