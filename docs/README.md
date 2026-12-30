@@ -12,7 +12,7 @@ Use the engine checkout matching the game. Paths below are relative to the **gam
 
 ## Bootstrap
 
-From the engine root with Blood 0.0.27, build a CLI you can invoke from a game. `blood run` also works for one-off commands in the engine checkout.
+From the engine root with Blood 0.0.28, build a CLI you can invoke from a game. `blood run` also works for one-off commands in the engine checkout.
 
 ```sh
 blood run myce.main -- help
@@ -28,7 +28,7 @@ myce status
 
 For native GPU builds (including headless), web builds and custom shaders, point `SGL_BLOOD_DIR` at a Git checkout of `sgl-blood` containing the locked commit, or set `BLOOD_CC` to its `scripts/sgl-cc`. Fetch missing commits there with `git fetch origin main`. Mycelium extracts the pinned tools under `out/game-tools/` in that checkout without switching branches.
 
-Follow the [pinned SGL setup](https://github.com/stevepryde/sgl-blood/blob/b482149295f80a50afc27d33b1659309e45429a3/docs/getting-started.md#2-slang-shaders) for Python 3.9+, platform tools and Slang 2026.24.2. Keep the complete SDK at `$SGL_BLOOD_DIR/.local/slang` or set `SGL_SLANG_ROOT` to its absolute path. The asset importer uses the SDK to compile [custom callbacks](gameplay-api.md#water-shaders-and-procedural-models) for both native and web.
+Follow the [pinned SGL setup](https://github.com/stevepryde/sgl-blood/blob/e460795313ac43e985d1e57f69a219c8f932b53a/docs/getting-started.md#2-slang-shaders) for Python 3.9+, platform tools and Slang 2026.24.2. Keep the complete SDK at `$SGL_BLOOD_DIR/.local/slang` or set `SGL_SLANG_ROOT` to its absolute path. The asset importer uses the SDK to compile [custom callbacks](gameplay-api.md#water-shaders-and-procedural-models) for both native and web.
 
 Use `myce dev` from the game to attach and launch standalone. Read the reported URL, especially after a port override.
 
@@ -83,7 +83,7 @@ Use `blood --json check` for structured diagnostics, `blood test --skip-tag slow
 
 ## Updating an existing game
 
-This engine uses Blood 0.0.27, logic ABI 5 and gameplay protocol 4. ABI 5 adds spatial queries and the replicated `hud_anchor2d` row. Regenerate with `myce gen` and update shell callbacks to bind the spatial service. Rebuild clients, server and hot modules together. To update an older scaffold, create a fresh sibling project with the same template and dependency mode. Use its workspace entries, matching engine and SGL revisions, shell packages and hot adapter as the reference. Keep game-specific callbacks and content. For a local snapshot, refresh the engine packages too.
+This engine uses Blood 0.0.28, logic ABI 5 and gameplay protocol 4. ABI 5 adds spatial queries and the replicated `hud_anchor2d` row. Regenerate with `myce gen` and update shell callbacks to bind the spatial service. Rebuild clients, server and hot modules together. To update an older scaffold, create a fresh sibling project with the same template and dependency mode. Use its workspace entries, matching engine and SGL revisions, shell packages and hot adapter as the reference. Keep game-specific callbacks and content. For a local snapshot, refresh the engine packages too.
 
 For a Git dependency, grant each shared transitive package once in `workspace.blood` and refresh both web shells. The shells own the raw audio buffer. Run `blood pkg lock` to resolve the new package graph and commit the lock. Migrate fixed gameplay buffers to [typed component access](gameplay-api.md#typed-component-access) so future layout changes need no manual edits. Custom low-level codecs must account for the changed layouts of `Mover3d`, `BonePose3d`, `AnimationState3d` and `Ocean3d`. Update [animation layers](gameplay-api.md#layered-animation) in prefabs and gameplay. Recheck recorded actions before replacing old state digests, since the new rows change them.
 

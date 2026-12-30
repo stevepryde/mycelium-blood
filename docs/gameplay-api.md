@@ -1,4 +1,4 @@
-# Gameplay in Blood 0.0.27
+# Gameplay in Blood 0.0.28
 
 ## Simulation tests and host integration
 
