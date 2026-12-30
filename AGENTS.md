@@ -4,6 +4,57 @@ Mycelium Engine for Blood is an AI-first game engine written in [Blood `0.0.28`]
 
 Never assume a person writes Blood/RON/Slang by hand or performs authoring steps in a traditional GUI editor. Every build, hot-reload, spatial inspection, visual/audio capture, automated QA audit, simulation fork, playtest, and release export must be deterministic and drivable programmatically by agents.
 
+## Hard rule — never let experiments drive the design
+
+**Never let experiments drive the design.** Before experimenting, state the
+required behavior, the underlying model, the invariants it must preserve and
+the simplest architecture that satisfies them. Start from first principles
+and established practice. For a port, trace the reference implementation
+end to end and explain any deliberate departure.
+
+Use experiments to isolate a defect, falsify a hypothesis or verify a
+design. State the prediction and an independent way to tell if it is wrong.
+If the evidence contradicts the model, stop patching. Revisit the assumptions
+and design before changing the implementation. Never accumulate special cases,
+tuned constants or extra passes because individual experiments looked better.
+
+Before shipping, review the whole path again from first principles. Remove
+experimental machinery and any complexity that the design cannot justify.
+Verify the result on isolated cases and the real workload, including cases
+outside the original failure.
+
+### First-principles architecture & review workflow
+
+For non-trivial rendering, ECS, physics, worldgen, netcode, or subsystem changes,
+pair the `coordinator` workflow with distinct architect/reviewer and implementer
+roles when multi-model delegation is available:
+
+1. **Coordinator (Neon)** owns requirements, scope, contract gates, end-to-end
+   verification, and integration. Apply small, already-specified drop-in fixes
+   directly rather than adding an extra delegation hop; delegate substantial or
+   multi-file implementation work. **Pass the architect's exact, verbatim
+   findings, contracts, and review blockers directly to the implementer (and
+   record them verbatim in GitHub issues when filed) — never paraphrase,
+   summarize, or substitute simplified formulas during handover.** Add only
+   repo/verification commands, existing test invariants, and settled user
+   decisions alongside the verbatim architect text.
+2. **Principal Architect & Adversarial Reviewer (Carbon, `thought_level: "high"`)**:
+   - *Design gate (before coding):* trace the reference implementation and
+     current path from first principles, state the mathematical model and
+     invariants, and produce a concrete contract.
+   - *Adversarial review (fresh context after coding, plus delta re-reviews):*
+     actively try to break the change — probe invariants, coordinate/precision
+     edge cases, boundary clamping, hot-loop CPU/GPU allocations, native vs
+     `wasm32`/WebGPU parity, linear ownership/error paths, and regression test
+     falsifiability (confirm new tests would actually fail without the fix) —
+     until verdict is `APPROVE`.
+3. **Implementer (Astra, `reasoningEffort: "high"`, or whichever model
+   implements)** reads the full GitHub issue (when present) and the architect's
+   verbatim contract directly, implements against it, and runs the required
+   Blood check, lint, budget, and test suites. On any unexpected failure, stop
+   and report the exact measurement instead of weakening assertions or
+   improvising patches; return to the architect to revisit the model.
+
 ## Non-Negotiable Invariants
 
 1. **100% Blood + RON + Slang (`D-1`):** Game shaders are `.slang` callbacks compiled by the pinned SGL tools (`D-48`). There is no embedded scripting language. All gameplay logic, procedural generation, and custom playtest probes are pure Blood (`caps: []`, no `ffi`) inside a game's `pkg/game_logic`. Authored data files use `.ron` (parsed by `mycelium.ron`) for parity with Rust Mycelium; `world.annotations.json`, `.mcp.json`, and MCP/control-channel wire messages use JSON (`std.json`).
