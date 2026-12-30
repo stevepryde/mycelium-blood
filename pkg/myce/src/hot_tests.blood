@@ -294,6 +294,42 @@ test "warmed dispatch spatial queries cross a chunk seam in static and hot syste
     }
 }
 
+fn setup_actor(mut w:mycelium.ecs.World,actor:mycelium.schema.ComponentId) -> mycelium.schema.EntityId {
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.insert_raw(e,actor,[100,0,0,0])
+    let _ = w.intern_symbol("a long symbol from the host arena")
+    let _ = w.alloc_blob([71u8;128])
+    w.set_action(1,mycelium.ecs.Action { hash:7,held:true,value:0.5 })
+    e
+}
+
+@timeout(ms: 90000)
+test "warmed dispatch survives more traps than the native hot slot table holds" {
+    provide { mycelium.loader.Native, mycelium.api.EmptySpatial } {
+        let header = mycelium.api.LogicModuleHeader.for_compiler(VERSION)
+        let loader = mycelium.loader.LogicLoader.new(header)
+        defer loader.release()
+        let w = mycelium.ecs.World.with_header(1,60,.Standalone,header)
+        defer w.release()
+        let _ = loader.swap_and_migrate(mut w,1,LIBRARY)?
+        let trap_frame = mycelium.api.SystemFrame { tick:13,fixed_dt:0.01,chunk_size:64.0,phase:.Gameplay,
+            role:.Standalone,system_index:2,lane:0 }
+        // Exceed the native runtime's fixed 65,536-slot table in one generation.
+        w.visit({ mut v,mut q =>
+            for _ in 0..66_000 {
+                assert loader.run_system(2,trap_frame,mut v,mut q) == .Trapped
+                assert loader.last_fault().is_some()
+            }
+        })
+        let actor = w.resolve_id("sample_actor").get()?
+        let e = setup_actor(mut w,actor)
+        let ok_frame = mycelium.api.SystemFrame { tick:1,system_index:1,..trap_frame }
+        w.visit({ mut v,mut q => assert loader.run_system(1,ok_frame,mut v,mut q) == .Ok })
+        let row = [0u8;4]
+        assert w.read_raw(e,actor,mut row) && row[0] == 101
+    }
+}
+
 test "static and native hot reads preserve sentinels and warmed dispatch allocates nothing" {
     provide { mycelium.loader.Native, mycelium.api.EmptySpatial } {
         let header = mycelium.api.LogicModuleHeader.for_compiler(VERSION)
@@ -305,11 +341,7 @@ test "static and native hot reads preserve sentinels and warmed dispatch allocat
         let actor = w.resolve_id("sample_actor").get()?
         let exhausted = w.resolve_id("exhausted").get()?
         let marker:[u8;0] = []
-        let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
-        assert w.insert_raw(e,actor,[100,0,0,0])
-        let _ = w.intern_symbol("a long symbol from the host arena")
-        let _ = w.alloc_blob([71u8;128])
-        w.set_action(1,mycelium.ecs.Action { hash:7,held:true,value:0.5 })
+        let e = setup_actor(mut w,actor)
         for i in 0u64..2 {
             for tick in 0u64..12 {
                 let f = mycelium.api.SystemFrame { tick,fixed_dt:0.01,chunk_size:64.0,phase:.Gameplay,
@@ -340,7 +372,7 @@ test "static and native hot reads preserve sentinels and warmed dispatch allocat
         }
         let trap_frame = mycelium.api.SystemFrame { tick:13,fixed_dt:0.01,chunk_size:64.0,phase:.Gameplay,
             role:.Standalone,system_index:2,lane:0 }
-        w.visit({ mut v,mut q => assert loader.run_system(2,trap_frame,mut v,mut q) != .Ok })
+        w.visit({ mut v,mut q => assert loader.run_system(2,trap_frame,mut v,mut q) == .Trapped })
         for k in 0u64..2 {
             let ok_frame = mycelium.api.SystemFrame { tick:if k == 0 { 1 } else { 14 },fixed_dt:0.01,chunk_size:64.0,phase:.Gameplay,
                 role:.Standalone,system_index:1,lane:0 }

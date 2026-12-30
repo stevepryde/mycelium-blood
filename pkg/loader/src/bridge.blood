@@ -2,7 +2,7 @@
 namespace mycelium.loader
 
 struct HostBridge {
-    probe: bool = false, presentation: bool = false,
+    probe: bool = false,
     outcome: Option<mycelium.api.ProbeOutcome> = .None,
 }
 fn reply(s: mycelium.api.AbiStatus) -> mycelium.api.AbiHostResult {
@@ -37,68 +37,23 @@ fn outcome_from_json(data: [u8]) -> Option<mycelium.api.ProbeOutcome> {
     .Some(mycelium.api.ProbeOutcome { passed, ticks_run: ticks, message, metrics })
 }
 
-// Presentation reads whole pages, but SystemView exposes writable runs of
-// local entities only. Match the runs by entity, preserving read-page offsets.
-fn write_local(mut v: mycelium.ecs.SystemView, id: mycelium.schema.ComponentId, page: u64,
-    src: [u8], mut runs: Vec<(mycelium.schema.EntityId, u64)>) -> mycelium.api.AbiHostResult {
-    runs.clear()
-    let i: u64 = 0
+fn read_page(v: mycelium.ecs.SystemView, id: mycelium.schema.ComponentId, page: u64,
+    mut dst: [u8]) -> mycelium.api.AbiHostResult {
     let r = reply(.OutOfBounds)
+    let i: u64 = 0
     v.read_pages(id, { entities, rows =>
         if i == page {
-            if rows.len() != src.len() { r = reply(.BadArg) }
-            else {
-                r = reply(.Ok)
-                for j in 0..entities.len() {
-                    if entities[j].is_local() && (j == 0 || !entities[j-1].is_local()) {
-                        runs.push((entities[j], j * (rows.len() / entities.len())))
-                    }
-                }
+            let n = entities.len()
+            r = sized(n * 8 + rows.len(), dst.len())
+            r.value0 = n
+            if n > 0 { r.value1 = rows.len() / n }
+            if r.status == .Ok {
+                for j in 0..n { std.bytes.store_u64_le_slice(mut dst, j * 8, entities[j].raw()) }
+                let _ = std.slice.copy_bytes(mut dst[n * 8..], rows)
             }
         }
         i += 1
     })
-    if runs.is_empty() { return r }
-    let next: u64 = 0
-    v.write_pages(id, { entities, mut rows =>
-        if next < runs.len() && entities[0] == runs[next].0 {
-            let offset = runs[next].1
-            let _ = std.slice.copy_bytes(mut rows, src[offset..offset + rows.len()])
-            next += 1
-        }
-    })
-    if v.write_faulted() { return reply(.BadArg) }
-    r
-}
-
-fn pages(mut v: mycelium.ecs.SystemView, id: mycelium.schema.ComponentId, page: u64,
-    write: bool, src: [u8], mut dst: [u8]) -> mycelium.api.AbiHostResult {
-    let r = reply(.OutOfBounds)
-    let i: u64 = 0
-    if write {
-        v.write_pages(id, { _, mut rows =>
-            if i == page {
-                if rows.len() != src.len() { r = reply(.BadArg) }
-                else { let _ = std.slice.copy_bytes(mut rows, src); r = reply(.Ok) }
-            }
-            i += 1
-        })
-        if v.write_faulted() { return reply(.BadArg) }
-    } else {
-        v.read_pages(id, { entities, rows =>
-            if i == page {
-                let n = entities.len()
-                r = sized(n * 8 + rows.len(), dst.len())
-                r.value0 = n
-                if n > 0 { r.value1 = rows.len() / n }
-                if r.status == .Ok {
-                    for j in 0..n { std.bytes.store_u64_le_slice(mut dst, j * 8, entities[j].raw()) }
-                    let _ = std.slice.copy_bytes(mut dst[n * 8..], rows)
-                }
-            }
-            i += 1
-        })
-    }
     r
 }
 
@@ -136,8 +91,8 @@ fn HostBridge.call(mut bridge: HostBridge, mut reg: Registration, mut v: myceliu
         .ReadPages | .WritePages => {
             if a >= 65535 { return reply(.BadArg) }
             let id = mycelium.schema.ComponentId { value: a.to_u16() }
-            if bridge.presentation && op == .WritePages { return write_local(mut v, id, b, src, mut reg.local_runs) }
-            return pages(mut v, id, b, op == .WritePages, src, mut dst)
+            if op == .WritePages { return reply(v.write_page_at(id, b, src)) }
+            return read_page(v, id, b, mut dst)
         },
         .ReadEvents | .ReadIntents => {
             let r = reply(.OutOfBounds)

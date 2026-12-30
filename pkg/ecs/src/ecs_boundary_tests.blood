@@ -605,3 +605,43 @@ test "checkpoint replaces a populated arena without invalidating another snapsho
         assert v.resolve_asset_path(mycelium.schema.AssetId.from_path("unrelated")) == .Some("unrelated")
     })
 }
+
+test "single page writes detach only the target and restore rejected rows across archetypes" {
+    let w = World.new(1, 60, .Server)
+    defer w.release()
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {
+        components: [mycelium.schema.Descriptor.new("health", 4,
+            [mycelium.schema.FieldDescriptor.new("hp", .F32, 0)], [0u8, 0, 0, 0])],
+    })?
+    let id = w.resolve_id("health").get()?
+    let flag = w.resolve_id("gameplay_pause").get()?
+    let first = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let second = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let one = [0u8, 0, 128, 63]
+    let two = [0u8, 0, 0, 64]
+    assert w.insert_raw(first, id, one)
+    assert w.insert_raw(second, flag, [0u8])
+    assert w.insert_raw(second, id, two)
+    let table = w.header(second).get()?.location.archetype_id.to_u64()
+    let col = w.state.storage.tables[table].layout.column_index(id).get()?
+    let stamp = w.state.storage.tables[table].dirty_tick(0, col)
+    roll(mut w)
+    let snap = w.snapshot()
+    defer snap.release()
+    w.trace.enabled = true
+    w.visit({ mut v, _ =>
+        assert v.write_page_at(id, 1, [1u8]) == .BadArg
+        assert v.write_page_at(id, 2, one) == .OutOfBounds
+        assert v.write_page_at(id, 0, two) == .Ok
+        assert v.write_page_at(id, 0, one) == .Ok
+        assert v.write_page_at(id, 1, [0u8, 0, 192, 127]) == .BadArg
+    })
+    let row = [0u8; 4]
+    assert w.read_raw(second, id, mut row) && row == two
+    assert w.state.storage.tables[table].dirty_tick(0, col) == stamp
+    lease(w.host, { mut p => assert p.pages.refcount(w.state.storage.tables[table].pages[0]) == 2 })
+    let edits = w.trace.query(TraceFilter { kind: .Some(.ComponentMutated) })
+    assert edits.len() == 2 && edits[0].entity == .Some(first) && edits[1].entity == .Some(first)
+    assert std.bytes.eq(edits[0].old_bytes, one) && std.bytes.eq(edits[0].new_bytes, two)
+    assert std.bytes.eq(edits[1].old_bytes, two) && std.bytes.eq(edits[1].new_bytes, one)
+}

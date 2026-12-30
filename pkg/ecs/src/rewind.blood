@@ -130,6 +130,7 @@ pub fn RewindRing.trim_before(mut r: RewindRing, tick: u64) {
         r.first = (r.first + drop) % r.inputs.len()
         r.start += drop
         r.count -= drop
+        if r.count == 0 { r.first = 0 }
     }
 }
 fn RewindRing.invalidate(mut r: RewindRing, tick: u64) {
@@ -144,11 +145,13 @@ pub fn RewindRing.record_keyframe(mut r: RewindRing, w: World) { r.store_frame(w
 priv fn RewindRing.store_frame(mut r: RewindRing, w: World, checkpoint: bool) {
     // A periodic frame can immediately follow an explicit edit at this tick.
     // Preserve the fact that inputs alone cannot reproduce that boundary.
+    if w.tick() < std.u64.MAX { r.invalidate(w.tick() + 1) }
     let boundary = checkpoint || (!r.frames.is_empty() && r.frames[r.frames.len()-1].tick() == w.tick() &&
         r.frames[r.frames.len()-1].checkpoint)
     r.invalidate(w.tick())
     if w.tick() < r.start { r.count = 0 }
     else { r.count = std.num.min(r.count, w.tick() - r.start + 1) }
+    if r.count == 0 { r.first = 0 }
     r.head = w.tick()
     let state = w.state.snapshot_into(r.spare.try_pop())
     lease(w.host, { mut p => state.references(mut p, true) })
@@ -168,11 +171,16 @@ fn RewindRing.begin_input(mut r: RewindRing, tick: u64) -> u64 {
         r.start = tick
         r.count = 0
     } else { r.count = tick - r.start }
+    if r.count == 0 { r.first = 0 }
     r.head = tick
     r.evict()
-    // Keep nested action buffers in expired slots. Only grow on a new
-    // high-water mark, including the partial interval before the cutoff.
-    if r.count == r.inputs.len() {
+    // A partial first interval can evict early. Warm every slot before
+    // wrapping, so a later full interval never shifts live input buffers.
+    let capacity = r.window_ticks + r.interval
+    if r.inputs.is_empty() { r.inputs.reserve(capacity) }
+    if r.inputs.len() < capacity && r.first + r.count == r.inputs.len() {
+        r.inputs.push(PlayerInputState {})
+    } else if r.count == r.inputs.len() {
         if r.first == 0 { r.inputs.push(PlayerInputState {}) }
         else {
             let result = try r.inputs.insert(r.first, PlayerInputState {})

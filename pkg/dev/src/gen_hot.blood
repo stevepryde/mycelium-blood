@@ -65,20 +65,43 @@ typedef struct Slot { U handle; struct Slot *next; } Slot;
 static Slot *available;
 static atomic_flag gate = ATOMIC_FLAG_INIT;
 extern void hot_release(U);
+extern U hot_recover(U);
+extern U blood_last_trap_code(void);
+// An unwound lease can only be restored by the trapping thread. Wait
+// until the loader has read its trap code and message before reentry.
+static _Thread_local U trapped_handle;
+static U recover_slot(void) {
+    if (!trapped_handle) return 0;
+    U recovered = hot_recover(trapped_handle);
+    trapped_handle = 0;
+    return recovered;
+}
 static Slot *acquire_slot(void) {
     while (atomic_flag_test_and_set(&gate)) {}
     Slot *s = available;
     if (s) available = s->next;
     atomic_flag_clear(&gate);
-    return s ? s : calloc(1, sizeof *s);
+    if (!s) s = calloc(1, sizeof *s);
+    if (s && trapped_handle) {
+        U recovered = recover_slot();
+        if (!s->handle) s->handle = recovered;
+        else if (recovered) hot_release(recovered);
+    }
+    return s;
 }
 static void return_slot(Slot *s) {
+    if (blood_last_trap_code()) {
+        trapped_handle = s->handle;
+        s->handle = 0;
+    }
     while (atomic_flag_test_and_set(&gate)) {}
     s->next = available;
     available = s;
     atomic_flag_clear(&gate);
 }
 __attribute__((destructor)) static void retire_slots(void) {
+    U recovered = recover_slot();
+    if (recovered) hot_release(recovered);
     while (available) {
         Slot *s = available;
         available = s->next;
@@ -86,7 +109,6 @@ __attribute__((destructor)) static void retire_slots(void) {
         free(s);
     }
 }
-extern U blood_last_trap_code(void);
 extern Status hot_system(U *, U, const SystemFrame *, const uint16_t *, size_t, const uint8_t *);
 extern Status hot_probe(U *, U, U, const SystemFrame *, const uint16_t *, size_t, const uint8_t *);
 
@@ -100,7 +122,6 @@ Status mycelium_logic_run_system(U i, const SystemFrame *frame, const uint16_t *
     Slot *s = acquire_slot();
     if (!s) return 1;
     Status result = hot_system(&s->handle, i, frame, ids, count, (const uint8_t *)&b);
-    if (blood_last_trap_code()) s->handle = 0;
     return_slot(s);
     return result;
 }
@@ -110,7 +131,6 @@ Status mycelium_logic_step_probe(U i, U step, const SystemFrame *frame, const ui
     Slot *s = acquire_slot();
     if (!s) return 1;
     Status result = hot_probe(&s->handle, i, step, frame, ids, count, (const uint8_t *)&b);
-    if (blood_last_trap_code()) s->handle = 0;
     return_slot(s);
     return result;
 }
@@ -176,6 +196,18 @@ fn Cache.release(move c:Cache) {
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move replies)
     let _ = std.sync.Mutex.into_inner(move buffers)
+}
+fn Cache.new() -> Cache {
+    Cache { requests:std.sync.Channel.new<Packet>(1), replies:std.sync.Channel.new<Packet>(1),
+        buffers:std.sync.Mutex.new(Buffers {}) }
+}
+@export("hot_recover")
+pub fn recover(handle:u64) -> u64 {
+    if std.hot.try_box_put(handle,Cache.new()) is .Some(unused) {
+        Cache.release(move unused)
+        return 0
+    }
+    handle
 }
 @export("hot_release")
 pub fn release(handle:u64) {
@@ -531,21 +563,15 @@ fn execute(c:Cache,bridge:std.ffi.Ptr<u8>,index:u64,step:u64,frame:mycelium.api.
 }
 fn dispatch(mut handle:u64,bridge:std.ffi.Ptr<u8>,index:u64,step:u64,frame:mycelium.api.SystemFrame,probe:bool) -> u32 needs { Bridge,std.tasks.Tasks } {
     if handle == 0 {
-        let cache = Cache { requests:std.sync.Channel.new<Packet>(1), replies:std.sync.Channel.new<Packet>(1),
-            buffers:std.sync.Mutex.new(Buffers {}) }
-        match move std.hot.try_box_new_shared(move cache) {
+        match move std.hot.try_box_new_shared(Cache.new()) {
             .Ok(id) => handle = id,
             .Err(c) => { Cache.release(move c); return 1 },
         }
     }
-    let id = handle
-    handle = 0
-    let status = std.hot.with_box_mut<Cache,u32>(id,{ mut c =>
+    std.hot.with_box_mut<Cache,u32>(handle,{ mut c =>
         c.arena.refresh(bridge)
         execute(c,bridge,index,step,frame,probe)
     })
-    handle = id
-    status
 }
 @export("hot_system")
 pub fn run_system(mut handle:u64,index:u64,frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],bridge:std.ffi.Ptr<u8>) -> u32 {

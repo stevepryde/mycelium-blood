@@ -199,3 +199,82 @@ test "snapshots retain event payloads, tuners, player input and recycled IDs unt
     })
     assert seen == 4096 * 9
 }
+
+test "resuming at an older edit checkpoint keeps its replay boundary" {
+    let w = World.new(1, 60, .Server)
+    defer w.release()
+    let ring = RewindRing.with_window(4, 16)
+    defer ring.release()
+    for _ in 0..4 { ring.record(w); roll(mut w) }
+    let _ = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    ring.record_keyframe(w)
+    let edited = w.snapshot()
+    defer edited.release()
+    for _ in 0..5 { ring.record(w); roll(mut w) }
+    w.restore(edited)
+    for _ in 0..2 { ring.record(w); roll(mut w) }
+    assert ring.crosses_checkpoint(0, 5)
+    let replay = ring.reconstruct_tick(3, { mut world => roll(mut world) }).get()?
+    defer replay.release()
+    assert !ring.apply_next_input(mut replay)
+    let resumed = ring.reconstruct_tick(6, { mut world => roll(mut world) }).get()?
+    defer resumed.release()
+    assert resumed.state_digest() == w.state_digest()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn record_after_partial_interval(mut ring: RewindRing, mut w: World) {
+    for _ in 0..20 { ring.record(w); roll(mut w) }
+}
+
+test "rewind recording from tick one reuses all input slots after the first window and interval" {
+    let w = World.new(1, 60, .Server)
+    defer w.release()
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems: [mycelium.api.SystemDescriptor { slug: "roll" }],
+    })?
+    w.set_action(0, Action { hash: 13, held: true, value: 1.0 })
+    roll(mut w)
+    let ring = RewindRing.with_window(4, 6)
+    defer ring.release()
+    for _ in 0..10 { ring.record(w); roll(mut w) }
+    let before = std.perf.heap_allocs()
+    record_after_partial_interval(mut ring, mut w)
+    assert std.perf.heap_allocs() == before
+    let replay = ring.reconstruct_tick(w.tick(), { mut world => roll(mut world) }).get()?
+    defer replay.release()
+    assert replay.state_digest() == w.state_digest()
+}
+
+test "rewound event markers discard abandoned ticks even when a fault is the first new record" {
+    let w = World.new(1, 60, .Server)
+    defer w.release()
+    let d = health(false)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {
+        events: [d.clone()], systems: [mycelium.api.SystemDescriptor { slug: "damage" }],
+    })?
+    w.trace.enabled = true
+    for _ in 0..5 { roll(mut w) }
+    let snap = w.snapshot()
+    defer snap.release()
+    for tick in 6..=20 {
+        w.step_with({ _, _, _, _, mut q =>
+            if tick == 10 || tick == 20 { q.emit_event(d.slug_hash, [1u8, 0, 0, 0]) }
+        })
+    }
+    let cursor = 0u64
+    let ticks = Vec.new<u64>()
+    w.trace.event_ticks_into(mut cursor, 0, mut ticks)
+    assert ticks == [10u64, 20]
+    w.restore(snap)
+    for _ in 0..3 { roll(mut w) }
+    w.visit({ _, mut q =>
+        for _ in 0..2 { q.emit_event(d.slug_hash, [2u8, 0, 0, 0]) }
+    })
+    w.trace.event_ticks_into(mut cursor, 7, mut ticks)
+    assert ticks == [8u64]
+    w.restore(snap)
+    w.fault(0, "rollback")
+    w.trace.event_ticks_into(mut cursor, 0, mut ticks)
+    assert ticks.is_empty()
+}

@@ -14,6 +14,13 @@ pub fn World.read_view<R>(w: World, visit: ReadView -> R) -> R {
 fn SystemView.read_view(w: SystemView) -> ReadView from { w } {
     ReadView { pools:w.pools, state:w.state }
 }
+pub fn ReadView.manifest_digest(v: ReadView) -> sgl.core.Digest {
+    v.pools.generations.entries[v.state.generation].data.digest
+}
+pub fn ReadView.bound_ids(v: ReadView) -> [mycelium.schema.ComponentId] from { v } {
+    v.pools.generations.entries[v.state.generation].data.ids.view_of()
+}
+pub fn SystemView.manifest_digest(w: SystemView) -> sgl.core.Digest { w.read_view().manifest_digest() }
 pub fn ReadView.header(v: ReadView, id: mycelium.schema.EntityId) -> Option<Header> {
     v.state.directory.lookup(v.pools.slots, id)
 }
@@ -96,71 +103,7 @@ impl mycelium.api.WorldView for SystemView {
         }
     }
     fn write_pages(mut w: SystemView, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], mut [u8]) -> ()) {
-        let .Some(d) = w.pools.generations.entries[w.state.generation].data.registry.descriptor(id) else { return }
-        for t in mut w.state.storage.tables {
-            let .Some(i) = t.layout.column_index(id) else { continue }
-            let c = t.layout.columns[i]
-            for j in 0..t.pages.len() {
-                let old = t.pages[j].value.to_u64()
-                if w.domain == .Presentation && !w.pools.pages.pages[old].entities.any({ e => e.is_local() }) { continue }
-                w.wrote_pages = true
-                w.pools.pages.ensure_unique(mut t.pages[j])
-                let index = t.pages[j].value.to_u64()
-                let n = w.pools.pages.pages[index].entities.len()
-                let end = c.offset + n * c.size
-                // Tracing alone needs a before-image on a unique page. On a
-                // detached page the retained version already contains it.
-                if w.trace.enabled && old == index {
-                    w.trace.before.clear()
-                    w.trace.before.push_bytes(w.pools.pages.pages[index].bytes[c.offset..end])
-                }
-                let entities = w.pools.pages.pages[index].entities
-                let valid = true
-                if w.domain == .Presentation {
-                    let at: u64 = 0
-                    while at < n {
-                        if !entities[at].is_local() { at += 1; continue }
-                        let first = at
-                        while at < n && entities[at].is_local() { at += 1 }
-                        let start = c.offset + first * c.size
-                        let limit = c.offset + at * c.size
-                        visit(entities[first..at], mut w.pools.pages.pages[index].bytes[start..limit])
-                        valid = valid_column(d, w.pools.pages.pages[index].bytes[start..limit], at - first)
-                        if !valid { break }
-                    }
-                } else {
-                    visit(entities, mut w.pools.pages.pages[index].bytes[c.offset..end])
-                    valid = valid_column(d, w.pools.pages.pages[index].bytes[c.offset..end], n)
-                }
-                if !valid {
-                    if index != old {
-                        let prior = PageHandle { value: old.to_u32() }
-                        w.pools.pages.retain(prior)
-                        w.pools.pages.release(t.pages[j])
-                        t.pages[j] = prior
-                    }
-                    w.write_faulted = true
-                    w.state.rejected_pages += 1
-                    w.trace.record(w.state.tick, w.phase, w.system, .InvalidWrite, .None, d.slug, [], [])
-                    return
-                }
-                if w.trace.enabled {
-                    let data = w.pools.pages.pages[index].bytes[c.offset..end]
-                    let saved = std.mem.take(mut w.trace.before)
-                    let prior = if old == index { saved.view_of() } else { w.pools.pages.pages[old].bytes[c.offset..end] }
-                    for row in 0..n {
-                        let off = row * c.size
-                        let before = prior[off..off+c.size]
-                        let after = data[off..off+c.size]
-                        if !std.bytes.eq(before, after) {
-                            w.trace.record(w.state.tick, w.phase, w.system, .ComponentMutated, .Some(entities[row]), d.slug, before, after)
-                        }
-                    }
-                    w.trace.before = move saved
-                }
-                t.dirty.stamps[j * t.layout.columns.len() + i] = w.state.tick
-            }
-        }
+        let _ = w.edit_pages(id, .None, { _, entities, mut rows => visit(entities, mut rows) })
     }
     fn read_events(w: SystemView, slug_hash: u64, visit: [u8] -> ()) {
         w.pools.events.entries[w.state.events].data.read_raw(slug_hash, { data => visit(data) })
@@ -192,6 +135,98 @@ impl mycelium.api.WorldView for SystemView {
         if w.domain == .Predicted { return w.predicted_rng.next_u64() }
         w.state.rng.next_u64()
     }
+}
+
+/// Replace one column in read_pages order. Presentation writes keep the
+/// source offsets of local runs within the full page.
+pub fn SystemView.write_page_at(mut w: SystemView, id: mycelium.schema.ComponentId,
+    target_page: u64, src: [u8]) -> mycelium.api.AbiStatus {
+    w.edit_pages(id, .Some((target_page, src.len())), { offset, _, mut rows =>
+        let _ = std.slice.copy_bytes(mut rows, src[offset..offset + rows.len()])
+    })
+}
+
+// A target selects a single page and its required byte length. Both paths
+// share CoW, local filtering, validation, trace diffs and dirty stamps.
+fn SystemView.edit_pages(mut w: SystemView, id: mycelium.schema.ComponentId, target: Option<(u64, u64)>,
+    visit: (u64, [mycelium.schema.EntityId], mut [u8]) -> ()) -> mycelium.api.AbiStatus {
+    let .Some(d) = w.pools.generations.entries[w.state.generation].data.registry.descriptor(id) else { return .NotBound }
+    let cursor = 0u64
+    for t in mut w.state.storage.tables {
+        let .Some(i) = t.layout.column_index(id) else { continue }
+        let c = t.layout.columns[i]
+        let begin = 0u64
+        let limit = t.pages.len()
+        if target is .Some((page, length)) {
+            if page >= cursor + limit { cursor += limit; continue }
+            begin = page - cursor
+            limit = begin + 1
+            let old = t.pages[begin].value.to_u64()
+            if length != w.pools.pages.pages[old].entities.len() * c.size { return .BadArg }
+        }
+        for j in begin..limit {
+            let old = t.pages[j].value.to_u64()
+            if w.domain == .Presentation && !w.pools.pages.pages[old].entities.any({ e => e.is_local() }) { continue }
+            w.wrote_pages = true
+            w.pools.pages.ensure_unique(mut t.pages[j])
+            let index = t.pages[j].value.to_u64()
+            let n = w.pools.pages.pages[index].entities.len()
+            let end = c.offset + n * c.size
+            // Tracing alone needs a before-image on a unique page. On a
+            // detached page the retained version already contains it.
+            if w.trace.enabled && old == index {
+                w.trace.before.clear()
+                w.trace.before.push_bytes(w.pools.pages.pages[index].bytes[c.offset..end])
+            }
+            let entities = w.pools.pages.pages[index].entities
+            let valid = true
+            if w.domain == .Presentation {
+                let at: u64 = 0
+                while at < n {
+                    if !entities[at].is_local() { at += 1; continue }
+                    let first = at
+                    while at < n && entities[at].is_local() { at += 1 }
+                    let start = c.offset + first * c.size
+                    let limit = c.offset + at * c.size
+                    visit(first * c.size, entities[first..at], mut w.pools.pages.pages[index].bytes[start..limit])
+                    valid = valid_column(d, w.pools.pages.pages[index].bytes[start..limit], at - first)
+                    if !valid { break }
+                }
+            } else {
+                visit(0, entities, mut w.pools.pages.pages[index].bytes[c.offset..end])
+                valid = valid_column(d, w.pools.pages.pages[index].bytes[c.offset..end], n)
+            }
+            if !valid {
+                if index != old {
+                    let prior = PageHandle { value: old.to_u32() }
+                    w.pools.pages.retain(prior)
+                    w.pools.pages.release(t.pages[j])
+                    t.pages[j] = prior
+                }
+                w.write_faulted = true
+                w.state.rejected_pages += 1
+                w.trace.record(w.state.tick, w.phase, w.system, .InvalidWrite, .None, d.slug, [], [])
+                return .BadArg
+            }
+            if w.trace.enabled {
+                let data = w.pools.pages.pages[index].bytes[c.offset..end]
+                let saved = std.mem.take(mut w.trace.before)
+                let prior = if old == index { saved.view_of() } else { w.pools.pages.pages[old].bytes[c.offset..end] }
+                for row in 0..n {
+                    let off = row * c.size
+                    let before = prior[off..off+c.size]
+                    let after = data[off..off+c.size]
+                    if !std.bytes.eq(before, after) {
+                        w.trace.record(w.state.tick, w.phase, w.system, .ComponentMutated, .Some(entities[row]), d.slug, before, after)
+                    }
+                }
+                w.trace.before = move saved
+            }
+            t.dirty.stamps[j * t.layout.columns.len() + i] = w.state.tick
+        }
+        if target.is_some() { return .Ok }
+    }
+    if target.is_some() { .OutOfBounds } else { .Ok }
 }
 
 fn State.paused(s: State, p: Pools) -> bool {

@@ -14,8 +14,6 @@ pub enum Error {
 }
 
 pub linear struct LogicLoader {
-    // A one-tick ring recycles the CoW checkpoint's metadata each tick.
-    priv rollback: mycelium.ecs.RewindRing,
     priv expected: mycelium.api.LogicModuleHeader,
     priv active: Option<Handle> = .None,
     priv epoch: u64 = 0,
@@ -33,11 +31,10 @@ struct Registration {
     tuners: Vec<(u64, u64)> = [],
     systems: Vec<mycelium.api.SystemDescriptor> = [],
     hits: Vec<mycelium.api.OverlapHit3d> = [], path: Vec<mycelium.api.WorldPos3d> = [],
-    local_runs: Vec<(mycelium.schema.EntityId, u64)> = [],
     probes: u64 = 0, stages: u64 = 0,
 }
 pub fn LogicLoader.new(expected_header: mycelium.api.LogicModuleHeader) -> LogicLoader {
-    LogicLoader { expected: expected_header, rollback: mycelium.ecs.RewindRing.with_window(1, 1) }
+    LogicLoader { expected: expected_header }
 }
 pub fn LogicLoader.generation(l: LogicLoader) -> u64 { l.epoch }
 pub fn LogicLoader.parked_count(l: LogicLoader) -> u64 { l.parked.len() }
@@ -50,10 +47,9 @@ pub fn LogicLoader.last_fault(l: LogicLoader) -> Option<view SystemFault> {
     .None
 }
 pub fn LogicLoader.release(move l: LogicLoader) needs { Native } {
-    if l.active is .Some(h) { Native.close(h) }
-    for h in l.parked { Native.close(h) }
-    let LogicLoader { rollback, .. } = move l
-    mycelium.ecs.RewindRing.release(move rollback)
+    let LogicLoader { active, parked, .. } = move l
+    if active is .Some(h) { Native.close(h) }
+    for h in parked { Native.close(h) }
 }
 fn Handle.trap(h: Handle) -> Error needs { Native } {
     .Trapped { code: Native.code(h), message: Native.message(h).to_str() ?? "invalid trap message" }
@@ -167,6 +163,7 @@ fn Handle.bind_ids(h: Handle, mut w: mycelium.ecs.World, mut reg: Registration, 
 // The table is scratch space. A fork or another world can assign the same
 // slugs different slots, even with the same module installed.
 fn LogicLoader.resolve_ids(mut l: LogicLoader, v: mycelium.ecs.SystemView) -> bool {
+    if v.manifest_digest().bytes != l.registration.digest { return false }
     for i in 0..l.ids.len() {
         let .Some(id) = v.component_id(l.registration.components[i]) else { return false }
         l.ids[i] = id.value
@@ -185,7 +182,7 @@ fn LogicLoader.run_bound(mut l: LogicLoader, index: u64, frame: mycelium.api.Sys
     mut v: mycelium.ecs.SystemView, mut q: mycelium.ecs.CommandBuffer) -> mycelium.api.AbiStatus needs { Native, mycelium.api.Spatial } {
     let .Some(h) = l.active else { return .NotBound }
     if index >= l.registration.systems.len() { return .OutOfBounds }
-    let bridge = HostBridge { presentation: l.registration.systems[index].domain == .Presentation }
+    let bridge = HostBridge {}
     let result = dispatch(h, 1, index, 0, frame, mut l.ids, mut l.registration, mut v, mut q, mut bridge)
     if result == .Trapped {
         if h.trap() is .Trapped { code, message } {
@@ -195,51 +192,31 @@ fn LogicLoader.run_bound(mut l: LogicLoader, index: u64, frame: mycelium.api.Sys
     result
 }
 
-/// Once an export fails, skip remaining callbacks across all phases. Restore
-/// first so the fault recorded on the live world survives the rollback.
+/// Bind before entering the tick. A failed export aborts the ECS transaction
+/// before its phase barrier can flush any partial commands.
 pub fn LogicLoader.step_world_loaded(mut l: LogicLoader, mut w: mycelium.ecs.World) -> mycelium.api.AbiStatus needs { Native } {
     if l.active.is_none() { return .NotBound }
-    if w.manifest_digest().bytes != l.registration.digest { return .NotBound }
-    let tick = w.tick()
-    l.rollback.record_keyframe(w)
-    l.rollback.trim_before(tick)
-    let result = mycelium.api.AbiStatus.Ok
-    let failed: u64 = 0
-    let write_fault = false
-    let resolved = false
-    w.step_with({ index, frame, ids, mut v, mut q =>
-        if result != .Ok { return }
-        failed = index
-        // The registry and schedule stay fixed until the next tick barrier.
-        if !resolved {
-            if ids.len() != l.ids.len() || !l.resolve_ids(v) { result = .NotBound; return }
-            for i in 0..ids.len() {
-                if ids[i].value != l.ids[i] { result = .NotBound; return }
-            }
-            resolved = true
+    let bound = w.read_view({ v =>
+        if v.manifest_digest().bytes != l.registration.digest { return false }
+        let ids = v.bound_ids()
+        if ids.len() != l.ids.len() { return false }
+        for i in 0..ids.len() {
+            let .Some(id) = v.resolve_id(l.registration.components[i]) else { return false }
+            if id != ids[i] { return false }
+            l.ids[i] = id.value
         }
-        provide { mycelium.api.EmptySpatial } { result = l.run_bound(index, frame, mut v, mut q) }
-        write_fault = v.write_faulted()
+        true
     })
-    // ECS already restored the tick and retained the rejection count and pause.
-    if write_fault {
-        if result == .Trapped {
-            if l.last_fault is .Some(f) { w.fault(failed, "trap ${f.code}: ${f.message}") }
-        }
-        return if result == .Ok { .BadArg } else { result }
-    }
-    if result != .Ok {
-        // The saved keyframe is exact. No replay or game code runs on failure.
-        let .Some(restored) = l.rollback.reconstruct_tick(tick, { mut _w => assert false }) else {
-            assert false
-            return result
-        }
-        std.mem.swap(mut restored.trace, mut w.trace)
-        mycelium.ecs.World.release(std.mem.replace(mut w, move restored))
-        if result == .Trapped {
-            if l.last_fault is .Some(f) { w.fault(failed, "trap ${f.code}: ${f.message}") }
-        } else { w.fault(failed, "system returned $result") }
-    }
+    if !bound { return .NotBound }
+    let result = mycelium.api.AbiStatus.Ok
+    w.step_with({ index, frame, _, mut v, mut q =>
+        provide { mycelium.api.EmptySpatial } { result = l.run_bound(index, frame, mut v, mut q) }
+        if result == .Trapped && l.last_fault is .Some(f) {
+            v.abort_system("trap ${f.code}: ${f.message}")
+        } else if result != .Ok {
+            if !v.write_faulted() { v.abort_system("system returned $result") }
+        } else if v.write_faulted() { result = .BadArg }
+    })
     result
 }
 
