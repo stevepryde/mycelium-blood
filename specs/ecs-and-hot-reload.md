@@ -26,7 +26,7 @@
   - `slug: str` (globally unique `lower_snake_case`, e.g. `"health"`, `"transform3d"`),
   - `slug_hash: u64` (FNV-1a 64-bit hash; collision checked at registration),
   - `layout_hash: sgl.core.Digest` (canonical `BLAKE3` over field names, `FieldKind` tags, byte offsets, size, and alignment),
-  - `size: u32`, `align: u32`, `flags: ComponentFlags` (`REPLICATED`, `PREDICTED`, `SPATIAL`, `TUNEABLE`),
+  - `size: u64` (at most 65,536 bytes), `align: u64` (a power of two up to 4,096 bytes, including for empty markers), `flags: ComponentFlags` (`REPLICATED`, `PREDICTED`, `SPATIAL`, `TUNEABLE`),
   - `fields: Vec<FieldDescriptor>` (name, `FieldKind`, byte offset, default bytes, optional `TuneRange { min, max, step, unit }`),
   - `default_bytes: Vec<u8>` (canonical zero-padded default image).
 - **ECS-5 — Stable host `ComponentId` binding.** Archetype lookup, queries, serialization, replication, and MCP inspection key components solely by host-assigned dense `ComponentId` (`u16`, resolved from `slug` / `slug_hash`), never compiler-internal type IDs. Modules bind their cached `ComponentId` slots at load/init time and validate against the world's slug table so fresh and migrated worlds can run the same module concurrently.

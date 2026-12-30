@@ -62,6 +62,8 @@ fn sound_step(mut w: World, e: mycelium.schema.EntityId, id: mycelium.schema.Com
     assert w.remove(e, id)
     assert w.insert_raw(e, id, [1u8])
     w.step_with({ _, frame, _, mut _v, mut q =>
+        let temporary = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        q.despawn(temporary)
         let bytes = [0u8; 48]
         let sound = mycelium.api.PlaySoundEvent { clip: mycelium.schema.AssetId { value: frame.tick } }
         sound.write_bytes(mut bytes)
@@ -136,6 +138,30 @@ test "isolated fork uses only referenced pages and runs while its parent pool is
         })
     })
     assert w.state_digest() == original && worker.state_digest() != original
+}
+
+test "a physics keyframe retains event rows after the live phase advances" {
+    let w = World.new(71, 60, .Server)
+    defer w.release()
+    let ring = RewindRing.with_window(4, 8)
+    defer ring.release()
+    let d = health(false)
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest {
+        systems: [mycelium.api.SystemDescriptor { slug: "damage", phase: .Physics }],
+        events: [d.clone()],
+    })?
+    w.step_with_physics_hook({ _, _, _, _, mut q =>
+        q.emit_event(d.slug_hash, [9u8, 0, 0, 0])
+    }, { world =>
+        ring.record_keyframe(world)
+        true
+    })
+    w.visit({ v, _ => v.read_events(d.slug_hash, { _ => assert false }) })
+    let branch = ring.reconstruct_tick(1, { _ => assert false }).get()?
+    defer branch.release()
+    let seen = 0u64
+    branch.visit({ v, _ => v.read_events(d.slug_hash, { row => seen += row[0].to_u64() }) })
+    assert seen == 9
 }
 
 test "snapshots retain event payloads, tuners, player input and recycled IDs until first write" {

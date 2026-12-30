@@ -14,7 +14,7 @@ Durable architectural decisions for Mycelium Engine for Blood (ported from [myce
   *Why:* Keeps incremental compilation and hot-reload linking under `<450 ms` on Apple Silicon as a game scales.
 - **D-6** ECS components are `@repr(C)` Pod/value types composed of scalars, `math` vector/quaternion/matrix types, fixed arrays, tagged enums, `EntityId`, `AssetId`, and host-owned arena handles (`SymbolId`, `BlobId`, `SliceId`) — never module-allocated `Box`, `Vec`, or `str` pointers.
   *Why:* Prevents cross-generation allocator drops across dynamic library reloads and makes archetype pages trivially byte-copyable, CoW snapshotable, and canonically hashable (`BLAKE3`).
-- **D-7** Columnar archetype storage backed by fixed 64 KiB Copy-on-Write (CoW) memory pages (using explicit reference-counted page ownership in `mycelium.ecs`).
+- **D-7** Columnar archetype storage backed by fixed 64 KiB Copy-on-Write (CoW) memory pages (using explicit reference-counted page ownership in `mycelium.ecs`). Limit individual descriptors to 64 KiB and alignment to 4 KiB so column offsets stay bounded even for empty markers. Combined rows can still use a single-row overflow block.
   *Why:* Enables cache-friendly columnar iteration alongside `<1 ms` headless world forks, zero-cost trap rollback transactions, and a continuous 60-second in-RAM rewind ring.
 - **D-8** Three-way field preservation on live schema and prefab reloads: fields still equal to their previous authored value update to the new authored value; fields mutated by gameplay retain their live value if name and type remain compatible; added fields take defaults.
   *Why:* Editing a prefab's scale, tint, or tuning constant updates live actors immediately without wiping played positions, health, or scores.

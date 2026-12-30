@@ -211,11 +211,15 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
     scheduled: bool, clear_aim: bool, run: (u64, mycelium.api.SystemFrame, [mycelium.schema.ComponentId], mut SystemView, mut CommandBuffer) -> ()) -> Option<u64> {
     let fault: Option<u64> = .None
     let reservations = std.mem.replace(mut p.reservations, Pool<Reservations> {})
+    // Keep the original free lists and cursors until the barrier commits.
+    // Only the first spawn detaches the queue's copy.
+    let prior_ids = s.reservations
+    pool_retain(mut reservations, prior_ids)
     let list = std.mem.replace(mut p.commands, CommandList {})
     let commands = CommandBuffer {
         authority: p.arenas.entries[s.arena].data.authority.take_index(),
         local: p.arenas.entries[s.arena].data.local.take_index(),
-        reservations, ids: s.reservations, role: s.role, list,
+        reservations, ids: prior_ids, role: s.role, list,
     }
     let schedule = std.mem.replace(mut p.generations.entries[s.generation].data.schedule, SystemSchedule {})
     let bindings = std.mem.take(mut p.generations.entries[s.generation].data.ids)
@@ -255,7 +259,10 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
             run(index, mycelium.api.SystemFrame { system_index: i.to_u32(), ..frame }, bindings, mut view_data, mut commands)
             if view_data.write_faulted { fault = .Some(index); break }
         }
-    } else { run(0, frame, bindings, mut view_data, mut commands) }
+    } else {
+        run(0, frame, bindings, mut view_data, mut commands)
+        if view_data.write_faulted { fault = .Some(0) }
+    }
     let CommandBuffer { authority, local, reservations: sources, ids, list: pending, .. } = move commands
     let SystemView { state: updated, pools, trace: recorded, system: label, .. } = move view_data
     trace = move recorded
@@ -266,8 +273,9 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
     p.arenas.entries[s.arena].data.local.names = move local.names
     p.generations.entries[s.generation].data.ids = move bindings
     p.reservations = move sources
-    s.reservations = ids
     if fault.is_none() {
+        let _ = pool_drop_ref(mut p.reservations, prior_ids)
+        s.reservations = ids
         if clear_aim && phase == .PostSim {
             let dirty = false
             let n = p.inputs.entries[s.inputs].data.ids.len()
@@ -285,7 +293,11 @@ priv fn State.dispatch(mut s: State, mut p: Pools, mut trace: CausalTraceRing, p
             }
         }
         s.flush(mut p, mut pending, mut trace, phase, schedule)
-    } else { pending.clear() }
+    } else {
+        let _ = pool_drop_ref(mut p.reservations, ids)
+        s.reservations = prior_ids
+        pending.clear()
+    }
     p.generations.entries[s.generation].data.schedule = move schedule
     p.commands = move pending
     fault
@@ -382,6 +394,8 @@ pub fn World.step_with_context<C>(mut w: World, mut context: C,
                         w.committed.push(stream.schema.slug_hash)
                     }
                 }
+                // Either world hook may have taken a snapshot after dispatch.
+                w.state.events = detach_events(mut p.events, w.state.events)
                 p.events.entries[w.state.events].data.advance_phase(phase)
             }
         }

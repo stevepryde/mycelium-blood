@@ -270,6 +270,53 @@ test "cross-page swap with a multi-row tail preserves mixed components and autho
     assert w.read_raw(ids[0], payload, mut bytes.view_of_mut()) && std.bytes.load_u64_le(bytes, 0) == 1
 }
 
+test "null entity commands cannot touch a swapped row or recycle its slot" {
+    let w = World.new(13, 60, .Server)
+    defer w.release()
+    let id = w.resolve_id("gameplay_pause").get()?
+    let old = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let live = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.despawn(old)
+    let absent = mycelium.schema.EntityId.from_row(0)
+    assert w.header(absent).is_none()
+    assert !w.despawn(absent) && !w.insert_raw(absent, id, [1u8])
+    assert !w.set_parent(live, .Some(absent))
+    w.visit({ v, mut q =>
+        assert !v.is_alive(absent) && v.entity_flags(absent).is_none()
+        q.insert(absent, id, [1u8])
+        q.remove(absent, id)
+        q.despawn(absent)
+    })
+    assert w.entities() == [live]
+    assert w.insert_raw(live, id, [1u8])
+    let row = [0u8; 1]
+    assert !w.read_raw(absent, id, mut row) && !w.remove(absent, id)
+    assert w.read_raw(live, id, mut row) && row[0] == 1
+    let fresh = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert fresh.slot() == old.slot() && fresh != old
+    assert w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR).slot() != fresh.slot()
+}
+
+test "aborted visits discard commands and restore recycled and fresh reservations" {
+    let w = World.new(13, 60, .Server)
+    defer w.release()
+    let flags = mycelium.schema.EntityFlags.DEFAULT_ACTOR
+    let old = w.spawn(flags)
+    assert w.despawn(old)
+    let recycled = old
+    let fresh = old
+    w.visit({ mut v, mut q =>
+        recycled = q.spawn(flags)
+        fresh = q.spawn(flags)
+        v.abort_system()
+    })
+    assert w.entities().is_empty()
+    assert w.spawn(flags) == recycled && w.spawn(flags) == fresh
+    let restored = World.new(13, 60, .Server)
+    defer restored.release()
+    assert restored.restore_checkpoint(w.checkpoint_json(), 0)
+}
+
 test "repeated stale commands cannot alter a replacement or recycle its slot twice" {
     let w = World.new(13, 60, .Server)
     defer World.release(move w)
