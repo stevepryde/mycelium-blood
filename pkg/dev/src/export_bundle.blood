@@ -27,7 +27,7 @@ pub fn parse_prefabs(sources: std.BTreeMap<str,str>, game: mycelium.api.ModuleMa
     registry
 }
 
-pub fn validate_tuners(tuning: mycelium.engine.BundleTuners, game: mycelium.api.ModuleManifest) fails { Error } {
+pub fn validate_tuners(tuning: mycelium.sim.BundleTuners, game: mycelium.api.ModuleManifest) fails { Error } {
     if tuning.is_empty() { return }
     let w = mycelium.ecs.World.with_header(1,60,.Server,game.header)
     defer w.release()
@@ -40,7 +40,7 @@ struct ReleaseContent {
     title: str,
     files: Vec<RuntimeFile> = [],
     prefabs: std.BTreeMap<str,str> = std.BTreeMap.new<str,str>(),
-    tuning: mycelium.engine.BundleTuners = mycelium.engine.BundleTuners {},
+    tuning: mycelium.sim.BundleTuners = mycelium.sim.BundleTuners {},
 }
 
 // Only the collision spans in a compiled mesh belong on a server. Rebase
@@ -75,7 +75,7 @@ fn release_content(root: str, server: bool) -> ReleaseContent needs { std.sys.Fs
     }
     let engine = asset_bytes(root,"engine.ron")?
     let text = std.bytes.to_str(engine) ?? fail problem("engine.ron: invalid UTF-8")
-    let cfg = try { mycelium.protocol.EngineConfig.from_ron_str(text)? } catch { e => fail problem("engine.ron: ${e.message}") }
+    let cfg = try { mycelium.schema.EngineConfig.from_ron_str(text)? } catch { e => fail problem("engine.ron: ${e.message}") }
     let c = ReleaseContent { title:cfg.title.clone() }
     c.files.push(RuntimeFile {path:"engine.ron",bytes:move engine})
     let world = std.BTreeMap.new<str,Stamp>()
@@ -102,7 +102,14 @@ fn release_content(root: str, server: bool) -> ReleaseContent needs { std.sys.Fs
         let bytes = asset_bytes(root,source)?
         if asset_hash(bytes) != expected { fail problem("changed artifact for ${asset.rel_path}") }
         if server { c.collision(asset.rel_path,asset.metadata_json,bytes)? }
-        else { c.files.push(RuntimeFile {path:asset.rel_path.clone(),bytes:move bytes}) }
+        else {
+            if asset.kind == .Model {
+                let geometry = asset_bytes(root,asset.cache_path)?
+                if asset_hash(geometry) != asset.artifact_hash { fail problem("changed collision data for ${asset.rel_path}") }
+                c.collision(asset.rel_path,asset.metadata_json,geometry)?
+            }
+            c.files.push(RuntimeFile {path:asset.rel_path.clone(),bytes:move bytes})
+        }
     }
     c.files.sort_by { a,b => a.path.cmp(b.path) }
     move c
@@ -115,6 +122,15 @@ fn ReleaseContent.pack(c: ReleaseContent, root: str, env: Option<Vec<str>> = .No
         let _ = parse_prefabs(c.prefabs,game)?
         validate_tuners(c.tuning,game)?
     }
+    c.archive()?
+}
+
+/// The linked game validates and mounts these files in the replay process.
+pub fn replay_bundle(root:str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    release_content(root,true)?.archive()?
+}
+
+fn ReleaseContent.archive(c:ReleaseContent) -> Vec<u8> fails { Error } {
     let files = std.buf.new<mycelium.schema.BundleFile>()
     for i in 0..c.files.len() { files.push(mycelium.schema.BundleFile {path:c.files[i].path.clone(),bytes:c.files[i].bytes.view_of()}) }
     try {

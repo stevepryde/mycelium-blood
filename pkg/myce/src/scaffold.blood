@@ -241,7 +241,7 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
     }
     p.create("workspace.blood", workspace(engine.url))?
     let title = std.path.file_name_in(std.path.host_flavor(), p.root) ?? "Mycelium Game"
-    let cfg = mycelium.protocol.EngineConfig { title, mcp_port: port, watchdog_ms: 5000 }
+    let cfg = mycelium.schema.EngineConfig { title, mcp_port: port, watchdog_ms: 5000 }
     for role in ["standalone","client","server","web"] {
         let .Some(current) = cfg.roles.get_view(role) else { continue }
         let entry = current.to_owned()
@@ -266,7 +266,7 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
     for (path,text) in files { p.create(path,text.clone())? }
     for name in ["server", "client", "client_dev","client_web","client_web_dev"] {
         let deps: Vec<str> = [game.clone()]
-        if name != "client" { deps.push(engine.dependency("engine", ", caps: [.Clock, .Net, .Random, .Scheduler]")) }
+        if name == "server" { deps.push(engine.dependency("engine", ", caps: [.Clock, .Net, .Random, .Scheduler]")) }
         if name == "client" || name == "client_dev" {
             let host = if name == "client" { "host" } else { "host_dev" }
             deps.push(engine.dependency(host,", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"))
@@ -274,13 +274,13 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
             for member in ["host","gpu","audio","input"] { deps.push(sgl_dep(member,", allow_ffi: true")) }
             if name == "client_dev" {
                 deps.push(engine.dependency("tls_backend", ", caps: [.Fs]"))
-                for member in ["protocol","ron","schema"] { deps.push(engine.dependency(member)) }
-                p.create("shells/client_dev/src/replay.blood", REPLAY.clone())?
+                deps.push(engine.dependency("schema"))
                 deps.push(engine.dependency("loader", ", allow_ffi: true"))
             }
         } else {
             for member in ["schema","api","ecs","world","sim"] { deps.push(engine.dependency(member)) }
             if name == "server" {
+                p.create("shells/server/src/replay.blood", REPLAY.clone())?
                 deps.push(engine.dependency("net",", caps: [.Clock, .Net, .Random, .Scheduler]"))
                 deps.push(sgl_dep("net", ", caps: [.Clock, .Net, .Random, .Scheduler]"))
             }
@@ -413,51 +413,9 @@ fn shell_source(name: str) -> str {
     SERVER.clone()
 }
 
-const REPLAY: str = r#"namespace client_dev
+const REPLAY: str = r#"namespace server
 
-fn find_descriptor(m: mycelium.api.ModuleManifest, slug: str) -> Option<mycelium.schema.Descriptor> {
-    for d in m.components { if d.slug == slug { return .Some(d.clone()) } }
-    for d in mycelium.api.builtin_component_descriptors() { if d.slug == slug { return .Some(d.clone()) } }
-    .None
-}
-
-fn load_snapshot_entities(mut rt: mycelium.sim.Simulation, m: mycelium.api.ModuleManifest,
-    node: mycelium.ron.Node, bad: std.sys.IoError) fails { std.sys.IoError } {
-    let items = node.as_list() ?? fail bad.clone()
-    let symbols = mycelium.schema.SymbolTable.new()
-    for item in items {
-        let fields = item.as_struct_fields() ?? fail bad.clone()
-        let flags = mycelium.schema.EntityFlags.DEFAULT_ACTOR
-        let comps: Option<mycelium.ron.Node> = .None
-        for f in fields {
-            match f.name {
-                "flags" => {
-                    let raw = f.value.as_u64() ?? fail bad.clone()
-                    if raw > 65535 { fail bad.clone() }
-                    flags = mycelium.schema.EntityFlags { value: raw.to_u16() }
-                },
-                "components" => comps = .Some(f.value.clone()),
-                _ => fail bad.clone(),
-            }
-        }
-        let e = rt.world.spawn(flags)
-        let .Some(map_node) = comps else { continue }
-        let entries = map_node.as_map() ?? fail bad.clone()
-        for entry in entries {
-            let slug = (entry.key.as_str() ?? fail bad.clone()).to_owned()
-            let desc = find_descriptor(m, slug) ?? fail bad.clone()
-            let id = rt.world.resolve_id(slug) ?? fail bad.clone()
-            let row = desc.default_bytes.clone()
-            try { mycelium.schema.decode_component_ron_patch(desc, entry.value, mut row.view_of_mut(), mut symbols)? }
-            catch { _ => fail bad.clone() }
-            if !rt.world.insert_raw(e, id, row) { fail bad.clone() }
-        }
-    }
-}
-
-fn snapshot_replay(path: str, tape: mycelium.protocol.ReplayTape, text: str,
-    config: mycelium.engine.RuntimeManifest) -> mycelium.engine.TapeReport
-    needs { std.sys.Fs } fails { std.sys.IoError, mycelium.engine.Error } {
+fn checkpoint(path:str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let flavor = std.path.host_flavor()
     if path.trim().is_empty() || std.path.is_abs_in(flavor, path) || std.path.has_win_prefix(path) ||
         path.contains("\\") || path.split("/").contains("..") {
@@ -467,86 +425,40 @@ fn snapshot_replay(path: str, tape: mycelium.protocol.ReplayTape, text: str,
     if !std.path.is_under_in(flavor, full, std.sys.Fs.resolve(".")?) || std.sys.Fs.stat(full)?.kind != .File {
         fail std.sys.io(.Invalid, "invalid snapshot file $path")
     }
-    let cfg = config.clone()
-    cfg.tick_hz = tape.tick_hz
-    let record = mycelium.ron.parse(text) ?? fail std.sys.io(.Invalid, "invalid tape")
-    if record.root.field("world_seed").is_some() { cfg.world_seed = tape.world_seed }
-    let data = std.sys.Fs.read_text(full) ?? fail std.sys.io(.Invalid, path)
-    let bad = std.sys.io(.Invalid, "invalid snapshot metadata $path")
-    if data.trim().is_empty() { fail bad }
-    let doc = mycelium.ron.parse(data) ?? fail bad
-    let fields = doc.root.as_struct_fields() ?? fail bad
-    let entities_node: Option<mycelium.ron.Node> = .None
-    let saw_tick = false
-    for field in fields {
-        match field.name {
-            "world_seed" => cfg.world_seed = field.value.as_u64() ?? fail bad,
-            "tick_hz" => if (field.value.as_u64() ?? fail bad) != tape.tick_hz.to_u64() { fail bad },
-            "tick" => {
-                if (field.value.as_u64() ?? fail bad) != tape.start_tick { fail bad }
-                saw_tick = true
-            },
-            "entities" => entities_node = .Some(field.value.clone()),
-            _ => fail bad,
-        }
-    }
-    if !saw_tick { fail bad }
-    if cfg.tick_hz > 2000000000 { fail std.sys.io(.Invalid, "invalid tick rate") }
-    let m = game_logic.manifest()
-    let rt = mycelium.sim.Simulation.new(cfg.world_seed, cfg.tick_hz, .Standalone, cfg.chunk_size.to_f32())
-    defer rt.release()
-    let _ = try { rt.world.apply_module_manifest(m)? } catch { cause => fail mycelium.engine.Error.Registration { cause } }
-    if entities_node is .Some(list) {
-        for _ in 0..tape.start_tick { rt.step_tick({ _, _, _, mut _v, mut _q => () }) }
-        load_snapshot_entities(mut rt, m, list, bad)?
-    } else {
-        for _ in 0..tape.start_tick {
-            rt.step_tick(run_game)
-            if rt.faulted { fail bad }
-        }
-    }
-    let base = rt.world.snapshot()
-    defer mycelium.ecs.WorldSnapshot.release(move base)
-    mycelium.engine.replay_simulation_tape_from_snapshot(text, base, config, .Standalone, true,
-        run_game)?
+    std.sys.Fs.read_text(full) ?? fail std.sys.io(.Invalid,path)
 }
 
-fn replay(dir: str, filter: str, config: mycelium.engine.RuntimeManifest)
+fn replay(dir:str,filter:str,project:mycelium.sim.Simulation)
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    for entry in std.sys.Fs.list(dir)? {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by { a,b => a.name.cmp(b.name) }
+    for entry in entries {
         let path = "$dir/${entry.name}"
         if entry.kind == .Dir {
-            replay(path, filter, config)?
+            replay(path,filter,project)?
         } else if entry.kind == .File && entry.name.ends_with(".tape.ron") {
-            let text = std.sys.Fs.read_text(path) ?? fail std.sys.io(.Invalid, path)
-            let tape = mycelium.protocol.ReplayTape.from_ron_str(text) ?? fail std.sys.io(.Invalid, path)
+            let text = std.sys.Fs.read_text(path) ?? fail std.sys.io(.Invalid,path)
+            let tape = try { mycelium.schema.ReplayTape.from_ron_str(text)? } catch { e => fail std.sys.io(.Invalid,"$path: ${e.message}") }
             if !entry.name.contains(filter) && !tape.name.contains(filter) { continue }
-            let report = try {
-                if tape.base_snapshot is .Some(base) {
-                    snapshot_replay(base, tape, text, config)?
-                } else {
-                    mycelium.engine.replay_simulation_tape_with_module_ron(text, config, .Standalone,
-                        game_logic.manifest(), true,
-                        run_game)?
-                }
-            } catch {
-                std.sys.IoError { path: source, kind } => fail std.sys.io(kind, "$path: $source"),
-                e => fail std.sys.io(.Invalid, "$path: $e"),
-            }
+            let data:Option<str> = if tape.base_snapshot is .Some(key) { .Some(checkpoint(key)?) } else { .None }
+            let sim = try { project.tape_base(tape,data)? } catch { e => fail std.sys.io(.Invalid,"$path: $e") }
+            defer sim.release()
+            let report = try { mycelium.sim.replay_simulation_tape(mut sim,tape,true,run_game)? }
+                catch { e => fail std.sys.io(.Invalid,"$path: $e") }
             std.sys.Stdio.write_out("$path: ${report.verified_checkpoints} checkpoints verified\n")?
         }
     }
 }
 
-fn inspect_game(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    if args[0] == "--module-manifest" {
-        if (try std.sys.Stdio.write_out(game_logic.manifest().to_json().encode())) is .Err(_) { std.sys.Process.exit(1) }
-        return
-    }
-    try {
-        let text = std.sys.Fs.read_text("engine.ron") ?? fail std.sys.io(.Invalid, "engine.ron")
-        let cfg = mycelium.engine.RuntimeManifest.from_ron_str(text) ?? fail std.sys.io(.Invalid, "engine.ron")
-        replay("tapes", if args.len > 1 { args[1].clone() } else { "" }, cfg)?
-    } catch { e => { std.sys.Stdio.eprintln(e.path); std.sys.Process.exit(1) } }
+fn replay_tapes(path:str,filter:str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let bad = std.sys.io(.Invalid,path)
+    let reader = mycelium.schema.BundleReader.from_bytes(bytes) ?? fail bad
+    let cfg = config(reader) ?? fail bad
+    let project = mycelium.sim.Simulation.new(cfg.world_seed,cfg.tick_hz,.Standalone,cfg.chunk_size.to_f32())
+    defer project.release()
+    project.configure_visuals(cfg.sim_radius.to_u32(),cfg.render_radius.to_u32())
+    if !mycelium.sim.mount_bundle_world(mut project,reader,game_logic.manifest(),false) { fail bad }
+    replay("tapes",filter,project)?
 }
 "#

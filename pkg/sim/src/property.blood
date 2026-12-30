@@ -18,23 +18,16 @@ pub struct PropertyConfig {
     pub allow_aim: bool = false,
 }
 
-pub struct PropertyEdge {
-    pub tick: u64, pub player: u32, pub action: str, pub held: bool, pub value: f32,
-}
-@derive(Copy)
-pub struct PropertyAim {
-    pub tick: u64, pub player: u32, pub yaw: f32, pub pitch: f32,
-}
 pub struct PropertyReport {
     pub passed: bool, pub faulted: bool, pub seed: u64, pub tick_hz: u32,
     pub ticks_run: u64, pub failed_tick: Option<u64>, pub reason: str,
-    pub digest: sgl.core.Digest, pub edges: Vec<PropertyEdge>, pub aims: Vec<PropertyAim>,
+    pub digest: sgl.core.Digest, pub edges: Vec<mycelium.schema.TickInputEdge>, pub aims: Vec<mycelium.schema.TickAimSample>,
 }
 
 // One toggle or a quantized absolute aim per input tick. Read back the
 // actual input since a game system can also change it between draws.
 priv fn property_input(mut world: mycelium.ecs.World, c: PropertyConfig, mut t: std.Tape,
-    mut edges: Vec<PropertyEdge>, mut aims: Vec<PropertyAim>) {
+    mut edges: Vec<mycelium.schema.TickInputEdge>, mut aims: Vec<mycelium.schema.TickAimSample>) {
     let tick = world.tick() + 1
     let player = c.player
     let choices = c.actions.len() + (if c.allow_aim { 1u64 } else { 0u64 })
@@ -45,14 +38,14 @@ priv fn property_input(mut world: mycelium.ecs.World, c: PropertyConfig, mut t: 
         let held = !world.input().action(player, hash).held
         let value = if held { 1.0f32 } else { 0.0f32 }
         world.set_action(player, mycelium.ecs.Action { hash, held, value })
-        edges.push(PropertyEdge { tick, player, action: action.clone(), held, value })
+        edges.push(mycelium.schema.TickInputEdge { tick, player, action: action.clone(), held, value })
     } else {
         let yaw = t.int_span(-24, 24).to_f32() / 8.0
         let pitch = t.int_span(-12, 12).to_f32() / 8.0
         let previous = world.input().aim(player)
         if yaw == previous.yaw && pitch == previous.pitch { return }
         world.set_aim(player, mycelium.api.PlayerAim { yaw, pitch })
-        aims.push(PropertyAim { tick, player, yaw, pitch })
+        aims.push(mycelium.schema.TickAimSample { tick, player, yaw, pitch })
     }
 }
 
@@ -70,9 +63,9 @@ pub fn run_property_tape(mut t: std.Tape, config: PropertyConfig, module: myceli
     }
     let sim = Simulation.new(config.seed, config.tick_hz, .Standalone, cs.to_f32())
     defer Simulation.release(move sim)
-    let _ = try { sim.world.apply_module_manifest(module)? } catch { e => fail .Registration(e) }
-    let edges = Vec.new<PropertyEdge>()
-    let aims = Vec.new<PropertyAim>()
+    let _ = try { sim.apply_module_manifest(module)? } catch { e => fail .Registration(e) }
+    let edges = Vec.new<mycelium.schema.TickInputEdge>()
+    let aims = Vec.new<mycelium.schema.TickAimSample>()
     let length = t.at
     let steps = if config.actions.is_empty() && !config.allow_aim { 0u64 }
         else { t.uint_span(0, std.num.min(config.max_steps, config.max_ticks)) }
@@ -113,36 +106,14 @@ pub fn run_property_tape(mut t: std.Tape, config: PropertyConfig, module: myceli
     }
 }
 
-// RON accepts byte escapes for ASCII controls, including NUL. Preserve UTF-8.
-priv fn quoted(s: str) -> str {
-    let out = "\""
-    for c in s.chars() {
-        if c < 32 || c == 127 {
-            out.push("\\x")
-            std.text.push_hex_u64(mut out, c.to_u64(), 2)
-        } else {
-            if c == 34 || c == 92 { out.push("\\") }
-            std.text.push_char(mut out, c)
-        }
-    }
-    out.push("\"")
-    move out
-}
-
-/// Format a replayable `.tape.ron` recording. Physics-dependent games
-/// should verify checkpoints with `replay_simulation_tape_with_module_ron`
-/// (the path used by `myce test`) so mover integration matches.
+/// Include the attempted input on rollback, but checkpoint only committed state.
 pub fn PropertyReport.to_tape_ron(r: PropertyReport, name: str) -> str {
-    // Include the attempted input on rollback, but checkpoint only committed state.
-    let end = r.failed_tick ?? r.ticks_run
-    let out = "(name:${quoted(name)},world_seed:${r.seed},tick_hz:${r.tick_hz},start_tick:0,total_ticks:$end,\n inputs:[\n"
-    for e in r.edges {
-        out.push("  (tick:${e.tick},player:${e.player},action:${quoted(e.action)},held:${e.held},value:${e.value}),\n")
+    let tape = mycelium.schema.ReplayTape {
+        name:name.clone(), world_seed:r.seed, tick_hz:r.tick_hz, start_tick:0,
+        total_ticks:r.failed_tick ?? r.ticks_run, inputs:r.edges.clone(), aims:r.aims.clone(),
+        checkpoints:[mycelium.schema.DigestCheckpoint {tick:r.ticks_run,blake3_hex:r.digest.to_hex()}],
     }
-    out.push(" ],\n aims:[\n")
-    for a in r.aims {
-        out.push("  (tick:${a.tick},player:${a.player},yaw:${a.yaw},pitch:${a.pitch}),\n")
-    }
-    out.push(" ],\n checkpoints:[(tick:${r.ticks_run},blake3_hex:\"${r.digest.to_hex()}\")])\n")
-    move out
+    // Property input draws are finite and the clock was checked before execution.
+    let .Ok(text) = try tape.to_ron_pretty() else { assert false; return "" }
+    move text
 }

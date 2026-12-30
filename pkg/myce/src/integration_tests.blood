@@ -22,45 +22,92 @@ void check_abi(Module *m) {
     if result.status != .Code(0) { fail std.sys.io(.Invalid, result.stderr) }
 }
 
-fn verify_replay(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
-    let path = "$root/tapes/walk.tape.ron"
-    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
-    let first_tick = "414a1ef874b336bb1f897e7b40399ceb25cef32e68ad0293488fdb98f34ca660"
-    let tape = "(name:\"walk\",world_seed:1,tick_hz:60,start_tick:0,total_ticks:1,inputs:[],checkpoints:[(tick:1,blake3_hex:\"$zeros\")])"
-    std.sys.Fs.write_atomic(path, tape.replace(zeros, zeros.replace("0", "Z")))?
-    assert rejection(root, ["test"]).contains("hex digit")
-    std.sys.Fs.write_atomic(path, tape.replace("tick:1,", "tick:2,"))?
-    assert rejection(root, ["test"]).contains("outside tape interval")
-    std.sys.Fs.write_atomic(path, tape)?
-    assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
-    std.sys.Fs.write_atomic(path, tape.replace(zeros, first_tick))?
-    assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
+@tag("slow")
+@timeout(ms: 180000)
+test "headless server replays stamped seed and JSON checkpoint tapes" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = "${t.path()}/headless"
+        let _ = dispatch(t.path(), ["new","headless","--engine",resolve(".")?])?
+        std.sys.Fs.write_atomic("$root/world/regions/start.region.ron",
+            r#"(slug:"start",stamps:[(key:"actor",shape:Sphere(center:(2,2,2),radius:1),op:SpawnPrefab(prefab:"sample"))])"#)?
+        let source = "$root/pkg/game_logic/src/game.blood"
+        let game = read(source)?.replace("SampleActor {}.insert(world,mut q,actor)",
+            r#"let hit = q.intern_symbol("first hit")
+        SampleActor {health:hit.value}.insert(world,mut q,actor)"#)
+        game.push(r#"
+@repr(C)
+@derive(Copy)
+// @tune
+pub struct Weather {
+    pub sky:mycelium.schema.AssetId = mycelium.schema.AssetId.NONE,
+    pub season:mycelium.schema.SymbolId = mycelium.schema.SymbolId.EMPTY,
+}
+"#)
+        std.sys.Fs.write_atomic(source,game)?
+        let _ = dispatch(root,["gen"])?
+        std.sys.Fs.write_atomic("$root/world/tuning/weather.ron",r#"(season:"winter",sky:"assets/winter.hdr")"#)?
+        let path = "$root/tapes/walk.tape.ron"
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        // Independent standalone execution includes the region-stamped actor.
+        let module = project_manifest(root)?
+        let live = mycelium.sim.Simulation.with_header(1,60,.Standalone,32.0,module.header)
+        defer live.release()
+        let files = std.BTreeMap.new<str,str>()
+        for file in ["world/prefabs/sample.prefab.ron","world/regions/start.region.ron","world/tuning/weather.ron"] {
+            files.insert(file.clone(),read("$root/$file")?)
+        }
+        assert mycelium.sim.mount_world(mut live,files,module)
+        assert live.world.entities().len() == 1
+        let initial = live.world.checkpoint_json()
+        live.step_tick({ _,_,_,v,mut q =>
+            let id = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            let actor = v.component_id("sample_actor") ?? return
+            let bytes = [0u8;4]
+            std.bytes.store_u32_le_slice(mut bytes,0,q.intern_symbol("first hit").value)
+            q.insert(id,actor,bytes)
+        })
+        let first_tick = live.world.state_digest().to_hex()
+        let tape = "(name:\"walk\",world_seed:1,tick_hz:60,start_tick:0,total_ticks:1,inputs:[],checkpoints:[(tick:1,blake3_hex:\"$zeros\")])"
+        std.sys.Fs.write_atomic(path, tape.replace(zeros, zeros.replace("0", "Z")))?
+        assert rejection(root, ["test"]).contains("hex digit")
+        std.sys.Fs.write_atomic(path, tape.replace("tick:1,", "tick:2,"))?
+        assert rejection(root, ["test"]).contains("outside tape interval")
+        std.sys.Fs.write_atomic(path, tape)?
+        assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
+        std.sys.Fs.write_atomic(path, tape.replace(zeros, first_tick))?
+        assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
 
-    // Empty snapshots are rejected; structured tick-zero snapshots run the actor system inside replay.
-    std.sys.Fs.write_atomic("$root/tapes/base.ron", "")?
-    let from_zero = tape.replace("world_seed:1", "world_seed:1,base_snapshot:Some(\"tapes/base.ron\")")
-    std.sys.Fs.write_atomic(path, from_zero.replace(zeros, first_tick))?
-    assert rejection(root, ["test", "walk"]).contains("invalid snapshot metadata")
-    std.sys.Fs.write_atomic("$root/tapes/base.ron", "(world_seed:1,tick_hz:60,tick:0)")?
-    assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
-    std.sys.Fs.remove("$root/tapes/base.ron")?
-
-    let snapshot = "(name:\"walk\",base_snapshot:Some(\"tapes/base.ron\"),tick_hz:60,start_tick:1,total_ticks:1,inputs:[],checkpoints:[(tick:2,blake3_hex:\"$zeros\")])"
-    std.sys.Fs.write_atomic(path, snapshot.replace("tapes/base.ron", "../base.ron"))?
-    assert rejection(root, ["test", "walk"]).contains("invalid snapshot path")
-    std.sys.Fs.write_atomic(path, snapshot)?
-    assert rejection(root, ["test", "walk"]).contains("base.ron")
-    std.sys.Fs.write_atomic("$root/tapes/base.ron", "(world_seed:1,tick_hz:60,tick:1)")?
-    assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
-    let tick_two = "0456f1311575537874acdc74bd4fdd9c590c6072e7fe5bef2ccf5b6206046ebb"
-    std.sys.Fs.write_atomic(path, snapshot.replace(zeros, tick_two))?
-    assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
-    // A snapshot restoring a damaged actor diverges from the healthy prefix digest.
-    std.sys.Fs.write_atomic("$root/tapes/base.ron", "(world_seed:1,tick_hz:60,tick:1,entities:[(components:{\"sample_actor\":(health:42)})])")?
-    assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
-    let damaged_tape = "(name:\"walk\",base_snapshot:Some(\"tapes/base.ron\"),tick_hz:60,start_tick:1,total_ticks:1,inputs:[],checkpoints:[])"
-    std.sys.Fs.write_atomic(path, damaged_tape)?
-    assert dispatch(root, ["test", "walk"])?.contains("0 checkpoints verified")
+        // Direct server invocation without a filter visits files in name order.
+        std.sys.Fs.write_atomic("$root/tapes/another.tape.ron",tape.replace(zeros,first_tick))?
+        std.sys.Fs.write_atomic("$root/game.bundle",mycelium.dev.replay_bundle(root)?)?
+        let log = blood(root,["run","server.main","--","--replay-tapes","game.bundle"])?
+        assert log.contains("tapes/another.tape.ron: 1 checkpoints verified\ntapes/walk.tape.ron: 1 checkpoints verified")
+        std.sys.Fs.remove("$root/tapes/another.tape.ron")?
+        let sidecar = "$root/tapes/base.json"
+        let from_zero = tape.replace("world_seed:1", "world_seed:1,base_snapshot:Some(\"tapes/base.json\")")
+        std.sys.Fs.write_atomic(path, from_zero.replace(zeros, first_tick))?
+        std.sys.Fs.write_atomic(sidecar,"")?
+        assert rejection(root, ["test", "walk"]).contains("snapshot mismatch")
+        std.sys.Fs.write_atomic(sidecar,initial)?
+        assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
+        std.sys.Fs.remove(sidecar)?
+        let suffix = from_zero.replace("start_tick:0","start_tick:1").replace("(tick:1,","(tick:2,")
+        std.sys.Fs.write_atomic(path,suffix.replace("tapes/base.json","../base.json"))?
+        assert rejection(root, ["test", "walk"]).contains("invalid snapshot path")
+        std.sys.Fs.write_atomic(path,suffix)?
+        assert rejection(root, ["test", "walk"]).contains("base.json")
+        let healthy = live.world.checkpoint_json()
+        std.sys.Fs.write_atomic(sidecar,healthy)?
+        assert rejection(root, ["test", "walk"]).contains("DigestMismatch")
+        live.step_tick({ _,_,_,_,_ => })
+        std.sys.Fs.write_atomic(path,suffix.replace(zeros,live.world.state_digest().to_hex()))?
+        assert dispatch(root, ["test", "walk"])?.contains("1 checkpoints verified")
+        // A damaged checkpoint must never be accepted as a seed start.
+        std.sys.Fs.write_atomic(sidecar,healthy.replace(first_tick,zeros))?
+        assert rejection(root, ["test", "walk"]).contains("snapshot mismatch")
+    }
 }
 
 // Load the same linked artifact in a fresh process. A heartbeat alone cannot
@@ -71,8 +118,8 @@ test "the first hot tick creates a healthy actor and survives a missing generati
     provide { mycelium.tls_backend.TlsBackend, std.sys.Host, mycelium.loader.Native } {
         let version = std.sys.Fs.read_text(".mycelium/cache/bin/standalone.compiler")?
         let header = mycelium.api.LogicModuleHeader.for_compiler(version)
-        let rt = mycelium.engine.Runtime.with_header(.Standalone, mycelium.engine.RuntimeManifest {}, header)
-        defer mycelium.engine.Runtime.release(move rt)
+        let rt = mycelium.sim.Simulation.with_header(1,60,.Standalone,32.0,header)
+        defer mycelium.sim.Simulation.release(move rt)
         let loader = mycelium.loader.LogicLoader.new(header)
         defer mycelium.loader.LogicLoader.release(move loader)
         let _ = loader.swap_and_migrate(mut rt.world, 1, ARTIFACT)?
@@ -281,6 +328,10 @@ test "host-only delegation reuses the checkout host and runs a connected standal
         assert health.gpu_ms is .Some(ms) && ms.is_finite() && ms >= 0.0
         let spawn = std.json.Value.parse(r#"{"op":"spawn","name":"probe"}"#)?
         let _ = call_tool(s.mcp_addr,"patch_world",spawn)?
+        let _ = call_tool(s.mcp_addr,"save_tape",std.json.Value.parse(r#"{"path":"tapes/edited.tape.ron"}"#)?)?
+        let saved = mycelium.schema.ReplayTape.from_ron_str(read("$root/tapes/edited.tape.ron")?)?
+        assert saved.base_snapshot.is_some() && saved.start_tick > 0
+        assert dispatch(root,["test","edited.tape.ron"])?.contains("1 checkpoints verified")
         let query = call_tool(s.mcp_addr,"query_entities",std.json.Value.parse(r#"{"name":"probe"}"#)?)?
         assert query.encode().contains("probe")
         let view_args = std.json.Value.parse(r#"{"eye":[2,2,5],"look_at":[2,2,2],"width":97,"height":65,"channels":["rgb","segmentation","depth","normal"]}"#)?

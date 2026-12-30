@@ -8,7 +8,7 @@ Use `WorldPos3d.from_chunk_and_local_normalized(chunk,local,size)` or `p.normali
 
 ### engine.ron
 
-The [scaffold](../pkg/myce/src/scaffold.blood) writes one RON record. These are generated values. The [config parser](../pkg/protocol/src/config.blood) rejects unknown fields and uses its own defaults for omitted entries.
+The [scaffold](../pkg/myce/src/scaffold.blood) writes one RON record. These are generated values. The [config parser](../pkg/schema/src/config.blood) rejects unknown fields and uses its own defaults for omitted entries.
 
 | Field | Generated value and constraints |
 | --- | --- |
@@ -201,7 +201,7 @@ Check `RenderStatus.material_fallbacks` for newly rejected revisions. An explici
 - For a Blood default, declare a `// @tune` struct and a ranged field with a literal. For a RON source, use a top-level record such as `(exposure_stops: 0.5)` in `world/tuning/lighting.ron`. [Discovery](../pkg/director/src/tuners.blood) matches root field names across tuner descriptors in direct `*.ron` files. Keep each `slug.field` source unique, including generated Blood spans. The browser, native client and server apply these values when mounting a bundle. New network clients start from the same saved settings.
 - Use `// @tune(min=1, max=120)` immediately above a component field with a literal default. Pin an entity and select the field in the Director to try an instance override. Revert restores the previous instance value if gameplay has left it alone. Committing changes the declaration default for future instances. Existing instances keep their own values.
 - Experiment on a native fork. To persist approved live standalone changes, inspect `dirty_tuners`, use `commit_tuners` in the native Director and review the RON or Blood changes. Run `myce gen` again. Commits refuse conflicting values for the same declaration and source edits made after a scrub. Browser tuning stays in memory. History preview is read-only.
-- Use `save_tape` under `tapes/*.tape.ron`. A [tape](../pkg/protocol/src/tape.blood) records seed, tick rate, interval, input edges, aim, presentation and BLAKE3 checkpoints. Keep the referenced `base_snapshot` JSON alongside it when present. Replay with `replay_tape` or `myce test <filter>`. External edits can move the recording start to the post-edit snapshot.
+- Use `save_tape` under `tapes/*.tape.ron`. A [tape](../pkg/schema/src/tape.blood) records seed, tick rate, interval, input edges, aim, presentation and BLAKE3 checkpoints. Keep the referenced `base_snapshot` JSON alongside it when present. Replay with `replay_tape` or `myce test <filter>`. Both use the same simulation, authored world and collision data. The CLI runs the server shell without a GPU compiler. External edits can move the recording start to the post-edit snapshot.
 
 ## Run and export
 

@@ -39,6 +39,35 @@ fn collect_bindings(k: mycelium.schema.FieldKind, bytes: [u8], at: u64, symbols:
 fn write_symbol(mut dst: [u8], at: u64, id: mycelium.schema.SymbolId) {
     std.bytes.store_u32_le_slice(mut dst,at,id.value)
 }
+/// Import only the resolved definitions, in file order even after live
+/// replacement. Node names are interned later by stamp admission.
+pub fn PrefabRegistry.intern_bindings(r:PrefabRegistry,mut w:mycelium.ecs.World) {
+    let order = Vec.new<u64>()
+    for i in 0..r.defs.len() { order.push(i) }
+    order.sort_by { a,b => r.defs[a].def.file.cmp(r.defs[b].def.file) }
+    for i in order {
+        for node in r.defs[i].nodes {
+            for row in node.rows {
+                for b in row.bindings { let _ = w.intern_symbol(b.text) }
+            }
+        }
+    }
+}
+
+/// Copy the row's referenced strings, including nested fields and the
+/// active enum variant. Asset IDs are path hashes and need no byte rewrite.
+pub fn rebind_row(d:mycelium.schema.Descriptor,mut row:[u8],src:mycelium.schema.SymbolTable,mut dst:mycelium.schema.SymbolTable) -> bool {
+    let bindings = Vec.new<Binding>()
+    for f in d.fields { collect_bindings(f.kind,row,f.offset,src,mut bindings) }
+    for b in bindings {
+        if b.offset is .Some(at) {
+            let id = dst.intern_symbol(b.text) ?? return false
+            write_symbol(mut row,at,id)
+        } else if (try dst.intern_asset_path(b.text)).is_err() { return false }
+    }
+    true
+}
+
 fn bound_rows(n: ResolvedNode, mut w: mycelium.ecs.World) -> Vec<ComponentRow> {
     let rows = n.rows.clone()
     for row in mut rows {

@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+fn game() -> mycelium.api.ModuleManifest {
+    mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "turn" }] }
+}
+
+priv const TRIGGER: str = "fire \"left\"\\🍄\n\t\0"
+
+// The launcher should never fire into the ground. The shot changes
+// authoritative state so losing either input also breaks the checkpoint.
+priv fn launch(v: mycelium.ecs.SystemView, mut q: mycelium.ecs.CommandBuffer) -> Option<str> {
+    if !v.action_held(7, mycelium.schema.fnv1a_64(TRIGGER)) { return .None }
+    let entity = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let pose = mycelium.api.WorldTransform3d {}
+    pose.local.position.y = v.player_aim(7).pitch
+    mycelium.api.WorldTransform3d.ROWS.insert(v, mut q, entity, pose)
+    below_horizon(pose)
+}
+
+priv fn below_horizon(pose: mycelium.api.WorldTransform3d) -> Option<str> {
+    if pose.local.position.y < 0.0 { .Some("shot below horizon") } else { .None }
+}
+
+priv fn launch_trial(mut t: std.Tape) -> PropertyReport fails { PropertyError } {
+    let config = PropertyConfig {
+        seed: 734, tick_hz: 30, max_ticks: 8, max_steps: 5, player: 7, actions: [TRIGGER], allow_aim: true,
+    }
+    run_property_tape(mut t, config, game(), { _, _, _, mut v, mut q =>
+        let _ = launch(v, mut q)
+    }, { _, sim =>
+        let copy = sim.world.fork()
+        defer copy.release()
+        let violation: Option<str> = .None
+        copy.visit({ mut v, _ =>
+            mycelium.api.WorldTransform3d.ROWS.each(v, { _, pose =>
+                if violation.is_none() { violation = below_horizon(pose) }
+            })
+        })
+        move violation
+    })?
+}
+
+test "shrunk gameplay failure replays the same shot and BLAKE3 checkpoint" {
+    let proof = verify.check(seed: 71, trials: 100) { mut t =>
+        let report = launch_trial(mut t) ?? return false
+        report.passed
+    }
+    let .Violated { witness: .Tape { witness }, .. } = proof else { assert false; return }
+    let .Trial { draws, .. } = witness.origin else { assert false; return }
+    let t = std.Tape.replaying_strict(draws)
+    let r = launch_trial(mut t)?
+    assert std.tape.check_exact(t).is_none()
+    assert r.reason == "shot below horizon" && r.aims.len() == 1 && r.edges.len() == 1
+    let name = "shot\r\"\\🍄"
+    let text = r.to_tape_ron(name)
+    let tape = mycelium.schema.ReplayTape.from_ron_str(text)?
+    assert tape.name == name && tape.inputs[0].action == TRIGGER
+    assert tape.aims[0].pitch < 0.0 && tape.aims[0].yaw == r.aims[0].yaw
+    let failure: Option<(u64, str)> = .None
+    let replay = replay_simulation_tape_with_module_ron(text, mycelium.schema.EngineConfig {}, .Standalone, game(), true,
+        { _, frame, _, mut v, mut q =>
+            if launch(v, mut q) is .Some(message) { failure = .Some((frame.tick, message.clone())) }
+        })?
+    assert failure == .Some((r.failed_tick.get()?, r.reason.clone()))
+    assert replay.verified_checkpoints == 1 && replay.final_digest == r.digest
+}
+
+test "first-tick rollback exports a valid tick-zero checkpoint tape" {
+    let t = std.tape.zeros()
+    let r = run_property_tape(mut t, PropertyConfig { max_ticks: 4 }, game(),
+        { _, frame, _, mut v, _ => if frame.tick == 1 { v.abort_system() } }, { _, _ => .None })?
+    assert !r.passed && r.faulted && r.ticks_run == 0 && r.failed_tick == .Some(1)
+    let text = r.to_tape_ron("first_tick_fault")
+    let tape = mycelium.schema.ReplayTape.from_ron_str(text)?
+    assert tape.total_ticks == 1 && tape.checkpoints.len() == 1 && tape.checkpoints[0].tick == 0
+    let rolled = try replay_simulation_tape_with_module_ron(text, mycelium.schema.EngineConfig {}, .Standalone, game(), true,
+        { _, frame, _, mut v, _ => if frame.tick == 1 { v.abort_system() } })
+    assert rolled is .Err(.Invalid(msg)) && msg.contains("rolled back tick 1")
+    let fixed = replay_simulation_tape_with_module_ron(text, mycelium.schema.EngineConfig {}, .Standalone, game(), true,
+        { _, _, _, _, _ => })?
+    assert fixed.verified_checkpoints == 1 && fixed.final_tick == 1
+}
+
+test "snapshot simulation replay hits the restored actor on its first gameplay tick" {
+    let sim = mycelium.sim.Simulation.new(1,60,.Standalone,16.0)
+    defer sim.release()
+    let module = game()
+    module.components.push(mycelium.schema.Descriptor.new("score",4,[
+        mycelium.schema.FieldDescriptor.new("pts",.U32,0)],Vec.zeroed_u8(4)))
+    let _ = sim.apply_module_manifest(module)?
+    sim.step_tick({ _,_,_,mut v,mut q =>
+        for flags in [mycelium.schema.EntityFlags.DEFAULT_STATIC,mycelium.schema.EntityFlags.DEFAULT_ACTOR] {
+            let id = q.spawn(flags)
+            let y = if flags == mycelium.schema.EntityFlags.DEFAULT_STATIC { 1.0f32 } else { 3.0f32 }
+            mycelium.api.WorldTransform3d.ROWS.insert(v,mut q,id,mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d.from_xyz(4.0,y,4.0)})
+            mycelium.api.Collider3d.ROWS.insert(v,mut q,id,mycelium.api.Collider3d {})
+        }
+    })
+    let base = sim.world.snapshot()
+    defer base.release()
+    let origin = mycelium.api.WorldPos3d {local:math.Vec3.new(4.0,5.0,4.0)}
+    let actor:Option<mycelium.schema.EntityId> = .None
+    sim.step_tick({ _,_,ctx,_,mut q =>
+        provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+            if mycelium.api.Spatial.raycast3d(origin,math.Vec3.NEG_Y,2.0,1,.None) is .Some(hit) && hit.entity is .Some(id) {
+                actor = .Some(id)
+                q.despawn(id)
+            }
+        }
+    })
+    assert actor.is_some()
+    let text = r#"(name:"hit",base_snapshot:Some("scene.snap"),world_seed:1,
+        tick_hz:60,start_tick:1,total_ticks:1,inputs:[],checkpoints:[])"#
+    let restored = snapshot_simulation(base,mycelium.schema.ReplayTape.from_ron_str(text)?,mycelium.schema.EngineConfig {chunk_size:16},.Standalone)?
+    defer restored.release()
+    assert restored.descriptors.any({ d => d.slug == "score" })
+    let report = replay_simulation_tape_from_snapshot(text,base,mycelium.schema.EngineConfig {chunk_size:16},.Standalone,true,
+        { _,_,ctx,_,mut q =>
+            provide { mycelium.world.WorldSpatial(ctx.spatial) } {
+                let .Some(hit) = mycelium.api.Spatial.raycast3d(origin,math.Vec3.NEG_Y,2.0,1,.None) else { assert false; return }
+                assert hit.entity == actor
+                if hit.entity is .Some(id) { q.despawn(id) }
+            }
+        })?
+    assert report.final_digest == sim.world.state_digest()
+}
+
+priv fn drop_box(_i:u64,frame:mycelium.api.SystemFrame,_ctx:SystemContext,mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+    if frame.tick != 1 { return }
+    let floor = q.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    mycelium.api.Transform2d.ROWS.insert(v,mut q,floor,mycelium.api.Transform2d {position:math.Vec2.new(0.0,6.0)})
+    mycelium.api.Collider2d.ROWS.insert(v,mut q,floor,mycelium.api.Collider2d {half_extents:math.Vec2.new(8.0,1.0)})
+    let box = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    mycelium.api.Transform2d.ROWS.insert(v,mut q,box,mycelium.api.Transform2d {})
+    mycelium.api.Collider2d.ROWS.insert(v,mut q,box,mycelium.api.Collider2d {})
+    mycelium.api.Mover2d.ROWS.insert(v,mut q,box,mycelium.api.Mover2d {
+        half_extents:math.Vec2.ONE,velocity:math.Vec2.new(0.0,60.0),snap_distance:0.2 })
+}
+
+test "property and replay run the same bound planar collision schedule as standalone" {
+    let module = game()
+    module.components.push(mycelium.schema.Descriptor.new("score",4,[
+        mycelium.schema.FieldDescriptor.new("pts",.U32,0)],Vec.zeroed_u8(4)))
+    let s = Simulation.new(1,60,.Standalone,32.0)
+    defer s.release()
+    let _ = s.apply_module_manifest(module)?
+    for _ in 0..10 { s.step_tick(drop_box) }
+    let t = std.tape.zeros()
+    let report = run_property_tape(mut t,PropertyConfig {max_ticks:10},module,drop_box,{ tick,sim =>
+        if tick == 10 {
+            assert sim.world.resolve_id("collider2d").is_some()
+            assert sim.descriptors.any({ d => d.slug == "score" })
+            let landed = false
+            for id in sim.world.entities() {
+                if sim.floor_normal_2d(id) == .Some(math.Vec2.NEG_Y) { landed = true }
+            }
+            assert landed
+        }
+        .None
+    })?
+    assert report.passed && report.ticks_run == 10 && report.digest == s.world.state_digest()
+    let replay = replay_simulation_tape_with_module_ron(report.to_tape_ron("2d"),mycelium.schema.EngineConfig {},
+        .Standalone,module,true,drop_box)?
+    assert replay.verified_checkpoints == 1 && replay.final_digest == s.world.state_digest()
+    let grounded = false
+    s.world.visit({ v,_ =>
+        mycelium.api.Mover2d.ROWS.each(v,{ id,m =>
+            grounded = m.grounded && mycelium.api.Collider2d.ROWS.get(v,id).is_some()
+        })
+    })
+    assert grounded
+}

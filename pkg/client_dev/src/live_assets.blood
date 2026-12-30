@@ -4,7 +4,7 @@ namespace mycelium.client_dev
 @derive(std.Json)
 struct CachedAsset {
     rel_path:str, source_hash:str, cache_path:str, artifact_hash:str,
-    runtime_path:str = "", runtime_hash:str = "",
+    runtime_path:str = "", runtime_hash:str = "", metadata_json:str = "",
 }
 @derive(std.Json)
 struct CachedAssets { assets:Vec<CachedAsset> }
@@ -101,7 +101,8 @@ fn LiveAssetCache.runtime_bytes(cache:LiveAssetCache,root:str,path:str) -> Vec<u
 
 /// Startup and hot reload share the same admission rule. A diagnostic is
 /// local to this asset and leaves any previous revision resident.
-pub fn LiveAssetCache.install(cache:LiveAssetCache,root:str,path:str,mut assets:mycelium.render.AssetSource) -> Option<str>
+pub fn LiveAssetCache.install(cache:LiveAssetCache,root:str,path:str,mut assets:mycelium.render.AssetSource,
+    size:f32,mut models:mycelium.world.ModelCollisions) -> Option<str>
     needs { std.sys.Fs } {
     // Only compiled callbacks are runtime assets under shaders/.
     if path.starts_with("shaders/") && !std.text.ascii_lower_str(path).ends_with(".slang") { return .None }
@@ -109,12 +110,30 @@ pub fn LiveAssetCache.install(cache:LiveAssetCache,root:str,path:str,mut assets:
     let bytes = match try cache.runtime_bytes(root,path) {
         .Ok(data) => move data,
         .Err(e) => {
-            if e.kind == .NotFound { assets.remove(id); return .None }
+            if e.kind == .NotFound { assets.remove(id); models.remove(id); return .None }
             return .Some("cannot load $path (${e.path})")
         },
+    }
+    // Publish both halves of a model only once their artifacts validate.
+    // A collision-only edit may retain identical runtime bytes.
+    let ext = runtime_extension(path)
+    if ext == "glb" || ext == "gltf" {
+        if cache.install_collision(root,path,size,mut models) is .Some(message) { return .Some(message.clone()) }
     }
     if assets.asset_path(id) is .Some(name) && name == path &&
         assets.resolve_bytes(id) is .Some(old) && std.bytes.eq(old,bytes) { return .None }
     assets.put_path(path,move bytes)
+    .None
+}
+
+priv fn LiveAssetCache.install_collision(cache:LiveAssetCache,root:str,path:str,size:f32,mut models:mycelium.world.ModelCollisions)
+    -> Option<str> needs { std.sys.Fs } {
+    let .Some(entry) = cache.entries.get_view(path) else {
+        // Unsupervised self-contained source models have no compiled mesh.
+        models.remove(mycelium.schema.AssetId.from_path(path))
+        return .None
+    }
+    let geometry = entry.read(root,"mmodel") ?? return .Some("cannot read model collision for $path")
+    if !models.load(path,size,entry.metadata_json,geometry) { return .Some("invalid model collision for $path") }
     .None
 }

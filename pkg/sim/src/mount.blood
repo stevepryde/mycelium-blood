@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace mycelium.engine
+namespace mycelium.sim
 
 /// Only retain world text while mounting a verified bundle. Presentation and
-/// server-only collision artifacts are independent of the simulation handshake.
-pub fn mount_bundle_world(mut sim:mycelium.sim.Simulation,reader:mycelium.schema.BundleReader,game:mycelium.api.ModuleManifest) -> bool {
+/// collision artifacts are independent of the simulation handshake.
+pub fn mount_bundle_world(mut sim:Simulation,reader:mycelium.schema.BundleReader,game:mycelium.api.ModuleManifest,spawn:bool = true) -> bool {
+    if !sim.physics.model_collisions.load_bundle(reader,sim.world.chunk_size()) { return false }
     let world = std.BTreeMap.new<str,str>()
     for entry in reader.entries() {
         if !mycelium.schema.world_file(entry.path) { continue }
         let text = std.bytes.to_str(reader.get(entry.path) ?? return false) ?? return false
         world.insert(entry.path.clone(),move text)
     }
-    mount_world(mut sim,world,game)
+    mount_world(mut sim,world,game,spawn)
 }
 
-pub fn mount_world(mut sim:mycelium.sim.Simulation,world:std.BTreeMap<str,str>,game:mycelium.api.ModuleManifest,spawn:bool = true) -> bool {
+pub fn mount_world(mut sim:Simulation,world:std.BTreeMap<str,str>,game:mycelium.api.ModuleManifest,spawn:bool = true) -> bool {
     if (try sim.apply_module_manifest(game)).is_err() { return false }
-    let descriptors = mycelium.api.builtin_component_descriptors()
-    for d in game.components {
-        if !descriptors.any({ known => known.slug == d.slug }) { descriptors.push(d.clone()) }
-    }
     let symbols = sim.world.symbols()
     let tuning = BundleTuners {}
     let pending = Vec.new<str>()
-    let chunks = std.BTreeSet.new<mycelium.schema.ChunkCoord>()
     // BTreeMap orders loose files and bundled entries by project-relative path.
     // StateHasher.bytes length-prefixes each path and the original UTF-8 RON.
     // A symbol's numeric ID alone cannot distinguish e.g. "winter" from "summer".
@@ -39,15 +35,14 @@ pub fn mount_world(mut sim:mycelium.sim.Simulation,world:std.BTreeMap<str,str>,g
         }
         if prefab { pending.push(path.clone()) }
         else if is_region {
-            let affected = sim.regions.load_region_ron(path,text,sim.world.chunk_size()) ?? return false
-            for chunk in affected { let _ = chunks.insert(chunk) }
+            let _ = sim.regions.load_region_ron(path,text,sim.world.chunk_size()) ?? return false
         } else if !tuning.add(path,text) { return false }
     }
     while !pending.is_empty() {
         let retry = Vec.new<str>()
         for path in pending {
             let text = (world.get_view(path) ?? return false).to_owned()
-            if (try sim.prefabs.load_prefab_ron(path,text,descriptors,mut symbols)) is .Err(e) {
+            if (try sim.prefabs.load_prefab_ron(path,text,sim.descriptors,mut symbols)) is .Err(e) {
                 if !e.message.starts_with("unknown prefab ") { return false }
                 retry.push(path.clone())
             }
@@ -55,11 +50,9 @@ pub fn mount_world(mut sim:mycelium.sim.Simulation,world:std.BTreeMap<str,str>,g
         if retry.len() == pending.len() { return false }
         pending = move retry
     }
-    mycelium.sim.import_symbols(mut sim.world,symbols)
-    while spawn && chunks.pop_first() is .Some(chunk) {
-        if (try sim.regions.admit_stamped_prefabs(chunk,mut sim.prefabs,mut sim.world,mut sim.lineage)).is_err() { return false }
-    }
+    sim.prefabs.intern_bindings(mut sim.world)
     if (try tuning.apply(mut sim.world)).is_err() { return false }
+    if spawn && (try sim.regions.admit_all_stamps(mut sim.prefabs,mut sim.world,mut sim.lineage)).is_err() { return false }
     sim.content_manifest_hash = digest.finish().bytes
     true
 }

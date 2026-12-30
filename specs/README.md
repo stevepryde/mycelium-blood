@@ -24,7 +24,7 @@ Every boundary has one owning contract below. Keep requirement and decision iden
 Build the workspace in four ordered phases so each phase yields a verified, testable vertical slice with zero throwaway scaffolding.
 
 ### Phase 1 — RON, Schema/API, CoW ECS, Hot-Reload, & Immortal MCP Supervisor
-- **Packages:** `mycelium.ron`, `mycelium.schema`, `mycelium.api`, `mycelium.ecs`, `mycelium.protocol`, `mycelium.loader`, `mycelium.engine` (Phase 1 headless/sim core), `mycelium.dev`, `myce`.
+- **Packages:** `mycelium.ron`, `mycelium.schema`, `mycelium.api`, `mycelium.ecs`, `mycelium.protocol`, `mycelium.loader`, `mycelium.sim` (headless simulation), `mycelium.dev`, `myce`.
 - **Deliverables:**
   - Pure-Blood RON parser/serializer with `line:col` spans (`RON-1`..`RON-4`).
   - `SchemaDescriptor`, FNV-64 / `BLAKE3` layout hashes, `@derive` / explicit schema registration, 3-way migration rules, and pure-Blood `game_logic` boundary (`ECS-1`..`ECS-5`, `ARCH-2`).

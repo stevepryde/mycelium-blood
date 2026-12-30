@@ -407,7 +407,8 @@ Use the exact slugs in RON maps, MCP and lookups. [Registration](../pkg/api/src/
 | `WorldTransform3d` | `world_transform3d` | Chunked root pose. Set `chunk` and `local` (a `Transform3d`), then `normalize(frame.chunk_size)`. |
 | `Mover3d` | `mover3d` | Capsule motion via `velocity`, `radius`, `half_height`, `step_height`, `snap_distance`, `collision_mask`. Read `grounded`, `floor_entity` and the supporting `floor_normal` (world up when airborne). On a jump, set upward velocity and leave support intact for physics to impart platform motion. Use `clear_floor()` when warping independently. |
 | `Mover2d` | `mover2d` | 2D `velocity`, `half_extents`, `radius` and `bounce`. |
-| `Collider3d` | `collider3d` | Dynamic `shape_kind` 0 box, 1 ball, 2 capsule. Set `layers`, `offset`, `is_sensor` and `active`. |
+| `Collider2d` | `collider2d` | Use `Collider2d.ROWS` with `Transform2d`. Positive `radius` selects a circle, otherwise use `half_extents`. Set `layers` and `active` for collision filtering. |
+| `Collider3d` | `collider3d` | Dynamic `shape_kind` 0 box, 1 ball, 2 capsule. Set `layers`, `offset`, `is_sensor` and `active`. Static entities can select compiled model triangles with `mesh_asset`. |
 | `AuditPlacement3d` | `audit_placement3d` | Use `mode:Mounted` or `mode:Floating` to exempt intentionally suspended geometry from the floor check. The default is `Grounded`. A mesh without a solid collider may set `use_local_min_y:true,local_min_y:-0.4` for its scaled base. `skip_penetration:true` exempts deliberate intersections independently. |
 | `NavAgent3d` | `nav_agent3d` | Set `goal_chunk`, `goal_local`, `has_goal`, `max_speed` and `arrival_radius`. Inspect `reached_goal` and `path_blocked`. |
 | `NavLink3d` | `nav_link3d` | `start_chunk` / `start_local` to `end_chunk` / `end_local`, `bidirectional` and `cost_multiplier`. |

@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+// The importer writes the same chunk-local triangle records to the live
+// cache and to the compact server stream, with offsets relative to each.
+@derive(std.Json)
+struct CollisionPart { chunk:Vec<i32>, offset:u64, triangles:u64 }
+@derive(std.Json)
+struct CollisionIndex { chunk_size:u32, collision:Vec<CollisionPart> }
+struct ModelPart { origin:math.Vec3, points:Vec<math.Vec3> = [] }
+pub struct ModelCollisions {
+    priv assets:std.BTreeMap<mycelium.schema.AssetId,Vec<ModelPart>> = std.BTreeMap.new<mycelium.schema.AssetId,Vec<ModelPart>>(),
+}
+pub fn ModelCollisions.new() -> ModelCollisions { ModelCollisions {} }
+pub fn ModelCollisions.remove(mut models:ModelCollisions,id:mycelium.schema.AssetId) {
+    let _ = models.assets.remove(id)
+}
+
+/// BodySource identifies a mesh by asset ID. Replacing geometry under that
+/// same ID must also invalidate the per-chunk placement cache.
+pub fn PhysicsPartition.invalidate_model(mut p:PhysicsPartition,id:mycelium.schema.AssetId) {
+    for i in 0..p.chunks.len() {
+        if p.chunks[i].sources.any({ src => src.collider.mesh_asset == id }) {
+            p.chunks[i].changed = true
+            p.spatial_sync = .None
+        }
+    }
+}
+
+pub fn ModelCollisions.load(mut models:ModelCollisions,path:str,size:f32,index:str,geometry:[u8]) -> bool {
+    let record = std.json.decode<CollisionIndex>(index) ?? return false
+    if record.chunk_size.to_f32() != size { return false }
+    let parts = Vec.new<ModelPart>()
+    for span in record.collision {
+        if span.chunk.len() != 3 || span.offset > geometry.len || span.triangles > 4096 || span.triangles > (geometry.len-span.offset)/36 { return false }
+        let c = span.chunk
+        let part = ModelPart {origin:math.Vec3.new(c[0].to_f32(),c[1].to_f32(),c[2].to_f32()).scale(size)}
+        for face in 0..span.triangles {
+            let triangle = [math.Vec3.ZERO;3]
+            for i in 0..3 {
+                let at = span.offset + face*36 + i*12
+                let v = math.Vec3.new(std.f32.from_bits(std.bytes.load_u32_le(geometry,at)),
+                    std.f32.from_bits(std.bytes.load_u32_le(geometry,at+4)),std.f32.from_bits(std.bytes.load_u32_le(geometry,at+8)))
+                if !v.is_finite() { return false }
+                triangle[i] = v
+            }
+            // The compiler repeats seam faces in every touched chunk. Keep
+            // the copy in the minimum corner's cell before placing instances.
+            let lo = triangle[0].min(triangle[1]).min(triangle[2])
+            if lo.x >= 0.0 && lo.y >= 0.0 && lo.z >= 0.0 {
+                for v in triangle { part.points.push(v) }
+            }
+        }
+        if !part.points.is_empty() { parts.push(move part) }
+    }
+    models.assets.insert(mycelium.schema.AssetId.from_path(path),move parts)
+    true
+}
+
+pub fn ModelCollisions.load_bundle(mut models:ModelCollisions,reader:mycelium.schema.BundleReader,size:f32) -> bool {
+    let suffix = ".collision.json"
+    for entry in reader.entries() {
+        if !entry.path.starts_with("assets/") || !entry.path.ends_with(suffix) { continue }
+        let path = entry.path[..entry.path.len()-suffix.len()]
+        let text = std.bytes.to_str(reader.get(entry.path) ?? return false) ?? return false
+        let bytes = reader.get("$path.collision.bin") ?? return false
+        if !models.load(path,size,text,bytes) { return false }
+    }
+    true
+}
+
+struct PlacedMesh { faces:sgl.physics.TriangleSet, layers:u32, sensor:bool, overhang:math.Vec3 }
+
+// Called only when a static row or its hierarchy transform changed. Keep
+// coordinates relative to the owning chunk, like the primitive collider path.
+fn ModelCollisions.place(models:ModelCollisions,src:BodySource,size:f32,mut data:ChunkPhysicsData) -> bool {
+    let .Some(parts) = models.assets.get_view(src.collider.mesh_asset) else { return false }
+    let half = math.Vec3.splat(size*0.5)
+    for part in parts.view_of() {
+        let points = Vec.with_capacity<math.Vec3>(part.points.len())
+        let indices = Vec.with_capacity<u32>(part.points.len())
+        let extra = math.Vec3.ZERO
+        for v in part.points {
+            let p = src.center.local.add(src.matrix.mul_vec4(part.origin.add(v).extend(0.0)).truncate())
+            extra = extra.max(p.sub(half).abs().sub(half))
+            indices.push(points.len().to_u32())
+            points.push(p)
+        }
+        let mesh = sgl.physics.TriangleSet.new(points,indices,[src.id.raw()]) ?? continue
+        data.models.push(PlacedMesh {faces:move mesh,layers:src.collider.layers,sensor:src.collider.is_sensor,overhang:extra})
+    }
+    data.inserted.push(src.id.raw())
+    data.metadata.insert(src.id.raw(),ColliderOwner {entity:.Some(src.id),lineage:src.lineage})
+    true
+}
+
+fn PlacedMesh.visit_along(m:PlacedMesh,lo:math.Vec3,hi:math.Vec3,delta:math.Vec3,
+    visit:sgl.physics.Collider<math.Vec3> -> ()) fails { sgl.physics.Unanswered } {
+    m.faces.visit_along(lo,hi,delta) { c =>
+        let face = c.with_layers(m.layers)
+        if m.sensor { face = face.with_kind(.Sensor) }
+        visit(face)
+    }?
+}

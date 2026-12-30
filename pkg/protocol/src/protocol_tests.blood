@@ -1,65 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.protocol
 
-test "engine defaults fill omitted fields, named roles and input overrides survive pretty printing" {
-    let partial = EngineConfig.from_ron_str(r#"(title: "Updated")"#)?
-    assert partial.title == "Updated" && partial.mcp_port == 7801 && partial.tick_hz == 60
-    assert partial.actions.contains("jump") && partial.roles.contains("standalone")
-    let cfg = EngineConfig.from_ron_str(r#"(
-        title:"A \"quoted\" game", chunk_size:128, canvas:(640,360), world_seed:18446744073709551615,
-        sim_radius:0, render_radius:0, clear_color:(0.125, 0.25, 1),
-        input:(invert_y:true, trigger_threshold:2.0),
-        roles:{"web":(package:"web_test", browser:true,args:["--fast"])},
-        actions:{"jump":["Gamepad:North","Space"]},
-    )"#)?
-    let saved = cfg.to_ron_pretty()?
-    let c = EngineConfig.from_ron_str(saved)?
-    assert c.canvas_width == 640 && c.canvas_height == 360 && c.chunk_size == 128
-    assert c.input.invert_y && c.input.trigger_threshold == 1.0
-    assert c.world_seed == std.u64.MAX && c.title == "A \"quoted\" game"
-    assert c.clear_color[1] == 0.25 && c.render_radius == 0
-    assert c.actions.get_view("jump") is .Some(tokens) && tokens[0] == "Gamepad:North"
-    assert c.roles.get_view("web") is .Some(role) && role.browser && role.package == "web_test" && role.args[0] == "--fast"
-}
-
-test "engine rejects invalid sizes, bindings, numbers, unknown fields and malformed RON" {
-    let bad: Vec<str> = [
-        "(chunk_size:0)", "(chunk_size:15)", "(chunk_size:24)", "(chunk_size:256)",
-        "(tick_hz:0)", "(tick_hz:4294967296)", "(render_radius:2)", "(sim_radius:-1)",
-        "(render_radius:128)", "(render_radius:32768)",
-        "(canvas:(0,1))", "(canvas:(1,))", "(mcp_port:65536)", "(mcp_port:true)",
-        "(clear_color:[1,NaN,0])", "(clear_color:(0,0,1e40))", "(input:(stick_deadzone:inf))",
-        r#"(actions:{"jump":["Gamepad:InvalidButton"]})"#, "(unknown:1)", "(title:3)", "(title:",
-    ]
-    for text in bad { assert (try EngineConfig.from_ron_str(text)) is .Err(_) }
-    let cfg = EngineConfig {}
-    cfg.clear_color[1] = std.f32.from_bits(0x7fc00000)
-    assert (try cfg.to_ron_pretty()) is .Err(_)
-}
-
-test "legacy tapes and recorded presentation use the original tuple layout" {
-    let legacy = r#"(name:"dash",world_seed:73,tick_hz:60,start_tick:32,total_ticks:5,inputs:[],checkpoints:[])"#
-    let old = ReplayTape.from_ron_str(legacy)?
-    assert old.aims.is_empty() && old.presentation.is_empty() && old.start_tick == 32
-    assert (try ReplayTape.from_ron_str(legacy.replace("tick_hz:60","tick_hz:0"))) is .Err(_)
-    let text = r#"(
-        name:"jump",world_seed:99,tick_hz:120,start_tick:0,total_ticks:10,
-        inputs:[(tick:1,player:2,action:"jump",held:true,value:0.75)],
-        aims:[(tick:3,player:2,yaw:-1.5,pitch:0.5)],
-        presentation:[(4,(viewport_size:(900,600),cursor_position:(23,75),frame_time_ms:8.25))],
-        checkpoints:[(tick:10,blake3_hex:"abcd")],
-    )"#
-    let tape = ReplayTape.from_ron_str(text)?
-    let decoded = ReplayTape.from_ron_str(tape.to_ron_pretty()?)?
-    assert decoded.inputs[0].value == 0.75 && decoded.aims[0].yaw == -1.5
-    assert decoded.presentation[0].tick == 4 && decoded.presentation[0].input.cursor_position.y == 75.0
-    assert decoded.checkpoints[0].blake3_hex == "abcd"
-    assert (try ReplayTape.from_ron_str(text.replace("-1.5", "NaN"))) is .Err(_)
-    assert (try ReplayTape.from_ron_str(text.replace("0.75", "-inf"))) is .Err(_)
-    tape.presentation[0].input.frame_time_ms = std.f32.from_bits(0x7f800000)
-    assert (try tape.to_ron_pretty()) is .Err(_)
-}
-
 test "host control fixtures preserve tags, nested payloads and exact integer IDs" {
     let cases: Vec<str> = [
         r#"{"type":"welcome"}"#,
@@ -236,7 +177,7 @@ test "MCP tools have unique names, usable object schemas and required parameters
     assert names.len() == 25 && names.contains("update_annotation") && names.contains("step_sim")
 }
 
-test "unicode whitespace annotations, deep wire payloads, CompareOp, and snapshot tapes obey contracts" {
+test "unicode whitespace annotations, deep wire payloads and CompareOp obey contracts" {
     let store = AnnotationStore {}
     assert (try store.insert_annotation(DirectorAnnotation { id: "a1", text: "\u{00a0}\u{2003}" })) is .Err(_)
     assert (try parse_annotations_json(r#"[{"id":"a1","text":"\u00a0"}]"#)) is .Err(_)
@@ -256,17 +197,4 @@ test "unicode whitespace annotations, deep wire payloads, CompareOp, and snapsho
     assert CompareOp.from_json(CompareOp.Le.to_json())? == .Le
     assert CompareOp.from_json(CompareOp.Changed.to_json())? == .Changed
     assert (try CompareOp.from_json(r#""approx""#)) is .Err(_)
-
-    let snap_tape = ReplayTape.from_ron_str(r#"(
-        name: "from_snap",
-        base_snapshot: Some("snapshots/boss.snap"),
-        tick_hz: 60,
-        start_tick: 120,
-        total_ticks: 30,
-        inputs: [],
-        checkpoints: [],
-    )"#)?
-    assert snap_tape.base_snapshot == .Some("snapshots/boss.snap") && snap_tape.world_seed == 0
-    assert ReplayTape.from_ron_str(snap_tape.to_ron_pretty()?)? == snap_tape
-    assert (try ReplayTape.from_ron_str(r#"(name: "missing", tick_hz: 60, start_tick: 0, total_ticks: 1, inputs: [], checkpoints: [])"#)) is .Err(_)
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace mycelium.protocol
+namespace mycelium.schema
 
 @derive(Eq)
 pub struct TickInputEdge {
@@ -14,7 +14,7 @@ pub struct TickInputEdge {
 pub struct TickAimSample { pub tick: u64, pub player: u32, pub yaw: f32, pub pitch: f32 }
 
 @derive(Copy, Eq)
-pub struct PresentationRecord { pub tick: u64, pub input: mycelium.schema.PresentationInput }
+pub struct PresentationRecord { pub tick: u64, pub input: PresentationInput }
 
 @derive(Eq)
 pub struct DigestCheckpoint { pub tick: u64, pub blake3_hex: str }
@@ -33,16 +33,16 @@ pub struct ReplayTape {
     pub checkpoints: Vec<DigestCheckpoint>,
 }
 
-priv fn required_field(n: mycelium.ron.Node, key: str) -> view mycelium.ron.Node from { n } fails { Error } {
-    let .Some(x) = n.field(key) else { fail invalid("missing tape field $key") }
+priv fn required_field(n: mycelium.ron.Node, key: str) -> view mycelium.ron.Node from { n } fails { RecordError } {
+    let .Some(x) = n.field(key) else { fail invalid_record("missing tape field $key") }
     x
 }
 
-priv fn exact(n: mycelium.ron.Node, count: u64) fails { Error } {
-    if fields_of(n)?.len != count { fail invalid("unexpected tape record fields") }
+priv fn exact(n: mycelium.ron.Node, count: u64) fails { RecordError } {
+    if fields_of(n)?.len != count { fail invalid_record("unexpected tape record fields") }
 }
 
-priv fn edge(n: mycelium.ron.Node) -> TickInputEdge fails { Error } {
+priv fn edge(n: mycelium.ron.Node) -> TickInputEdge fails { RecordError } {
     exact(n, 5)?
     TickInputEdge {
         tick: ron_u64(required_field(n, "tick")?)?,
@@ -53,7 +53,7 @@ priv fn edge(n: mycelium.ron.Node) -> TickInputEdge fails { Error } {
     }
 }
 
-priv fn aim(n: mycelium.ron.Node) -> TickAimSample fails { Error } {
+priv fn aim(n: mycelium.ron.Node) -> TickAimSample fails { RecordError } {
     exact(n, 4)?
     TickAimSample {
         tick: ron_u64(required_field(n, "tick")?)?,
@@ -63,17 +63,17 @@ priv fn aim(n: mycelium.ron.Node) -> TickAimSample fails { Error } {
     }
 }
 
-priv fn pair(n: mycelium.ron.Node) -> math.Vec2 fails { Error } {
+priv fn pair(n: mycelium.ron.Node) -> math.Vec2 fails { RecordError } {
     let a = ron_tuple(n, 2)?
     math.Vec2.new(ron_f32(a[0])?, ron_f32(a[1])?)
 }
 
-priv fn presentation_record(n: mycelium.ron.Node) -> PresentationRecord fails { Error } {
+priv fn presentation_record(n: mycelium.ron.Node) -> PresentationRecord fails { RecordError } {
     let a = ron_tuple(n, 2)?
     exact(a[1], 3)?
     PresentationRecord {
         tick: ron_u64(a[0])?,
-        input: mycelium.schema.PresentationInput {
+        input: PresentationInput {
             viewport_size: pair(required_field(a[1], "viewport_size")?)?,
             cursor_position: pair(required_field(a[1], "cursor_position")?)?,
             frame_time_ms: ron_f32(required_field(a[1], "frame_time_ms")?)?,
@@ -81,7 +81,7 @@ priv fn presentation_record(n: mycelium.ron.Node) -> PresentationRecord fails { 
     }
 }
 
-priv fn checkpoint(n: mycelium.ron.Node) -> DigestCheckpoint fails { Error } {
+priv fn checkpoint(n: mycelium.ron.Node) -> DigestCheckpoint fails { RecordError } {
     exact(n, 2)?
     DigestCheckpoint {
         tick: ron_u64(required_field(n, "tick")?)?,
@@ -89,11 +89,11 @@ priv fn checkpoint(n: mycelium.ron.Node) -> DigestCheckpoint fails { Error } {
     }
 }
 
-pub fn ReplayTape.from_ron_str(text: str) -> ReplayTape fails { Error } {
+pub fn ReplayTape.from_ron_str(text: str) -> ReplayTape fails { RecordError } {
     let n = ron_root(text)?
     let has_seed = n.field("world_seed") is .Some(_)
     let has_snap = n.field("base_snapshot") is .Some(_)
-    if !has_seed && !has_snap { fail invalid("tape requires world_seed or base_snapshot") }
+    if !has_seed && !has_snap { fail invalid_record("tape requires world_seed or base_snapshot") }
     let count = 6u64
     if has_seed { count += 1 }
     if has_snap { count += 1 }
@@ -101,7 +101,6 @@ pub fn ReplayTape.from_ron_str(text: str) -> ReplayTape fails { Error } {
     if n.field("presentation") is .Some(_) { count += 1 }
     exact(n, count)?
     let hz = narrow(ron_u64(required_field(n, "tick_hz")?)?)?
-    if hz == 0 { fail invalid("tick_hz must be positive") }
     let world_seed = if n.field("world_seed") is .Some(s) { ron_u64(s)? } else { 0u64 }
     let base_snapshot: Option<str> = if n.field("base_snapshot") is .Some(s) {
         match s.as_option() {
@@ -110,7 +109,7 @@ pub fn ReplayTape.from_ron_str(text: str) -> ReplayTape fails { Error } {
             .None => .Some(ron_str(s)?),
         }
     } else { .None }
-    if !has_seed && base_snapshot.is_none() { fail invalid("tape requires world_seed or base_snapshot") }
+    if !has_seed && base_snapshot.is_none() { fail invalid_record("tape requires world_seed or base_snapshot") }
     let tape = ReplayTape {
         name: ron_str(required_field(n, "name")?)?,
         world_seed,
@@ -129,15 +128,45 @@ pub fn ReplayTape.from_ron_str(text: str) -> ReplayTape fails { Error } {
         for item in ron_list(items)? { tape.presentation.push(presentation_record(item)?) }
     }
     for item in ron_list(required_field(n, "checkpoints")?)? { tape.checkpoints.push(checkpoint(item)?) }
+    tape.validate()?
+    tape.inputs.sort_by_key({ x => x.tick })
+    tape.aims.sort_by_key({ x => x.tick })
+    tape.presentation.sort_by_key({ x => x.tick })
+    tape.checkpoints.sort_by_key({ x => x.tick })
     tape
 }
 
-priv fn pair_node(p: math.Vec2) -> mycelium.ron.Node fails { Error } {
+priv fn ReplayTape.validate(t: ReplayTape) fails { RecordError } {
+    validate_rate(t.tick_hz)?
+    if t.total_ticks > std.u64.MAX - t.start_tick { fail invalid_record("tape end tick overflows") }
+    if t.base_snapshot is .Some(path) && path.trim_view().is_empty() { fail invalid_record("empty base snapshot path") }
+    let end = t.start_tick + t.total_ticks
+    for x in t.inputs {
+        if x.tick <= t.start_tick || x.tick > end { fail invalid_record("input outside tape interval") }
+        if x.action.starts_with("#") { let _ = std.num.parse_u64(x.action[1..]) ?? fail invalid_record("invalid action hash") }
+    }
+    for x in t.aims {
+        if x.tick <= t.start_tick || x.tick > end { fail invalid_record("aim outside tape interval") }
+    }
+    for x in t.presentation {
+        if x.tick <= t.start_tick || x.tick > end { fail invalid_record("presentation outside tape interval") }
+    }
+    for cp in t.checkpoints {
+        if cp.tick < t.start_tick || cp.tick > end { fail invalid_record("checkpoint outside tape interval") }
+        if cp.blake3_hex.len() != 64 { fail invalid_record("expected 64 hex digits") }
+        let bytes: [u8] = cp.blake3_hex
+        for b in bytes {
+            if !std.text.is_ascii_hexdigit(b) { fail invalid_record("invalid checkpoint hex digit") }
+        }
+    }
+}
+
+priv fn pair_node(p: math.Vec2) -> mycelium.ron.Node fails { RecordError } {
     tuple_node([float_node(p.x)?, float_node(p.y)?])
 }
 
-pub fn ReplayTape.to_ron_pretty(t: ReplayTape) -> str fails { Error } {
-    if t.tick_hz == 0 { fail invalid("tick_hz must be positive") }
+pub fn ReplayTape.to_ron_pretty(t: ReplayTape) -> str fails { RecordError } {
+    t.validate()?
     let inputs = Vec.new<mycelium.ron.Node>()
     for x in t.inputs {
         inputs.push(record([

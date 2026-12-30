@@ -40,38 +40,39 @@ Dependencies flow strictly downward. Cycles, upward imports, and GPU/FFI/network
                  │                                  │
                  ▼                                  ▼
           mycelium.engine                    mycelium.client
-                 └───────────────┬──────────────────┘
-                                 ▼
-                          mycelium.host
-                                 │
-                                 ▼
-                        mycelium.host_dev ◄── mycelium.client_dev
+                 ▼                                  ▼
+           shells/server                      mycelium.host
+                                                    │
+                                                    ▼
+                               mycelium.client_dev → mycelium.host_dev
                                               + director, loader, protocol
 
-         mycelium.engine + mycelium.protocol → mycelium.dev → myce
+         mycelium.sim + mycelium.protocol → mycelium.dev → myce
          mycelium.client + mycelium.net      → mycelium.web
 ```
 
 | Package | Path | Owns | Caps / FFI | Forbidden Dependencies |
 | --- | --- | --- | --- | --- |
 | `mycelium.ron` | `pkg/ron` | Pure-Blood RON parser, AST, serializer, exact `line:col` spans & diagnostics. | None | Any FFI, GPU, net, or I/O package |
-| `mycelium.schema` | `pkg/schema` | `SchemaDescriptor`, `FieldKind`, `TuneMeta`, FNV-64 / `BLAKE3` hashes, Pod/value layout rules, 3-way migration descriptors, `std.meta` derives. | None | `sgl.gpu`, `sgl.r3d`, `sgl.r2d`, `sgl.host`, `http` |
+| `mycelium.schema` | `pkg/schema` | `SchemaDescriptor`, `FieldKind`, `TuneMeta`, FNV-64 / `BLAKE3` hashes, Pod/value layout rules, 3-way migration descriptors, `EngineConfig` and `ReplayTape` RON codecs. | None | `sgl.gpu`, `sgl.r3d`, `sgl.r2d`, `sgl.host`, `http` |
 | `mycelium.api` | `pkg/api` | Public surface imported by `game_logic`: `EntityId`, `ChunkCoord`, `WorldPos3d`, `WorldTransform3d`, `Query`/`Commands`/`SystemCtx`, `ChunkGenCtx`, `Mover3d`/`Mover2d`/`SpatialQuery`/`NavQuery`, `BotCtx`, `LogicVTable`. | None | `sgl.gpu`, `sgl.r3d`, `sgl.r2d`, `sgl.host`, `sgl.audio`, `sgl.input`, `http`, any `ffi` |
 | `mycelium.ecs` | `pkg/ecs` | 64 KiB CoW page allocator, columnar archetype tables, host `Arena` (`SymbolId`, `BlobId`, `SliceId`), `WorldSnapshot`, 60 s rewind ring, `<1 ms` `World.fork()`, `StateHasher` digest, typed event ring, causal trace ring. | None | `sgl.gpu`, `sgl.r3d`, `sgl.r2d`, `sgl.host`, `http` |
 | `mycelium.world` | `pkg/world` | `(ChunkCoord, LocalPos)` math, chunk streaming state machine, `ProcGen ⊕ .region.ron ⊕ Entities` evaluator, `.prefab.ron` loader & `Lineage` table, partitioned `sgl.physics` chunk broadphase, tiled NavMesh + HPA\* + crowd steering, CPU spatial `audit_region` lints. | None | `sgl.gpu`, `sgl.r2d`, `sgl.host`, `http` |
 | `mycelium.protocol` | `pkg/protocol` | Shared JSON/binary wire schemas for loopback WebSocket control channel, MCP tool payloads, and `world.annotations.json`. | None | `sgl.gpu`, `sgl.r3d`, `sgl.r2d`, `sgl.host` |
 | `mycelium.loader` | `pkg/loader` | Isolated native `dylib`/`cdylib` loader (`dlopen`/`dlsym`), epoch-numbered temp copies, ABI/compiler/hash handshake, trap-code boundary (`D-4`). Native `dev-hot` only. | `ffi: Ffi { ... }`, `caps: []` | `sgl.gpu`, `sgl.r3d`, `http` |
-| `mycelium.sim` | `pkg/sim` | Deterministic fixed steps, system scheduling, movers, probes, tactical goals and schema bindings. | None | Any FFI, GPU, net or I/O package |
+| `mycelium.sim` | `pkg/sim` | Deterministic fixed steps, system scheduling, movers, probes, tactical goals, schema bindings, authored world mounting, fresh seeds and tape replay. | None | Any FFI, GPU, net or I/O package |
 | `mycelium.net` | `pkg/net` | `NetClient`, `NetServer`, prediction, reconciliation, wire codecs and chunk AOI replication over `sgl.net`. | `.Net`, `.Random`, `.Clock`, `.Scheduler` | GPU, windowing, FFI |
 | `mycelium.render` | `pkg/render` | `sgl.r3d` + `sgl.r2d` presentation bridge, `Scene.move_origin`, upload budgets, `.slang` shader hot-swap, `sgl.audio` live & offline PCM driver, GPU readback primitives and offline audio telemetry. | `caps: []`, SGL FFI and mock tests | `mycelium.dev`, `sgl.host`, `sgl.capture` |
 | `mycelium.director` | `pkg/director` | In-game `Tab` Director Mode (`sgl.r2d` UI + overlays + `sgl.r3d` outlines: flycam, `@pin`/`@zone`, read-only rewind preview, `@tune` drawer, PiP), outbound WebSocket control client (`D-11`) and offline MP4 encoding via `sgl.capture` (`D-24`). | `.Clock`, `.Env`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler`, SGL FFI and mock tests | `mycelium.dev` |
-| `mycelium.engine` | `pkg/engine` | Headless/server runtime facade (`mycelium.net` + `sgl.net`, zero GPU/FFI). Imported by `shells/server` and headless tests. | Same as `mycelium.net` | `sgl.gpu`, `sgl.host`, `mycelium.director`, `mycelium.loader`, `mycelium.dev` |
+| `mycelium.engine` | `pkg/engine` | `DedicatedServer` over `mycelium.sim`, `mycelium.net` and `sgl.net`. | Same as `mycelium.net` | `sgl.gpu`, `sgl.host`, `mycelium.director`, `mycelium.loader`, `mycelium.dev` |
 | `mycelium.client` | `pkg/client` | Release client facade (`mycelium.sim` + `mycelium.render`). Zero dev/Director/loader code (`ARCH-7`). | `caps: []`, SGL FFI and mock tests, `test_caps: [.Process]` | `mycelium.director`, `mycelium.loader`, `mycelium.protocol`, `mycelium.dev` |
 | `mycelium.client_dev` | `pkg/client_dev` | Dev client facade adding `mycelium.director` + `mycelium.loader` (native `dev-hot`) on top of `mycelium.client`. | Same as `mycelium.director`, plus loader FFI | `mycelium.dev` |
 | `mycelium.web` | `pkg/web` | Browser session, WebGPU rendering, audio and networking. | `.Clock`, `.Net`, `.Random`, `.Scheduler`, SGL FFI and mock tests | Native hosts, Director, loader and `sgl.capture` |
 | `mycelium.host` | `pkg/host` | Owns `sgl.host`, bundle admission, frame submission and timing for native clients. | `.Clock`, `.Env`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler`, `.Stdio`, dependency FFI only | Dev, Director, protocol, loader, TLS backend and `sgl.capture` |
 | `mycelium.host_dev` | `pkg/host_dev` | Runs `mycelium.client_dev` with the native host. Owns Director hover readback and offscreen capture for the two experiment lanes. | Same as `mycelium.host`, dependency FFI only | `mycelium.dev` |
 | `mycelium.dev` | `pkg/dev` | Out-of-process MCP HTTP server (`http`), WebSocket control hub, file watcher (`watch`), background `blood build --dev --emit dylib` compiler, hang watchdog, bounded headless fork worker pool, automated asset daemon, and exporter (`D-9`, `D-28`). Never linked into a game binary. | `.Fs`, `.Net`, `.Process`, `.Env`, `.Stdio`, `.Clock`, `.Random`, `.Scheduler`, `allow_ffi: true` (headless render audit) | Interactive window ownership |
+| `mycelium.tls_backend` | `pkg/tls_backend` | Shared TLS provider layer for development tools (D-51). | `.Fs` | Release shells |
+| `mycelium.bench` | `pkg/bench` | Engine benchmarks and workloads. | Same as `mycelium.net`, render dependency FFI | Game and release shell code |
 | `myce` | `pkg/myce` | CLI executable (`cli`): `myce new`, `myce init`, `myce dev`, `myce status`, `myce stop`, `myce check`, `myce test`, `myce audit`, `myce export`. | `.Fs`, `.Net`, `.Process`, `.Env`, `.Stdio`, `.Clock` | — |
 
 ## Requirements
@@ -105,6 +106,6 @@ Dependencies flow strictly downward. Cycles, upward imports, and GPU/FFI/network
 
 - Dependency inspection on `mycelium.api` and a template game's `game_logic` lists zero GPU, windowing, audio, network, or FFI packages (`ARCH-1`, `ARCH-2`).
 - `blood check`, `blood lint`, and `blood test` pass across the entire workspace without requiring a live GPU (`sgl.gpu_mock` in `test_deps`), and portable packages compile for `wasm32-unknown-unknown` (`ARCH-10`).
-- `mycelium.engine` (server facade) has zero transitive dependency on `mycelium.net`, `sgl.net`, `sgl.gpu` or `sgl.host` (`ARCH-6`).
+- `mycelium.sim` has no transitive network, GPU, windowing or FFI dependencies. `mycelium.engine` uses `mycelium.net` and `sgl.net` and has no GPU or windowing dependency (`ARCH-6`).
 - `mycelium.client` (release client facade) has zero transitive dependency on `mycelium.director`, `mycelium.loader`, or `mycelium.protocol` (`ARCH-7`).
 - Warmed-up simulation ticks and render extraction pass `@budget(max_heap_allocs: 0)` (`ARCH-4`).

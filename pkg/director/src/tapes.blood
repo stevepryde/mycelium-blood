@@ -19,8 +19,8 @@ fn save_tape(s: mycelium.sim.Simulation,root:str,path: str,actions: [str],d:Dire
         if !q.preview_bound || q.inspected != .Some(s.world.tick()) { fail invalid("No archived preview at this tick") }
         return player.export_cursor(s,root,path,string(q.args,"path"))?
     }
-    let tape = mycelium.protocol.ReplayTape { name:path.clone(),world_seed:s.seed,tick_hz:s.world.tick_hz(),start_tick:0,
-        total_ticks:s.world.tick(),inputs:[],checkpoints:[mycelium.protocol.DigestCheckpoint { tick:s.world.tick(),blake3_hex:s.world.state_digest().to_hex() }] }
+    let tape = mycelium.schema.ReplayTape { name:path.clone(),world_seed:s.seed,tick_hz:s.world.tick_hz(),start_tick:0,
+        total_ticks:s.world.tick(),inputs:[],checkpoints:[mycelium.schema.DigestCheckpoint { tick:s.world.tick(),blake3_hex:s.world.state_digest().to_hex() }] }
     if s.recording is .Some(ring) {
         let start = ring.oldest_tick() ?? fail invalid("no recorded frames")
         let end = s.world.tick()
@@ -60,25 +60,25 @@ fn save_tape(s: mycelium.sim.Simulation,root:str,path: str,actions: [str],d:Dire
         }
         for tick in start+1..=end {
             let .Some(input) = ring.input_at(tick) else { fail invalid("incomplete recording") }
-            tape.presentation.push(mycelium.protocol.PresentationRecord { tick,input:input.presentation })
+            tape.presentation.push(mycelium.schema.PresentationRecord { tick,input:input.presentation })
             input.visit({ player,frame =>
-                tape.aims.push(mycelium.protocol.TickAimSample { tick,player,yaw:frame.aim.yaw,pitch:frame.aim.pitch })
+                tape.aims.push(mycelium.schema.TickAimSample { tick,player,yaw:frame.aim.yaw,pitch:frame.aim.pitch })
                 for x in frame.actions {
                     let name = "#${x.hash}"
                     for key in actions { if mycelium.schema.fnv1a_64(key) == x.hash { name = key.clone(); break } }
-                    tape.inputs.push(mycelium.protocol.TickInputEdge { tick,player,action:name,held:x.held,value:x.value })
+                    tape.inputs.push(mycelium.schema.TickInputEdge { tick,player,action:name,held:x.held,value:x.value })
                 }
             })
         }
     } else if s.world.tick() != 0 { fail invalid("recording disabled") }
     write_tape(path,tape)?
 }
-priv fn write_tape(path:str,tape:mycelium.protocol.ReplayTape) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+priv fn write_tape(path:str,tape:mycelium.schema.ReplayTape) -> std.json.Value needs { std.sys.Fs } fails { Error } {
     write(path,tape.to_ron_pretty() ?? fail invalid("invalid tape"))?
     obj([("path",.Str(path.clone())),("ticks",uint(tape.total_ticks)),("inputs",uint(tape.inputs.len()))])
 }
 pub struct TapePlayer {
-    pub tape:mycelium.protocol.ReplayTape, priv inputs:u64 = 0, priv aims:u64 = 0, priv presentation:u64 = 0,
+    pub tape:mycelium.schema.ReplayTape, priv cursor:mycelium.sim.TapeCursor = mycelium.sim.TapeCursor {},
 }
 // The active player has consumed precisely the inputs leading to the preview
 // world. Neither the tick range nor its initial state belongs to the live ring.
@@ -88,12 +88,12 @@ priv fn TapePlayer.export_cursor(p:TapePlayer,s:mycelium.sim.Simulation,root:str
     if end < p.tape.start_tick || end-p.tape.start_tick > p.tape.total_ticks { fail invalid("Outside archived clip") }
     let attachments = project_path(root,".mycelium/annotations")?
     if path == p.tape.name || path.starts_with("$attachments/") { fail invalid("Choose a path outside the archive") }
-    let tape = mycelium.protocol.ReplayTape {name:path.clone(),world_seed:p.tape.world_seed,tick_hz:p.tape.tick_hz,
+    let tape = mycelium.schema.ReplayTape {name:path.clone(),world_seed:p.tape.world_seed,tick_hz:p.tape.tick_hz,
         start_tick:p.tape.start_tick,total_ticks:end-p.tape.start_tick,inputs:[],
-        checkpoints:[mycelium.protocol.DigestCheckpoint {tick:end,blake3_hex:s.world.state_digest().to_hex()}]}
-    for x in p.tape.inputs[..p.inputs] { tape.inputs.push(x.clone()) }
-    for x in p.tape.aims[..p.aims] { tape.aims.push(x) }
-    for x in p.tape.presentation[..p.presentation] { tape.presentation.push(x) }
+        checkpoints:[mycelium.schema.DigestCheckpoint {tick:end,blake3_hex:s.world.state_digest().to_hex()}]}
+    for x in p.tape.inputs[..p.cursor.inputs] { tape.inputs.push(x.clone()) }
+    for x in p.tape.aims[..p.cursor.aims] { tape.aims.push(x) }
+    for x in p.tape.presentation[..p.cursor.presentation] { tape.presentation.push(x) }
     if p.tape.base_snapshot.is_some() {
         let base = tape_base(s,root,p.tape)?
         defer mycelium.sim.Simulation.release(move base)
@@ -107,89 +107,33 @@ priv fn TapePlayer.export_cursor(p:TapePlayer,s:mycelium.sim.Simulation,root:str
 /// read-only Director viewer. The latter stops after the requested tick.
 pub fn open_tape(s:mycelium.sim.Simulation,root:str,path:str) -> (TapePlayer,HistoryPreview)
     needs { std.sys.Fs } fails { Error } {
-    let tape = mycelium.protocol.ReplayTape.from_ron_str(read(path)?) ?? fail invalid("invalid tape")
+    let tape = mycelium.schema.ReplayTape.from_ron_str(read(path)?) ?? fail invalid("invalid tape")
     if tape.tick_hz != s.world.tick_hz() || tape.total_ticks > std.u64.MAX-tape.start_tick { fail invalid("incompatible tape") }
     let copy = tape_base(s,root,tape)?
     (TapePlayer {tape},HistoryPreview {snapshot:move copy})
 }
-priv fn tape_base(s:mycelium.sim.Simulation,root:str,tape:mycelium.protocol.ReplayTape) -> mycelium.sim.Simulation
+priv fn tape_base(s:mycelium.sim.Simulation,root:str,tape:mycelium.schema.ReplayTape) -> mycelium.sim.Simulation
     needs { std.sys.Fs } fails { Error } {
-    if tape.base_snapshot is .Some(key) {
-        let payload = read(project_path(root,key)?)?
-        let forked = fresh(s,tape.world_seed)?
-        if !forked.world.restore_checkpoint(payload,tape.start_tick) {
-            mycelium.sim.Simulation.release(move forked)
-            fail invalid("snapshot mismatch")
-        }
-        forked.sync_spatial()
-        move forked
-    } else {
-        if tape.start_tick != 0 { fail invalid("missing snapshot") }
-        fresh(s,tape.world_seed)?
-    }
+    let data:Option<str> = if tape.base_snapshot is .Some(key) { .Some(read(project_path(root,key)?)?) } else { .None }
+    try { s.tape_base(tape,data)? } catch { e => fail invalid("$e") }
 }
 
 pub fn TapePlayer.restart(mut p:TapePlayer,live:mycelium.sim.Simulation,root:str) -> HistoryPreview needs { std.sys.Fs } fails { Error } {
     let base = tape_base(live,root,p.tape)?
-    p.inputs = 0
-    p.aims = 0
-    p.presentation = 0
+    p.cursor = mycelium.sim.TapeCursor {}
     HistoryPreview {snapshot:move base}
 }
 pub fn TapePlayer.advance(mut p:TapePlayer,mut sim:mycelium.sim.Simulation,target:u64,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) fails { Error } {
-    let tape = p.tape
-    if target > tape.start_tick+tape.total_ticks || target < sim.world.tick() { fail invalid("outside recording") }
-    let i = p.inputs
-    let j = p.aims
-    let k = p.presentation
-    while sim.world.tick() < target {
-        let tick = sim.world.tick()
-        while i < tape.inputs.len() && tape.inputs[i].tick == tick+1 {
-            let x = tape.inputs[i]
-            let hash = if x.action.starts_with("#") { std.num.parse_u64(x.action[1..]) ?? fail invalid("invalid hash") }
-                else { mycelium.schema.fnv1a_64(x.action) }
-            sim.world.set_action(x.player,mycelium.ecs.Action { hash,held:x.held,value:x.value })
-            i += 1
-        }
-        while j < tape.aims.len() && tape.aims[j].tick == tick+1 {
-            let x = tape.aims[j]
-            sim.world.set_aim(x.player,mycelium.api.PlayerAim { yaw:x.yaw,pitch:x.pitch })
-            j += 1
-        }
-        while k < tape.presentation.len() && tape.presentation[k].tick == tick+1 {
-            sim.world.set_presentation_input(tape.presentation[k].input)
-            k += 1
-        }
-        sim.step_tick(run)
-        if sim.faulted { fail invalid("trap during replay") }
-    }
-    p.inputs = i
-    p.aims = j
-    p.presentation = k
+    try { p.cursor.advance(p.tape,mut sim,target,run)? } catch { e => fail invalid("$e") }
 }
 
 fn replay(s: mycelium.sim.Simulation,root:str,path: str,verify: bool,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> std.json.Value needs { std.sys.Fs } fails { Error } {
     let (player,preview) = open_tape(s,root,path)?
     defer HistoryPreview.release(move preview)
-    let verified = 0u64
-    loop {
-        let tick = preview.world().tick()
-        if verify {
-            for cp in player.tape.checkpoints {
-                if cp.tick != tick { continue }
-                if cp.blake3_hex != preview.world().state_digest().to_hex() { fail invalid("digest mismatch at tick $tick") }
-                verified += 1
-            }
-        }
-        if tick == player.tape.start_tick+player.tape.total_ticks { break }
-        player.advance(mut preview.snapshot,tick+1,run)?
-    }
-    if (verify && verified != player.tape.checkpoints.len()) || player.inputs != player.tape.inputs.len() ||
-        player.aims != player.tape.aims.len() || player.presentation != player.tape.presentation.len() {
-        fail invalid("tape event outside recording")
-    }
-    obj([("verified_checkpoints",uint(verified)),("final_tick",uint(preview.world().tick())),("digest",.Str(preview.world().state_digest().to_hex()))])
+    let report = try { mycelium.sim.replay_simulation_tape(mut preview.snapshot,player.tape,verify,run)? }
+        catch { e => fail invalid("$e") }
+    obj([("verified_checkpoints",uint(report.verified_checkpoints)),("final_tick",uint(report.final_tick)),("digest",.Str(report.final_digest.to_hex()))])
 }
 
 pub fn save_clip(s:mycelium.sim.Simulation,root:str,id:str,actions:[str],d:Director,

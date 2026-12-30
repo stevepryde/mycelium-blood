@@ -5,9 +5,9 @@ fn entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error
     try { std.sys.Fs.list(dir)? } catch { e => fail io(e) }
 }
 
-fn config(root: str) -> mycelium.protocol.EngineConfig needs { std.sys.Fs } fails { Error } {
+fn config(root: str) -> mycelium.schema.EngineConfig needs { std.sys.Fs } fails { Error } {
     let input = read("$root/engine.ron")?
-    try { mycelium.protocol.EngineConfig.from_ron_str(input)? } catch { e => fail problem("engine.ron: ${e.message}") }
+    try { mycelium.schema.EngineConfig.from_ron_str(input)? } catch { e => fail problem("engine.ron: ${e.message}") }
 }
 
 fn validate_tapes(dir: str, filter: str = "") -> bool needs { std.sys.Fs } fails { Error } {
@@ -19,31 +19,17 @@ fn validate_tapes(dir: str, filter: str = "") -> bool needs { std.sys.Fs } fails
             if validate_tapes(path, filter)? { matched = true }
         } else if entry.kind == .File && entry.name.ends_with(".tape.ron") {
             let input = read(path)?
-            let tape = try { mycelium.protocol.ReplayTape.from_ron_str(input)? } catch { e => fail problem("$path: ${e.message}") }
-            if tape.tick_hz > 2000000000 || tape.total_ticks > std.u64.MAX - tape.start_tick {
-                fail problem("$path: invalid tape interval or rate")
-            }
-            if tape.base_snapshot is .Some(base) && base.trim().is_empty() { fail problem("$path: empty base snapshot") }
-            for cp in tape.checkpoints {
-                if cp.tick < tape.start_tick || cp.tick > tape.start_tick + tape.total_ticks {
-                    fail problem("$path: checkpoint outside tape interval")
-                }
-                if cp.blake3_hex.len() != 64 { fail problem("$path: expected 64 hex digits") }
-                let bytes: [u8] = cp.blake3_hex
-                for b in bytes {
-                    if !std.text.is_ascii_hexdigit(b) { fail problem("$path: invalid checkpoint hex digit") }
-                }
-            }
+            let tape = try { mycelium.schema.ReplayTape.from_ron_str(input)? } catch { e => fail problem("$path: ${e.message}") }
             if entry.name.contains(filter) || tape.name.contains(filter) { matched = true }
         }
     }
     matched
 }
 
-fn read_world(root: str) -> mycelium.engine.BundleTuners needs { std.sys.Fs } fails { Error } {
+fn read_world(root: str) -> mycelium.sim.BundleTuners needs { std.sys.Fs } fails { Error } {
     let files = Vec.new<str>()
     world_files(root, "world", ".ron", mut files)?
-    let tuning = mycelium.engine.BundleTuners {}
+    let tuning = mycelium.sim.BundleTuners {}
     for file in files {
         let input = read("$root/$file")?
         let doc = try { mycelium.ron.parse(input)? } catch { e => fail problem("$file: ${e.message}") }
@@ -60,13 +46,14 @@ fn require_gpu_compiler(root:str) needs { std.sys.Env,std.sys.Fs } fails { Error
     }
 }
 
-fn compiler_environment(root:str) -> Option<Vec<str>> needs { std.sys.Env,std.sys.Fs,std.sys.Process } fails { Error } {
-    try { .Some(mycelium.dev.compiler_env(root)?) } catch { e => fail problem(e.message) }
+fn compiler_environment(root:str,use_sgl:bool = true) -> Option<Vec<str>> needs { std.sys.Env,std.sys.Fs,std.sys.Process } fails { Error } {
+    try { .Some(mycelium.dev.compiler_env(root,use_sgl)?) } catch { e => fail problem(e.message) }
 }
 
 fn blood_command(root: str, move args: Vec<str>) -> std.sys.Command needs { std.sys.Env,std.sys.Fs,std.sys.Process } fails { Error } {
     let cmd = std.sys.command("blood")
-    if args[0] != "pkg" { cmd.env = compiler_environment(root)? }
+    let server = args.len() >= 2 && args[0] == "run" && args[1] == "server.main"
+    if args[0] != "pkg" { cmd.env = compiler_environment(root,!server)? }
     cmd.args = move args
     cmd.cwd = root.clone()
     cmd
@@ -121,8 +108,11 @@ fn test_game(root: str, filter: str) -> str needs { std.sys.Fs, std.sys.Process,
     }
     let result = blood(root, move args, replay && !filter.is_empty())?
     if replay {
-        require_gpu_compiler(root)?
-        let replayed = blood(root, ["run", "client_dev.main", "--", "--replay-tapes", filter.clone()])?
+        let data = try { mycelium.dev.replay_bundle(root)? } catch { e => fail problem(e.message) }
+        let bundle = ".mycelium/cache/replay-${std.sys.Process.pid()}.bundle"
+        try { std.sys.Fs.write_atomic("$root/$bundle",data)? } catch { e => fail io(e) }
+        defer { let _ = try std.sys.Fs.remove("$root/$bundle") }
+        let replayed = blood(root, ["run", "server.main", "--", "--replay-tapes", bundle.clone(), filter.clone()])?
         return "$result\n$replayed"
     }
     result

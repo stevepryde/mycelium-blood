@@ -576,3 +576,93 @@ test "AgentView include_hud retains the anchored sprite for offscreen layout" {
         })?
     }
 }
+
+test "fresh seed rebuilds stamped mesh collision and persisted tuning without live changes" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.create_dir("/game")?
+        let g = Game.new("/game")?
+        defer g.release()
+        let module = g.sim.world.manifest()
+        module.tuners.push(mycelium.schema.Descriptor.new("weather",16,[
+            mycelium.schema.FieldDescriptor.new("sky",.AssetId,0),
+            mycelium.schema.FieldDescriptor.new("season",.SymbolId,8)],Vec.zeroed_u8(16)))
+        module.systems.push(mycelium.api.SystemDescriptor {slug:"first_hit"})
+        let prefab = r#"(slug:"ramp",flags:(static:true),components:{"world_transform3d":(),"collider3d":(mesh_asset:"assets/ramp.glb")})"#
+        let level = r#"(slug:"level",stamps:[(key:"entry",shape:Sphere(center:(34,2,4),radius:1),op:SpawnPrefab(prefab:"ramp"))])"#
+        let tuning = r#"(bloom_intensity:0.08,sky:"assets/winter.hdr",season:"winter")"#
+        let index = r#"{"chunk_size":32,"collision":[{"chunk":[0,0,0],"offset":0,"triangles":1}]}"#
+        let bytes = Vec.new<u8>()
+        for n in [0.0f32,0.0,0.0, 0.0,0.0,4.0, 4.0,0.0,0.0] { bytes.push_u32_le(n.to_bits()) }
+        let packed = mycelium.schema.pack_bundle([
+            mycelium.schema.BundleFile {path:"world/prefabs/ramp.prefab.ron",bytes:prefab},
+            mycelium.schema.BundleFile {path:"world/regions/level.region.ron",bytes:level},
+            mycelium.schema.BundleFile {path:"world/tuning/lighting.ron",bytes:tuning},
+            mycelium.schema.BundleFile {path:"assets/ramp.glb.collision.json",bytes:index},
+            mycelium.schema.BundleFile {path:"assets/ramp.glb.collision.bin",bytes:bytes.view_of()},
+        ])?
+        let reader = mycelium.schema.BundleReader.from_bytes(packed)?
+        assert mycelium.sim.mount_bundle_world(mut g.sim,reader,module)
+        let initial = g.sim.world.state_digest()
+        record_history(mut g.sim)
+        let args = obj([("path",.Str("tapes/level.tape.ron"))])
+        let _ = g.call("save_tape",args)?
+        let tape = mycelium.schema.ReplayTape.from_ron_str(std.sys.Fs.read_text("/game/tapes/level.tape.ron")?)?
+        assert tape.base_snapshot.is_none()
+        let original = g.sim.world.checkpoint_json()
+        let _ = g.call("patch_world",obj([("op",.Str("spawn")),("name",.Str("probe"))]))?
+        scrub(mut g.sim.world,.Director,"weather.season",.Str("summer"))?
+        let fork = g.call("fork_world",obj([("from",.Str("fresh_seed:123"))]))?
+        let branch = g.pool.checkout(string(fork,"fork_id"),20)?
+        defer branch.release()
+        assert branch.world.state_digest() == initial && branch.world.entities().len() == 1
+        assert branch.prefabs.slugs().contains("ramp") && branch.prefabs.instances().len == 1
+        branch.world.visit({ v,_ =>
+            let .Some(row) = v.tuner_override("environment3d_tuner") else { assert false; return }
+            assert mycelium.api.Environment3d.read_bytes(row).bloom_intensity == 0.08
+        })
+        branch.sync_spatial()
+        // Outside the default half-metre box but inside the placed triangle.
+        let origin = mycelium.api.WorldPos3d {chunk:mycelium.schema.ChunkCoord.new(1,0,0),local:math.Vec3.new(3.0,5.0,5.0)}
+        let hit = branch.physics.raycast_3d(origin,math.Vec3.NEG_Y,5.0,1,.None)?.get()?
+        assert hit.t == 3.0 && hit.entity == .Some(branch.world.entities()[0])
+        let mounted = mycelium.sim.Simulation.new(123,60,.Standalone,32.0)
+        defer mounted.release()
+        assert mycelium.sim.mount_bundle_world(mut mounted,reader,module)
+        tape.base_snapshot = .Some("start.json")
+        let restored = g.sim.tape_base(tape,.Some(original))?
+        defer restored.release()
+        // A shifted authority symbol index changes the gameplay text row.
+        mounted.step_tick(first_hit)
+        branch.step_tick(first_hit)
+        restored.step_tick(first_hit)
+        assert mounted.world.entities().len() == 2
+        assert branch.world.state_digest() == mounted.world.state_digest()
+        assert restored.world.state_digest() == mounted.world.state_digest()
+        let _ = g.call("save_tape",args)?
+        let edited = mycelium.schema.ReplayTape.from_ron_str(std.sys.Fs.read_text("/game/tapes/level.tape.ron")?)?
+        assert edited.base_snapshot.is_some()
+        let played = g.call("replay_tape",args)?
+        assert string(played,"digest") == g.sim.world.state_digest().to_hex()
+
+        // The committed string was allocated after the probe. Its slot in
+        // a clean world must move back to the original season's position.
+        g.sim.world.commit_tuner(mycelium.schema.fnv1a_64("weather"))
+        let summer = g.sim.fresh_seed(123)?
+        defer summer.release()
+        summer.world.visit({ v,_ =>
+            let row = [0u8;16]
+            assert v.read_tuner(mycelium.schema.fnv1a_64("weather"),mut row)
+            let season = mycelium.schema.SymbolId {value:std.bytes.load_u32_le(row,8)}
+            assert v.resolve_symbol(season) == .Some("summer")
+        })
+        summer.step_tick(first_hit)
+        assert summer.world.state_digest() == mounted.world.state_digest()
+    }
+}
+
+priv fn first_hit(_i:u64,_frame:mycelium.api.SystemFrame,_ctx:mycelium.sim.SystemContext,
+    mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+    let id = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let text = q.intern_symbol("first hit")
+    mycelium.api.Text2d.ROWS.insert(v,mut q,id,mycelium.api.Text2d {text})
+}

@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+@derive(Show)
+pub enum Error {
+    Invalid(str),
+    DigestMismatch { tick:u64, expected:str, actual:str },
+}
+fn invalid(message:str) -> Error { .Invalid(message.clone()) }
+
+@derive(Copy)
+pub struct TapeReport { pub final_tick:u64, pub final_digest:sgl.core.Digest, pub verified_checkpoints:u64 }
+
+/// Only authored definitions and persisted tuning cross the seed boundary.
+pub fn Simulation.fresh_seed(live:Simulation,seed:u64,spawn:bool = true) -> Simulation fails { Error } {
+    let manifest = live.world.manifest()
+    let s = Simulation.with_header(seed,live.world.tick_hz(),live.world.role(),live.world.chunk_size(),manifest.header)
+    errdefer s.release()
+    if (try s.apply_module_manifest(manifest)).is_err() { fail invalid("cannot initialize simulation") }
+    let settings = live.streamer.settings()
+    s.configure_visuals(settings.sim_radius,settings.render_radius)
+    s.regions = live.regions.clone()
+    s.prefabs = live.prefabs.definitions()
+    s.physics.model_collisions = live.physics.model_collisions.clone()
+    if !s.inherit_tuning(live) { fail invalid("cannot inherit tuning") }
+    if spawn && (try s.regions.admit_all_stamps(mut s.prefabs,mut s.world,mut s.lineage)).is_err() {
+        fail invalid("cannot admit stamped prefabs")
+    }
+    move s
+}
+
+/// Checkpoints own entity IDs, rows and arena handles. Never spawn a second
+/// copy of stamped entities before restoring the checkpoint.
+pub fn Simulation.tape_base(live:Simulation,tape:mycelium.schema.ReplayTape,payload:Option<str>) -> Simulation fails { Error } {
+    if tape.tick_hz != live.world.tick_hz() || tape.base_snapshot.is_some() != payload.is_some() { fail invalid("incompatible tape") }
+    if payload.is_none() && tape.start_tick != 0 { fail invalid("missing snapshot") }
+    let s = live.fresh_seed(tape.world_seed,payload.is_none())?
+    errdefer s.release()
+    if payload is .Some(text) {
+        if !s.world.restore_checkpoint(text,tape.start_tick) { fail invalid("snapshot mismatch") }
+        s.sync_spatial()
+    }
+    move s
+}
+
+@derive(Copy)
+pub struct TapeCursor { pub inputs:u64 = 0, pub aims:u64 = 0, pub presentation:u64 = 0 }
+pub fn TapeCursor.advance(mut p:TapeCursor,tape:mycelium.schema.ReplayTape,mut sim:Simulation,target:u64,
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) fails { Error } {
+    if target > tape.start_tick+tape.total_ticks || target < sim.world.tick() { fail invalid("outside recording") }
+    let i = p.inputs
+    let j = p.aims
+    let k = p.presentation
+    while sim.world.tick() < target {
+        let tick = sim.world.tick()
+        while i < tape.inputs.len() && tape.inputs[i].tick == tick+1 {
+            let x = tape.inputs[i]
+            let hash = if x.action.starts_with("#") { std.num.parse_u64(x.action[1..]) ?? fail invalid("invalid hash") }
+                else { mycelium.schema.fnv1a_64(x.action) }
+            sim.world.set_action(x.player,mycelium.ecs.Action { hash,held:x.held,value:x.value })
+            i += 1
+        }
+        while j < tape.aims.len() && tape.aims[j].tick == tick+1 {
+            let x = tape.aims[j]
+            sim.world.set_aim(x.player,mycelium.api.PlayerAim { yaw:x.yaw,pitch:x.pitch })
+            j += 1
+        }
+        while k < tape.presentation.len() && tape.presentation[k].tick == tick+1 {
+            sim.world.set_presentation_input(tape.presentation[k].input)
+            k += 1
+        }
+        sim.step_tick(run)
+        if sim.faulted || sim.world.tick() != tick+1 { fail invalid("simulation rolled back tick ${tick+1}") }
+    }
+    p.inputs = i
+    p.aims = j
+    p.presentation = k
+}
+
+pub fn replay_simulation_tape(mut sim:Simulation,tape:mycelium.schema.ReplayTape,verify_digests:bool,
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> TapeReport fails { Error } {
+    if sim.world.tick() != tape.start_tick || tape.total_ticks > std.u64.MAX-tape.start_tick { fail invalid("invalid tape interval") }
+    let cursor = TapeCursor {}
+    let verified = 0u64
+    loop {
+        let tick = sim.world.tick()
+        while verify_digests && verified < tape.checkpoints.len() && tape.checkpoints[verified].tick == tick {
+            let expected = tape.checkpoints[verified].blake3_hex
+            let actual = sim.world.state_digest().to_hex()
+            if !std.text.eq_ignore_ascii_case(expected,actual) { fail .DigestMismatch { tick, expected:expected.clone(), actual } }
+            verified += 1
+        }
+        if tick == tape.start_tick+tape.total_ticks { break }
+        cursor.advance(tape,mut sim,tick+1,run)?
+    }
+    if (verify_digests && verified != tape.checkpoints.len()) || cursor.inputs != tape.inputs.len() ||
+        cursor.aims != tape.aims.len() || cursor.presentation != tape.presentation.len() {
+        fail invalid("tape event outside recording")
+    }
+    TapeReport { final_tick:sim.world.tick(), final_digest:sim.world.state_digest(), verified_checkpoints:verified }
+}
+
+pub fn replay_simulation_tape_with_module_ron(text:str,config:mycelium.schema.EngineConfig,role:mycelium.api.SimRole,
+    module:mycelium.api.ModuleManifest,verify_digests:bool,
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    files:std.BTreeMap<str,str> = std.BTreeMap.new<str,str>()) -> TapeReport fails { Error } {
+    let tape = mycelium.schema.ReplayTape.from_ron_str(text) ?? fail invalid("invalid tape")
+    if tape.base_snapshot.is_some() { fail invalid("missing snapshot") }
+    let sim = Simulation.with_header(tape.world_seed,tape.tick_hz,role,config.chunk_size.to_f32(),module.header)
+    defer sim.release()
+    if !mount_world(mut sim,files,module) { fail invalid("cannot mount world") }
+    replay_simulation_tape(mut sim,tape,verify_digests,run)?
+}
+
+pub fn replay_simulation_tape_from_snapshot(text:str,base:mycelium.ecs.WorldSnapshot,config:mycelium.schema.EngineConfig,
+    role:mycelium.api.SimRole,verify_digests:bool,
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> TapeReport fails { Error } {
+    let tape = mycelium.schema.ReplayTape.from_ron_str(text) ?? fail invalid("invalid tape")
+    if tape.base_snapshot.is_none() || base.tick() != tape.start_tick { fail invalid("wrong replay source for tape") }
+    let sim = snapshot_simulation(base,tape,config,role)?
+    defer sim.release()
+    replay_simulation_tape(mut sim,tape,verify_digests,run)?
+}
+
+fn snapshot_simulation(base:mycelium.ecs.WorldSnapshot,tape:mycelium.schema.ReplayTape,config:mycelium.schema.EngineConfig,
+    role:mycelium.api.SimRole) -> Simulation fails { Error } {
+    let shared = base.fork()
+    let world = shared.fork_isolated()
+    shared.release()
+    defer world.release()
+    if world.role() != role || world.tick_hz() != tape.tick_hz || world.chunk_size() != config.chunk_size.to_f32() {
+        fail invalid("incompatible snapshot")
+    }
+    let sim = Simulation.new(tape.world_seed,tape.tick_hz,role,world.chunk_size())
+    std.mem.swap(mut sim.world,mut world)
+    sim.refresh_bindings()
+    sim.sync_spatial()
+    move sim
+}

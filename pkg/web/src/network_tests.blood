@@ -491,3 +491,39 @@ test "browser reconciles the avatar immediately but moves its mesh and child cam
         assert s.client.replayed > previous
     }
 }
+
+test "browser prediction retains compiled model triangles across Canvas and WebGPU joins" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        let geo = Vec.new<u8>()
+        for n in [0.0f32,2.0,0.0, 0.0,2.0,4.0, 4.0,2.0,0.0] { geo.push_u32_le(n.to_bits()) }
+        let index = r#"{"chunk_size":32,"collision":[{"chunk":[0,0,0],"offset":0,"triangles":1}]}"#
+        let bundle = mycelium.schema.pack_bundle([
+            mycelium.schema.BundleFile {path:"assets/ramp.glb.collision.json",bytes:index},
+            mycelium.schema.BundleFile {path:"assets/ramp.glb.collision.bin",bytes:geo.view_of()},
+        ])?
+        let reader = mycelium.schema.BundleReader.from_bytes(bundle)?
+        let game = mycelium.api.ModuleManifest {}
+        for gpu in [false,true] {
+            sgl.gpu_mock.Record.reset(67108864)
+            let .Some(s) = move Session.new(bundle,1,60,32.0,mycelium.schema.InputConfig {},mycelium.schema.default_action_bindings()) else { assert false; return }
+            defer s.release()
+            assert mycelium.sim.mount_bundle_world(mut s.local,reader,game)
+            for entry in reader.entries() {
+                assert s.assets.resolve_bytes(mycelium.schema.AssetId.from_path(entry.path)).is_none()
+            }
+            if gpu { assert s.init_gpu(1,2,64,64,3) == 0 }
+            assert s.connect("Player",game) == 0
+            let id = s.client.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+            let pose = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+            mycelium.api.WorldTransform3d {}.write_bytes(mut pose)
+            let collider = Vec.zeroed_u8(mycelium.api.Collider3d.ROW_SIZE)
+            mycelium.api.Collider3d {mesh_asset:mycelium.schema.AssetId.from_path("assets/ramp.glb")}.write_bytes(mut collider)
+            assert s.client.sim.world.resolve_id("world_transform3d") is .Some(cid) && s.client.sim.world.insert_raw(id,cid,pose)
+            assert s.client.sim.world.resolve_id("collider3d") is .Some(cid) && s.client.sim.world.insert_raw(id,cid,collider)
+            s.client.sim.sync_spatial()
+            let origin = mycelium.api.WorldPos3d {local:math.Vec3.new(1.0,5.0,1.0)}
+            let hit = s.client.sim.physics.raycast_3d(origin,math.Vec3.NEG_Y,5.0,1,.None)?.get()?
+            assert hit.t == 3.0 && hit.entity == .Some(id)
+        }
+    }
+}

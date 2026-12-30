@@ -14,6 +14,7 @@ pub struct ColliderOwner {
 }
 pub struct ChunkPhysicsData {
     pub chunk: mycelium.schema.ChunkCoord,
+    priv models:Vec<PlacedMesh> = [],
     pub static_mesh: Option<sgl.physics.TriangleSet> = .None,
     pub terrain_field: Option<sgl.physics.HeightField> = .None,
     pub static_primitives: sgl.physics.ColliderSet<math.Vec3> = sgl.physics.ColliderSet.new<math.Vec3>(4.0),
@@ -41,6 +42,7 @@ fn bucket(chunk: mycelium.schema.ChunkCoord, v: math.Vec3) -> BucketKey {
     BucketKey { chunk, x: cell.x.to_i32(), y: cell.y.to_i32(), z: cell.z.to_i32() }
 }
 pub struct PhysicsPartition {
+    pub model_collisions:ModelCollisions = ModelCollisions {},
     pub chunk_size: f32,
     spatial_sync: Option<u64> = .None,
     priv nav_dirty: Vec<mycelium.schema.ChunkCoord> = [],
@@ -74,6 +76,7 @@ pub fn PhysicsPartition.admit_chunk(mut p: PhysicsPartition, chunk: mycelium.sch
     visit_primitives(data.static_primitives, bound.scale(-1.0), bound) { c =>
         extra = extra.max(c.position.sub(half).abs().add(c.shape.half_extents()).sub(half))
     }
+    for m in data.models { extra = extra.max(m.overhang) }
     let finite = math.Vec3.splat(1.0e6)
     if data.static_mesh is .Some(mesh) {
         extra = try {
@@ -310,9 +313,12 @@ fn PhysicsPartition.sync_statics_view(mut p: PhysicsPartition, world: mycelium.e
             let _ = data.metadata.remove(id)
         }
         data.inserted.clear()
-        for src in data.sources {
+        data.models.clear()
+        for j in 0..data.sources.len() {
+            let src = data.sources[j].clone()
+            if data.static_primitives.get(src.id.raw()).is_some() || data.metadata.contains(src.id.raw()) { continue }
+            if src.collider.mesh_asset != mycelium.schema.AssetId.NONE && p.model_collisions.place(src,p.chunk_size,mut data) { continue }
             let .Some(b) = src.body() else { continue }
-            if data.static_primitives.get(b.collider.id).is_some() || data.metadata.contains(b.collider.id) { continue }
             data.inserted.push(b.collider.id)
             let _ = data.static_primitives.insert(b.collider)
             data.metadata.insert(b.collider.id, b.owner)
@@ -321,7 +327,7 @@ fn PhysicsPartition.sync_statics_view(mut p: PhysicsPartition, world: mycelium.e
     }
 }
 fn ChunkPhysicsData.has_geometry(data: ChunkPhysicsData) -> bool {
-    !data.static_primitives.is_empty() || data.static_mesh.is_some() || data.terrain_field.is_some()
+    !data.static_primitives.is_empty() || !data.models.is_empty() || data.static_mesh.is_some() || data.terrain_field.is_some()
 }
 fn PhysicsPartition.has_nav_source(p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord) -> bool {
     if p.residents.lookup(chunk) is .Some(i) && p.chunks[i].has_geometry() { return true }
