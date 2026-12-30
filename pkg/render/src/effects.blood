@@ -35,7 +35,8 @@ struct Effects {
     fog:FogFields = FogFields {}, wanted:Vec<PoolConfig> = [], invalid:Vec<PoolConfig> = [],
     particle_images:Vec<ParticleImage> = [],
     waiting:Vec<QueuedBurst> = [],
-    cards:Vec<GlowCard> = [], glows:Vec<sgl.r3d.GlowBatch> = [], fired:Vec<BurstSlot> = [], pools:Vec<Pool> = [],
+    card_slots:Vec<Option<GlowCard>> = [], glow_images:Vec<GlowSpriteImage> = [],
+    glows:Vec<sgl.r3d.GlowBatch> = [], fired:Vec<BurstSlot> = [], pools:Vec<Pool> = [],
 }
 fn Effects.image(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId)
     -> sgl.r3d.DecalImageId fails { sgl.r3d.SceneError } {
@@ -168,11 +169,19 @@ fn Effects.collect_images(mut e:Effects,mut s:sgl.r3d.Scene) fails { sgl.r3d.Sce
 // right/up axes from each view independently. Lines already do that.
 @derive(Copy)
 struct GlowCard {
-    batch:sgl.r3d.SpriteBatchId, image:sgl.r3d.SpriteImageId,
-    plume:bool, profile:sgl.r3d.GlowProfile,
+    entity:mycelium.schema.EntityId, batch:sgl.r3d.SpriteBatchId, image:sgl.r3d.SpriteImageId,
+    profile:Option<sgl.r3d.GlowProfile>, seen:bool = false, empty:bool = true,
 }
-fn glow_image(plume:bool,profile:sgl.r3d.GlowProfile) -> sgl.r3d.asset.Image {
-    if !plume { return .Rgba8(image.Image {w:1,h:1,pixels:[255,255,255,255]}) }
+// None is the shared white billboard. Only plumes have a texture profile.
+@derive(Copy)
+struct GlowSpriteImage { id:sgl.r3d.SpriteImageId, profile:Option<sgl.r3d.GlowProfile>, users:u64 = 1 }
+fn GlowCard.clear(mut card:GlowCard,mut s:sgl.r3d.Scene) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if card.empty { return }
+    s.set_sprites(card.batch,[])?
+    card.empty = true
+}
+fn glow_image(key:Option<sgl.r3d.GlowProfile>) -> sgl.r3d.asset.Image {
+    let .Some(profile) = key else { return .Rgba8(image.Image {w:1,h:1,pixels:[255,255,255,255]}) }
     let pixels = Vec.filled(128*128*4,255u8)
     for y in 0..128 {
         let t = 1.0f32-(y.to_f32()+0.5)/128.0
@@ -186,72 +195,122 @@ fn glow_image(plume:bool,profile:sgl.r3d.GlowProfile) -> sgl.r3d.asset.Image {
     }
     .Rgba8(image.Image {w:128,h:128,pixels:move pixels})
 }
-fn Effects.trim_cards(mut e:Effects,mut s:sgl.r3d.Scene,n:u64) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    while e.cards.len() > n {
-        let .Ok(card) = try e.cards.pop() else { fail .InvalidFrame }
-        s.remove_sprite_batch(card.batch)?
-        s.remove_sprite_image(card.image)?
+fn Effects.acquire_glow(mut e:Effects,mut s:sgl.r3d.Scene,profile:Option<sgl.r3d.GlowProfile>)
+    -> sgl.r3d.SpriteImageId needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for image in mut e.glow_images {
+        if image.profile == profile { image.users += 1; return image.id }
     }
+    let id = s.add_sprite_image(glow_image(profile))?
+    e.glow_images.push(GlowSpriteImage {id,profile})
+    id
 }
-fn Effects.card(mut e:Effects,mut s:sgl.r3d.Scene,i:u64,v:mycelium.api.Glow3d,p:math.Vec3,axis:math.Vec3)
+fn Effects.release_glow(mut e:Effects,mut s:sgl.r3d.Scene,id:sgl.r3d.SpriteImageId)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    let plume = v.shape == mycelium.api.GlowShape3d.TaperedPlume.tag()
-    let profile = sgl.r3d.GlowProfile {taper:v.taper,ripple_frequency:[v.ripple_frequency.x,v.ripple_frequency.y],
-        ripple_amplitude:v.ripple_amplitude}
-    if i < e.cards.len() && (plume != e.cards[i].plume || (plume && e.cards[i].profile != profile)) {
-        e.trim_cards(mut s,i)?
+    for i in 0..e.glow_images.len() {
+        if e.glow_images[i].id != id { continue }
+        if e.glow_images[i].users > 1 { e.glow_images[i].users -= 1; return }
+        s.remove_sprite_image(id)?
+        if (try e.glow_images.swap_remove(i)).is_err() { fail .InvalidFrame }
+        return
     }
-    if i == e.cards.len() {
-        let image = s.add_sprite_image(glow_image(plume,profile))?
-        errdefer { let _ = try s.remove_sprite_image(image) }
+    fail .InvalidFrame
+}
+fn Effects.retire_card(mut e:Effects,mut s:sgl.r3d.Scene,i:u64) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let .Some(card) = e.card_slots[i] else { return }
+    s.remove_sprite_batch(card.batch)?
+    e.card_slots[i] = .None
+    e.release_glow(mut s,card.image)?
+}
+fn Effects.card(mut e:Effects,mut s:sgl.r3d.Scene,row:Placed<mycelium.api.Glow3d>,p:math.Vec3,axis:math.Vec3,show:bool)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let i = slot(row.id)
+    if i < e.card_slots.len() && e.card_slots[i] is .Some(old) && old.entity != row.id {
+        e.retire_card(mut s,i)?
+    }
+    if !show {
+        if i < e.card_slots.len() && e.card_slots[i] is .Some(existing) {
+            let card = existing
+            card.clear(mut s)?
+            card.seen = true
+            e.card_slots[i] = .Some(card)
+        }
+        return
+    }
+    let v = row.value
+    let plume = v.shape == mycelium.api.GlowShape3d.TaperedPlume.tag()
+    if plume && (!v.taper.is_finite() || !v.ripple_frequency.is_finite() || !v.ripple_amplitude.is_finite()) {
+        fail .InvalidGlow
+    }
+    let profile:Option<sgl.r3d.GlowProfile> = if plume {
+        .Some(sgl.r3d.GlowProfile {taper:v.taper,ripple_frequency:[v.ripple_frequency.x,v.ripple_frequency.y],
+            ripple_amplitude:v.ripple_amplitude})
+    } else { .None }
+    let facing:sgl.r3d.SpriteFacing = if plume { .Axis(axis) } else { .Camera }
+    if i >= e.card_slots.len() {
+        e.card_slots.reserve(i+1-e.card_slots.len())
+        while i >= e.card_slots.len() { e.card_slots.push(.None) }
+    }
+    let card = if e.card_slots[i] is .Some(existing) {
+        let old = existing
+        let batch = s.sprite_batch(old.batch)?.batch
+        if old.profile != profile || batch.soft_distance != v.soft_distance || batch.facing != facing {
+            batch.soft_distance = v.soft_distance
+            batch.facing = facing
+            if old.profile != profile {
+                let image = e.acquire_glow(mut s,profile)?
+                errdefer { let _ = try e.release_glow(mut s,image) }
+                batch.image = image
+                s.set_sprite_batch(old.batch,batch)?
+                e.release_glow(mut s,old.image)?
+                old.image = image
+                old.profile = profile
+            } else { s.set_sprite_batch(old.batch,batch)? }
+        }
+        old
+    } else {
+        let image = e.acquire_glow(mut s,profile)?
+        errdefer { let _ = try e.release_glow(mut s,image) }
         let batch = sgl.r3d.SpriteBatch.new(image)
         batch.blend = .Additive
         batch.soft_distance = v.soft_distance
-        if plume { batch.facing = .Axis(axis) }
-        e.cards.push(GlowCard {image,plume,profile,batch:s.add_sprite_batch(batch)?})
-    }
-    let id = e.cards[i].batch
-    let batch = s.sprite_batch(id)?.batch
-    let facing:sgl.r3d.SpriteFacing = if plume { .Axis(axis) } else { .Camera }
-    if batch.soft_distance != v.soft_distance || batch.facing != facing {
-        batch.soft_distance = v.soft_distance
         batch.facing = facing
-        s.set_sprite_batch(id,batch)?
+        GlowCard {entity:row.id,image,profile,batch:s.add_sprite_batch(batch)?}
     }
+    // Keep ownership even if SGL rejects the new sprite.
+    e.card_slots[i] = .Some(card)
     let sprite = sgl.r3d.Sprite.new(p,math.Vec2.new(v.extent_or_tail.x,v.extent_or_tail.y))
     sprite.tint = rgba(v.color)
     if sprite.tint[3] > 1.0 { sprite.tint = rgba(v.color.scale(v.color.w)); sprite.tint[3] = 1.0 }
     if plume { sprite.pivot.y = 0.0 }
-    s.set_sprites(id,[sprite])?
+    s.set_sprites(card.batch,[sprite])?
+    card.empty = false
+    card.seen = true
+    e.card_slots[i] = .Some(card)
 }
 fn Effects.glow_batches(mut e:Effects,mut s:sgl.r3d.Scene,f:Presentation,origin:mycelium.schema.ChunkCoord,camera:Camera3d,multi:bool)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    if f.glows.is_empty() {
-        e.trim_cards(mut s,0)?
-        if !e.glows.is_empty() { s.update_effects([])? }
-        return
+    for cell in mut e.card_slots {
+        if cell is .Some(existing) { let card = existing; card.seen = false; cell = .Some(card) }
     }
-    if e.glows.is_empty() { e.glows.push(sgl.r3d.GlowBatch.new([])) }
-    e.glows[0].vertices.clear()
-    let cards = 0u64
+    if !f.glows.is_empty() && e.glows.is_empty() { e.glows.push(sgl.r3d.GlowBatch.new([])) }
+    if !e.glows.is_empty() { e.glows[0].vertices.clear() }
     for row in f.glows {
         let v = row.value
-        if !v.visible { continue }
         let p = relative(row.pose,origin,f.size)
         let extent = v.extent_or_tail
         let authored_finite = row.pose.local.position.is_finite() && extent.is_finite()
-        if authored_finite && !p.is_finite() { continue }
         let axis = row.pose.local.rotation.mul_vec3(math.Vec3.Z).neg()
         if multi && v.shape != mycelium.api.GlowShape3d.Line.tag() {
-            if authored_finite {
+            let show = v.visible
+            if show && authored_finite {
                 let plume = v.shape == mycelium.api.GlowShape3d.TaperedPlume.tag()
                 let reach = std.f32.hypot(0.5*extent.x,(if plume { 1.0f32 } else { 0.5f32 })*extent.y)
-                if !reach.is_finite() || !p.abs().add(math.Vec3.splat(reach)).is_finite() { continue }
+                show = p.is_finite() && reach.is_finite() && p.abs().add(math.Vec3.splat(reach)).is_finite()
             }
-            e.card(mut s,cards,v,p,axis)?
-            cards += 1
+            e.card(mut s,row,p,axis,show)?
             continue
         }
+        if !v.visible || (authored_finite && !p.is_finite()) { continue }
         let billboard = camera.pose.local.rotation
         let right = billboard.mul_vec3(math.Vec3.X)
         let side = axis.cross(relative(camera.pose,origin,f.size).sub(p)).try_normalize() ?? right
@@ -281,7 +340,12 @@ fn Effects.glow_batches(mut e:Effects,mut s:sgl.r3d.Scene,f:Presentation,origin:
         } else { true }
         if fits { for i in [0u64,1,2,2,1,3] { e.glows[0].vertices.push(quad[i]) } }
     }
-    e.trim_cards(mut s,cards)?
+    for i in 0..e.card_slots.len() {
+        let .Some(card) = e.card_slots[i] else { continue }
+        if !multi || !card.seen { e.retire_card(mut s,i)? }
+    }
+    if !multi { e.card_slots.clear() }
+    if e.glows.is_empty() { return }
     if e.glows[0].vertices.is_empty() { s.update_effects([])? } else { s.update_effects(e.glows)? }
 }
 priv fn inside_pool_extent(pos:math.Vec3,low:math.Vec3,extent:math.Vec3) -> bool {

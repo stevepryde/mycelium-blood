@@ -115,11 +115,30 @@ pub fn Presentation.extract(mut f:Presentation, mut sim:mycelium.sim.Simulation,
     let alpha = if paused || interpolation == .Snap { 1.0f32 } else { sim.clock.alpha }
     f.read_world(mut sim.world,sim.hierarchy,alpha,loading)
 }
+// A missing component is optional. An incompatible live row is a schema error.
+priv fn read_exact(v:mycelium.ecs.SystemView,id:mycelium.schema.EntityId,cid:mycelium.schema.ComponentId,mut row:[u8]) -> bool {
+    let .Some(bytes) = v.component_row(id,cid) else { return false }
+    assert bytes.len() == row.len()
+    let _ = std.slice.copy_bytes(mut row,bytes)
+    true
+}
+priv fn hud_anchor(v:mycelium.ecs.SystemView,id:mycelium.schema.EntityId,aid:Option<mycelium.schema.ComponentId>)
+    -> Option<mycelium.api.HudAnchor2d> {
+    let cid = aid?
+    let anchor_buf = [0u8;32]
+    let n = mycelium.api.HudAnchor2d.ROW_SIZE
+    assert n <= 32
+    if !read_exact(v,id,cid,mut anchor_buf[..n]) { return .None }
+    .Some(mycelium.api.HudAnchor2d.read_bytes(anchor_buf[..n]))
+}
 fn Presentation.read_2d(mut f:Presentation,v:mycelium.ecs.SystemView,hud_only:bool) {
     f.sprites.clear()
     f.texts.clear()
     std.text.clear(mut f.text_buffer)
     let .Some(tid) = v.component_id("transform2d") else { return }
+    let aid = v.component_id("hud_anchor2d")
+    let size = mycelium.api.Transform2d.ROW_SIZE
+    assert size <= 64 && mycelium.api.HudAnchor2d.ROW_SIZE <= 32
     if v.component_id("sprite2d") is .Some(cid) {
         v.read_pages(cid,{ ids,rows =>
             let n = mycelium.api.Sprite2d.ROW_SIZE
@@ -128,8 +147,10 @@ fn Presentation.read_2d(mut f:Presentation,v:mycelium.ecs.SystemView,hud_only:bo
                 let flags = flags_of(v,id)
                 let value = mycelium.api.Sprite2d.read_bytes(rows[i*n..(i+1)*n])
                 if value.visible && visible(flags) && (!hud_only || value.screen_space) {
-                    let data = [0u8;24]
-                    if v.read_component(id,tid,mut data) { f.sprites.push(Sprite {pose:mycelium.api.Transform2d.read_bytes(data),sprite:value,anchor:mycelium.api.HudAnchor2d.ROWS.get(v,id)}) }
+                    let data = [0u8;64]
+                    if read_exact(v,id,tid,mut data[..size]) {
+                        f.sprites.push(Sprite {pose:mycelium.api.Transform2d.read_bytes(data[..size]),sprite:value,anchor:hud_anchor(v,id,aid)})
+                    }
                 }
             }
         })
@@ -140,13 +161,14 @@ fn Presentation.read_2d(mut f:Presentation,v:mycelium.ecs.SystemView,hud_only:bo
             for i in 0..ids.len() {
                 let style = mycelium.api.Text2d.read_bytes(rows[i*n..(i+1)*n])
                 if !style.visible || (hud_only && !style.screen_space) || !visible(flags_of(v,ids[i])) { continue }
-                let data = [0u8;24]
-                if !v.read_component(ids[i],tid,mut data) { continue }
+                let data = [0u8;64]
+                if !read_exact(v,ids[i],tid,mut data[..size]) { continue }
                 let .Some(value) = v.resolve_symbol(style.text) else { continue }
                 if value.is_empty() { continue }
                 let start = f.text_buffer.len()
                 std.text.push(mut f.text_buffer,value)
-                f.texts.push(Text {pose:mycelium.api.Transform2d.read_bytes(data),style,start,end:f.text_buffer.len(),anchor:mycelium.api.HudAnchor2d.ROWS.get(v,ids[i])})
+                f.texts.push(Text {pose:mycelium.api.Transform2d.read_bytes(data[..size]),style,start,end:f.text_buffer.len(),
+                    anchor:hud_anchor(v,ids[i],aid)})
             }
         })
     }
@@ -322,9 +344,11 @@ pub fn Presentation.new() -> Presentation { Presentation {} }
 fn Presentation.socket(mut f:Presentation,v:mycelium.ecs.SystemView,id:mycelium.schema.EntityId,
     attachment:Option<mycelium.schema.ComponentId>) -> Option<u64> {
     let cid = attachment?
-    let row = [0u8;56]
-    if !v.read_component(id,cid,mut row) { return .None }
-    let value = mycelium.api.BoneAttachment3d.read_bytes(row)
+    let n = mycelium.api.BoneAttachment3d.ROW_SIZE
+    assert n <= 128
+    let row = [0u8;128]
+    if !read_exact(v,id,cid,mut row[..n]) { return .None }
+    let value = mycelium.api.BoneAttachment3d.read_bytes(row[..n])
     let name = f.motion_name(v,value.bone_name)
     f.sockets.push(Socket {actor:f.actors.len(),value,name})
     .Some(f.sockets.len()-1)
@@ -339,21 +363,24 @@ fn Presentation.motion_name(mut f:Presentation,v:mycelium.ecs.SystemView,key:myc
 fn Presentation.motion(mut f:Presentation,v:mycelium.ecs.SystemView,id:mycelium.schema.EntityId,
     animation:Option<mycelium.schema.ComponentId>,bones:Option<mycelium.schema.ComponentId>) -> Option<u64> {
     // Blood 0.0.28 requires literal array lengths for the two stack rows.
-    let data = [0u8;232]
-    let overrides = [0u8;536]
-    let animated = animation is .Some(cid) && v.read_component(id,cid,mut data)
-    let posed = bones is .Some(cid) && v.read_component(id,cid,mut overrides)
+    let state_size = mycelium.api.AnimationState3d.ROW_SIZE
+    let pose_size = mycelium.api.BonePose3d.ROW_SIZE
+    assert state_size <= 512 && pose_size <= 1024
+    let data = [0u8;512]
+    let overrides = [0u8;1024]
+    let animated = animation is .Some(cid) && read_exact(v,id,cid,mut data[..state_size])
+    let posed = bones is .Some(cid) && read_exact(v,id,cid,mut overrides[..pose_size])
     if !animated && !posed { return .None }
     let motion = Motion {}
     if animated {
-        motion.state = mycelium.api.AnimationState3d.read_bytes(data)
+        motion.state = mycelium.api.AnimationState3d.read_bytes(data[..state_size])
         for i in 0..motion.state.layers.len() {
             let layer = motion.state.layers[i]
             motion.clips[i] = f.motion_name(v,layer.clip)
             motion.roots[i] = f.motion_name(v,layer.mask_root)
         }
     }
-    if posed { motion.bones = f.remote_bones.lookup(id) ?? mycelium.api.BonePose3d.read_bytes(overrides) }
+    if posed { motion.bones = f.remote_bones.lookup(id) ?? mycelium.api.BonePose3d.read_bytes(overrides[..pose_size]) }
     f.motions.push(motion)
     .Some(f.motions.len()-1)
 }
@@ -466,19 +493,8 @@ fn Presentation.extract_effects(mut f:Presentation,v:mycelium.ecs.SystemView,hie
             }
         })
     }
-    if v.component_id("glow3d") is .Some(cid) {
-        v.read_pages(cid,{ ids,rows =>
-            let n = mycelium.api.Glow3d.ROW_SIZE
-            for i in 0..ids.len() {
-                let id = ids[i]
-                let flags = flags_of(v,id)
-                if !visible(flags) { continue }
-                let value = mycelium.api.Glow3d.read_bytes(rows[i*n..(i+1)*n])
-                if !value.visible { continue }
-                f.glows.push(Placed {id,pose:f.pose(hierarchy,id,flags,alpha,false),value})
-            }
-        })
-    }
+    // Hidden glow rows keep their multi-view sprite resources until removal.
+    f.placed_rows(v,hierarchy,alpha,"glow3d",true,{ row => mycelium.api.Glow3d.read_bytes(row) },{ mut result,p => result.glows.push(p) })
     f.placed_rows(v,hierarchy,alpha,"particle_pool3d",false,{ row => mycelium.api.ParticlePool3d.read_bytes(row) },{ mut result,p => result.particle_pools.push(p) })
     f.placed_rows(v,hierarchy,alpha,"fog_field3d",true,{ row => mycelium.api.FogField3d.read_bytes(row) },{ mut result,p => result.fog_fields.push(p) })
     f.placed_rows(v,hierarchy,alpha,"live_specular_probe3d",true,{ row => mycelium.api.LiveSpecularProbe3d.read_bytes(row) },{ mut result,p => result.live_probes.push(p) })

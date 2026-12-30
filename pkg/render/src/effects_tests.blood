@@ -240,11 +240,48 @@ test "perpendicular views use view-facing additive sprites and retire them when 
         let agents = [AgentView {camera,target:sgl.r3d.ViewTarget {view_id:52,size:[64;2],format:.Rgba8Unorm}}]
         b.render_frame(f,a,[],test_frame(),agents)?
         assert b.finish_frame()
-        let batch = b.fx.cards[0].batch
+        let batch = b.fx.card_slots[slot(id)].get()?.batch
         assert b.scene.sprite_batch(batch)?.batch.facing is .Camera
         assert b.scene.sprite_batch(batch)?.sprites[0].position == pose.local.position
+        f.glows[0].value.shape = mycelium.api.GlowShape3d.TaperedPlume.tag()
+        b.prepare(f,a,[],test_frame(),agents)?
+        assert b.scene.sprite_batch(batch)?.batch.facing is .Axis(_)
+        f.glows[0].value.visible = false
+        let line = mycelium.api.Glow3d {shape:mycelium.api.GlowShape3d.Line.tag(),visible:false}
+        f.glows.push(Placed {id:mycelium.schema.EntityId.new(2,1).get()?,pose,value:line})
+        b.prepare(f,a,[],test_frame(),agents)?
+        assert b.scene.sprite_batch(batch)?.sprites.is_empty() && b.fx.glows[0].vertices.is_empty()
         b.render_frame(f,a,[],test_frame(),[])?
         assert b.finish_frame() && (try b.scene.sprite_batch(batch)).is_err()
+        assert b.fx.glows[0].vertices.is_empty() && b.fx.glow_images.is_empty()
+    }
+}
+
+test "multi-view non-finite plume fails cleanly and aborted glow sync does not leak cards" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let pose = mycelium.api.WorldTransform3d {}
+        pose.local.position.z = -3.0
+        let camera = Camera3d {}
+        camera.pose.local.position = math.Vec3.new(3.0,0.0,-3.0)
+        camera.pose.local.rotation = math.Quat.from_rotation_y(1.5707963)
+        let agents = [AgentView {camera,target:sgl.r3d.ViewTarget {view_id:53,size:[64;2],format:.Rgba8Unorm}}]
+        let e1 = mycelium.schema.EntityId.new(1,1).get()?
+        let e2 = mycelium.schema.EntityId.new(2,1).get()?
+        let f = Presentation {}
+        f.glows.push(Placed {id:e1,pose,value:mycelium.api.Glow3d {}})
+        let bad = mycelium.api.Glow3d {shape:mycelium.api.GlowShape3d.TaperedPlume.tag(),taper:std.f32.NAN}
+        f.glows.push(Placed {id:e2,pose,value:bad})
+        assert (try b.prepare(f,a,[],test_frame(),agents)) is .Err(.InvalidGlow)
+        assert b.fx.glow_images.len() == 1
+        let batch = b.fx.card_slots[slot(e1)].get()?.batch
+        f.glows.clear()
+        b.prepare(f,a,[],test_frame(),agents)?
+        assert (try b.scene.sprite_batch(batch)).is_err() && b.fx.glow_images.is_empty()
+        assert b.fx.card_slots[slot(e1)].is_none()
     }
 }
 

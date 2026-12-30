@@ -15,7 +15,7 @@ struct Model {
     shader:mycelium.schema.AssetId = mycelium.schema.AssetId.NONE, program:Option<sgl.r3d.ShaderId> = .None,
     textures:Vec<sgl.r3d.TextureId> = [],
     deforms:bool = false, ray_displacement:bool = false, bounds:[math.Vec3;2] = [math.Vec3.ZERO;2],
-    key:mycelium.schema.AssetId, ids:sgl.r3d.AssetIds, used:bool = false,
+    key:mycelium.schema.AssetId, ids:sgl.r3d.AssetIds, users:u64 = 0,
 }
 struct Registration { key:mycelium.schema.AssetId, parts:Vec<mycelium.api.ChunkVisualMesh> }
 struct Object {
@@ -93,36 +93,33 @@ fn Objects.sweep(mut o:Objects, mut s:sgl.r3d.Scene, mut table:Sources, actors:[
             o.slots[i] = .Some(move old)
         }
     }
-    for cell in mut o.slots {
-        if cell.take() is .Some(item) {
-            if item.seen { item.seen = false; cell = .Some(move item) }
+    for i in 0..o.slots.len() {
+        if o.slots[i].take() is .Some(item) {
+            if item.seen { item.seen = false; o.slots[i] = .Some(move item) }
             else {
                 s.remove_instance(item.instance)?
+                o.unbind_model(item.model)
                 table.rows[item.row] = .None
                 let _ = o.reverse.remove(item.instance)
             }
         }
     }
-    o.collect(mut s)?
+    // Keep unused models until incoming actors have had a chance to bind them.
+}
+fn Objects.bind_model(mut o:Objects,id:sgl.r3d.ModelId) {
+    let .Some(i) = o.cached(id) else { assert false; return }
+    o.models[i].users += 1
+    if o.models[i].pin == .UntilFirstUse { o.models[i].pin = .None }
+}
+fn Objects.unbind_model(mut o:Objects,id:sgl.r3d.ModelId) {
+    let .Some(i) = o.cached(id) else { assert false; return }
+    o.models[i].users -= 1
 }
 fn Objects.collect(mut o:Objects,mut s:sgl.r3d.Scene) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    for m in mut o.models {
-        m.used = false
-    }
-    for cell in o.slots {
-        if cell is .Some(obj) {
-            for m in mut o.models {
-                if m.ids.model == obj.model {
-                    m.used = true
-                    if m.pin == .UntilFirstUse { m.pin = .None }
-                }
-            }
-        }
-    }
     let i = o.models.len()
     while i > 0 {
         i -= 1
-        if !o.models[i].used && o.models[i].pin == .None {
+        if o.models[i].users == 0 && o.models[i].pin == .None {
             o.retire_model(mut s,i)?
         }
     }
@@ -199,6 +196,8 @@ fn Objects.update_retained(mut o:Objects,mut s:sgl.r3d.Scene,mut table:Sources,a
             status.reject_asset(a.mesh.asset,.Model)
             return
         }
+        o.unbind_model(obj.model)
+        o.bind_model(id)
         obj.model = id
         obj.restore_rest = obj.restore_rest || obj.animation.is_some()
         obj.animation = .None
@@ -342,9 +341,11 @@ fn Objects.update_actor(mut o:Objects,mut s:sgl.r3d.Scene,mut table:Sources,f:Pr
             next.weights = move old.weights
         }
         s.remove_instance(old.instance)?
+        o.unbind_model(old.model)
         table.rows[old.row] = .None
         let _ = o.reverse.remove(old.instance)
     }
+    o.bind_model(model)
     o.slots[i] = .Some(move next)
     o.reverse.insert(instance,Source {entity:a.id,lineage:a.lineage})
 }
@@ -422,6 +423,7 @@ pub fn RenderBridge.unregister_mesh(mut b:RenderBridge,key:mycelium.schema.Asset
             b.scene.remove_instance(instance)?
             b.sources.rows[row] = .None
             let _ = b.objects.reverse.remove(instance)
+            b.objects.unbind_model(obj.model)
             b.objects.slots[i] = .None
         }
     }
