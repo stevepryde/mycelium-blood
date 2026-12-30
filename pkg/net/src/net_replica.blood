@@ -6,18 +6,23 @@ struct Replica {
     parent: Option<mycelium.schema.EntityId> = .None,
     received: u64 = 0, cut_tick: u64 = 0, root_cut_tick: u64 = 0,
     rows: Vec<ReplicaRow> = [],
-    roots: Option<sgl.core.SnapshotBuffer<mycelium.api.WorldTransform3d>> = .None,
-    bones: Option<sgl.core.SnapshotBuffer<mycelium.api.BonePose3d>> = .None,
+    roots: sgl.core.SnapshotBuffer<mycelium.api.WorldTransform3d> = sgl.core.SnapshotBuffer.new(12,
+        sgl.core.Playback { delay_ticks: DISPLAY_DELAY_TICKS, max_extrapolation_ticks: 0 }),
+    bones: sgl.core.SnapshotBuffer<mycelium.api.BonePose3d> = sgl.core.SnapshotBuffer.new(12,
+        sgl.core.Playback { delay_ticks: DISPLAY_DELAY_TICKS, max_extrapolation_ticks: 0 }),
     snapshots: sgl.core.SnapshotBuffer<mycelium.api.WorldPos3d> = sgl.core.SnapshotBuffer.new(12,
         sgl.core.Playback { delay_ticks: 2, max_extrapolation_ticks: 4 }),
 }
 struct Replicas {
-    indices: Map<mycelium.schema.EntityId,u64> = Map.new<mycelium.schema.EntityId,u64>(),
+    indices: std.SecureMap<u64,u64>,
+    seen_slots: Vec<u64> = [], check_stamp: u64 = 0,
+    seen_entities: Vec<mycelium.schema.EntityId> = Vec.with_capacity(MAX_DELTA_ENTITIES),
     items: Vec<Replica> = [], sequence: u64 = 0, latest: u64 = 0,
     membership_changed: bool = false, parents_changed: bool = false,
     pending_cut_tick: u64 = 0, latest_cut_tick: u64 = 0,
     display_tick: u64 = 0, newest_tick: u64 = 0,
-    spare: Vec<Replica> = [], cache: ArenaCache = ArenaCache {},
+    arena_mark: Option<mycelium.ecs.ReplicaArenaMark> = .None,
+    spare: Vec<Replica> = [], cache: ArenaCache,
     pose: mycelium.schema.ComponentId = mycelium.schema.ComponentId.UNBOUND,
     camera: mycelium.schema.ComponentId = mycelium.schema.ComponentId.UNBOUND,
     bone_slot: Option<u64> = .None,
@@ -35,6 +40,10 @@ fn Replicas.reset(mut r: Replicas, mut s: mycelium.sim.Simulation) {
     for e in r.items { despawn_replica(mut s.world,e.local) }
     r.items.clear()
     r.indices.clear()
+    r.cache.symbols.clear()
+    r.cache.blobs.clear()
+    if r.arena_mark.take() is .Some(mark) { s.world.reset_replica_arena(mark) }
+    s.prefabs.intern_bindings(mut s.world)
     r.sequence = 0
     r.latest = 0
     r.display_tick = 0
@@ -44,6 +53,9 @@ fn Replicas.reset(mut r: Replicas, mut s: mycelium.sim.Simulation) {
     r.pending_cut_tick = 0
     r.latest_cut_tick = 0
     r.spare.clear()
+}
+fn Replicas.bind(mut r: Replicas, s: mycelium.sim.Simulation) {
+    r.arena_mark = .Some(s.world.replica_arena_mark())
     r.pose = s.world.resolve_id("world_transform3d") ?? mycelium.schema.ComponentId.UNBOUND
     r.camera = s.world.resolve_id("camera3d") ?? mycelium.schema.ComponentId.UNBOUND
     r.bone_slot = .None
@@ -54,15 +66,15 @@ fn Replicas.reset(mut r: Replicas, mut s: mycelium.sim.Simulation) {
     }
 }
 fn Replicas.remove(mut r: Replicas, mut w: mycelium.ecs.World, id: mycelium.schema.EntityId) {
-    let .Some(i) = r.indices.remove(id) else { return }
+    let .Some(i) = r.indices.remove(id.raw()) else { return }
     despawn_replica(mut w,r.items[i].local)
     let entry = r.items.swap_remove(i) ?? return
     r.spare.push(move entry)
-    if i < r.items.len() { r.indices.insert(r.items[i].server,i) }
+    if i < r.items.len() { r.indices.insert(r.items[i].server.raw(),i) }
     r.membership_changed = true
 }
 fn Replicas.spawn(mut r: Replicas, local: mycelium.schema.EntityId, server: mycelium.schema.EntityId, bindings: [mycelium.sim.Binding]) {
-    r.indices.insert(server,r.items.len())
+    r.indices.insert(server.raw(),r.items.len())
     r.membership_changed = true
     if (try r.spare.pop()) is .Ok(e) {
         e.local = local
@@ -72,8 +84,8 @@ fn Replicas.spawn(mut r: Replicas, local: mycelium.schema.EntityId, server: myce
         e.cut_tick = 0
         e.root_cut_tick = 0
         e.snapshots.clear()
-        record_sample(mut e.roots,0,.None)
-        record_sample(mut e.bones,0,.None)
+        e.roots.clear()
+        e.bones.clear()
         for row in mut e.rows { row.present = false; row.bytes.clear(); row.refs.clear() }
         r.items.push(move e)
     } else {
@@ -85,7 +97,7 @@ fn Replicas.spawn(mut r: Replicas, local: mycelium.schema.EntityId, server: myce
     }
 }
 fn Replicas.resolve(r: Replicas, server: mycelium.schema.EntityId) -> u64 {
-    let i = r.indices.lookup(server) ?? return 0
+    let i = r.indices.get_cloned(server.raw()) ?? return 0
     r.items[i].local.raw()
 }
 // Resolve an AOI batch once before prediction or presentation observes it.
@@ -94,7 +106,7 @@ fn Replicas.rebind(mut r: Replicas, mut s: mycelium.sim.Simulation, avatar: Opti
     if !r.membership_changed && !r.parents_changed { return }
     for i in 0..r.items.len() {
         let id = r.items[i].local
-        if r.items[i].parent is .Some(parent) && r.indices.lookup(parent) is .Some(p) {
+        if r.items[i].parent is .Some(parent) && r.indices.get_cloned(parent.raw()) is .Some(p) {
             if s.world.header(id) is .Some(h) && h.parent.is_none() {
                 let _ = s.world.set_parent(id,.Some(r.items[p].local))
             }
@@ -135,14 +147,24 @@ fn Replica.transform(e: Replica, pose: mycelium.schema.ComponentId) -> Option<my
 }
 // Validate the entire envelope before changing any ECS row. All lengths
 // refer to encoded bytes. Zero is a component removal, never a partial row.
-fn Replicas.check_records(r: Replicas, s: mycelium.sim.Simulation, data: [u8], tag: u8, tick: u64, seq: u64) -> bool {
+fn Replicas.check_records(mut r: Replicas, s: mycelium.sim.Simulation, data: [u8], tag: u8, tick: u64, seq: u64) -> bool {
     let reader = std.bytes.Reader.new(data)
+    r.seen_entities.clear()
+    while r.seen_slots.len() < s.replication.len() { r.seen_slots.push(0) }
     let count = 0u64
     let fresh = data.is_empty() && tick > r.latest
     while reader.remaining() != 0 {
+        if tag != DELTA && count == 1 { return false }
         let record = read_entity(mut reader) ?? return false
         let id = record.id
-        if r.indices.lookup(id) is .Some(i) {
+        if record.count > s.replication.len() || r.seen_entities.contains(id) { return false }
+        r.seen_entities.push(id)
+        r.check_stamp = r.check_stamp.wrapping_add(1)
+        if r.check_stamp == 0 {
+            std.slice.fill(mut r.seen_slots.view_of_mut(),0u64)
+            r.check_stamp = 1
+        }
+        if r.indices.get_cloned(id.raw()) is .Some(i) {
             if tag == SPAWN { return false }
             if r.items[i].received < tick { fresh = true }
         } else if tag != SPAWN && !(tag == DELTA && seq < r.sequence) {
@@ -151,7 +173,8 @@ fn Replicas.check_records(r: Replicas, s: mycelium.sim.Simulation, data: [u8], t
         }
         for _ in 0..record.count {
             let slot = (reader.u16_le() ?? return false).to_u64()
-            if slot >= s.replication.len() { return false }
+            if slot >= s.replication.len() || r.seen_slots[slot] == r.check_stamp { return false }
+            r.seen_slots[slot] = r.check_stamp
             let binding = s.replication[slot]
             let len = (reader.u32_le() ?? return false).to_u64()
             let row = reader.take(len) ?? return false
@@ -179,7 +202,7 @@ fn Replicas.apply(mut r: Replicas, mut s: mycelium.sim.Simulation, data: [u8], t
             let local = s.world.spawn(flags)
             r.spawn(local,id,s.replication)
         }
-        let index = r.indices.lookup(id)
+        let index = r.indices.get_cloned(id.raw())
         let i = index ?? 0
         let duplicate = index.is_none() || (tag == DELTA && r.items[i].received >= tick)
         for _ in 0..record.count {
@@ -252,12 +275,12 @@ fn Replicas.apply(mut r: Replicas, mut s: mycelium.sim.Simulation, data: [u8], t
     own
 }
 pub fn NetClient.local_entity(c: NetClient, server: mycelium.schema.EntityId) -> Option<mycelium.schema.EntityId> {
-    let i = c.replicas.indices.lookup(server) ?? return .None
+    let i = c.replicas.indices.get_cloned(server.raw()) ?? return .None
     .Some(c.replicas.items[i].local)
 }
 pub fn NetClient.remote_position(c: NetClient, server: mycelium.schema.EntityId, tick: u64, alpha: f32)
     -> Option<sgl.core.Sampled<mycelium.api.WorldPos3d>> {
-    let i = c.replicas.indices.lookup(server) ?? return .None
+    let i = c.replicas.indices.get_cloned(server.raw()) ?? return .None
     let size = c.sim.world.chunk_size()
     let samples = c.replicas.items[i].snapshots
     // Interpolate one tick back to measure velocity even across a lost packet.

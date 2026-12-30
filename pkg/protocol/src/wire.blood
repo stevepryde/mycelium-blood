@@ -120,15 +120,23 @@ pub struct ContentFile {
     pub bytes_base64: Option<str> = .None,
 }
 
-fn ContentFile.read(v: std.json.Value) -> ContentFile fails { Error } {
+fn ContentFile.read(v: std.json.Value, mut total: u64) -> ContentFile fails { Error } {
     if !v.is_object() { fail invalid("expected ContentFile object") }
-    ContentFile {
+    let file = ContentFile {
         path: string(required(v, "path")?)?,
         bytes_base64: match v.get_view("bytes_base64") { .Some(x) if !x.is_null() => .Some(string(x)?), _ => .None },
     }
+    file.validate(mut total)?
+    move file
 }
 
-fn ContentFile.value_json(a: ContentFile) -> std.json.Value {
+fn ContentFile.validate(a: ContentFile, mut total: u64) fails { Error } {
+    validate_rel_path(a.path)?
+    if a.bytes_base64 is .Some(data) { add_payload(mut total,decoded_base64_len(data,MAX_CONTENT_FILE_BYTES)?)? }
+}
+
+fn ContentFile.value_json(a: ContentFile, mut total: u64) -> std.json.Value fails { Error } {
+    a.validate(mut total)?
     let o = std.json.object()
     o.push("path", std.json.Value.Str(a.path.clone()))
     if a.bytes_base64 is .Some(x) { o.push("bytes_base64", std.json.Value.Str(x.clone())) }
@@ -207,15 +215,28 @@ pub enum ToolContent {
     ImagePng { base64: str },
 }
 
-fn ToolContent.read(v: std.json.Value) -> ToolContent fails { Error } {
-    match string(required(v, "kind")?)? {
+fn ToolContent.read(v: std.json.Value, mut total: u64) -> ToolContent fails { Error } {
+    let item: ToolContent = match string(required(v, "kind")?)? {
         "text" => .Text(string(required(v, "text")?)?),
         "image_png" => .ImagePng(string(required(v, "base64")?)?),
         _ => fail invalid("unknown ToolContent"),
     }
+    item.validate(mut total)?
+    move item
 }
 
-fn ToolContent.value_json(a: ToolContent) -> std.json.Value {
+fn ToolContent.validate(a: ToolContent, mut total: u64) fails { Error } {
+    match a {
+        .Text(text) => {
+            if text.len() > MAX_TOOL_CONTENT_BYTES { fail invalid("tool text too large") }
+            add_payload(mut total,text.len())?
+        },
+        .ImagePng(base64) => add_payload(mut total,decoded_base64_len(base64,MAX_TOOL_CONTENT_BYTES)?)?,
+    }
+}
+
+fn ToolContent.value_json(a: ToolContent, mut total: u64) -> std.json.Value fails { Error } {
+    a.validate(mut total)?
     let o = std.json.object()
     match a {
         .Text(text) => {
@@ -238,20 +259,22 @@ pub enum ToolOutcome {
 }
 
 fn ToolOutcome.read(v: std.json.Value) -> ToolOutcome fails { Error } {
+    let total = 0u64
     match string(required(v, "status")?)? {
-        "ok" => .Ok(read_list<ToolContent>(list(required(v, "content")?)?) { item => ToolContent.read(item)? }?),
+        "ok" => .Ok(read_list<ToolContent>(list(required(v, "content")?)?) { item => ToolContent.read(item,mut total)? }?),
         "error" => .Error(string(required(v, "message")?)?),
         "not_implemented" => .NotImplemented,
         _ => fail invalid("unknown ToolOutcome"),
     }
 }
 
-fn ToolOutcome.value_json(a: ToolOutcome) -> std.json.Value {
+fn ToolOutcome.value_json(a: ToolOutcome) -> std.json.Value fails { Error } {
+    let total = 0u64
     let o = std.json.object()
     match a {
         .Ok(content) => {
             o.push("status", .Str("ok"))
-            o.push("content", write_list<ToolContent>(content) { item => item.value_json() })
+            o.push("content", write_list<ToolContent>(content) { item => item.value_json(mut total)? }?)
         },
         .Error(message) => {
             o.push("status", .Str("error"))
@@ -266,8 +289,8 @@ pub fn ToolOutcome.from_json(text: str) -> ToolOutcome fails { Error } {
     ToolOutcome.read(parse_json(text)?)?
 }
 
-pub fn ToolOutcome.to_json(x: ToolOutcome) -> str {
-    x.value_json().encode()
+pub fn ToolOutcome.to_json(x: ToolOutcome) -> str fails { Error } {
+    encode_wire(x.value_json()?)?
 }
 
 @derive(Eq)
@@ -288,6 +311,7 @@ pub enum HostMessage {
 }
 
 fn HostMessage.read(v: std.json.Value) -> HostMessage fails { Error } {
+    let total = 0u64
     match string(required(v, "type")?)? {
         "welcome" => .Welcome,
         "agent_status" => .AgentStatus(AgentStatus.read(required(v, "status")?)?),
@@ -303,14 +327,14 @@ fn HostMessage.read(v: std.json.Value) -> HostMessage fails { Error } {
         "request" => .Request {
             id: uint(required(v, "id")?)?,
             tool: string(required(v, "tool")?)?,
-            args: copy_value(required(v, "args")?),
+            args: payload(required(v, "args")?)?,
         },
         "swap_logic" => .SwapLogic {
             generation: uint(required(v, "generation")?)?,
             dylib_path: string(required(v, "dylib_path")?)?,
         },
         "files_changed" => .FilesChanged(read_list<str>(list(required(v, "paths")?)?) { item => string(item)? }?),
-        "content" => .Content(read_list<ContentFile>(list(required(v, "files")?)?) { item => ContentFile.read(item)? }?),
+        "content" => .Content(read_list<ContentFile>(list(required(v, "files")?)?) { item => ContentFile.read(item,mut total)? }?),
         "build_diagnostics" => .BuildDiagnostics(uint(required(v, "error_count")?)?),
         "heartbeat_ping" => .HeartbeatPing(uint(required(v, "seq")?)?),
         "restart" => .Restart,
@@ -320,6 +344,7 @@ fn HostMessage.read(v: std.json.Value) -> HostMessage fails { Error } {
 }
 
 fn HostMessage.value_json(a: HostMessage) -> std.json.Value fails { Error } {
+    let total = 0u64
     let o = std.json.object()
     match a {
         .Welcome => o.push("type", .Str("welcome")),
@@ -358,7 +383,7 @@ fn HostMessage.value_json(a: HostMessage) -> std.json.Value fails { Error } {
         },
         .Content(files) => {
             o.push("type", .Str("content"))
-            o.push("files", write_list<ContentFile>(files) { item => item.value_json() })
+            o.push("files", write_list<ContentFile>(files) { item => item.value_json(mut total)? }?)
         },
         .BuildDiagnostics(error_count) => {
             o.push("type", .Str("build_diagnostics"))
@@ -379,7 +404,7 @@ pub fn HostMessage.from_json(text: str) -> HostMessage fails { Error } {
 }
 
 pub fn HostMessage.to_json(x: HostMessage) -> str fails { Error } {
-    x.value_json()?.encode()
+    encode_wire(x.value_json()?)?
 }
 
 @derive(Eq)
@@ -455,7 +480,7 @@ fn GameMessage.value_json(a: GameMessage) -> std.json.Value fails { Error } {
         .Response { id, outcome } => {
             o.push("type", .Str("response"))
             o.push("id", std.json.Value.from_u64(id))
-            o.push("outcome", outcome.value_json())
+            o.push("outcome", outcome.value_json()?)
         },
         .Log { level, message } => {
             o.push("type", .Str("log"))
@@ -508,5 +533,5 @@ pub fn GameMessage.from_json(text: str) -> GameMessage fails { Error } {
 }
 
 pub fn GameMessage.to_json(x: GameMessage) -> str fails { Error } {
-    x.value_json()?.encode()
+    encode_wire(x.value_json()?)?
 }

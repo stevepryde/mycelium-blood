@@ -3,13 +3,10 @@ namespace mycelium.dev
 
 const HELLO_TIMEOUT: u64 = 5000
 
-fn send_message(fd: std.os.Fd, message: mycelium.protocol.HostMessage) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+fn refuse(fd: std.os.Fd, reason: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let message = mycelium.protocol.HostMessage.Refused(reason.clone())
     let text = try { message.to_json()? } catch { e => fail std.sys.io(.Invalid, e.message) }
     send_bytes(fd, http.ws_encode_frame(true, 1, text, .None))?
-}
-
-fn refuse(fd: std.os.Fd, reason: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    send_message(fd, .Refused(reason.clone()))?
     send_bytes(fd, http.ws_encode_frame(true, 8, [], .None))?
 }
 
@@ -33,12 +30,18 @@ fn Host.control(h: Host, fd: std.os.Fd, mut rx: std.bytes.Bytes, browser: bool) 
             let .Ok(outgoing) = (try h.take_outgoing(p.0, p.1)) else {
                 return
             }
-            for m in outgoing { send_message(fd, m)? }
+            for m in outgoing {
+                let text = try { m.to_json()? } catch { e => {
+                    if m is .Content(_) { h.fault(p.0,e.message); continue }
+                    fail std.sys.io(.Invalid,e.message)
+                } }
+                send_bytes(fd, http.ws_encode_frame(true, 1, text, .None))?
+            }
         } else if now_ms() - started >= HELLO_TIMEOUT {
             refuse(fd, "Hello timeout")?
             return
         }
-        match http.ws_decode_frame(rx, 67108864) {
+        match http.ws_decode_frame(rx, mycelium.protocol.MAX_WIRE_JSON_BYTES) {
             .Incomplete => { if !receive_bytes(fd, mut rx)? { return } },
             .Frame { frame, consumed } => {
                 rx.consume(consumed)
@@ -59,7 +62,7 @@ fn Host.control(h: Host, fd: std.os.Fd, mut rx: std.bytes.Bytes, browser: bool) 
                     0 if fragmented => (),
                     _ => return,
                 }
-                if fragments.len() + frame.payload.len() > 67108864 { return }
+                if fragments.len() + frame.payload.len() > mycelium.protocol.MAX_WIRE_JSON_BYTES { return }
                 fragments.push_bytes(frame.payload)
                 fragmented = !frame.fin
                 if fragmented { continue }

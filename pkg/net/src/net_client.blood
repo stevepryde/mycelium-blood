@@ -11,14 +11,17 @@ pub linear struct NetClient {
     priv previous_avatar: Option<mycelium.api.WorldTransform3d> = .None,
     priv installed_dev_generation: u64 = 0, priv schema_probe_failed: bool = false,
     priv announced: Option<(u64,[u8;32])> = .None, priv retry_at_ms: Option<u64> = .None, priv last_now_ms: u64 = 0,
-    priv hello: ClientHello, priv replicas: Replicas = Replicas {}, priv history: Vec<Prediction> = [],
+    priv hello: ClientHello, priv replicas: Replicas, priv history: Vec<Prediction> = [],
     priv acks: Vec<Receipt> = Vec.with_capacity(ACK_HISTORY),
     priv deferred: Deferred = Deferred {},
     priv packet: Vec<u8> = [], priv scratch: Vec<u8> = [], priv send_hello: bool = false,
     priv confirmed: u64 = 0, priv intents: Vec<mycelium.schema.Descriptor> = [],
 }
-pub fn NetClient.new(seed: u64, hz: u32, size: f32, hello: ClientHello) -> NetClient {
-    let c = NetClient { sim: mycelium.sim.Simulation.new(seed,hz,.Client,size), hello: hello.clone() }
+/// Supply a private host-generated map key independent of the world seed and wire data.
+pub fn NetClient.new(seed: u64, hz: u32, size: f32, hello: ClientHello, key: std.crypto.SipKey) -> NetClient {
+    let cache = ArenaCache { symbols: std.SecureMap.with_key(key), blobs: std.SecureMap.with_key(key) }
+    let replicas = Replicas { indices: std.SecureMap.with_key(key), cache }
+    let c = NetClient { replicas, sim: mycelium.sim.Simulation.new(seed,hz,.Client,size), hello: hello.clone() }
     for _ in 0..128 { c.history.push(Prediction {}) }
     move c
 }
@@ -44,7 +47,7 @@ pub fn NetClient.send_intent<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, m
 }
 fn NetClient.avatar_index(c: NetClient) -> Option<u64> {
     let w = c.welcome ?? return .None
-    c.replicas.indices.lookup(w.avatar_entity ?? return .None)
+    c.replicas.indices.get_cloned((w.avatar_entity ?? return .None).raw())
 }
 pub fn NetClient.avatar(c: NetClient) -> Option<mycelium.schema.EntityId> {
     let i = c.avatar_index() ?? return .None
@@ -52,14 +55,17 @@ pub fn NetClient.avatar(c: NetClient) -> Option<mycelium.schema.EntityId> {
 }
 pub fn NetClient.confirmed_tick(c: NetClient) -> u64 { c.confirmed }
 fn NetClient.leave(mut c: NetClient) {
-    if c.welcome.take() is .Some(w) { c.sim.world.remove_player(w.player_id) }
+    if c.welcome.take() is .Some(w) {
+        c.sim.world.remove_player(w.player_id)
+        c.replicas.reset(mut c.sim)
+        c.deferred.count = 0
+        c.acks.clear()
+    }
     c.reset_avatar_display()
 }
 fn NetClient.refresh(mut c: NetClient) {
     c.reset_avatar_display()
-    c.replicas.reset(mut c.sim)
-    c.acks.clear()
-    c.deferred.count = 0
+    c.replicas.bind(c.sim)
     c.intents = c.sim.world.manifest().intents
     c.confirmed = 0
     for p in mut c.history { p.digest = .None; p.input.tick = 0 }
@@ -180,7 +186,7 @@ fn NetClient.reconcile(mut c: NetClient, tick: u64,
 fn adjacent(a: u64, b: u64) -> bool { std.num.max(a,b)-std.num.min(a,b) == 1 }
 fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
-    if b.is_empty() || b.len() > 65536 { return }
+    if b.is_empty() || b.len() > MAX_RELIABLE_PACKET { return }
     let tag = b[0]
     let reliable = delivery == sgl.net.RELIABLE_ORDERED
     if tag == GENERATION && reliable && b.len() == 41 {
@@ -295,6 +301,7 @@ fn NetClient.prepare_input(mut c: NetClient, input: PlayerInputFrame) {
     c.local_tick += 1
     f.tick = c.local_tick
     c.history[c.local_tick%128].input = move f
+    c.history[c.local_tick%128].digest = .None
     c.packet.clear()
     c.packet.push(INPUT)
     c.packet.push_u64_le(c.hello.logic_generation)

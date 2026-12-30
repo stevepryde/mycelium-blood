@@ -57,6 +57,8 @@ fn encode_handles(v: mycelium.ecs.SystemView, d: mycelium.schema.Descriptor, row
 fn valid_row(d: mycelium.schema.Descriptor, row: [u8]) -> bool {
     if d.size == 0 { return row.len() == 1 && row[0] == 1 }
     if row.len() < d.size || (try mycelium.schema.validate_finite_bytes(d,row[..d.size])).is_err() { return false }
+    // take/skip charge every handle to this row's slice of the bounded
+    // packet. No single blob or sum of blobs can exceed that envelope.
     let tail = std.bytes.Reader.new(row[d.size..])
     let valid = handles(d.fields,row,0,{ kind,at =>
         if kind == .Entity { return true }
@@ -68,9 +70,14 @@ fn valid_row(d: mycelium.schema.Descriptor, row: [u8]) -> bool {
     })
     valid && tail.remaining() == 0
 }
+@derive(Copy, Eq)
+struct WireDigest { digest: sgl.core.Digest }
+impl std.SipHash for WireDigest {
+    fn sip_hash(x: WireDigest, key: std.crypto.SipKey) -> u64 { key.hash13(x.digest.bytes) }
+}
 struct ArenaCache {
-    symbols: Map<sgl.core.Digest,u32> = Map.new<sgl.core.Digest,u32>(),
-    blobs: Map<sgl.core.Digest,u64> = Map.new<sgl.core.Digest,u64>(),
+    symbols: std.SecureMap<WireDigest,u32>,
+    blobs: std.SecureMap<WireDigest,u64>,
 }
 @derive(Copy)
 struct Reference { at: u64, server: mycelium.schema.EntityId }
@@ -94,18 +101,18 @@ fn ReplicaRow.decode(mut dst: ReplicaRow, d: mycelium.schema.Descriptor, row: [u
         } else if kind == .Symbol {
             let data = tail.take(std.bytes.load_u32_le(row,at).to_u64()) ?? return false
             if data.is_empty() { return true }
-            let key = sgl.core.Digest.hash_bytes(data)
+            let key = WireDigest { digest:sgl.core.Digest.hash_bytes(data) }
             if !cache.symbols.contains(key) {
                 let text = std.text.from_utf8_slice(data) ?? return false
                 cache.symbols.insert(key,w.intern_symbol(text).value)
             }
-            dst.bytes.put_u32_le(at,cache.symbols.lookup(key) ?? return false)
+            dst.bytes.put_u32_le(at,cache.symbols.get_cloned(key) ?? return false)
         } else {
             let data = tail.take(std.bytes.load_u64_le(row,at)) ?? return false
             if data.is_empty() { return true }
-            let key = sgl.core.Digest.hash_bytes(data)
+            let key = WireDigest { digest:sgl.core.Digest.hash_bytes(data) }
             if !cache.blobs.contains(key) { cache.blobs.insert(key,w.alloc_blob(data).value) }
-            dst.bytes.put_u64_le(at,cache.blobs.lookup(key) ?? return false)
+            dst.bytes.put_u64_le(at,cache.blobs.get_cloned(key) ?? return false)
         }
         true
     })

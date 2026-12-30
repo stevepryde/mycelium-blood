@@ -45,7 +45,13 @@ fn AoiTracker.index(mut a: AoiTracker, id: mycelium.schema.EntityId, chunk: myce
     a.slots[slot].seen = tick
     if a.slots[slot].id == .Some(id) {
         if a.slots[slot].flags == flags && a.slots[slot].chunk == chunk { return }
-    } else { a.slots[slot].rows.clear() }
+    } else {
+        for row in mut a.slots[slot].rows {
+            row.bytes.clear()
+            row.present = false
+            row.changed = 0
+        }
+    }
     if a.slots[slot].id.is_some() { a.unlink(slot) }
     let global = flags.contains(mycelium.schema.EntityFlags.PERSISTENT)
     let head = if global { a.global } else { a.heads.lookup(chunk) ?? 0 }
@@ -61,6 +67,7 @@ fn AoiTracker.index(mut a: AoiTracker, id: mycelium.schema.EntityId, chunk: myce
 fn Indexed.record(mut e: Indexed, slot: u16, cid: mycelium.schema.ComponentId, bytes: [u8], tick: u64) {
     for row in mut e.rows {
         if row.cid != cid { continue }
+        row.slot = slot
         if !row.present || !std.bytes.eq(row.bytes,bytes) {
             row.present = true
             row.bytes.clear()
@@ -174,7 +181,7 @@ fn AoiTracker.visit(a: AoiTracker, center: mycelium.schema.ChunkCoord, radius: i
         if a.slots[link-1].id is .Some(id) { add(id) }
         link = a.slots[link-1].next
     }
-    let r = radius.to_i64()
+    let r = std.num.max(radius,0).to_i64()
     for x in -r..r+1 {
         for y in -r..r+1 {
             for z in -r..r+1 {
@@ -196,15 +203,17 @@ fn AoiTracker.visit(a: AoiTracker, center: mycelium.schema.ChunkCoord, radius: i
 @derive(Copy)
 struct Member { id: mycelium.schema.EntityId, seen: u64, ack: u64, sent: u64 = 0 }
 struct Interest {
+    spawns_left: u64 = 0,
     lookup: Map<mycelium.schema.EntityId,u64> = Map.new<mycelium.schema.EntityId,u64>(),
     active: Vec<Member> = [], entered: Vec<mycelium.schema.EntityId> = [], exited: Vec<mycelium.schema.EntityId> = [],
 }
 fn Interest.update(mut p: Interest, a: AoiTracker, center: mycelium.schema.ChunkCoord, config: AoiConfig, tick: u64) {
+    p.spawns_left = config.max_spawns_per_tick
     p.entered.clear()
     p.exited.clear()
     a.visit(center,config.radius_chunks,{ id =>
         if p.lookup.lookup(id) is .Some(i) { p.active[i].seen = tick }
-        else if p.entered.len() < config.max_spawns_per_tick { p.entered.push(id) }
+        else if p.spawns_left > 0 { p.entered.push(id) }
     })
     for m in p.active { if m.seen != tick { p.exited.push(m.id) } }
 }

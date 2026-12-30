@@ -5,13 +5,9 @@ const DISPLAY_DELAY_TICKS: u64 = 2
 
 // Display histories contain only received samples. An unrelated datagram
 // may have skipped this actor because another update used the byte budget.
-fn record_sample<T:std.Copy + std.Storable>(mut history: Option<sgl.core.SnapshotBuffer<T>>, tick: u64, move value: Option<T>) {
-    if value.is_none() && history.is_none() { return }
-    let samples = history.take() ?? sgl.core.SnapshotBuffer.new<T>(12,
-        sgl.core.Playback { delay_ticks: DISPLAY_DELAY_TICKS, max_extrapolation_ticks: 0 })
-    if move value is .Some(p) { let _ = samples.insert_recent(tick,move p) }
-    else { samples.clear() }
-    history = .Some(move samples)
+fn record_sample<T:std.Copy + std.Storable>(mut history: sgl.core.SnapshotBuffer<T>, tick: u64, move value: Option<T>) {
+    if move value is .Some(p) { let _ = history.insert_recent(tick,move p) }
+    else { history.clear() }
 }
 
 fn blend_root(a: mycelium.api.WorldTransform3d, b: mycelium.api.WorldTransform3d, t: f32, size: f32)
@@ -70,7 +66,7 @@ fn NetClient.apply_cuts(mut c: NetClient, next_tick: u64 = 0) {
         let i = camera
         while avatar != .Some(i) && c.sim.hierarchy.pose_parent(c.replicas.items[i].local).is_some() {
             let parent = c.replicas.items[i].parent ?? break
-            i = c.replicas.indices.lookup(parent) ?? break
+            i = c.replicas.indices.get_cloned(parent.raw()) ?? break
         }
         // A late pivot can select a different root. Once a root has
         // snapped, preserve its later samples and corrections.
@@ -83,7 +79,7 @@ fn NetClient.apply_cuts(mut c: NetClient, next_tick: u64 = 0) {
         let tick = std.num.max(cut,c.replicas.items[i].received)
         c.replicas.items[i].snapshots.clear()
         let _ = c.replicas.items[i].snapshots.insert_recent(tick,mycelium.api.WorldPos3d { chunk:root.chunk,local:root.local.position })
-        if c.replicas.items[i].roots is .Some(history) && !history.is_empty() {
+        if !c.replicas.items[i].roots.is_empty() {
             record_sample(mut c.replicas.items[i].roots,tick,.None)
             record_sample(mut c.replicas.items[i].roots,tick,.Some(root))
         }
@@ -116,16 +112,16 @@ pub fn NetClient.sample_remote_poses(c: NetClient, alpha: f32,
     let tick = c.replicas.display_tick
     let fraction = if tick > c.replicas.newest_tick { 0.0f32 } else { alpha }
     for e in c.replicas.items {
-        if e.roots is .Some(roots_history) && c.sim.hierarchy.pose_parent(e.local).is_none() {
-            let value = roots_history.sample_with(tick,fraction,{ a,b,t => blend_root(a,b,t,size) },{ p,_ => p })
+        if !e.roots.is_empty() && c.sim.hierarchy.pose_parent(e.local).is_none() {
+            let value = e.roots.sample_with(tick,fraction,{ a,b,t => blend_root(a,b,t,size) },{ p,_ => p })
             if value is .Some(sample) {
                 match sample {
                     .Early(p) | .Interpolated(p) | .Extrapolated(p) | .Held(p) => roots.insert(e.local,p),
                 }
             }
         }
-        let .Some(history) = e.bones else { continue }
-        let value = history.sample_with(tick,fraction,blend_bones,{ pose,_ => pose }) ?? continue
+        if e.bones.is_empty() { continue }
+        let value = e.bones.sample_with(tick,fraction,blend_bones,{ pose,_ => pose }) ?? continue
         match value {
             .Early(p) | .Interpolated(p) | .Extrapolated(p) | .Held(p) => bones.insert(e.local,p),
         }

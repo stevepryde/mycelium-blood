@@ -16,7 +16,7 @@ test "network generation probe joins exported and already reloaded servers" {
         defer client.release()
         defer server.release()
         let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: gen != 0, logic_generation: gen })
-        let c = NetClient.new(1,60,16.0,ClientHello {})
+        let c = test_client(1,60,16.0,ClientHello {})
         defer NetServer.release(move s)
         defer NetClient.release(move c)
         for t in 0..8 {
@@ -34,7 +34,7 @@ test "network generation probe retries only adjacent installed builds" {
         defer client.release()
         defer server.release()
         let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true, logic_generation: 2 })
-        let c = NetClient.new(1,60,16.0,ClientHello {})
+        let c = test_client(1,60,16.0,ClientHello {})
         defer NetServer.release(move s)
         defer NetClient.release(move c)
         c.sync_dev_logic(installed)
@@ -53,7 +53,7 @@ test "network client and server first reload suspend gameplay on replicated addi
         defer client.release()
         defer server.release()
         let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true })
-        let c = NetClient.new(1,60,16.0,ClientHello {})
+        let c = test_client(1,60,16.0,ClientHello {})
         c.sync_dev_logic(0)
         defer NetServer.release(move s)
         defer NetClient.release(move c)
@@ -99,7 +99,7 @@ test "network canonical wire slots relocate late entity references and arena con
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer NetServer.release(move s)
     defer NetClient.release(move c)
     let links = mycelium.schema.Descriptor.new("links",8,[
@@ -112,8 +112,8 @@ test "network canonical wire slots relocate late entity references and arena con
     let _ = install(mut s.sim,mycelium.api.ModuleManifest { components: [links.clone(),replicated("rank")] })
     let _ = install(mut c.sim,mycelium.api.ModuleManifest { components: [replicated("rank"),links.clone()] })
     assert s.sim.world.resolve_id("links") != c.sim.world.resolve_id("links")
-    let _ = c.sim.world.intern_symbol("unrelated")
-    let _ = c.sim.world.alloc_blob([99])
+    let existing = c.sim.world.intern_symbol("unrelated")
+    let original = c.sim.world.alloc_blob([99])
     let _ = place(mut c.sim.world,math.Vec3.ZERO)
     let floor = place(mut s.sim.world,math.Vec3.ZERO)
     let actor_id = place(mut s.sim.world,math.Vec3.ZERO)
@@ -142,6 +142,28 @@ test "network canonical wire slots relocate late entity references and arena con
     for t in 9..13 { memory_tick(mut s,mut c,mut server,mut client,t) }
     assert c.sim.world.read_raw(local,cid,mut row.view_of_mut())
     assert c.local_entity(floor) is .Some(new_target) && new_target != target && std.bytes.load_u64_le(row,0) == new_target.raw()
+    let _ = c.sim.world.apply_module_manifest(mycelium.api.ModuleManifest {
+        components:[replicated("rank"),links.clone()],
+        systems:[mycelium.api.SystemDescriptor { slug:"show",domain:.Presentation }],
+    })?
+    let presentation = mycelium.schema.BlobId.EMPTY
+    c.sim.world.step_with({ _,_,_,_,mut q => presentation = q.alloc_blob([7,9]) })
+    let fork = c.sim.world.fork_isolated()
+    defer fork.release()
+    let symbol = mycelium.schema.SymbolId { value:std.bytes.load_u32_le(row,16) }
+    let blob = mycelium.schema.BlobId { value:std.bytes.load_u64_le(row,8) }
+    c.set_logic_generation(1,c.sim.replication_schema_digest())
+    c.sim.world.visit({ v,_ =>
+        assert v.resolve_symbol(symbol).is_none() && v.read_blob(blob).is_none()
+        assert v.resolve_symbol(existing) is .Some(name) && name == "unrelated"
+        assert v.read_blob(original) is .Some(data) && std.bytes.eq(data,[99])
+        assert v.read_blob(presentation) is .Some(local_data) && std.bytes.eq(local_data,[7,9])
+    })
+    assert c.replicas.cache.symbols.is_empty() && c.replicas.cache.blobs.is_empty()
+    fork.visit({ v,_ =>
+        assert v.resolve_symbol(symbol) is .Some(name) && name == "moving floor"
+        assert v.read_blob(blob) is .Some(data) && std.bytes.eq(data,[3,1,4,1,5])
+    })
 }
 
 test "network schema probe retries a newer client only against a dev server" {
@@ -150,7 +172,7 @@ test "network schema probe retries a newer client only against a dev server" {
         defer client.release()
         defer server.release()
         let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: dev })
-        let c = NetClient.new(1,60,16.0,ClientHello {})
+        let c = test_client(1,60,16.0,ClientHello {})
         defer s.release()
         defer c.release()
         let m = mycelium.api.ModuleManifest { components: [replicated("health")] }
@@ -168,4 +190,101 @@ test "network schema probe retries a newer client only against a dev server" {
         for t in 5..25 { memory_tick(mut s,mut c,mut server,mut client,t*16) }
         assert c.welcome is .Some(w) && w.logic_generation == 1 && s.players() == 1
     }
+}
+
+test "network generation compacts wire handles without corrupting joined client edits" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { dev_mode:true })
+    let c = test_client(1,60,16.0,ClientHello { dev_mode:true })
+    defer s.release()
+    defer c.release()
+    let item = mycelium.schema.Descriptor.new("item",8,[
+        mycelium.schema.FieldDescriptor.new("data",.BlobId,0),
+        mycelium.schema.FieldDescriptor.new("label",.SymbolId,8),
+    ],Vec.zeroed_u8(16))
+    item.flags = mycelium.schema.ComponentFlags.REPLICATED
+    let weather = mycelium.schema.Descriptor.new("weather",8,[
+        mycelium.schema.FieldDescriptor.new("sky",.AssetId,0),
+        mycelium.schema.FieldDescriptor.new("season",.SymbolId,8),
+    ],Vec.zeroed_u8(16))
+    let game = mycelium.api.ModuleManifest { components:[item],tuners:[weather.clone()] }
+    let _ = install(mut s.sim,game)
+    let _ = install(mut c.sim,game)
+    let actor = place(mut s.sim.world,math.Vec3.ZERO)
+    let row = Vec.zeroed_u8(16)
+    row.put_u64_le(0,s.sim.world.alloc_blob([1,2]).value)
+    row.put_u32_le(8,s.sim.world.intern_symbol("old wire").value)
+    store(mut s.sim.world,actor,"item",row)
+    for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let cid = c.sim.world.resolve_id("item").get()?
+    assert c.sim.world.read_raw(c.local_entity(actor).get()?,cid,mut row.view_of_mut())
+    let old_blob = mycelium.schema.BlobId {value:std.bytes.load_u64_le(row,0)}
+    let old_name = mycelium.schema.SymbolId {value:std.bytes.load_u32_le(row,8)}
+    c.sim.world.visit({ v,_ =>
+        assert v.resolve_symbol(old_name) is .Some(name) && name == "old wire"
+        assert v.read_blob(old_blob) is .Some(data) && std.bytes.eq(data,[1,2])
+    })
+
+    // These are authority handles even though the owner is client-local.
+    let local = c.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR.with(mycelium.schema.EntityFlags.LOCAL_ONLY,true))
+    let title = c.sim.world.intern_symbol("client title")
+    assert c.sim.world.set_name(local,title)
+    row.put_u64_le(0,c.sim.world.alloc_blob([7,8]).value)
+    row.put_u32_le(8,c.sim.world.intern_symbol("client label").value)
+    store(mut c.sim.world,local,"item",row)
+    let sky = mycelium.schema.AssetId.from_path("assets/winter.hdr")
+    let _ = c.sim.world.intern_symbol("assets/winter.hdr")
+    row.put_u64_le(0,sky.value)
+    row.put_u32_le(8,c.sim.world.intern_symbol("winter").value)
+    assert c.sim.world.write_tuner_raw(weather.slug_hash,row)
+    c.sim.world.commit_tuner(weather.slug_hash)
+    row.put_u32_le(8,c.sim.world.intern_symbol("spring").value)
+    assert c.sim.world.write_tuner_raw(weather.slug_hash,row)
+    let symbols = c.sim.world.symbols()
+    c.sim.prefabs.load_prefab_ron("gallery.prefab.ron",
+        r#"(slug:"gallery",components:{"mesh3d":(asset:"assets/frame.glb")})"#,
+        mycelium.api.builtin_component_descriptors(),mut symbols)?
+    c.sim.prefabs.intern_bindings(mut c.sim.world)
+    let fork = c.sim.world.fork_isolated()
+    defer fork.release()
+    let prior = fork.state_digest()
+
+    c.set_logic_generation(1,c.sim.replication_schema_digest())
+    assert c.welcome.is_none() && c.sim.world.header(local).is_some()
+    s.set_logic_generation(1,s.sim.replication_schema_digest())
+    row.put_u64_le(0,s.sim.world.alloc_blob([3,4]).value)
+    row.put_u32_le(8,s.sim.world.intern_symbol("new wire").value)
+    store(mut s.sim.world,actor,"item",row)
+    for t in 5..14 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.welcome is .Some(w) && w.logic_generation == 1
+    let remote = c.local_entity(actor).get()?
+    let tuners = c.sim.world.tuners()
+    let disk = tuners.baseline(weather.slug_hash).get()?
+    let live = tuners.read(weather.slug_hash).get()?
+    assert tuners.is_dirty(weather.slug_hash)
+    c.sim.world.visit({ v,_ =>
+        let bytes = [0u8;16]
+        assert v.read_component(remote,cid,mut bytes)
+        assert v.resolve_symbol(mycelium.schema.SymbolId {value:std.bytes.load_u32_le(bytes,8)}) is .Some(a) && a == "new wire"
+        assert v.read_blob(mycelium.schema.BlobId {value:std.bytes.load_u64_le(bytes,0)}) is .Some(b) && std.bytes.eq(b,[3,4])
+        assert v.resolve_asset_path(mycelium.schema.AssetId.from_path("old wire")).is_none()
+        assert v.read_component(local,cid,mut bytes)
+        // The only surviving authority blob takes the vacated wire slot.
+        assert std.bytes.load_u64_le(bytes,0) == old_blob.value
+        assert v.read_blob(old_blob) is .Some(data) && std.bytes.eq(data,[7,8])
+        assert v.resolve_symbol(mycelium.schema.SymbolId {value:std.bytes.load_u32_le(bytes,8)}) is .Some(label) && label == "client label"
+        assert v.header(local) is .Some(h) && v.resolve_symbol(h.name) is .Some(name) && name == "client title"
+        assert v.resolve_symbol(mycelium.schema.SymbolId {value:std.bytes.load_u32_le(disk,8)}) is .Some(d) && d == "winter"
+        assert v.resolve_symbol(mycelium.schema.SymbolId {value:std.bytes.load_u32_le(live,8)}) is .Some(l) && l == "spring"
+        assert v.resolve_asset_path(mycelium.schema.AssetId {value:std.bytes.load_u64_le(live,0)}) is .Some(path) && path == "assets/winter.hdr"
+        assert v.resolve_asset_path(mycelium.schema.AssetId.from_path("assets/frame.glb")) is .Some(mesh) && mesh == "assets/frame.glb"
+    })
+    assert fork.state_digest() == prior
+    fork.visit({ v,_ =>
+        assert v.resolve_symbol(old_name) is .Some(name) && name == "old wire"
+        assert v.read_blob(old_blob) is .Some(data) && std.bytes.eq(data,[1,2])
+        assert v.header(local) is .Some(h) && v.resolve_symbol(h.name) is .Some(n) && n == "client title"
+    })
 }

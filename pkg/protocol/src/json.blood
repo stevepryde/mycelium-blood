@@ -17,22 +17,62 @@ fn finite(x: f32) -> f32 fails { Error } {
 const MAX_WIRE_JSON_DEPTH: u64 = 128
 const MAX_PAYLOAD_JSON_DEPTH: u64 = 112
 
+pub const MAX_WIRE_JSON_BYTES: u64 = 67108864
+pub const MAX_WIRE_JSON_NODES: u64 = 262144
+pub const MAX_CONTENT_FILE_BYTES: u64 = 33554432
+pub const MAX_TOOL_CONTENT_BYTES: u64 = 16777216
+pub const MAX_WIRE_PAYLOAD_BYTES: u64 = 47185920
+
+// Bound the AST before Value.parse allocates it. Each nonempty container
+// contributes one first child, then one more value per unquoted comma.
+// Leave grammar and number validation to std.json.
+fn wire_limits(text: str) fails { Error } {
+    if text.len() > MAX_WIRE_JSON_BYTES { fail invalid("JSON byte limit exceeded") }
+    if text.len() <= MAX_WIRE_JSON_NODES { return }
+    let nodes = 1u64
+    let first = false
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32 { i += 1; continue }
+        if b == ',' || (first && b != ']' && b != '}') {
+            nodes += 1
+            if nodes > MAX_WIRE_JSON_NODES { fail invalid("JSON node limit exceeded") }
+        }
+        first = b == '[' || b == '{'
+        if b == '"' {
+            let .Some(span) = std.json.scan_string_span(text,i,.Replace) else { fail invalid("invalid JSON string") }
+            i = span.end
+        } else { i += 1 }
+    }
+}
+
+fn encode_wire(v: std.json.Value) -> str fails { Error } {
+    let text = v.encode()
+    wire_limits(text)?
+    move text
+}
+
 fn parse_json(text: str) -> std.json.Value fails { Error } {
+    wire_limits(text)?
     let v = try { std.json.Value.parse(text)? } catch { e => fail invalid(e.format()) }
-    validate_json(v, 0, MAX_WIRE_JSON_DEPTH)?
+    let nodes = 0u64
+    validate_json(v, 0, MAX_WIRE_JSON_DEPTH, mut nodes)?
     v
 }
 
 // Open-ended payloads (request arguments, component snapshots and predicates)
 // may contain numbers outside the range of the typed wire fields.
-fn validate_json(v: std.json.Value, depth: u64, limit: u64) fails { Error } {
+fn validate_json(v: std.json.Value, depth: u64, limit: u64, mut nodes: u64) fails { Error } {
+    nodes += 1
+    if nodes > MAX_WIRE_JSON_NODES { fail invalid("JSON node limit exceeded") }
     match v {
         .Number(_) => {
             if v.as_f64() is .None { fail invalid("expected finite JSON number") }
         },
         .List(items) => {
             if depth >= limit { fail invalid("JSON nesting limit exceeded") }
-            for x in items.view_of() { validate_json(x, depth + 1, limit)? }
+            for x in items.view_of() { validate_json(x, depth + 1, limit, mut nodes)? }
         },
         .Object { keys, values } => {
             if depth >= limit { fail invalid("JSON nesting limit exceeded") }
@@ -41,14 +81,15 @@ fn validate_json(v: std.json.Value, depth: u64, limit: u64) fails { Error } {
             for k in keys.view_of() {
                 if !seen.insert(k.clone()) { fail invalid("duplicate JSON field $k") }
             }
-            for x in values.view_of() { validate_json(x, depth + 1, limit)? }
+            for x in values.view_of() { validate_json(x, depth + 1, limit, mut nodes)? }
         },
         _ => (),
     }
 }
 
 fn payload(v: std.json.Value) -> std.json.Value fails { Error } {
-    validate_json(v, 0, MAX_PAYLOAD_JSON_DEPTH)?
+    let nodes = 0u64
+    validate_json(v, 0, MAX_PAYLOAD_JSON_DEPTH, mut nodes)?
     v.clone()
 }
 
@@ -146,4 +187,40 @@ fn write_list<T>(values: [T], write: T -> std.json.Value fails E) -> std.json.Va
     .List(out)
 }
 
-fn copy_value(v: std.json.Value) -> std.json.Value { v.clone() }
+fn validate_rel_path(path: str) fails { Error } {
+    if path.is_empty() || path.len() > 4096 || (path.len() >= 2 && path.byte(1) == ':') || path.contains("\\") || path.contains("\0") {
+        fail invalid("invalid content path")
+    }
+    let start = 0u64
+    for i in 0..path.len()+1 {
+        if i < path.len() && path.byte(i) != '/' { continue }
+        if start == i || path[start..i] == "." || path[start..i] == ".." { fail invalid("invalid content path") }
+        start = i+1
+    }
+}
+
+// Verify canonical padded Standard Base64 without allocating a decoded copy.
+fn decoded_base64_len(s: str, max_decoded: u64) -> u64 fails { Error } {
+    if s.is_empty() { return 0 }
+    if s.len()%4 != 0 { fail invalid("invalid base64 length") }
+    let pad = if s.ends_with("==") { 2u64 } else if s.ends_with("=") { 1u64 } else { 0u64 }
+    let n = s.len()/4*3-pad
+    if n > max_decoded { fail invalid("decoded content too large") }
+    let last = 0u8
+    for i in 0..s.len()-pad {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { last = b-65 }
+        else if b >= 'a' && b <= 'z' { last = b-97+26 }
+        else if b >= '0' && b <= '9' { last = b-48+52 }
+        else if b == '+' { last = 62 }
+        else if b == '/' { last = 63 }
+        else { fail invalid("invalid base64 digit") }
+    }
+    if (pad == 2 && last & 15 != 0) || (pad == 1 && last & 3 != 0) { fail invalid("noncanonical base64 padding") }
+    n
+}
+
+fn add_payload(mut total: u64, bytes: u64) fails { Error } {
+    if bytes > MAX_WIRE_PAYLOAD_BYTES-total { fail invalid("wire payload too large") }
+    total += bytes
+}

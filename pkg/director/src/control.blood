@@ -26,7 +26,7 @@ pub fn ControlClient.finish_writes(mut c:ControlClient) needs { std.sys.Net,std.
     c.send(8,[0x03,0xe8])? // WebSocket normal closure (1000)
     while std.sys.Clock.now()-start < 250000000 {
         c.flush()?
-        match http.ws_decode_frame(c.rx,67108864) {
+        match http.ws_decode_frame(c.rx,mycelium.protocol.MAX_WIRE_JSON_BYTES) {
             .Incomplete => { if !c.receive()? { std.sys.Clock.sleep(std.time.millis(1)) } },
             .Frame { frame,consumed } => {
                 c.rx.consume(consumed)
@@ -43,14 +43,19 @@ pub fn ControlClient.finish_writes(mut c:ControlClient) needs { std.sys.Net,std.
 }
 priv fn ControlClient.send(mut c: ControlClient, code: u8, data: [u8])
     needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
-    if c.tx.len()+data.len() > 67108864 { fail std.sys.io(.Invalid,"control backlog") }
+    if c.tx.len()+data.len() > mycelium.protocol.MAX_WIRE_JSON_BYTES { fail std.sys.io(.Invalid,"control backlog") }
     let m = std.sys.Random.bytes(4) ?? fail std.sys.io(.Invalid,"random source")
     c.tx.push_bytes(http.ws_encode_frame(true,code,data,.Some([m[0],m[1],m[2],m[3]])))
     c.flush()?
 }
 pub fn ControlClient.send_game_message(mut c: ControlClient, msg: mycelium.protocol.GameMessage)
     needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
-    let text = try { msg.to_json()? } catch { e => fail std.sys.io(.Invalid,e.message) }
+    let text = try { msg.to_json()? } catch { e => {
+        // A rejected local capture still completes its request on the live socket.
+        let .Response { id,.. } = msg else { fail std.sys.io(.Invalid,e.message) }
+        let reply = mycelium.protocol.GameMessage.Response { id,outcome:.Error(e.message.clone()) }
+        reply.to_json() ?? fail std.sys.io(.Invalid,e.message)
+    } }
     c.send(1,text)?
 }
 pub fn ControlClient.send_heartbeat(mut c: ControlClient, seq: u64, tick: u64)
@@ -68,7 +73,7 @@ pub fn ControlClient.poll_host_message(mut c: ControlClient) -> Option<mycelium.
     needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
     c.flush()?
     for _ in 0..16 {
-        match http.ws_decode_frame(c.rx,67108864) {
+        match http.ws_decode_frame(c.rx,mycelium.protocol.MAX_WIRE_JSON_BYTES) {
             .Incomplete => { if !c.receive()? { return .None } },
             .Frame { frame,consumed } => {
                 c.rx.consume(consumed)
@@ -80,7 +85,7 @@ pub fn ControlClient.poll_host_message(mut c: ControlClient) -> Option<mycelium.
                     0 if c.partial => (),
                     _ => fail std.sys.io(.Invalid,"unexpected control frame"),
                 }
-                if c.fragments.len()+frame.payload.len() > 67108864 { fail std.sys.io(.Invalid,"message too large") }
+                if c.fragments.len()+frame.payload.len() > mycelium.protocol.MAX_WIRE_JSON_BYTES { fail std.sys.io(.Invalid,"message too large") }
                 c.fragments.push_bytes(frame.payload)
                 c.partial = !frame.fin
                 if c.partial { continue }

@@ -26,8 +26,8 @@ test "replicated cues follow each listener at emission across independent source
     defer x.release()
     defer y.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let first = NetClient.new(1,60,16.0,ClientHello {})
-    let second = NetClient.new(1,60,16.0,ClientHello {})
+    let first = test_client(1,60,16.0,ClientHello {})
+    let second = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer first.release()
     defer second.release()
@@ -78,7 +78,7 @@ test "reliable backpressure retries whole cues in order and abandons the previou
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true })
-    let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: true })
+    let c = test_client(1,60,16.0,ClientHello { dev_mode: true })
     defer s.release()
     defer c.release()
     for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
@@ -108,7 +108,7 @@ test "sound envelope rejects malformed batches atomically and rejects replay and
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
@@ -165,8 +165,8 @@ test "remote avatar translations switch nodes and turn off on the delayed sample
     defer x.release()
     defer y.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let viewer = NetClient.new(1,60,16.0,ClientHello {})
-    let owner = NetClient.new(1,60,16.0,ClientHello {})
+    let viewer = test_client(1,60,16.0,ClientHello {})
+    let owner = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer viewer.release()
     defer owner.release()
@@ -205,7 +205,7 @@ test "one reliable slot makes progress on both continuous sound and oversized po
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 128 } })
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
@@ -259,7 +259,7 @@ test "mixed reliable rigs cues and budgeted deltas converge across replay withou
     defer server.release()
     // Fit a rig-only delta while sending the avatar's rig and root reliably.
     let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 580 } })
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     let game = mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "effect", domain: .Predicted }] }
@@ -334,7 +334,7 @@ test "reliable slots and byte limits give sounds and large changes turns during 
         defer client.release()
         defer server.release()
         let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 128 } })
-        let c = NetClient.new(1,60,16.0,ClientHello {})
+        let c = test_client(1,60,16.0,ClientHello {})
         defer s.release()
         defer c.release()
         let leaving = Vec.new<mycelium.schema.EntityId>()
@@ -366,4 +366,84 @@ test "reliable slots and byte limits give sounds and large changes turns during 
         for id in arriving { assert c.local_entity(id).is_some() }
         assert rig(c.sim.world,own) == rig(s.sim.world,avatar)
     }
+}
+
+test "network boundary skips oversize spawns without losing sequence or blocking the same class" {
+    for limit in [131072u64,65536,1024] {
+        let (client,server) = sgl.net.memory_duplex_with(sgl.net.ReliableConfig { max_message_bytes:limit })?
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { aoi:AoiConfig { max_spawns_per_tick:1 } })
+        let c = test_client(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        let blob = mycelium.schema.Descriptor.new("payload",8,[mycelium.schema.FieldDescriptor.new("data",.BlobId,0)],Vec.zeroed_u8(8))
+        blob.flags = mycelium.schema.ComponentFlags.REPLICATED
+        let game = mycelium.api.ModuleManifest { components:[blob] }
+        let _ = install(mut s.sim,game)
+        let _ = install(mut c.sim,game)
+        // Persistent entities are visited before the chunk containing the avatar.
+        let huge = s.sim.world.spawn(mycelium.schema.EntityFlags.PERSISTENT)
+        let row = Vec.new<u8>()
+        row.push_u64_le(s.sim.world.alloc_blob(Vec.zeroed_u8(if limit == 1024 { 2048 } else { 70000 })).value)
+        store(mut s.sim.world,huge,"payload",row)
+        let actor = place(mut s.sim.world,math.Vec3.ZERO)
+        for t in 0..10u64 {
+            if t == 3 { s.sim.world.visit({ _,mut q => play(mut q,cue(25)) }) }
+            if t == 5 { set_pose(mut s.sim.world,actor,mycelium.api.WorldTransform3d { local:mycelium.api.Transform3d.from_xyz(3.0,0.0,0.0) }) }
+            memory_tick(mut s,mut c,mut server,mut client,t)
+        }
+        assert c.welcome.is_some() && c.avatar().is_some() && c.local_entity(huge).is_none()
+        assert pose_of(c.sim.world,c.local_entity(actor).get()?).local.position.x == 3.0
+        let _ = heard(c.sim.world,0,[25])
+    }
+}
+
+fn cycle_actor(mut s:NetServer, mut c:NetClient, mut server:sgl.net.MemoryServerIo, mut client:sgl.net.MemoryClientIo,
+    slot:u32, start:u64) {
+    let actor = place(mut s.sim.world,math.Vec3.X)
+    assert actor.slot() == slot
+    for t in start..start+4 {
+        if t == start+2 { put_rig(mut s.sim.world,actor,0.75) }
+        memory_tick(mut s,mut c,mut server,mut client,t)
+    }
+    let .Some(local) = c.local_entity(actor) else { assert false; return }
+    assert rig(c.sim.world,local) is .Some(pose) && pose.weight == 0.75
+    assert s.sim.world.despawn(actor)
+    for t in start+4..start+6 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.local_entity(actor).is_none()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn recycle_actors(mut s:NetServer, mut c:NetClient, mut server:sgl.net.MemoryServerIo, mut client:sgl.net.MemoryClientIo, slot:u32) {
+    for i in 0..20u64 { cycle_actor(mut s,mut c,mut server,mut client,slot,500+i*6) }
+}
+
+test "network boundary reuses warmed actor rows and rig histories after static despawn" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = test_client(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    for t in 0..8 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let prop = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+    set_pose(mut s.sim.world,prop,mycelium.api.WorldTransform3d {})
+    for t in 8..12 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.local_entity(prop).is_some() && s.sim.world.despawn(prop)
+    for t in 12..16 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.replicas.spare.len() == 1
+    first_samples(mut c.replicas.spare[0])
+    // Exercise each ACK history slot and both archetypes before measuring reuse.
+    for i in 0..72u64 { cycle_actor(mut s,mut c,mut server,mut client,prop.slot(),16+i*6) }
+    let before = std.perf.heap_allocs()
+    recycle_actors(mut s,mut c,mut server,mut client,prop.slot())
+    assert std.perf.heap_allocs() == before
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn first_samples(mut spare:Replica) {
+    record_sample(mut spare.roots,1,.Some(mycelium.api.WorldTransform3d {}))
+    record_sample(mut spare.bones,1,.Some(mycelium.api.BonePose3d {}))
 }

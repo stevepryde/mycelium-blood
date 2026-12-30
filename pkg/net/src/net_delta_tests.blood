@@ -27,7 +27,7 @@ test "split updates wait for delayed cues without losing siblings or reconciling
     defer server.release()
     // Fit one rig plus a compressed root, leaving the second rig in its own datagram.
     let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 624 } })
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     let actor = place(mut s.sim.world,math.Vec3.ZERO)
@@ -84,7 +84,7 @@ test "losing either split datagram resends only the missing entity and reaches t
         defer client.release()
         defer server.release()
         let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 580 } })
-        let c = NetClient.new(1,60,16.0,ClientHello {})
+        let c = test_client(1,60,16.0,ClientHello {})
         defer s.release()
         defer c.release()
         let a = place(mut s.sim.world,math.Vec3.X)
@@ -123,7 +123,7 @@ test "a fresh hello discards waiting splits and restores the configured packet b
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true, max_datagrams_per_client_per_tick: 3,
         aoi: AoiConfig { max_unreliable_bytes: 82 } })
-    let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: true })
+    let c = test_client(1,60,16.0,ClientHello { dev_mode: true })
     defer s.release()
     defer c.release()
     let ids = [place(mut s.sim.world,math.Vec3.ZERO),place(mut s.sim.world,math.Vec3.X),place(mut s.sim.world,math.Vec3.Y)]
@@ -159,7 +159,7 @@ test "remote root and bone playback hold when delayed snapshots resume" {
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     let actor = place(mut s.sim.world,math.Vec3.ZERO)
@@ -208,7 +208,7 @@ test "losing either datagram continuously still advances two or three movers wit
         defer client.release()
         defer server.release()
         let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 82 } })
-        let c = NetClient.new(1,60,16.0,ClientHello {})
+        let c = test_client(1,60,16.0,ClientHello {})
         defer s.release()
         defer c.release()
         let ids = Vec.new<mycelium.schema.EntityId>()
@@ -239,7 +239,7 @@ test "reliable cues and oversized rigs can lead fast updates without backdating 
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig { aoi: AoiConfig { max_unreliable_bytes: 160 } })
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     let actor = place(mut s.sim.world,math.Vec3.ZERO)
@@ -284,7 +284,7 @@ test "a late mixed packet updates surviving replicas without reviving exits or o
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     let left = place(mut s.sim.world,math.Vec3.ZERO)
@@ -326,7 +326,7 @@ test "network floor despawn preserves a predicted jump while avatar deltas are h
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     let chunk = mycelium.schema.ChunkCoord.ZERO
@@ -361,4 +361,55 @@ test "network floor despawn preserves a predicted jump while avatar deltas are h
     assert c.local_entity(floor).is_none() && c.confirmed_tick() == 10
     let live = mover_of(c.sim.world,local)
     assert live.velocity.y > 0.0 && !live.grounded
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn receive_duplicate(mut c:NetClient, delivery:sgl.net.Delivery, packet:[u8]) {
+    c.receive(delivery,packet,{ _,_,_,_,_ => })
+}
+
+test "network boundary rejects duplicate camera slots and duplicate delta entities atomically" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = test_client(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let actor = place(mut s.sim.world,math.Vec3.X)
+    let lens = [0u8;28]
+    mycelium.api.Camera3d {active:true}.write_bytes(mut lens)
+    store(mut s.sim.world,actor,"camera3d",lens)
+    for t in 0..6 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let local = c.local_entity(actor).get()?
+    let slot = 0u64
+    while c.sim.replication[slot].cid != c.replicas.camera { slot += 1 }
+    let seq = c.replicas.sequence
+    let latest = c.replicas.latest
+    let before = c.sim.world.changes()
+    let b = Vec.new<u8>()
+    packet_start(mut b,DELTA,latest+1,seq,0)
+    b.push(0)
+    for _ in 0..2 {
+        b.push_u64_le(actor.raw())
+        b.push_u16_le(mycelium.schema.EntityFlags.DEFAULT_STATIC.value)
+        b.push_u16_le(0)
+    }
+    receive_duplicate(mut c,fast_lane(),b)
+    let delta_rejected = c.replicas.latest == latest && c.sim.world.changes() == before
+    packet_start(mut b,BASELINE,latest+2,seq+1,0)
+    b.push_u64_le(actor.raw())
+    b.push_u16_le(mycelium.schema.EntityFlags.DEFAULT_ACTOR.value)
+    b.push_u16_le(2)
+    b.push_u16_le(slot.to_u16())
+    b.push_u32_le(28)
+    mycelium.api.Camera3d {camera_cut:true,active:true}.write_bytes(mut lens)
+    b.push_bytes(lens)
+    b.push_u16_le(slot.to_u16())
+    b.push_u32_le(0)
+    receive_duplicate(mut c,sgl.net.RELIABLE_ORDERED,b)
+    assert c.replicas.pending_cut_tick == 0 && c.replicas.sequence == seq && c.replicas.latest == latest
+    assert c.sim.world.changes() == before && c.sim.world.read_raw(local,c.replicas.camera,mut lens)
+    assert delta_rejected
+    assert !mycelium.api.Camera3d.read_bytes(lens).camera_cut
 }

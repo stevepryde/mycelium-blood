@@ -373,3 +373,53 @@ test "prewarmed worker detaches a slot block with zero allocations after rebake"
     assert worker.set_name(actor,mycelium.schema.SymbolId { value: 2 })
     assert std.perf.heap_allocs()-before_repaired == 0
 }
+
+test "replica rewind remaps a nested authored slice across baseline packing and snapshot restore" {
+    let w = World.new(5,60,.Client)
+    defer w.release()
+    let entry = mycelium.schema.FieldKind.Record { slug:"entry",size:8,fields:[
+        mycelium.schema.FieldDescriptor.new("data",.SliceId,0),
+    ] }
+    let payload = mycelium.schema.FieldKind.Enum { slug:"payload",size:24,variants:[
+        mycelium.schema.VariantDescriptor { name:"Empty",discriminant:0,fields:[] },
+        mycelium.schema.VariantDescriptor { name:"List",discriminant:1,fields:[
+            mycelium.schema.FieldDescriptor.new("items",.Array {elem:Box.new(entry),len:2,stride:8},8),
+        ] },
+    ] }
+    let d = mycelium.schema.Descriptor.new("archive",8,[
+        mycelium.schema.FieldDescriptor.new("payload",move payload,0),
+    ],Vec.zeroed_u8(24))
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { components:[d.clone()] })?
+    let id = w.resolve_id("archive").get()?
+    let gone = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let keep = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let mark = w.replica_arena_mark()
+    let dead = w.alloc_slice([1])
+    let saved = w.alloc_slice([9,8,7])
+    let row = Vec.zeroed_u8(24)
+    row.put_u32_le(0,1)
+    row.put_u64_le(16,dead.raw)
+    assert w.insert_raw(gone,id,row) && w.set_authored(gone,id,row)
+    // Inactive bytes in the live column must not retain the dead slice.
+    row.put_u32_le(0,0)
+    assert w.insert_raw(keep,id,row)
+    row.put_u32_le(0,1)
+    row.put_u64_le(16,saved.raw)
+    assert w.set_authored(keep,id,row)
+    assert w.despawn(gone)
+    let snap = w.snapshot()
+    defer snap.release()
+    w.reset_replica_arena(mark)
+    for restored in [false,true] {
+        if restored { w.restore(snap) }
+        w.visit({ v,_ =>
+            let baseline = pool_get(v.pools.baselines,frozen_baselines(v.frozen),v.state.baseline)
+            let bytes = baseline.get(keep,id) ?? []
+            assert bytes.len() == 24
+            let slice = mycelium.schema.SliceId { raw:std.bytes.load_u64_le(bytes,16) }
+            assert v.read_slice(slice) is .Some(data) && std.bytes.eq(data,[9,8,7])
+            if restored { assert v.read_slice(dead) is .Some(old) && std.bytes.eq(old,[1]) }
+            else { assert v.read_slice(saved).is_none() }
+        })
+    }
+}

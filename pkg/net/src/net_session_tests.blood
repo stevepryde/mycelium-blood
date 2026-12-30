@@ -9,8 +9,8 @@ test "network disconnect purges input and intents before player ID reuse" {
     defer x.release()
     defer y.release()
     let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true })
-    let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: true })
-    let next = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello { dev_mode: true })
+    let next = test_client(1,60,16.0,ClientHello {})
     defer NetServer.release(move s)
     defer NetClient.release(move c)
     defer NetClient.release(move next)
@@ -56,7 +56,7 @@ test "network ignores valid gameplay from peers awaiting a fresh hello" {
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: true })
-    let c = NetClient.new(1,60,16.0,ClientHello { dev_mode: true })
+    let c = test_client(1,60,16.0,ClientHello { dev_mode: true })
     defer NetServer.release(move s)
     defer NetClient.release(move c)
     let d = mycelium.schema.Descriptor.new("open",4,[mycelium.schema.FieldDescriptor.new("id",.U32,0)],[0,0,0,0])
@@ -110,7 +110,7 @@ test "network authoritative membership removes speculative rows and replays iden
     defer client.release()
     defer server.release()
     let s = NetServer.new(42,60,16.0,NetConfig {})
-    let c = NetClient.new(42,60,16.0,ClientHello {})
+    let c = test_client(42,60,16.0,ClientHello {})
     defer NetServer.release(move s)
     defer NetClient.release(move c)
     let m = mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "simulate", domain: .Predicted }] }
@@ -145,7 +145,7 @@ test "network stationary samples converge after movement under empty deltas" {
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer NetServer.release(move s)
     defer NetClient.release(move c)
     let remote = place(mut s.sim.world,math.Vec3.ZERO)
@@ -182,7 +182,7 @@ test "network warmed AOI exits and reentries reuse client rows and snapshots" {
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer NetServer.release(move s)
     defer NetClient.release(move c)
     let id = place(mut s.sim.world,math.Vec3.new(2.0,0.0,0.0))
@@ -239,7 +239,7 @@ test "prediction filters mixed and remote pages before writes and leaves remote 
     defer client.release()
     defer server.release()
     let s = NetServer.new(42,60,16.0,NetConfig {})
-    let c = NetClient.new(42,60,16.0,ClientHello {})
+    let c = test_client(42,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     let m = mycelium.api.ModuleManifest { systems:[mycelium.api.SystemDescriptor {slug:"simulate",domain:.Predicted}] }
@@ -269,7 +269,7 @@ test "network zero sized tag follows spawn removal readdition and prediction cor
     defer client.release()
     defer server.release()
     let s = NetServer.new(1,60,16.0,NetConfig {})
-    let c = NetClient.new(1,60,16.0,ClientHello {})
+    let c = test_client(1,60,16.0,ClientHello {})
     defer s.release()
     defer c.release()
     let tag = mycelium.schema.Descriptor.new("stunned",1,[],[])
@@ -299,4 +299,74 @@ test "network zero sized tag follows spawn removal readdition and prediction cor
     let predicted = c.local_tick
     for t in 17..30 { memory_tick(mut s,mut c,mut server,mut client,t) }
     assert c.confirmed_tick() >= predicted && !c.sim.world.read_view({ v => v.has_component(avatar,"stunned") })
+}
+
+test "network boundary falls back to origin when avatar slot is recycled and discards stale prediction" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = test_client(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let prop = place(mut s.sim.world,math.Vec3.X)
+    for t in 0..8 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let local = c.local_entity(prop).get()?
+    let avatar = s.avatar(1).get()?
+    let predicted = c.local_tick
+    assert c.history[predicted%128].digest.is_some()
+    assert s.sim.world.despawn(avatar)
+    let distant = place(mut s.sim.world,math.Vec3.ZERO)
+    assert distant.slot() == avatar.slot() && distant != avatar
+    set_pose(mut s.sim.world,distant,mycelium.api.WorldTransform3d {chunk:mycelium.schema.ChunkCoord.new(20,0,0)})
+    for t in 8..12 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.avatar().is_none() && c.local_entity(prop) == .Some(local) && c.local_entity(distant).is_none()
+    while c.local_tick < predicted+128 { c.prepare_input(PlayerInputFrame {}) }
+    assert c.history[predicted%128].digest.is_none()
+}
+
+test "network boundary limits intents per player across polls until the next step" {
+    for config in [NetConfig { max_intents_per_player_per_tick:4 },NetConfig { max_intent_bytes_per_player_per_tick:16 }] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,config)
+        let c = test_client(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        let intent = mycelium.schema.Descriptor.new("pickup",4,[mycelium.schema.FieldDescriptor.new("item",.U32,0)],[0,0,0,0])
+        let game = mycelium.api.ModuleManifest { intents:[intent.clone()], systems:[mycelium.api.SystemDescriptor { slug:"accept" }] }
+        let _ = install(mut s.sim,game)
+        let _ = install(mut c.sim,game)
+        for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
+        for t in 4..6u64 {
+            let count = if t == 4 { 6u64 } else { 4u64 }
+            for i in 0..count {
+                c.send_intent(mut client,t,intent.slug_hash,[i.to_u8(),0,0,0])?
+                client.flush(t)
+                s.poll_source(0,mut server,t)
+            }
+            assert s.invalid_packets == 2
+            let seen = 0u64
+            s.step({ _,_,_,mut v,_ =>
+                v.read_intents(intent.slug_hash,{ player,row =>
+                    assert player == 1 && row[0] == seen.to_u8()
+                    seen += 1
+                })
+            })
+            assert seen == 4
+        }
+    }
+}
+
+test "network boundary clamps negative interest radius to the center chunk" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig { aoi:AoiConfig {radius_chunks:-1} })
+    let c = test_client(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.avatar().is_some()
 }

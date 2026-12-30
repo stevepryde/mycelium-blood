@@ -50,6 +50,12 @@ fn HandleTable.refill(mut dst: HandleTable, src: HandleTable, bit: u32) {
     while common < dst.symbols.len() && common < src.symbols.len() && dst.symbols[common] == src.symbols[common] {
         common += 1
     }
+    dst.truncate_symbols(common)
+    for name in src.symbols[common..] { let _ = dst.intern_symbol(name, bit) }
+    dst.blobs.clear()
+    dst.blobs.append_copy(src.blobs)
+}
+fn HandleTable.truncate_symbols(mut dst: HandleTable, common: u64) {
     for name in dst.symbols[common..] {
         let _ = dst.names.remove(name)
         let asset = mycelium.schema.AssetId.from_path(name)
@@ -58,9 +64,6 @@ fn HandleTable.refill(mut dst: HandleTable, src: HandleTable, bit: u32) {
         }
     }
     dst.symbols.truncate(common)
-    for name in src.symbols[common..] { let _ = dst.intern_symbol(name, bit) }
-    dst.blobs.clear()
-    dst.blobs.append_copy(src.blobs)
 }
 fn Arena.resolve_asset_path(a: Arena, id: mycelium.schema.AssetId) -> Option<view str> from { a } {
     if id.is_none() { return .None }
@@ -121,4 +124,200 @@ pub fn SystemView.resolve_asset_path(w: SystemView, id: mycelium.schema.AssetId)
 }
 pub fn SystemView.symbol_at(w: SystemView, i: u64) -> Option<view str> from { w } {
     w.pools.arenas.entries[w.state.arena].data.symbol_at(i)
+}
+
+// Authority handles added after admission may belong to replicas or
+// client edits. Presentation blobs can share pages with either.
+@derive(Copy)
+pub struct ReplicaArenaMark {
+    priv symbols: u64, priv blobs: u64, priv local_blobs: u64,
+    priv pages: u64, priv tail: u64, priv used: u64,
+}
+pub fn World.replica_arena_mark(w: World) -> ReplicaArenaMark {
+    lease_frozen(w.host,{ mut p,_ =>
+        let a = p.arenas.entries[w.state.arena].data
+        ReplicaArenaMark { symbols:a.authority.symbols.len(), blobs:a.authority.blobs.len(),
+            local_blobs:a.local.blobs.len(), pages:a.pages.len(), tail:a.tail, used:a.used }
+    })
+}
+/// After despawning replicas, rewind this client's authority handles to
+/// admission. Keep local IDs stable and leave snapshot page owners intact.
+pub fn World.reset_replica_arena(mut w: World, mark: ReplicaArenaMark) {
+    if w.role() != .Client { return }
+    w.edit({ mut p,frozen,mut s,_ =>
+        let live = s.surviving_handles(p,frozen,mark)
+        s.detach_arena(mut p)
+        p.arenas.entries[s.arena].data.compact_session(mut p.blobs,frozen_blobs(frozen),mut live)
+        s.remap_handles(mut p,frozen,live)
+    })
+}
+fn Arena.rewind_session(mut a: Arena, mut store: PageStore, base: Option<view Vec<FrozenPage>>, mark: ReplicaArenaMark) {
+    a.authority.truncate_symbols(mark.symbols)
+    if a.authority.blobs.len() == mark.blobs { return }
+    // Only copy local payloads appended since admission. All earlier blob
+    // offsets are still valid, including on a detached or frozen tail page.
+    let keep = Vec.new<Vec<u8>>()
+    for b in a.local.blobs[mark.local_blobs..] {
+        keep.push(store.read_with(base,a.pages[b.page])[b.offset..b.offset+b.size].to_vec())
+    }
+    a.local.blobs.truncate(mark.local_blobs)
+    a.authority.blobs.truncate(mark.blobs)
+    for h in a.pages[mark.pages..] { store.release(h) }
+    a.pages.truncate(mark.pages)
+    a.tail = mark.tail
+    a.used = mark.used
+    for bytes in keep { let _ = a.alloc_blob(mut store,base,bytes,true) }
+}
+
+// Record only references into the suffix. Use logical locations, since
+// detaching a page or packing a shared baseline can move its bytes.
+@derive(Copy)
+enum HandleOwner {
+    Name(mycelium.schema.EntityId),
+    Component { table:u64, page:u64, column:u64 },
+    Baseline(BaselineKey),
+    Tuner { index:u64, disk:bool },
+}
+@derive(Copy)
+struct HandlePatch { owner:HandleOwner, at:u64, old:u64, symbol:bool }
+struct SurvivingHandles {
+    mark:ReplicaArenaMark,
+    symbols:std.BTreeMap<u64,u64> = std.BTreeMap.new<u64,u64>(),
+    blobs:std.BTreeMap<u64,u64> = std.BTreeMap.new<u64,u64>(),
+    patches:Vec<HandlePatch> = [],
+}
+fn SurvivingHandles.symbol(mut live:SurvivingHandles,a:Arena,value:u32,owner:Option<HandleOwner>,at:u64) {
+    let old = value.to_u64()
+    if value & LOCAL_SYMBOL_BIT != 0 || old <= live.mark.symbols || old > a.authority.symbols.len() { return }
+    live.symbols.insert(old,0)
+    if owner is .Some(target) { live.patches.push(HandlePatch {owner:target,at,old,symbol:true}) }
+}
+fn SurvivingHandles.fields(mut live:SurvivingHandles,a:Arena,owner:HandleOwner,
+    fields:[mycelium.schema.FieldDescriptor],bytes:[u8],start:u64) {
+    for f in fields { live.scan(a,owner,f.kind,bytes,start+f.offset) }
+}
+fn SurvivingHandles.scan(mut live:SurvivingHandles,a:Arena,owner:HandleOwner,
+    kind:mycelium.schema.FieldKind,bytes:[u8],at:u64) {
+    match kind {
+        .SymbolId => live.symbol(a,std.bytes.load_u32_le(bytes,at),.Some(owner),at),
+        .AssetId => {
+            // The path must survive but its hash doesn't change.
+            let asset = mycelium.schema.AssetId { value:std.bytes.load_u64_le(bytes,at) }
+            if a.authority.assets.lookup(asset) is .Some(value) { live.symbol(a,value,.None,at) }
+        },
+        .BlobId | .SliceId => {
+            let old = std.bytes.load_u64_le(bytes,at)
+            if old & LOCAL_BLOB_BIT != 0 || old <= live.mark.blobs || old > a.authority.blobs.len() { return }
+            live.blobs.insert(old,0)
+            live.patches.push(HandlePatch {owner,at,old,symbol:false})
+        },
+        .Record { fields,.. } => live.fields(a,owner,fields,bytes,at),
+        .Array { elem,len,stride } => {
+            for i in 0..len { live.scan(a,owner,elem.view(),bytes,at+i*stride) }
+        },
+        .Enum { variants,.. } => {
+            let tag = std.bytes.load_u32_le(bytes,at)
+            for v in variants {
+                if v.discriminant == tag { live.fields(a,owner,v.fields,bytes,at); break }
+            }
+        },
+        _ => {},
+    }
+}
+fn State.surviving_handles(s:State,p:LocalPools,frozen:Option<view FrozenBase>,mark:ReplicaArenaMark) -> SurvivingHandles {
+    let live = SurvivingHandles { mark }
+    let a:view Arena = p.arenas.entries[s.arena].data
+    if a.authority.symbols.len() == mark.symbols && a.authority.blobs.len() == mark.blobs { return move live }
+    let registry:view ComponentRegistry = generation_schema(p.generations,frozen_schemas(frozen),s.generation).registry
+    for table in 0..s.storage.tables.len() {
+        let t = s.storage.tables[table]
+        for page in 0..t.pages.len() {
+            let h = t.pages[page]
+            let ids = p.pages.entities_with(frozen_pages(frozen),h)
+            for id in ids {
+                if s.directory.lookup(p.slots,frozen_slots(frozen),id) is .Some(header) {
+                    live.symbol(a,header.name.value,.Some(.Name(id)),0)
+                }
+            }
+            let bytes = p.pages.read_with(frozen_pages(frozen),h)
+            for column in 0..t.layout.columns.len() {
+                let c = t.layout.columns[column]
+                let d = registry.rows[c.id.value.to_u64()].descriptor
+                for row in 0..ids.len() {
+                    live.fields(a,.Component { table,page,column },d.fields,bytes,c.offset+c.size*row)
+                }
+            }
+        }
+    }
+    let baseline = pool_get(p.baselines,frozen_baselines(frozen),s.baseline)
+    for slot in baseline.slots {
+        if !slot.live { continue }
+        let d = registry.rows[slot.key.id.value.to_u64()].descriptor
+        live.fields(a,.Baseline(slot.key),d.fields,baseline.bytes[slot.start..slot.start+slot.len],0)
+    }
+    let tuners = pool_get(p.tuners,frozen_tuners(frozen),s.tuners)
+    for index in 0..tuners.rows.len() {
+        let t = tuners.rows[index]
+        live.fields(a,.Tuner {index,disk:true},t.schema.fields,t.disk,0)
+        live.fields(a,.Tuner {index,disk:false},t.schema.fields,t.live,0)
+    }
+    move live
+}
+fn Arena.compact_session(mut a:Arena,mut store:PageStore,base:Option<view Vec<FrozenPage>>,mut live:SurvivingHandles) {
+    if live.symbols.is_empty() && live.blobs.is_empty() {
+        a.rewind_session(mut store,base,live.mark)
+        return
+    }
+    // Keep the original interning order, including normalized path aliases.
+    let names = live.symbols.keys_cloned()
+    let ids = live.blobs.keys_cloned()
+    let texts = Vec.new<str>()
+    let data = Vec.new<Vec<u8>>()
+    for id in names { texts.push(a.authority.symbols[id-1].clone()) }
+    for id in ids {
+        let b = a.authority.blobs[id-1]
+        data.push(store.read_with(base,a.pages[b.page])[b.offset..b.offset+b.size].to_vec())
+    }
+    a.rewind_session(mut store,base,live.mark)
+    for i in 0..names.len() { live.symbols.insert(names[i],a.authority.intern_symbol(texts[i],0).value.to_u64()) }
+    for i in 0..ids.len() { live.blobs.insert(ids[i],a.alloc_blob(mut store,base,data[i],false).value) }
+}
+fn HandlePatch.write(patch:HandlePatch,mut row:[u8],value:u64) {
+    if patch.symbol { std.bytes.store_u32_le_slice(mut row,patch.at,value.to_u32()) }
+    else { std.bytes.store_u64_le_slice(mut row,patch.at,value) }
+}
+fn AuthoredBaselineStore.remap(mut b:AuthoredBaselineStore,key:BaselineKey,patch:HandlePatch,value:u64) {
+    let i = b.index.lookup(key) ?? return
+    let slot = b.slots[i]
+    patch.write(mut b.bytes[slot.start..slot.start+slot.len],value)
+}
+fn State.remap_handles(mut s:State,mut p:LocalPools,frozen:Option<view FrozenBase>,live:SurvivingHandles) {
+    for patch in live.patches {
+        let value = if patch.symbol { live.symbols.get_cloned(patch.old) ?? continue }
+            else { live.blobs.get_cloned(patch.old) ?? continue }
+        if value == patch.old { continue }
+        match patch.owner {
+            .Name(id) => {
+                let _ = s.directory.edit(mut p.slots,frozen_slots(frozen),id,{ mut h => h.name.value = value.to_u32() })
+            },
+            .Component {table,page,column} => {
+                s.changes.cursor.revision += 1
+                let stamp = s.stamp()
+                let n = s.storage.tables[table].layout.columns.len()
+                s.storage.tables[table].dirty.stamps[page*n+column] = stamp
+                p.pages.write_with(frozen_pages(frozen),mut s.storage.tables[table].pages[page],{ mut bytes =>
+                    patch.write(mut bytes,value)
+                })
+            },
+            .Baseline(key) => {
+                s.baseline = detach_baseline(mut p.baselines,frozen_baselines(frozen),s.baseline)
+                p.baselines.entries[s.baseline].data.remap(key,patch,value)
+            },
+            .Tuner {index,disk} => {
+                s.tuners = detach_tuners(mut p.tuners,frozen_tuners(frozen),s.tuners)
+                if disk { patch.write(mut p.tuners.entries[s.tuners].data.rows[index].disk.view_of_mut(),value) }
+                else { patch.write(mut p.tuners.entries[s.tuners].data.rows[index].live.view_of_mut(),value) }
+            },
+        }
+    }
 }

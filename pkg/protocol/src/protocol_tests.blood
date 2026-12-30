@@ -198,3 +198,86 @@ test "unicode whitespace annotations, deep wire payloads and CompareOp obey cont
     assert CompareOp.from_json(CompareOp.Changed.to_json())? == .Changed
     assert (try CompareOp.from_json(r#""approx""#)) is .Err(_)
 }
+
+test "wire limits reject deeply nested request arguments and watch values on read" {
+    let deep = "${std.text.repeat("[",115)}0${std.text.repeat("]",115)}"
+    let req = r#"{"type":"request","id":1,"tool":"probe","args":0}"#
+    let pred = r#"{"component":"hp","field":"hp","op":"lt","value":0}"#
+    let _ = HostMessage.from_json(req)?
+    let _ = WatchpointPredicate.from_json(pred)?
+    assert (try HostMessage.from_json(req.replace("0",deep))).is_err()
+    assert (try WatchpointPredicate.from_json(pred.replace("0",deep))).is_err()
+}
+
+test "wire limits reject deeply nested pin components and tuner values on read" {
+    let deep = "${std.text.repeat("[",115)}0${std.text.repeat("]",115)}"
+    let pin = DirectorPin { components:.Some(.Str("replace")) }
+    let notes = encode_annotations_json([DirectorAnnotation { id:"n",text:"note",pins:[pin] }])?
+    let state = DirectorFocusState { dirty_tuners:[DirtyTunerValue { target:"t",field:"f",value:.Str("replace") }] }.to_json()?
+    let _ = AnnotationStore.from_json(notes)?
+    let _ = DirectorFocusState.from_json(state)?
+    assert (try AnnotationStore.from_json(notes.replace(r#""replace""#,deep))).is_err()
+    assert (try DirectorFocusState.from_json(state.replace(r#""replace""#,deep))).is_err()
+}
+
+fn reject_file(path:str, data:str) {
+    let raw = r#"{"type":"content","files":[{"path":PATH,"bytes_base64":"DATA"}]}"#
+    let msg = HostMessage.Content([ContentFile { path:path.clone(),bytes_base64:.Some(data.clone()) }])
+    let read = try HostMessage.from_json(raw.replace("PATH",std.json.encode(path)).replace("DATA",data))
+    let written = try msg.to_json()
+    assert read.is_err() && written.is_err()
+}
+
+test "wire limits reject unsafe content paths in both directions" {
+    for path in ["../secret","a/../b","/root","C:/root","dir//file","./a","","a/","a\\b","nul\0byte"] {
+        reject_file(path,"QQ==")
+    }
+}
+
+test "wire limits reject malformed and noncanonical base64 in both directions" {
+    for data in ["not-base64!","AB==","AAB=","A=AA","====","AAA","AA-_"] { reject_file("a",data) }
+    let raw = r#"{"type":"response","id":1,"outcome":{"status":"ok","content":[{"kind":"image_png","base64":"???"}]}}"#
+    let msg = GameMessage.Response { id:1,outcome:.Ok([.ImagePng("???")]) }
+    assert (try GameMessage.from_json(raw)).is_err()
+    assert (try msg.to_json()).is_err()
+}
+
+test "wire limits reject decoded files over 32 MiB in both directions" {
+    reject_file("dir/asset",std.text.repeat("AAAA",11184811))
+}
+
+test "wire limits reject text over 16 MiB in both directions" {
+    let text = std.text.repeat("a",16777217)
+    let raw = r#"{"type":"response","id":1,"outcome":{"status":"ok","content":[{"kind":"text","text":"DATA"}]}}"#
+    let msg = GameMessage.Response { id:1,outcome:.Ok([.Text(text.clone())]) }
+    let read = try GameMessage.from_json(raw.replace("DATA",text))
+    let written = try msg.to_json()
+    assert read.is_err() && written.is_err()
+}
+
+test "wire limits bound large flat arrays and oversized documents" {
+    let many = std.text.repeat("0,",262143)
+    assert (try parse_json("[${many}0]")).is_err()
+    let spaces = std.text.repeat(" ",67108864)
+    assert (try parse_json("${spaces}0")).is_err()
+}
+
+test "wire limits reject oversized aggregate tool content and escaped frames" {
+    let part = std.text.repeat("x",15728641)
+    let msg = GameMessage.Response { id:1,outcome:.Ok([.Text(part.clone()),.Text(part.clone()),.Text(part.clone())]) }
+    let raw = r#"{"type":"response","id":1,"outcome":{"status":"ok","content":[{"kind":"text","text":"X"},{"kind":"text","text":"X"},{"kind":"text","text":"X"}]}}"#
+    let read = try GameMessage.from_json(raw.replace("X",part))
+    let written = try msg.to_json()
+    assert read.is_err() && written.is_err()
+    let escaped = GameMessage.Response { id:1,outcome:.Ok([.Text(std.text.repeat("\0",12000000))]) }
+    assert (try escaped.to_json()).is_err()
+}
+
+test "wire limits count decoded file bytes across a content batch" {
+    let part = std.text.repeat("AAAA",7864321)
+    let raw = r#"{"type":"content","files":[{"path":"a","bytes_base64":"X"},{"path":"b","bytes_base64":"X"}]}"#
+    let msg = HostMessage.Content([ContentFile { path:"a",bytes_base64:.Some(part.clone()) },
+        ContentFile { path:"b",bytes_base64:.Some(part.clone()) }])
+    assert (try HostMessage.from_json(raw.replace("X",part))).is_err()
+    assert (try msg.to_json()).is_err()
+}
