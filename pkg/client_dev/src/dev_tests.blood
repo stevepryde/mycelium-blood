@@ -536,9 +536,10 @@ test "Director playback discards earlier GPU hits before the final click in hist
             }
             s.play_until = 5
             let pick = mycelium.render.gpu.Pick {entity:.Some(actor),lineage:mycelium.schema.LineageId.DYNAMIC}
-            s.picking = .Some(mycelium.director.Observation {
-                request:mycelium.director.ViewRequest {camera:s.director.camera.clone(),width:320,height:180},
-                frame:mycelium.director.Readback {rgba:[],ids:Vec.filled(320*180,1u32),depth:Vec.filled(320*180,5.0f32),sources:[.Some(pick)]}})
+            let stale = mycelium.render.gpu.HoverSample {epoch:s.hover_epoch(),scene_serial:s.scene_serial,
+                x:160,y:90,hit:.Some(hover(1.0)),source:.Some(pick)}
+            s.apply_hover_sample(stale)
+            assert s.hover_cache.is_some()
             cycle(mut s,[key(.Space)])?
             let f = frame()
             f.dt_seconds = 4.0/60.0
@@ -548,13 +549,88 @@ test "Director playback discards earlier GPU hits before the final click in hist
             assert s.tick() == 5 && s.preview is .Some(p) && p.world().read_raw(actor,cid,mut row)
             assert mycelium.api.WorldTransform3d.read_bytes(row).local.position.x == 10.0
             assert s.director.pins.is_empty()
-            assert s.picking.is_none()
-            // The next GPU readback must be able to refill the retired buffers.
-            let depth = Vec.zeroed_u8(320*180*4)
-            let heap = std.perf.heap_allocs()
-            let pixels = s.take_pick_buffer()
-            mycelium.render.gpu.unpack_depth32f_linear(depth,320,180,320*4,s.director.camera,mut pixels.depth)?
-            assert std.perf.heap_allocs() == heap
+            assert s.hover_epoch() > stale.epoch
+            s.apply_hover_sample(stale)
+            assert s.hover_cache.is_none() && s.director.hover.is_none()
         }
+    }
+}
+
+test "stationary Director suppresses copies, retries discarded submissions and expires pending hits on view changes" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let ring = mycelium.render.gpu.HoverRing.new()
+        defer ring.release()
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+        for _ in 0..4 { cycle(mut s,[])? }
+        assert s.hover_request().is_none()
+        let cursor = mycelium.client.Event.PointerMove {x:160.0,y:90.0,dx:0.0,dy:0.0}
+        assert s.step_frame([key(.Tab),cursor],.None,[],frame(),{ _,_,_,_,_ => })? == .Rendered
+        assert s.director.paused && s.hover_request().is_some() && s.settle_frame(false)
+        assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .Rendered
+        assert s.hover_request().is_some() && s.settle_frame(true)
+        for _ in 0..4 {
+            cycle(mut s,[])?
+            assert s.hover_request().is_none()
+        }
+        cycle(mut s,[.PointerMove {x:161.0,y:90.0,dx:1.0,dy:0.0}])?
+        assert s.hover_request() is .Some(moved) && moved.x == 161
+        cycle(mut s,[key(.KeyW)])?
+        assert s.hover_request().is_some()
+        s.director.flight.forward = false
+        let before = s.tick()
+        cycle(mut s,[key(.Space)])?
+        assert s.tick() > before && s.hover_request().is_some()
+        cycle(mut s,[key(.Space)])?
+        let reads = 0u64
+        for action in ["resize","swap","scrub","seek","leave","blur","toggle"] {
+            if action == "toggle" { cycle(mut s,[.Focus {focused:true}])? }
+            assert s.step_frame([cursor],.None,[],frame(),{ _,_,_,_,_ => })? == .Rendered
+            let req = s.hover_request().get()?
+            assert ring.encode(1,1,s.session.bridge,req) && s.settle_frame(true)
+            ring.settle(true)
+            match action {
+                "resize" => cycle(mut s,[.Resize {width:320,height:180,scale_factor:2.0}])?,
+                "swap" => s.handle_host(.SwapLogic {generation:1,dylib_path:"missing.dylib"},{ _,_,_,_,_ => },{ _,_,_ => .None },
+                    { _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) }),
+                "scrub" => s.scrub_history(1,{ _,_,_,_,_ => })?,
+                "seek" => s.seek(2,{ _,_,_,_,_ => },mycelium.sim.no_generator)?,
+                "leave" => s.leave_preview(),
+                "blur" => cycle(mut s,[.Focus {focused:false}])?,
+                _ => s.toggle(),
+            }
+            assert s.hover_epoch() > req.epoch
+            assert ring.drain_latest(s.hover_epoch(),{ _,_ => reads += 1; true }).is_none() && reads == 0
+        }
+        // In-epoch scene mutations must invalidate cached and in-flight samples,
+        // and a failed encode must release hover_sent for retry.
+        assert s.step_frame([key(.Tab),cursor],.None,[],frame(),{ _,_,_,_,_ => })? == .Rendered
+        let victim = s.session.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let pre_epoch = s.hover_epoch()
+        let pre_serial = s.scene_serial
+        let hit = hover(1.0)
+        hit.entity = .Some(victim)
+        let pick = mycelium.render.gpu.Pick {entity:.Some(victim),lineage:mycelium.schema.LineageId.DYNAMIC}
+        let stale = mycelium.render.gpu.HoverSample {epoch:pre_epoch,scene_serial:pre_serial,x:160,y:90,
+            hit:.Some(hit),source:.Some(pick)}
+        s.apply_hover_sample(stale)
+        assert s.director.hover is .Some(h) && h.entity == .Some(victim)
+        let req = s.hover_request().get()?
+        s.cancel_hover_request()
+        assert s.settle_frame(true)
+        assert s.hover_request() is .Some(retry) && retry.x == req.x && retry.y == req.y
+        let args = std.json.decode<std.json.Value>("{\"op\":\"despawn\",\"entity\":${victim.raw()}}")?
+        s.handle_host(.Request {id:1u64,tool:"patch_world",args},{ _,_,_,_,_ => },{ _,_,_ => .None },
+            { _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })
+        assert s.hover_epoch() == pre_epoch && s.scene_serial > pre_serial && s.session.sim.world.header(victim).is_none()
+        s.director.hover = .None
+        s.apply_hover_sample(stale)
+        assert s.director.hover.is_none()
+        let click = [mycelium.client.Event.MouseButton {button:0,down:true,x:160.0,y:90.0},
+            mycelium.client.Event.MouseButton {button:0,down:false,x:160.0,y:90.0}]
+        cycle(mut s,click)?
+        assert s.director.pins.is_empty()
     }
 }

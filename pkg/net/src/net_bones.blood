@@ -35,14 +35,14 @@ fn blend_bones(a: mycelium.api.BonePose3d, b: mycelium.api.BonePose3d, t: f32) -
     pose
 }
 
-fn NetClient.reset_avatar_display(mut c: NetClient) {
+fn NetDriver.reset_avatar_display(mut c: NetDriver) {
     c.previous_avatar = .None
     c.correction = sgl.core.Correction.new(c.correction.fade())
 }
 
 // Resolve cuts before a different tick can clear the lens or reparent it.
 // Keep the camera's cut tick so late siblings can resolve the revised rig.
-fn NetClient.apply_cuts(mut c: NetClient, next_tick: u64 = 0) {
+fn NetDriver.apply_cuts(mut c: NetDriver, mut sim: mycelium.sim.Simulation, next_tick: u64 = 0) {
     let cut = c.replicas.pending_cut_tick
     if cut == next_tick { return }
     // A newer reliable baseline can precede a delayed sibling in this poll.
@@ -50,21 +50,21 @@ fn NetClient.apply_cuts(mut c: NetClient, next_tick: u64 = 0) {
     let resume = next_tick != 0 && next_tick <= c.replicas.latest_cut_tick
     if cut == 0 && !resume { return }
     c.replicas.pending_cut_tick = if resume { next_tick } else { 0 }
-    let before = c.avatar_pose()
-    c.replicas.rebind(mut c.sim,if c.welcome is .Some(w) { w.avatar_entity } else { .None })
-    c.sim.hierarchy.update(mut c.sim.world,c.sim.physics.chunk_size)
+    let before = c.avatar_pose(sim)
+    c.replicas.rebind(mut sim,if c.welcome is .Some(w) { w.avatar_entity } else { .None })
+    sim.hierarchy.update(mut sim.world,sim.physics.chunk_size)
     if cut == 0 { return }
     let avatar = c.avatar_index()
     // A removed transform drops out of the parent chain. Compare the cached
     // and recomposed endpoints before prediction, preserving later corrections.
-    if avatar is .Some(i) && c.replicas.items[i].root_cut_tick == cut && before != c.avatar_pose() {
+    if avatar is .Some(i) && c.replicas.items[i].root_cut_tick == cut && before != c.avatar_pose(sim) {
         c.previous_avatar = .None
     }
     let own = false
     for camera in 0..c.replicas.items.len() {
         if c.replicas.items[camera].cut_tick != cut { continue }
         let i = camera
-        while avatar != .Some(i) && c.sim.hierarchy.pose_parent(c.replicas.items[i].local).is_some() {
+        while avatar != .Some(i) && sim.hierarchy.pose_parent(c.replicas.items[i].local).is_some() {
             let parent = c.replicas.items[i].parent ?? break
             i = c.replicas.indices.get_cloned(parent.raw()) ?? break
         }
@@ -87,23 +87,23 @@ fn NetClient.apply_cuts(mut c: NetClient, next_tick: u64 = 0) {
     if own { c.reset_avatar_display() }
 }
 
-fn NetClient.avatar_pose(c: NetClient) -> Option<mycelium.api.WorldTransform3d> {
-    let pose = c.sim.hierarchy.pose(c.avatar()?)?
-    let p = pose.position.add_offset(c.correction.offset(),c.sim.world.chunk_size())
+fn NetDriver.avatar_pose(c: NetDriver, sim: mycelium.sim.Simulation) -> Option<mycelium.api.WorldTransform3d> {
+    let pose = sim.hierarchy.pose(c.avatar()?)?
+    let p = pose.position.add_offset(c.correction.offset(),sim.world.chunk_size())
     .Some(mycelium.api.WorldTransform3d { chunk:p.chunk, local:mycelium.api.Transform3d {
         position:p.local,rotation:pose.rotation,scale:pose.scale } })
 }
 
 /// Sample remote snapshots and the corrected predicted avatar separately.
 /// Neither display pose enters the ECS, prediction history or simulation digest.
-pub fn NetClient.sample_remote_poses(c: NetClient, alpha: f32,
+pub fn NetDriver.sample_remote_poses(c: NetDriver, sim: mycelium.sim.Simulation, alpha: f32,
     mut roots: Map<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>,
     mut bones: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
     roots.clear()
     bones.clear()
     if c.welcome.is_none() { return }
-    let size = c.sim.world.chunk_size()
-    if c.avatar() is .Some(id) && c.avatar_pose() is .Some(current) {
+    let size = sim.world.chunk_size()
+    if c.avatar() is .Some(id) && c.avatar_pose(sim) is .Some(current) {
         // Interpolate the two corrected tick endpoints once, without the
         // remote playback delay. Prediction may replay many ticks in a poll.
         let previous = c.previous_avatar ?? current
@@ -112,7 +112,7 @@ pub fn NetClient.sample_remote_poses(c: NetClient, alpha: f32,
     let tick = c.replicas.display_tick
     let fraction = if tick > c.replicas.newest_tick { 0.0f32 } else { alpha }
     for e in c.replicas.items {
-        if !e.roots.is_empty() && c.sim.hierarchy.pose_parent(e.local).is_none() {
+        if !e.roots.is_empty() && sim.hierarchy.pose_parent(e.local).is_none() {
             let value = e.roots.sample_with(tick,fraction,{ a,b,t => blend_root(a,b,t,size) },{ p,_ => p })
             if value is .Some(sample) {
                 match sample {

@@ -18,15 +18,10 @@ impl sgl.net.BrowserSocket for Bridge {
     fn close(mut b: Bridge) { b.events.clear() }
 }
 
-fn Session.stop_oneshots(mut s:Session) {
-    if s.gpu.is_empty() { s.audio.stop_oneshots() }
-    else { s.gpu[0].audio.stop_oneshots() }
-}
-
 fn Session.reset_network(mut s:Session) {
-    s.stop_oneshots()
-    if s.gpu.is_empty() { s.scene.reset_network() }
-    else { s.gpu[0].presentation.reset_network() }
+    s.media.audio.stop_oneshots()
+    s.media.presentation.reset_network()
+    s.media.network_player = .None
 }
 
 pub fn Session.connect(mut s:Session,name:[u8],game:mycelium.api.ModuleManifest,key:std.crypto.SipKey) -> i32 {
@@ -35,15 +30,13 @@ pub fn Session.connect(mut s:Session,name:[u8],game:mycelium.api.ModuleManifest,
     let hello = mycelium.net.ClientHello {player_name:player.clone()}
     let c = mycelium.net.NetClient.new(s.client.sim.seed,s.client.sim.world.tick_hz(),s.client.sim.world.chunk_size(),hello,key)
     if (try c.sim.apply_module_manifest(game)).is_err() { c.release(); return -1 }
-    let tuned = if s.gpu.is_empty() { c.sim.inherit_tuning(s.local) } else { c.sim.inherit_tuning(s.gpu[0].sim) }
-    if !tuned { c.release(); return -1 }
-    let settings = if s.gpu.is_empty() { s.local.streamer.settings() } else { s.gpu[0].sim.streamer.settings() }
+    if !c.sim.inherit_tuning(s.local) { c.release(); return -1 }
+    let settings = s.local.streamer.settings()
     c.sim.configure_visuals(settings.sim_radius,settings.render_radius)
-    let regions = if s.gpu.is_empty() { s.local.regions.fork() } else { s.gpu[0].sim.regions.fork() }
+    let regions = s.local.regions.fork()
     let old_regions = std.mem.replace(mut c.sim.regions,move regions)
     old_regions.release()
-    if s.gpu.is_empty() { c.sim.physics.share_model_collisions_from(s.local.physics) }
-    else { c.sim.physics.share_model_collisions_from(s.gpu[0].sim.physics) }
+    c.sim.physics.share_model_collisions_from(s.local.physics)
     let io = open_socket() ?? { c.release(); return -1 }
     sgl.net.BrowserWebSocketClient.release(std.mem.replace(mut s.io,move io))
     mycelium.net.NetClient.release(std.mem.replace(mut s.client,move c))
@@ -73,12 +66,12 @@ pub fn Session.input(mut s:Session,code:u32,down:u32,dx:f32,dy:f32) -> i32 {
     if !s.gpu.is_empty() { return s.gpu_input(code,down,dx,dy) }
     if code == 6 { return 0 }
     if code == 0 {
-        s.controls.motion(dx,dy)
+        s.media.input.motion(dx,dy)
     } else if code <= 5 {
         let token:mycelium.schema.MouseButtonToken = match code { 1 => .Left, 2 => .Right, 3 => .Middle, 4 => .Back, _ => .Forward }
-        let _ = s.controls.button(.MouseButton {token},down != 0)
+        let _ = s.media.input.button(.MouseButton {token},down != 0)
     } else if code >= 256 && mycelium.client.macos_key_token(code-256) is .Some(token) {
-        let _ = s.controls.button(.Key(token),down != 0)
+        let _ = s.media.input.button(.Key(token),down != 0)
     }
     0
 }
@@ -93,12 +86,10 @@ pub fn Session.advance_with(mut s:Session,dt:f64,
     if s.gpu.is_empty() {
         let _ = s.pads.poll()
         let pad:Option<view sgl.input.Gamepad> = if s.pads.gamepads().is_empty() { .None } else { s.pads.gamepad(s.pads.gamepads()[0].id) }
-        s.controls.gamepad(pad,dt.to_f32()/1000.0)
-        if !(s.connected && s.client.welcome.is_some()) { s.controls.apply(mut s.local.world,1) }
-        s.input = network_input(s.controls)
-    } else {
-        s.input = network_input(s.gpu[0].input)
+        s.media.input.gamepad(pad,dt.to_f32()/1000.0)
+        if !(s.connected && s.client.driver.welcome.is_some()) { s.media.input.apply(mut s.local.world,1) }
     }
+    s.input = network_input(s.media.input)
     s.elapsed += dt
     s.debt += dt * s.client.sim.world.tick_hz().to_f64()
     let steps = std.num.min(8u64,(s.debt/1000.0).to_u64())
@@ -106,55 +97,46 @@ pub fn Session.advance_with(mut s:Session,dt:f64,
     let consumed = false
     for i in 0..steps {
         if s.connected {
-            let joined = s.client.welcome.is_some()
-            let before = s.client.local_tick
+            let joined = s.client.driver.welcome.is_some()
+            let before = s.client.driver.local_tick
             s.client.poll_and_step_with(mut s.io,s.elapsed.to_u64(),s.input,run,generate)
             if s.failed() { s.reset_network(); s.connected = false; return }
-            if joined != s.client.welcome.is_some() { s.stop_oneshots() }
-            if s.client.local_tick != before && !consumed {
+            if joined != s.client.driver.welcome.is_some() { s.media.audio.stop_oneshots() }
+            if s.client.driver.local_tick != before && !consumed {
                 // The handshake may span frames. Only the first prediction
                 // takes pending taps and aim deltas. Later ticks keep holds.
-                if s.gpu.is_empty() {
-                    s.controls.consume_tick()
-                    s.input = network_input(s.controls)
-                } else {
-                    s.gpu[0].input.consume_tick()
-                    s.input = network_input(s.gpu[0].input)
-                }
+                s.media.input.consume_tick()
+                s.input = network_input(s.media.input)
                 consumed = true
             }
-            if !s.gpu.is_empty() && s.client.local_tick != before && s.client.sim.world.scene_load_requested() {
+            if !s.gpu.is_empty() && s.client.driver.local_tick != before && s.client.sim.world.scene_load_requested() {
                 // Latch the HUD before the next prediction clears the request.
                 // Only the standalone clock pauses for scene loading.
-                s.gpu[0].request_scene_load(true)
+                s.gpu[0].request_scene_load(mut s.media,mut s.client.sim,true)
             }
         }
-        if s.gpu.is_empty() && s.client.welcome.is_none() {
+        if s.gpu.is_empty() && s.client.driver.welcome.is_none() {
             // While joining, reserve taps and motion deltas for prediction.
             if i == 0 {
                 if s.connected {
-                    s.local.world.set_aim(1,mycelium.api.PlayerAim {yaw:s.controls.aim.yaw,pitch:s.controls.aim.pitch})
-                } else { s.controls.apply_taps(mut s.local.world,1) }
+                    s.local.world.set_aim(1,mycelium.api.PlayerAim {yaw:s.media.input.aim.yaw,pitch:s.media.input.aim.pitch})
+                } else { s.media.input.apply_taps(mut s.local.world,1) }
             }
             s.local.step_tick_with(run,generate)
             if i == 0 && !s.connected {
-                s.controls.consume_tick()
-                if steps > 1 { s.controls.apply(mut s.local.world,1) }
+                s.media.input.consume_tick()
+                if steps > 1 { s.media.input.apply(mut s.local.world,1) }
             }
         }
     }
     let alpha = (s.debt/1000.0).to_f32()
+    s.media.network_player = if s.client.driver.welcome is .Some(w) { .Some(w.player_id) } else { .None }
+    s.client.sample_remote_poses(alpha,mut s.media.presentation.remote_roots,mut s.media.presentation.remote_bones)
     if s.gpu.is_empty() {
-        s.client.sample_remote_poses(alpha,mut s.scene.remote_roots,mut s.scene.remote_bones)
-        s.controls.begin_frame()
-        if s.client.welcome.is_some() { s.scene.extract(mut s.client.sim,false) }
-        else { s.scene.extract(mut s.local,false) }
-        let listener = mycelium.render.Listener3d {pose:s.scene.primary.pose}
-        s.audio.apply_settings(s.scene.audio)
-        let _ = s.audio.preload_scene(s.assets,s.scene.preloads,8,s.scene.emitters.len())
-        s.audio.sync(s.assets,listener,s.scene.size,s.scene.emitters,s.scene.sounds,dt.to_f32()/1000.0)
-    } else {
-        s.client.sample_remote_poses(alpha,mut s.gpu[0].presentation.remote_roots,mut s.gpu[0].presentation.remote_bones)
+        s.media.input.begin_frame()
+        if s.client.driver.welcome.is_some() { s.media.presentation.extract(mut s.client.sim,false) }
+        else { s.media.presentation.extract(mut s.local,false) }
+        let _ = s.media.sync_audio(false,dt/1000.0)
     }
 }
 

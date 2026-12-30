@@ -29,19 +29,12 @@ fn progress(s:mycelium.sim.Simulation) needs { std.sys.Stdio } fails { std.sys.I
     std.sys.Stdio.write_out("tick=${s.world.tick()} entities=${s.world.entities().len()} digest=${s.world.state_digest().to_hex()}\n")?
 }
 
-fn multiplayer(mut n:NativeGpu,mut s:mycelium.client.Session,o:Launch,game:mycelium.api.ModuleManifest,
+fn multiplayer(mut n:NativeGpu,mut s:mycelium.client.Session,o:Launch,
     mut peer:Network,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     needs { std.sys.Clock,std.sys.Stdio,sgl.host.Native,sgl.gpu.Driver,sgl.input.Driver,sgl.audio.Driver } fails { std.sys.IoError } {
     let hz = s.sim.world.tick_hz()
-    std.mem.swap(mut peer.client.sim,mut s.sim)
-    let settings = peer.client.sim.streamer.settings()
-    s.sim.configure_visuals(settings.sim_radius,settings.render_radius)
-    std.mem.swap(mut s.sim.regions,mut peer.client.sim.regions)
-    s.sim.physics.swap_model_collisions(mut peer.client.sim.physics)
-    let _ = s.sim.apply_module_manifest(game) ?? fail std.sys.io(.Invalid,"network manifest")
-    if !s.sim.inherit_tuning(peer.client.sim) { fail std.sys.io(.Invalid,"network tuning") }
     let steps = 0u64
     while steps < (o.ticks ?? std.u64.MAX) {
         let advanced = peer.poll(mut s,run,generate)?
@@ -64,16 +57,19 @@ fn play(game:mycelium.api.ModuleManifest,
     let project = read_bundle(path,o)?
     let native = NativeGpu.open(project.title,mut project.config)?
     defer native.release()
-    let s = mycelium.client.Session.new(native.context,project.config) ?? fail std.sys.io(.Invalid,"client initialization")
+    let role:mycelium.api.SimRole = if o.connect.is_empty() { .Standalone } else { .Client }
+    let cfg = project.config
+    let sim = mycelium.sim.Simulation.with_header(cfg.seed,cfg.tick_hz,role,cfg.chunk_size,cfg.header)
+    let s = mycelium.client.Session.with_simulation(native.context,project.config,move sim) ?? fail std.sys.io(.Invalid,"client initialization")
     defer s.release()
     s.sim.configure_visuals(project.sim_radius,project.render_radius)
-    if !mount(mut s.sim,project.world,game) { fail std.sys.io(.Invalid,path) }
+    if !mount(mut s.sim,project.world,game,role == .Standalone) { fail std.sys.io(.Invalid,path) }
     s.sim.physics.set_model_collisions(move project.collisions)
     s.assets = move project.assets
     std.sys.Stdio.write_out("mounted $path prefabs=${s.sim.prefabs.slugs().len()} regions=${s.sim.regions.slugs().len()}\n")?
     if !o.connect.is_empty() {
-        with_server(o,project.config,{ mut peer =>
-            try multiplayer(mut native,mut s,o,game,mut peer,run,generate)
+        with_server(o,{ mut peer =>
+            try multiplayer(mut native,mut s,o,mut peer,run,generate)
         })?
         return
     }

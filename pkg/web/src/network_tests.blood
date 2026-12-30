@@ -48,9 +48,9 @@ fn join_browser(mut s:Session,mut server:mycelium.net.NetServer,source:u64,split
                 let wire = sgl.net.encode_envelope([77,89,67],sgl.net.Envelope {delivery,payload})?
                 assert s.receive(wire) == 0
                 // When spawn lags welcome, prediction must recover the tap from history.
-                if split && s.client.welcome.is_none() {
+                if split && s.client.driver.welcome.is_none() {
                     s.advance(20.0,{ _,_,_,_,_ => assert false })
-                    assert s.client.welcome.is_some() && s.client.avatar().is_none()
+                    assert s.client.driver.welcome.is_some() && s.client.avatar().is_none()
                 }
             }
         }
@@ -180,27 +180,22 @@ test "joined native, Canvas and WebGPU blur release only live local input and pr
             if path == "canvas" { s.advance(0.0,{ _,_,_,_,_ => }) }
             else { assert s.render_gpu(1,51,64,64,0.0,0.0,{ _,_ => },{ _,_,_,_,_ => },{ _,_,_,_ => false }) == 1 }
             s.client.poll_and_step(mut client,40,s.input,{ _,_,_,_,_ => })
-            let player = s.client.welcome.get()?.player_id
+            let player = s.client.driver.welcome.get()?.player_id
             let avatar = s.client.avatar().get()?
-            let tick = s.client.local_tick
+            let tick = s.client.driver.local_tick
             assert player != 1 && s.client.sim.world.input().action(player,forward).held
             if path == "native" {
-                // Native Network.poll lends the predicted simulation to the window between polls.
-                std.mem.swap(mut s.client.sim,mut s.gpu[0].sim)
-                s.gpu[0].network_player = .Some(player)
-                assert s.gpu[0].handle_event(.Focus {focused:false})
-                std.mem.swap(mut s.client.sim,mut s.gpu[0].sim)
-                s.input = network_input(s.gpu[0].input)
+                s.media.network_player = .Some(player)
+                assert s.media.handle_event(mut s.client.sim,.Focus {focused:false}).0
+                s.input = network_input(s.media.input)
             } else {
                 // Input is separate from the replicated entity digest. Observe the parked player directly.
                 let held = mycelium.ecs.Action {hash:forward,held:true,value:1.0}
-                if path == "canvas" { s.local.world.set_action(1,held) }
-                else { s.gpu[0].sim.world.set_action(1,held) }
+                s.local.world.set_action(1,held)
                 assert s.focus(0,0,0) == 0
-                if path == "canvas" { assert s.local.world.input().action(1,forward).held }
-                else { assert s.gpu[0].sim.world.input().action(1,forward).held }
+                assert s.local.world.input().action(1,forward).held
             }
-            assert s.input.count == 0 && s.client.local_tick == tick
+            assert s.input.count == 0 && s.client.driver.local_tick == tick
             s.client.sim.world.visit({ v,_ =>
                 assert !v.action_held(player,forward) && v.action_value(player,forward) == 0.0
                 assert v.players().len() == 1 && v.player_avatar(player) == .Some(avatar)
@@ -224,7 +219,7 @@ test "joined native, Canvas and WebGPU blur release only live local input and pr
             } else if path == "gpu" {
                 assert s.render_gpu(1,51,64,64,16.0,0.1,{ _,_ => },{ _,_,_,_,_ => },{ _,_,_,_ => false }) == 0
                 assert s.settle_gpu(1) == 0
-                assert s.gpu[0].sim.world.input().action(1,forward).held
+                assert s.local.world.input().action(1,forward).held
             }
         }
     }
@@ -279,8 +274,8 @@ test "browser scene loading keeps bounded online catch-up and the next partial t
         join_browser(mut s,mut server,0,false)?
         s.advance(20.0,{ _,_,_,_,_ => })
         assert s.client.avatar().is_some()
-        let before = s.client.local_tick
-        let player = s.client.welcome.get()?.player_id
+        let before = s.client.driver.local_tick
+        let player = s.client.driver.welcome.get()?.player_id
         let jump = mycelium.schema.fnv1a_64("jump")
         let interact = mycelium.schema.fnv1a_64("interact")
         let forward = mycelium.schema.fnv1a_64("move_forward")
@@ -332,7 +327,7 @@ test "browser plays replicated audio once and blends remote overrides without ch
         assert server.sim.world.insert_raw(actor,mesh_id,mesh)
         let bone_id = server.sim.world.resolve_id("bone_pose3d").get()?
         let clip = mycelium.schema.AssetId {value:11}
-        s.audio.load_pcm(clip,[0.5f32;8],.Mono,48000)?
+        s.media.audio.load_pcm(clip,[0.5f32;8],.Mono,48000)?
         let pcm = [0.0f32;32]
         s.local.world.visit({ _,mut q =>
             let bytes = [0u8;48]
@@ -340,7 +335,7 @@ test "browser plays replicated audio once and blends remote overrides without ch
             q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
         })
         s.advance(0.0,{ _,_,_,_,_ => })
-        s.audio.mix(mut pcm)
+        s.media.audio.mix(mut pcm)
         assert pcm[0] > 0.0
         let row = Vec.zeroed_u8(mycelium.api.BonePose3d.ROW_SIZE)
         let root_id = server.sim.world.resolve_id("world_transform3d").get()?
@@ -375,15 +370,15 @@ test "browser plays replicated audio once and blends remote overrides without ch
         s.client.poll_and_step(mut client,7,s.input,{ _,_,_,_,_ => })
         let truth = s.client.sim.world.state_digest()
         s.advance(1000.0/120.0,{ _,_,_,_,_ => })
-        s.audio.mix(mut pcm)
+        s.media.audio.mix(mut pcm)
         assert pcm[0] > 0.0 && pcm[15] > 0.0 && pcm[16] == 0.0
-        assert s.scene.actors.len() == 1
-        let rendered = s.scene.actors[0].pose
+        assert s.media.presentation.actors.len() == 1
+        let rendered = s.media.presentation.actors[0].pose
         assert rendered.chunk.x == 1 && rendered.local.position.x == 0.0
         assert rendered.local.scale == math.Vec3.new(4.5,1.0,2.0)
         assert rendered.local.rotation.mul_vec3(math.Vec3.X).y < -0.9999
-        let motion = s.scene.actors[0].motion.get()?
-        let sampled = s.scene.motions[motion].bones
+        let motion = s.media.presentation.actors[0].motion.get()?
+        let sampled = s.media.presentation.motions[motion].bones
         assert sampled.weight == 0.5625 && sampled.mask == 2
         assert sampled.translation_node == 42 && sampled.translation == math.Vec3.new(4.5,-9.0,3.0)
         assert (sampled.rotations[1].z.abs()-0.70710678).abs() < 0.0001
@@ -396,7 +391,7 @@ test "browser plays replicated audio once and blends remote overrides without ch
         assert mycelium.api.WorldTransform3d.read_bytes(root).local.position.x == 3.0
         assert s.client.sim.world.state_digest() == truth
         s.advance(0.0,{ _,_,_,_,_ => })
-        s.audio.mix(mut pcm)
+        s.media.audio.mix(mut pcm)
         assert !pcm.any({ sample => sample != 0.0 })
         assert server.sim.world.remove(actor,bone_id)
         assert server.sim.world.remove(actor,root_id)
@@ -408,15 +403,15 @@ test "browser plays replicated audio once and blends remote overrides without ch
         server.poll_and_step(mut endpoint,7,{ _,_,_,_,_ => })
         s.client.poll_and_step(mut client,8,s.input,{ _,_,_,_,_ => })
         s.advance(0.0,{ _,_,_,_,_ => })
-        assert s.scene.actors[0].motion.is_none()
-        assert s.scene.actors[0].pose == mycelium.api.WorldTransform3d {}
+        assert s.media.presentation.actors[0].motion.is_none()
+        assert s.media.presentation.actors[0].pose == mycelium.api.WorldTransform3d {}
         assert !s.client.sim.world.read_raw(local,cid,mut row)
         // Leave seven of the eight frames playing when the session is replaced.
-        s.audio.mix(mut pcm[..2])
+        s.media.audio.mix(mut pcm[..2])
         assert pcm[0] > 0.0
         assert s.connect("Next",mycelium.api.ModuleManifest {},std.crypto.SipKey.from_bytes([0;16])) == 0
         s.advance(0.0,{ _,_,_,_,_ => })
-        s.audio.mix(mut pcm)
+        s.media.audio.mix(mut pcm)
         assert !pcm.any({ sample => sample != 0.0 })
     }
 }
@@ -458,7 +453,7 @@ test "browser reconciles the avatar immediately but moves its mesh and child cam
         mycelium.api.WorldTransform3d {}.write_bytes(mut root)
         assert server.sim.world.insert_raw(base,root_id,root)
         assert server.sim.world.insert_raw(camera,root_id,root)
-        let previous = s.client.replayed
+        let previous = s.client.driver.replayed
         for t in 9..19u64 {
             let lens = [0u8;28]
             mycelium.api.Camera3d {camera_cut:t == 17}.write_bytes(mut lens)
@@ -478,17 +473,17 @@ test "browser reconciles the avatar immediately but moves its mesh and child cam
             s.advance(if t == 9 { 10.0 } else { 0.0 },{ _,_,_,_,_ => })
             if t > 10 && t < 16 { assert std.perf.heap_allocs() == heap }
             let expected = if t == 9 { 0.0f32 } else if t < 15 { 9.5f32-t.to_f32() } else if t < 17 { -5.0f32 } else { 7.0f32 }
-            assert s.scene.has_camera && s.scene.actors.len() == 1 && s.scene.actors[0].id == own
+            assert s.media.presentation.has_camera && s.media.presentation.actors.len() == 1 && s.media.presentation.actors[0].id == own
             let displayed = s.avatar_pose()
             let marker = actor_position(mut s.client.sim.world,displayed,{ _,_ => assert false }).get()?
             assert (marker.0-expected).abs() < 0.0001
-            for (pose,value) in [(s.scene.actors[0].pose,expected),(s.scene.primary.pose,expected+1.0)] {
+            for (pose,value) in [(s.media.presentation.actors[0].pose,expected),(s.media.presentation.primary.pose,expected+1.0)] {
                 let p = mycelium.api.WorldPos3d {chunk:pose.chunk,local:pose.local.position}
                 assert (p.relative_to(mycelium.schema.ChunkCoord.ZERO,16.0).x-value).abs() < 0.0001
             }
             assert s.client.sim.world.state_digest() == truth
         }
-        assert s.client.replayed > previous
+        assert s.client.driver.replayed > previous
     }
 }
 
@@ -509,7 +504,7 @@ test "browser prediction retains compiled model triangles across Canvas and WebG
             defer s.release()
             assert mycelium.sim.mount_bundle_world(mut s.local,reader,game)
             for entry in reader.entries() {
-                assert s.assets.resolve_bytes(mycelium.schema.AssetId.from_path(entry.path)).is_none()
+                assert s.media.assets.resolve_bytes(mycelium.schema.AssetId.from_path(entry.path)).is_none()
             }
             if gpu { assert s.init_gpu(1,2,64,64,3) == 0 }
             assert s.connect("Player",game,std.crypto.SipKey.from_bytes([0;16])) == 0
@@ -525,5 +520,64 @@ test "browser prediction retains compiled model triangles across Canvas and WebG
             let hit = s.client.sim.physics.raycast_3d(origin,math.Vec3.NEG_Y,5.0,1,.None)?.get()?
             assert hit.t == 3.0 && hit.entity == .Some(id)
         }
+    }
+}
+
+test "WebGPU borrows the online replica and resumes the original Canvas world and media after disconnect" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let bundle = mycelium.schema.pack_bundle([])?
+        let .Some(s) = move Session.new(bundle,1,50,32.0,mycelium.schema.InputConfig {},mycelium.schema.default_action_bindings()) else { assert false; return }
+        defer s.release()
+        let standalone = s.local.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let clip = mycelium.schema.AssetId {value:19}
+        s.media.audio.load_pcm(clip,[0.5f32;8],.Mono,48000)?
+        assert s.input(256+13,1,0.0,0.0) == 0
+        s.advance(20.0,{ _,_,_,_,_ => })
+        let forward = mycelium.schema.fnv1a_64("move_forward")
+        assert s.local.world.input().action(1,forward).held
+        let digest = s.local.world.state_digest()
+        assert s.init_gpu(1,2,64,64,3) == 0
+        let game = mycelium.api.ModuleManifest {}
+        let server = mycelium.net.NetServer.new(1,50,32.0,mycelium.net.NetConfig {})
+        defer server.release()
+        let _ = server.sim.apply_module_manifest(game)?
+        assert s.connect("Player",game,std.crypto.SipKey.from_bytes([0;16])) == 0
+        assert s.render_gpu(1,51,64,64,20.0,0.02,{ _,_ => },{ _,_,_,_,_ => },{ _,_,_,_ => false }) == 1
+        join_browser(mut s,mut server,0,false)?
+        s.advance(20.0,{ _,_,_,_,_ => })
+        assert s.is_online() && s.simulation().world.role() == .Client
+        let player = s.client.driver.welcome.get()?.player_id
+        assert s.client.sim.world.input().action(player,forward).held
+        for i in 0..28 {
+            let heap = std.perf.heap_allocs()
+            let copies = std.perf.buffer_copies()
+            let gpu = sgl.gpu_mock.Record.resources()
+            assert s.render_gpu(1,51,64,64,0.0,0.04,{ _,_ => },{ _,_,_,_,_ => },{ _,_,_,_ => false }) == 0
+            assert s.settle_gpu(1) == 0
+            if i >= 8 {
+                assert std.perf.heap_allocs() == heap && std.perf.buffer_copies() == copies
+                assert sgl.gpu_mock.Record.resources() == gpu
+            }
+        }
+        assert s.media.presentation.tick == s.client.sim.world.tick()
+        assert s.local.world.state_digest() == digest && s.local.world.input().action(1,forward).held
+        s.io.socket.events.push(.Closed)
+        assert s.render_gpu(1,51,64,64,20.0,0.06,{ _,_ => },{ _,_,_,_,_ => },{ _,_,_,_ => false }) == -2
+        assert !s.is_online() && s.simulation().world.role() == .Standalone
+        // The PCM loaded before WebGPU initialization must still play after the network session.
+        s.local.world.visit({ _,mut q =>
+            let bytes = [0u8;48]
+            mycelium.api.PlaySoundEvent {clip}.write_bytes(mut bytes)
+            q.emit_event(mycelium.schema.fnv1a_64("play_sound"),bytes)
+        })
+        assert s.input(256+13,0,0.0,0.0) == 0
+        assert s.render_gpu(1,51,64,64,20.0,0.08,{ _,_ => },{ _,_,_,_,_ => },{ _,_,_,_ => false }) == 0
+        assert s.settle_gpu(1) == 0
+        let pcm = [0.0f32;32]
+        s.mix_audio(mut pcm)
+        assert pcm[0] > 0.0
+        assert s.media.presentation.tick == s.local.world.tick() && s.local.world.entities().contains(standalone)
+        assert !s.local.world.input().action(1,forward).held
     }
 }

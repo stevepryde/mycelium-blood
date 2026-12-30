@@ -1,6 +1,6 @@
 # Director and Agent Loop
 
-`mycelium.dev` supervises the game, serves MCP and delivers explicit Director requests to T3 Code. The native Director HUD and browser inbox share annotations through `mycelium.protocol`. Native development clients provide spatial inspection, audits, simulation forks and playtests (`D-9`..`D-14`, `D-23`, `D-24`). See the [controls and tool reference](../docs/mcp-and-director.md).
+`mycelium.dev` supervises the game, serves MCP and delivers explicit Director requests to T3 Code. The native Director HUD and browser inbox share annotations through `mycelium.protocol`. Native development clients provide spatial inspection, audits, simulation forks and playtests (`D-9`..`D-12`, `D-23`, `D-24`, `D-31`, `D-56`). See the [controls and tool reference](../docs/mcp-and-director.md).
 
 ## Out-of-Process Dev Host (`mycelium.dev`) & Control Channel
 
@@ -35,7 +35,7 @@ The native `mycelium.client_dev` client draws `mycelium.director` with `sgl.r2d`
   - Capture is best effort. Persist the record before scheduling its images. Attach once to the unchanged save, including an instruction advanced only by agent progress or replies (`D-46`). Keep the latest revision and conversation. Native submissions stay ordered even if the workers finish out of order. Closing the window sends pending instructions immediately, without waiting for images. The native client stores a view up to 1280 pixels on its longest edge, 384×384 pin thumbnails and any archived clip under `.mycelium/annotations/<id>/`. View restores the camera or approaches the first pin. Compare switches between the stored image and current scene at the saved pose.
 - **DIR-5 — Read-only history.** Scrubbing up to 60 seconds reconstructs a separate world. The timeline marks events, annotations and clips. Step by tick or second and replay at 0.25×, 0.5×, 1× or 2×. Save clip bookmarks a range for the session. Native annotations can persist a tape and any base snapshot with the record. The browser uses retained history for bookmarks and clip attachments. A range crossing an external world edit cannot be archived. Replay opens a saved tape in isolation, or uses retained history for an unarchived bookmark. Latest discards the preview without writing back. Tuning and teleport are unavailable in history.
 - **DIR-6 — Live tuning (`D-10`).** `F2` or `present_tuners` opens sliders, toggles, enum choices and color channels. Changes apply immediately in memory. A selected entity exposes individual component fields beside global resources. Live tuning requires standalone play. The native **Commit to Source** action writes the owning RON field or Blood literal only after checking ownership, range and the value before the first edit. **Revert** restores resource values from disk on native and the mounted bundle on web. It restores edited instance fields when the entity still has the last edited value.
-- **DIR-7 — Optional agent view.** A 240×135 inset shows the last available clean observation without moving the player's or Director's camera.
+- **DIR-7 — Optional agent view.** `DirectorHud.update_inset` displays the latest clean worker observation in a 240×135 inset without moving the player or Director camera.
 
 ## T3 Code delivery (DIR-4, D-12)
 
@@ -56,7 +56,7 @@ Use `process` to select a supervised game. Native game tools use `target` for `"
 - **AGT-4 — `describe_schemas`, `present_tuners`, & `commit_tuners`:** Introspect registered `Component`, `Event`, `Tune`, `ProcGenStage`, `Prefab`, `Region`, and tactical action schemas; present and commit tuners.
 - **AGT-5 — ECS & causal trace queries:** `query_entities`, `inspect_entity`, `read_trace` (`ECS-12`).
 - **AGT-6 — `spatial_query` & `patch_world`:** Batch `raycast`, `sweep_capsule`, `ground_under`, `overlap_sphere`, `nav_path`, `line_of_sight`; ephemeral `spawn_prefab`, `despawn`, `set_component`, `teleport`, `set_time_scale`.
-- **AGT-7 — `observe_view` & `pick_pixel`:** Offscreen `AgentView` captures (`rgb`, `annotated`, `depth`, `normal`, `segmentation`, presets) without moving `PlayerView`, and exact pixel picking (`REN-11`, `REN-12`).
+- **AGT-7 — `observe_view` and `pick_pixel`.** Use the persistent capture worker for offscreen observations (`rgb`, `annotated`, `depth`, `normal`, `segmentation`, presets) and uncached picks. Resolve cached picks against the saved observation. Preserve the live camera and origin (`REN-11`, `REN-12`).
 - **Placement scope.** In `audit_region` and `myce audit`, select and report authoritative entities by their world pose. Use the actual offset collider or the visible static mesh base for a downward probe of up to 25 m, including supports in neighbouring chunks. `AuditPlacement3d` can override a mesh base or exempt intentional suspension or penetration independently. Hidden meshes cannot generate visual overlap warnings.
 - **AGT-8 — `audit_region` & `capture_clip`:** Deterministic QA checks for floating geometry (`> 0.02 m`), solid penetration (`> 0.05 m`), coplanar Z-fighting (`< 0.002 m`), NavMesh islands/reachability/choke points, and visual/GPU health (`sgl.r3d` stats + `GpuTiming`), plus deterministic fixed-`dt` MP4 + audio telemetry recording (`CAP-5`, `CAP-6`).
 - **AGT-9 — `fork_world`, `dispose_fork`, & `step_sim`:** Temporary isolated simulations on a bounded worker pool (`D-31`, 5-minute idle expiry, no write-back) stepping `1..=100_000` ticks with typed `watchpoints` halting early on predicate or trap.
@@ -66,7 +66,7 @@ Use `process` to select a supervised game. Native game tools use `target` for `"
 
 ## Acceptance
 
-- Concurrent human God-Mode flight + agent `fork_world` (`10,000` ticks), `AgentView` `annotated` capture, `audit_region`, and `.blood` edit complete without disturbing the human's camera or dropping the MCP session (`DEV-1`, `DIR-1`, `REN-11`, `ECS-8`).
+- Concurrent human God-Mode flight + agent `fork_world` (`10,000` ticks), annotated worker capture, `audit_region`, and `.blood` edit complete without disturbing the human's camera or dropping the MCP session (`DEV-1`, `DIR-1`, `REN-11`, `ECS-8`).
 - Saving an annotation on a procedural prop persists to `world.annotations.json` and resolves exact `ChunkCoord`, world position, and `Lineage` across restarts (`DIR-4`, `WORLD-5`).
 - A native and a browser game bound to one thread submit requests in order. A reply to a verified question resumes the waiting turn before the next instruction. A stale reply or uncertain send cannot trigger an automatic new turn (`DIR-4`).
 - A saved view and archived clip reopen after restart. Comparing or replaying them preserves live gameplay state (`DIR-4`, `DIR-5`).

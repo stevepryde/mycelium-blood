@@ -2,12 +2,11 @@
 namespace mycelium.host
 
 pub linear struct Network {
-    priv socket:sgl.net.NativeWebSocketClient, priv started:u64, priv client:mycelium.net.NetClient,
+    priv socket:sgl.net.NativeWebSocketClient, priv started:u64, priv driver:mycelium.net.NetDriver,
 }
 fn Network.release(move peer:Network) {
-    let Network {socket,client,..} = move peer
+    let Network {socket,..} = move peer
     socket.release()
-    client.release()
 }
 
 fn drain_sockets(move handoff:std.sync.Channel<sgl.net.NativeWebSocketClient>) {
@@ -15,7 +14,7 @@ fn drain_sockets(move handoff:std.sync.Channel<sgl.net.NativeWebSocketClient>) {
 }
 
 @inline
-pub fn with_server(o:Launch,settings:mycelium.client.Config,drive:(mut Network) -> Result<(),std.sys.IoError>)
+pub fn with_server(o:Launch,drive:(mut Network) -> Result<(),std.sys.IoError>)
     needs { std.sys.Clock,std.sys.Net,std.sys.Random,std.sys.Dns,std.sys.Poll,std.tasks.Tasks } fails { std.sys.IoError } {
     let key = try { std.crypto.SipKey.random()? } catch { std.os.Errno { code } => fail std.sys.io_of(code,"client map key") }
     let url = if o.connect.starts_with("ws://") { o.connect.clone() } else { "ws://${o.connect}/game/ws" }
@@ -36,7 +35,7 @@ pub fn with_server(o:Launch,settings:mycelium.client.Config,drive:(mut Network) 
         }
         let outcome = if move (try handoff.recv()) is .Ok(socket) {
             let peer = Network {socket:move socket,started:std.sys.Clock.now()/1000000,
-                client:mycelium.net.NetClient.new(settings.seed,settings.tick_hz,settings.chunk_size,mycelium.net.ClientHello {player_name:o.name.clone()},key)}
+                driver:mycelium.net.NetDriver.new(mycelium.net.ClientHello {player_name:o.name.clone()},key)}
             defer peer.release()
             drive(mut peer)
         } else { Result<(),std.sys.IoError>.Err(std.sys.io(.Invalid,"WebSocket ${o.connect}")) }
@@ -56,30 +55,28 @@ pub fn Network.poll(mut peer:Network,mut s:mycelium.client.Session,
     -> bool needs { std.sys.Clock } fails { std.sys.IoError } {
     let input = mycelium.net.PlayerInputFrame {aim:s.input.aim}
     input.count = s.input.tick_actions(mut input.actions)
-    let before = peer.client.local_tick
-    let joined = peer.client.welcome.is_some()
-    std.mem.swap(mut peer.client.sim,mut s.sim)
+    let before = peer.driver.local_tick
+    let joined = peer.driver.welcome.is_some()
     let now = std.sys.Clock.now()/1000000
-    if generation is .Some(gen) { peer.client.sync_dev_logic(gen) }
-    peer.client.poll_and_step_with(mut peer.socket,now,input,run,generate)
-    if joined != peer.client.welcome.is_some() { s.audio.stop_oneshots() }
-    peer.client.sample_remote_poses(0.0,mut s.presentation.remote_roots,mut s.presentation.remote_bones)
-    std.mem.swap(mut peer.client.sim,mut s.sim)
-    s.network_player = if peer.client.welcome is .Some(w) { .Some(w.player_id) } else { .None }
-    if peer.client.local_tick != before {
+    if generation is .Some(gen) { peer.driver.sync_dev_logic(mut s.sim,gen) }
+    peer.driver.poll_and_step_with(mut s.sim,mut peer.socket,now,input,run,generate)
+    if joined != peer.driver.welcome.is_some() { s.audio.stop_oneshots() }
+    peer.driver.sample_remote_poses(s.sim,0.0,mut s.presentation.remote_roots,mut s.presentation.remote_bones)
+    s.network_player = if peer.driver.welcome is .Some(w) { .Some(w.player_id) } else { .None }
+    if peer.driver.local_tick != before {
         s.input.consume_tick()
         if s.sim.world.scene_load_requested() { s.request_scene_load(true) }
     }
-    if peer.client.disconnected { fail std.sys.io(.Invalid,"server disconnected") }
-    if peer.client.rejected is .Some(reason) {
+    if peer.driver.disconnected { fail std.sys.io(.Invalid,"server disconnected") }
+    if peer.driver.rejected is .Some(reason) {
         if reason == .ContentMismatch { fail std.sys.io(.Invalid,"server rejected connection (world content mismatch)") }
         let retry = reason is .DevGenerationSkew {expected,got} && std.num.max(expected,got)-std.num.min(expected,got) == 1
         if generation.is_none() || !retry { fail std.sys.io(.Invalid,"server rejected connection") }
     }
-    if peer.client.welcome.is_none() {
+    if peer.driver.welcome.is_none() {
         // A reload can happen minutes into play. Give the new hello its own window.
         if joined { peer.started = now }
         if now-peer.started >= 5000 { fail std.sys.io(.Invalid,"server handshake timeout") }
     }
-    peer.client.local_tick != before
+    peer.driver.local_tick != before
 }

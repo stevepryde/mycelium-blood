@@ -4,8 +4,8 @@ namespace mycelium.net
 struct Prediction {
     input: PlayerInputFrame = PlayerInputFrame {}, digest: Option<sgl.core.Digest> = .None,
 }
-pub linear struct NetClient {
-    pub sim: mycelium.sim.Simulation, pub disconnected: bool = false, pub welcome: Option<ServerWelcome> = .None,
+pub struct NetDriver {
+    pub disconnected: bool = false, pub welcome: Option<ServerWelcome> = .None,
     pub rejected: Option<RejectReason> = .None, pub local_tick: u64 = 0, pub replayed: u64 = 0,
     pub correction: sgl.core.Correction<math.Vec3> = sgl.core.Correction.new(std.time.nanos(100000000)),
     priv previous_avatar: Option<mycelium.api.WorldTransform3d> = .None,
@@ -18,20 +18,16 @@ pub linear struct NetClient {
     priv confirmed: u64 = 0, priv intents: Vec<mycelium.schema.Descriptor> = [],
 }
 /// Supply a private host-generated map key independent of the world seed and wire data.
-pub fn NetClient.new(seed: u64, hz: u32, size: f32, hello: ClientHello, key: std.crypto.SipKey) -> NetClient {
+pub fn NetDriver.new(hello: ClientHello, key: std.crypto.SipKey) -> NetDriver {
     let cache = ArenaCache { symbols: std.SecureMap.with_key(key), blobs: std.SecureMap.with_key(key) }
     let replicas = Replicas { indices: std.SecureMap.with_key(key), cache }
-    let c = NetClient { replicas, sim: mycelium.sim.Simulation.new(seed,hz,.Client,size), hello: hello.clone() }
+    let c = NetDriver { replicas, hello: hello.clone() }
     for _ in 0..128 { c.history.push(Prediction {}) }
     move c
 }
-pub fn NetClient.release(move c: NetClient) {
-    let NetClient { sim, .. } = move c
-    mycelium.sim.Simulation.release(move sim)
-}
-pub fn NetClient.send_intent<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now: u64,
+pub fn NetDriver.send_intent<I: ?Discard + sgl.net.ClientIo>(mut c: NetDriver, sim: mycelium.sim.Simulation, mut io: I, now: u64,
     hash: u64, row: [u8]) fails { sgl.net.SendError } {
-    if c.welcome.is_none() || c.hello.replication_schema_digest != c.sim.replication_schema_digest() { fail .Disconnected }
+    if c.welcome.is_none() || c.hello.replication_schema_digest != sim.replication_schema_digest() { fail .Disconnected }
     for d in c.intents {
         if d.slug_hash != hash { continue }
         if (try mycelium.schema.validate_finite_bytes(d,row)).is_err() { fail .PayloadTooLarge }
@@ -45,43 +41,43 @@ pub fn NetClient.send_intent<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, m
     }
     fail .UnknownConnection
 }
-fn NetClient.avatar_index(c: NetClient) -> Option<u64> {
+fn NetDriver.avatar_index(c: NetDriver) -> Option<u64> {
     let w = c.welcome ?? return .None
     c.replicas.indices.get_cloned((w.avatar_entity ?? return .None).raw())
 }
-pub fn NetClient.avatar(c: NetClient) -> Option<mycelium.schema.EntityId> {
+pub fn NetDriver.avatar(c: NetDriver) -> Option<mycelium.schema.EntityId> {
     let i = c.avatar_index() ?? return .None
     .Some(c.replicas.items[i].local)
 }
-pub fn NetClient.confirmed_tick(c: NetClient) -> u64 { c.confirmed }
-fn NetClient.leave(mut c: NetClient) {
+pub fn NetDriver.confirmed_tick(c: NetDriver) -> u64 { c.confirmed }
+fn NetDriver.leave(mut c: NetDriver, mut sim: mycelium.sim.Simulation) {
     if c.welcome.take() is .Some(w) {
-        c.sim.world.remove_player(w.player_id)
-        c.replicas.reset(mut c.sim)
+        sim.world.remove_player(w.player_id)
+        c.replicas.reset(mut sim)
         c.deferred.count = 0
         c.acks.clear()
     }
     c.reset_avatar_display()
 }
-fn NetClient.refresh(mut c: NetClient) {
+fn NetDriver.refresh(mut c: NetDriver, mut sim: mycelium.sim.Simulation) {
     c.reset_avatar_display()
-    c.replicas.bind(c.sim)
-    c.intents = c.sim.world.manifest().intents
+    c.replicas.bind(sim)
+    c.intents = sim.world.manifest().intents
     c.confirmed = 0
     for p in mut c.history { p.digest = .None; p.input.tick = 0 }
 }
-pub fn NetClient.set_logic_generation(mut c: NetClient, gen: u64, digest: [u8;32]) {
-    let schema = if digest == [0;32] { c.sim.replication_schema_digest() } else { digest }
+pub fn NetDriver.set_logic_generation(mut c: NetDriver, mut sim: mycelium.sim.Simulation, gen: u64, digest: [u8;32]) {
+    let schema = if digest == [0;32] { sim.replication_schema_digest() } else { digest }
     if c.hello.logic_generation == gen && c.hello.replication_schema_digest == schema { return }
     c.schema_probe_failed = false
     // Client-first reload waits for the existing session's reliable notice.
     // Server-first reload waits for the loader to install that exact pair.
     let joined = c.welcome.is_some()
-    c.leave()
+    c.leave(mut sim)
     c.retry_at_ms = .None
     c.hello.logic_generation = gen
     c.hello.replication_schema_digest = schema
-    c.send_hello = !joined && schema == c.sim.replication_schema_digest()
+    c.send_hello = !joined && schema == sim.replication_schema_digest()
     if c.announced is .Some(target) {
         c.send_hello = c.send_hello && target.0 == gen && target.1 == schema
     }
@@ -92,14 +88,14 @@ pub fn NetClient.set_logic_generation(mut c: NetClient, gen: u64, digest: [u8;32
 /// The supervisor also installs a dylib when attaching to an exported,
 /// generation-zero server. A compatible local build can keep that session
 /// until a server notice or a dev handshake establishes a shared generation.
-pub fn NetClient.sync_dev_logic(mut c: NetClient, generation: u64) {
+pub fn NetDriver.sync_dev_logic(mut c: NetDriver, mut sim: mycelium.sim.Simulation, generation: u64) {
     c.hello.dev_mode = true
     c.installed_dev_generation = generation
     if generation == 0 { return }
-    let schema = c.sim.replication_schema_digest()
+    let schema = sim.replication_schema_digest()
     if c.hello.logic_generation == 0 && c.announced.is_none() && c.rejected.is_none() &&
         (c.hello.replication_schema_digest == [0;32] || c.hello.replication_schema_digest == schema) { return }
-    c.set_logic_generation(generation,schema)
+    c.set_logic_generation(mut sim,generation,schema)
 }
 // Compare transform values at wire precision so sub-quantum differences
 // do not continuously rewind the avatar. Other predicted rows stay exact.
@@ -114,79 +110,79 @@ fn hash_prediction(mut h: sgl.core.StateHasher, bytes: [u8], pose: bool, size: f
     h.u64(pack_rotation(t.local.rotation))
     h.bytes(bytes[40..])
 }
-fn NetClient.digest(mut c: NetClient, i: u64, authoritative: bool) -> sgl.core.Digest {
+fn NetDriver.digest(mut c: NetDriver, mut sim: mycelium.sim.Simulation, i: u64, authoritative: bool) -> sgl.core.Digest {
     let hash = sgl.core.StateHasher.new()
     let e = c.replicas.items[i]
     for slot in 0..e.rows.len() {
         let row = e.rows[slot]
-        let d = c.sim.replication[slot]
+        let d = sim.replication[slot]
         if !d.predicted { continue }
         hash.u16(slot.to_u16())
         let pose = row.cid == c.replicas.pose
-        let size = c.sim.world.chunk_size()
+        let size = sim.world.chunk_size()
         if authoritative {
             hash.bool(row.present)
             if row.present { hash_prediction(mut hash,row.bytes,pose,size) }
         } else {
             c.scratch.resize_u8(d.size,0)
-            let has = c.sim.world.read_raw(e.local,row.cid,mut c.scratch.view_of_mut())
+            let has = sim.world.read_raw(e.local,row.cid,mut c.scratch.view_of_mut())
             hash.bool(has)
             if has { hash_prediction(mut hash,c.scratch,pose,size) }
         }
     }
     hash.finish()
 }
-fn NetClient.predict(mut c: NetClient, tick: u64, replay: bool,
+fn NetDriver.predict(mut c: NetDriver, mut sim: mycelium.sim.Simulation, tick: u64, replay: bool,
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
     let w = c.welcome ?? return
     let i = c.avatar_index() ?? return
     let avatar = c.replicas.items[i].local
-    c.history[tick%128].input.apply(mut c.sim.world,w.player_id,avatar)
-    c.sim.world.configure(w.chunk_size,replay)
-    c.sim.world.reset_prediction_tick(tick-1)
-    c.sim.step_predicted(avatar,run,generate)
-    c.sim.world.configure(w.chunk_size,false)
-    let digest = c.digest(i,false)
+    c.history[tick%128].input.apply(mut sim.world,w.player_id,avatar)
+    sim.world.configure(w.chunk_size,replay)
+    sim.world.reset_prediction_tick(tick-1)
+    sim.step_predicted(avatar,run,generate)
+    sim.world.configure(w.chunk_size,false)
+    let digest = c.digest(mut sim,i,false)
     c.history[tick%128].digest = .Some(digest)
 }
-fn NetClient.reconcile(mut c: NetClient, tick: u64,
+fn NetDriver.reconcile(mut c: NetDriver, mut sim: mycelium.sim.Simulation, tick: u64,
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
     let i = c.avatar_index() ?? return
     if tick <= c.confirmed { return }
     c.confirmed = tick
-    let digest = c.digest(i,true)
+    let digest = c.digest(mut sim,i,true)
     if c.history[tick%128].input.tick == tick && c.history[tick%128].digest == .Some(digest) {
-        for slot in 0..c.sim.replication.len() {
+        for slot in 0..sim.replication.len() {
             let row = c.replicas.items[i].rows[slot]
-            if c.sim.replication[slot].predicted { continue }
+            if sim.replication[slot].predicted { continue }
             let id = c.replicas.items[i].local
-            if !row.present { let _ = c.sim.world.remove(id,row.cid) }
-            else { let _ = c.sim.world.insert_raw(id,row.cid,row.bytes) }
+            if !row.present { let _ = sim.world.remove(id,row.cid) }
+            else { let _ = sim.world.insert_raw(id,row.cid,row.bytes) }
         }
         return
     }
     let avatar = c.replicas.items[i].local
-    let old = c.sim.hierarchy.world_pos(avatar)
-    c.replicas.items[i].restore(mut c.sim.world)
-    c.sim.world.reset_prediction_tick(tick)
+    let old = sim.hierarchy.world_pos(avatar)
+    c.replicas.items[i].restore(mut sim.world)
+    sim.world.reset_prediction_tick(tick)
     if tick > c.local_tick || c.local_tick-tick >= 128 { c.local_tick = tick }
     for t in tick+1..c.local_tick+1 {
-        if c.history[t%128].input.tick == t { c.predict(t,true,generate,run); c.replayed += 1 }
+        if c.history[t%128].input.tick == t { c.predict(mut sim,t,true,generate,run); c.replayed += 1 }
     }
-    c.sim.hierarchy.update(mut c.sim.world,c.sim.physics.chunk_size)
+    sim.hierarchy.update(mut sim.world,sim.physics.chunk_size)
     // The lens can precede its matching avatar datagram by a poll.
     // Suppress only this reconciliation, even if the lens stays set.
     if c.replicas.items[i].root_cut_tick == tick { c.reset_avatar_display(); return }
-    if old is .Some(a) && c.sim.hierarchy.world_pos(avatar) is .Some(b) {
-        let delta = b.delta_to(a,c.sim.world.chunk_size())
+    if old is .Some(a) && sim.hierarchy.world_pos(avatar) is .Some(b) {
+        let delta = b.delta_to(a,sim.world.chunk_size())
         // A mismatch in another predicted component must not restart the fade.
         if delta != math.Vec3.ZERO { c.correction.add(delta) }
     } else { c.reset_avatar_display() }
 }
 fn adjacent(a: u64, b: u64) -> bool { std.num.max(a,b)-std.num.min(a,b) == 1 }
-fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
+fn NetDriver.receive(mut c: NetDriver, mut sim: mycelium.sim.Simulation, delivery: sgl.net.Delivery, b: [u8],
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
     if b.is_empty() || b.len() > MAX_RELIABLE_PACKET { return }
@@ -195,10 +191,10 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
     if tag == GENERATION && reliable && b.len() == 41 {
         let gen = std.bytes.load_u64_le(b,1)
         c.schema_probe_failed = false
-        c.leave()
+        c.leave(mut sim)
         let schema = hash_at(b,9)
         c.announced = .Some((gen,schema))
-        c.send_hello = gen == c.hello.logic_generation && schema == c.sim.replication_schema_digest() && schema == c.hello.replication_schema_digest
+        c.send_hello = gen == c.hello.logic_generation && schema == sim.replication_schema_digest() && schema == c.hello.replication_schema_digest
         return
     }
     if c.welcome.is_none() {
@@ -209,7 +205,7 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
             // Probe the installed generation once before treating this as terminal.
             if reason == .SchemaMismatch && c.hello.dev_mode && c.hello.logic_generation == 0 &&
                 c.installed_dev_generation != 0 && !c.schema_probe_failed {
-                c.set_logic_generation(c.installed_dev_generation,c.sim.replication_schema_digest())
+                c.set_logic_generation(mut sim,c.installed_dev_generation,sim.replication_schema_digest())
                 c.schema_probe_failed = true
                 return
             }
@@ -225,7 +221,7 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
                 // Zero probed for an exported server. Let the dev server judge
                 // the installed build before exposing skew to the host.
                 if got == 0 && c.installed_dev_generation != 0 {
-                    c.set_logic_generation(c.installed_dev_generation,c.sim.replication_schema_digest())
+                    c.set_logic_generation(mut sim,c.installed_dev_generation,sim.replication_schema_digest())
                     return
                 }
                 c.rejected = .Some(reason)
@@ -234,17 +230,17 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
                 c.rejected = .Some(reason)
             }
         } else if tag == WELCOME {
-            let w = ServerWelcome.decode(b,c.sim.replication_schema_digest()) ?? return
-            if w.logic_generation != c.hello.logic_generation || c.sim.replication_schema_digest() != c.hello.replication_schema_digest { return }
-            if w.tick_hz != c.sim.world.tick_hz() || w.chunk_size != c.sim.world.chunk_size() ||
+            let w = ServerWelcome.decode(b,sim.replication_schema_digest()) ?? return
+            if w.logic_generation != c.hello.logic_generation || sim.replication_schema_digest() != c.hello.replication_schema_digest { return }
+            if w.tick_hz != sim.world.tick_hz() || w.chunk_size != sim.world.chunk_size() ||
                 w.server_tick > std.u64.MAX-1024 { c.rejected = .Some(.InvalidHandshake); return }
             if c.announced is .Some(target) {
-                if target.0 != w.logic_generation || target.1 != c.sim.replication_schema_digest() { return }
+                if target.0 != w.logic_generation || target.1 != sim.replication_schema_digest() { return }
             }
             c.schema_probe_failed = false
             c.announced = .None
             c.retry_at_ms = .None
-            c.refresh()
+            c.refresh(mut sim)
             c.welcome = .Some(w)
             c.rejected = .None
             c.send_hello = false
@@ -253,7 +249,7 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
         return
     }
     let w = c.welcome ?? return
-    if c.hello.replication_schema_digest != c.sim.replication_schema_digest() { return }
+    if c.hello.replication_schema_digest != sim.replication_schema_digest() { return }
     if b.len() < 25 || std.bytes.load_u64_le(b,17) != w.logic_generation { return }
     let tick = std.bytes.load_u64_le(b,1)
     if tick == 0 || tick > std.u64.MAX-1024 { return }
@@ -271,34 +267,34 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
     } else {
         if !reliable || seq != c.replicas.sequence+1 { return }
         if tag == SOUNDS {
-            if c.sim.world.ingest_sounds(b[25..]) { c.replicas.sequence = seq }
+            if sim.world.ingest_sounds(b[25..]) { c.replicas.sequence = seq }
             return
         }
         if tag == DESPAWN && b.len() == 33 {
             let id = mycelium.schema.EntityId.from_raw(std.bytes.load_u64_le(b,25)) ?? return
-            c.apply_cuts(tick)
+            c.apply_cuts(mut sim,tick)
             if w.avatar_entity == .Some(id) { c.reset_avatar_display() }
-            c.replicas.remove(mut c.sim.world,id)
+            c.replicas.remove(mut sim.world,id)
             c.replicas.sequence = seq
             return
         }
         if tag != SPAWN && tag != BASELINE { return }
     }
     let start = if delta { DELTA_HEADER } else { 25u64 }
-    if !c.replicas.check_records(c.sim,b[start..],tag,tick,seq) { return }
-    c.apply_cuts(tick)
-    let own = c.replicas.apply(mut c.sim,b[start..],tag,tick,w.avatar_entity)
+    if !c.replicas.check_records(sim,b[start..],tag,tick,seq) { return }
+    c.apply_cuts(mut sim,tick)
+    let own = c.replicas.apply(mut sim,b[start..],tag,tick,w.avatar_entity)
     if !delta { c.replicas.sequence = seq }
     if own || (delta && b[25] & 1 != 0) {
-        c.replicas.rebind(mut c.sim,w.avatar_entity)
-        c.reconcile(tick,generate,run)
+        c.replicas.rebind(mut sim,w.avatar_entity)
+        c.reconcile(mut sim,tick,generate,run)
     }
     if delta {
         c.replicas.latest = tick
         c.received(tick,b[25] >> 1)
     }
 }
-fn NetClient.prepare_input(mut c: NetClient, input: PlayerInputFrame) {
+fn NetDriver.prepare_input(mut c: NetDriver, input: PlayerInputFrame) {
     let f = input.clone()
     if !f.canonical() { f = PlayerInputFrame {} }
     c.local_tick += 1
@@ -316,23 +312,23 @@ fn NetClient.prepare_input(mut c: NetClient, input: PlayerInputFrame) {
         c.packet[9] += 1
     }
 }
-pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now_ms: u64, input: PlayerInputFrame,
+pub fn NetDriver.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetDriver, mut sim: mycelium.sim.Simulation, mut io: I, now_ms: u64, input: PlayerInputFrame,
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
-    c.poll_and_step_with(mut io,now_ms,input,run,mycelium.sim.no_generator)
+    c.poll_and_step_with(mut sim,mut io,now_ms,input,run,mycelium.sim.no_generator)
 }
-pub fn NetClient.poll_and_step_with<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now_ms: u64, input: PlayerInputFrame,
+pub fn NetDriver.poll_and_step_with<I: ?Discard + sgl.net.ClientIo>(mut c: NetDriver, mut sim: mycelium.sim.Simulation, mut io: I, now_ms: u64, input: PlayerInputFrame,
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) {
     c.last_now_ms = now_ms
     let previous = c.replicas.newest_tick
-    c.previous_avatar = c.avatar_pose()
-    c.correction.advance(c.sim.clock.fixed_step())
+    c.previous_avatar = c.avatar_pose(sim)
+    c.correction.advance(sim.clock.fixed_step())
     c.acks.clear()
     io.poll_each(now_ms) { event =>
         match event {
             .Connected => {
                 c.disconnected = false
-                c.leave()
+                c.leave(mut sim)
                 c.announced = .None
                 c.rejected = .None
                 c.retry_at_ms = .None
@@ -340,20 +336,20 @@ pub fn NetClient.poll_and_step_with<I: ?Discard + sgl.net.ClientIo>(mut c: NetCl
                 c.send_hello = true
             },
             .Message { delivery,payload } => {
-                c.receive(delivery,payload,generate,run)
+                c.receive(mut sim,delivery,payload,generate,run)
                 while c.deferred.count > 0 && std.bytes.load_u64_le(c.deferred.packets[0],9) <= c.replicas.sequence {
                     let packet = std.mem.take(mut c.deferred.packets[0])
-                    c.receive(fast_lane(),packet,generate,run)
+                    c.receive(mut sim,fast_lane(),packet,generate,run)
                     c.deferred.packets[0] = move packet
                     for i in 1..c.deferred.count { c.deferred.packets.swap(i-1,i) }
                     c.deferred.count -= 1
                 }
             },
-            _ => { c.disconnected = !(event is .Reconnecting {..}); c.leave(); c.retry_at_ms = .None; c.send_hello = false },
+            _ => { c.disconnected = !(event is .Reconnecting {..}); c.leave(mut sim); c.retry_at_ms = .None; c.send_hello = false },
         }
     }
-    c.replicas.rebind(mut c.sim,if c.welcome is .Some(w) { w.avatar_entity } else { .None })
-    c.apply_cuts()
+    c.replicas.rebind(mut sim,if c.welcome is .Some(w) { w.avatar_entity } else { .None })
+    c.apply_cuts(mut sim)
     // Drain the presentation delay during gaps. A returning sample must
     // never rewind an override the player has already seen.
     if c.replicas.newest_tick == previous && c.replicas.display_tick < previous+DISPLAY_DELAY_TICKS {
@@ -366,29 +362,78 @@ pub fn NetClient.poll_and_step_with<I: ?Discard + sgl.net.ClientIo>(mut c: NetCl
         c.packet.push_u64_le(c.hello.logic_generation)
         c.packet.push_u64_le(receipt.tick)
         c.packet.push(receipt.mask)
-        if (try io.send(fast_lane(),c.packet,now_ms)) is .Err(.Disconnected) { c.disconnected = true; c.leave(); break }
+        if (try io.send(fast_lane(),c.packet,now_ms)) is .Err(.Disconnected) { c.disconnected = true; c.leave(mut sim); break }
     }
     if c.welcome.is_none() && c.retry_at_ms is .Some(at) && now_ms >= at {
         c.retry_at_ms = .None
         c.send_hello = true
     }
     if c.send_hello {
-        if c.hello.content_manifest_hash == [0;32] { c.hello.content_manifest_hash = c.sim.content_manifest_hash }
-        if c.hello.replication_schema_digest == [0;32] { c.hello.replication_schema_digest = c.sim.replication_schema_digest() }
+        if c.hello.content_manifest_hash == [0;32] { c.hello.content_manifest_hash = sim.content_manifest_hash }
+        if c.hello.replication_schema_digest == [0;32] { c.hello.replication_schema_digest = sim.replication_schema_digest() }
     }
     if c.send_hello && c.hello.encode(mut c.packet) {
         let sent = try io.send(sgl.net.RELIABLE_ORDERED,c.packet,now_ms)
         if sent.is_ok() { c.send_hello = false }
         if sent is .Err(.Disconnected) { c.disconnected = true }
     }
-    if c.welcome.is_some() && c.hello.replication_schema_digest == c.sim.replication_schema_digest() {
+    if c.welcome.is_some() && c.hello.replication_schema_digest == sim.replication_schema_digest() {
         c.prepare_input(input)
         let sent = try io.send(fast_lane(),c.packet,now_ms)
-        if sent is .Err(.Disconnected) { c.disconnected = true; c.leave() }
-        else { c.predict(c.local_tick,false,generate,run) }
+        if sent is .Err(.Disconnected) { c.disconnected = true; c.leave(mut sim) }
+        else { c.predict(mut sim,c.local_tick,false,generate,run) }
     }
     if c.avatar() is .Some(id) {
-        if c.sim.hierarchy.world_pos(id).is_none() { c.reset_avatar_display() }
+        if sim.hierarchy.world_pos(id).is_none() { c.reset_avatar_display() }
     } else { c.reset_avatar_display() }
     io.flush(now_ms)
+}
+
+/// Owning convenience for hosts that retain a separate local world.
+pub linear struct NetClient {
+    pub sim: mycelium.sim.Simulation, pub driver: NetDriver,
+}
+pub fn NetClient.new(seed: u64, hz: u32, size: f32, hello: ClientHello, key: std.crypto.SipKey) -> NetClient {
+    NetClient { sim: mycelium.sim.Simulation.new(seed,hz,.Client,size), driver: NetDriver.new(hello,key) }
+}
+pub fn NetClient.release(move c: NetClient) {
+    let NetClient { sim, .. } = move c
+    mycelium.sim.Simulation.release(move sim)
+}
+pub fn NetClient.send_intent<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now: u64,
+    hash: u64, row: [u8]) fails { sgl.net.SendError } {
+    c.driver.send_intent(c.sim,mut io,now,hash,row)?
+}
+pub fn NetClient.avatar(c: NetClient) -> Option<mycelium.schema.EntityId> {
+    c.driver.avatar()
+}
+pub fn NetClient.confirmed_tick(c: NetClient) -> u64 {
+    c.driver.confirmed_tick()
+}
+pub fn NetClient.set_logic_generation(mut c: NetClient, gen: u64, digest: [u8;32]) {
+    c.driver.set_logic_generation(mut c.sim,gen,digest)
+}
+pub fn NetClient.sync_dev_logic(mut c: NetClient, generation: u64) {
+    c.driver.sync_dev_logic(mut c.sim,generation)
+}
+pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now_ms: u64, input: PlayerInputFrame,
+    run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
+    c.driver.poll_and_step(mut c.sim,mut io,now_ms,input,run)
+}
+pub fn NetClient.poll_and_step_with<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now_ms: u64, input: PlayerInputFrame,
+    run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) {
+    c.driver.poll_and_step_with(mut c.sim,mut io,now_ms,input,run,generate)
+}
+pub fn NetClient.sample_remote_poses(c: NetClient, alpha: f32,
+    mut roots: Map<mycelium.schema.EntityId,mycelium.api.WorldTransform3d>,
+    mut bones: Map<mycelium.schema.EntityId,mycelium.api.BonePose3d>) {
+    c.driver.sample_remote_poses(c.sim,alpha,mut roots,mut bones)
+}
+pub fn NetClient.local_entity(c: NetClient, server: mycelium.schema.EntityId) -> Option<mycelium.schema.EntityId> {
+    c.driver.local_entity(server)
+}
+pub fn NetClient.remote_position(c: NetClient, server: mycelium.schema.EntityId, tick: u64, alpha: f32)
+    -> Option<sgl.core.Sampled<mycelium.api.WorldPos3d>> {
+    c.driver.remote_position(c.sim,server,tick,alpha)
 }

@@ -5,11 +5,9 @@ pub linear struct Session {
     pub local: mycelium.sim.Simulation, pub client: mycelium.net.NetClient,
     pub input: mycelium.net.PlayerInputFrame = mycelium.net.PlayerInputFrame {},
     priv io: sgl.net.BrowserWebSocketClient<Bridge>,
-    priv config: mycelium.client.Config, priv assets: mycelium.render.AssetSource,
-    priv gpu: Vec<mycelium.client.Session> = [],
-    priv controls: mycelium.render.InputBridge,
-    priv audio: mycelium.render.AudioBridge = mycelium.render.AudioBridge.offline(),
-    priv scene: mycelium.render.gpu.Presentation = mycelium.render.gpu.Presentation.new(),
+    priv config: mycelium.client.Config,
+    pub media: mycelium.client.ClientMedia,
+    priv gpu: Vec<mycelium.client.GpuPresenter> = [],
     priv events: Vec<mycelium.client.Event> = [],
     priv paused:bool = false,
     priv pads: sgl.input.Gamepads<sgl.input.BrowserGamepadBackend>,
@@ -18,14 +16,14 @@ pub linear struct Session {
 
 pub fn Session.new(bundle:[u8],seed:u64,hz:u32,size:f32,input:mycelium.schema.InputConfig,
     actions:std.BTreeMap<str,Vec<str>>) -> Option<Session> {
-    let assets = mycelium.render.AssetSource.new()
-    let _ = mycelium.client.mount_bundle_bytes(mut assets,bundle) ?? return .None
-    let controls = mycelium.render.InputBridge.new(input,actions) ?? return .None
+    let config = mycelium.client.Config {seed,tick_hz:hz,chunk_size:size,actions:actions.clone(),input,player_id:1,headless:true,setup_tick:true}
+    let media = mycelium.client.ClientMedia.new(config) ?? return .None
+    media.audio_preloads_per_frame = 8
+    let _ = mycelium.client.mount_bundle_bytes(mut media.assets,bundle) ?? return .None
     let io = open_socket() ?? return .None
     let client = mycelium.net.NetClient.new(seed,hz,size,mycelium.net.ClientHello {},std.crypto.SipKey.from_bytes([0;16]))
     let local = mycelium.sim.Simulation.new(seed,hz,.Standalone,size)
-    let config = mycelium.client.Config {seed,tick_hz:hz,chunk_size:size,actions:actions.clone(),input,player_id:1,headless:true,setup_tick:true}
-    .Some(Session { local,client,io,assets,config,controls,pads:sgl.input.Gamepads.with_backend(sgl.input.BrowserGamepadBackend.new()) })
+    .Some(Session { local,client,io,media,config,pads:sgl.input.Gamepads.with_backend(sgl.input.BrowserGamepadBackend.new()) })
 }
 
 pub fn Session.release(move s:Session) needs { sgl.gpu.Driver,sgl.audio.Driver } {
@@ -39,21 +37,23 @@ pub fn Session.release(move s:Session) needs { sgl.gpu.Driver,sgl.audio.Driver }
 
 pub fn Session.init_gpu(mut s:Session,device:u64,queue:u64,w:u32,h:u32,format:u32) -> i32 needs { sgl.gpu.Driver } {
     if !s.gpu.is_empty() || device == 0 || queue == 0 { return -1 }
-    s.config.size = [w,h]
-    s.config.format = match format {
+    let fmt:sgl.gpu.TextureFormat = match format {
         1 => .Rgba8Unorm, 2 => .Rgba8UnormSrgb, 3 => .Bgra8Unorm, 4 => .Bgra8UnormSrgb, _ => return -1,
     }
-    let session = mycelium.client.Session.new(sgl.r3d.UploadContext {device,queue},s.config) ?? return -2
-    session.audio_preloads_per_frame = 8
-    std.mem.swap(mut session.sim,mut s.local)
-    std.mem.swap(mut session.assets,mut s.assets)
-    s.gpu.push(move session)
+    s.config.format = fmt
+    s.config.size = [w,h]
+    s.media.size = [w,h]
+    s.media.scale_factor = mycelium.render.gpu.display_scale(s.config.scale_factor)
+    let presenter = mycelium.client.GpuPresenter.new(sgl.r3d.UploadContext {device,queue},s.config.format,
+        [w,h],s.config.graphics,s.media.scale_factor) ?? return -2
+    s.gpu.push_linear(move presenter)
     0
 }
 
+pub fn Session.is_online(s:Session) -> bool { s.client.driver.welcome.is_some() }
+
 pub fn Session.tick(s:Session) -> u32 {
-    if s.client.welcome.is_some() { return s.client.local_tick.to_u32() }
-    if !s.gpu.is_empty() { return s.gpu[0].sim.world.tick().to_u32() }
+    if s.client.driver.welcome.is_some() { return s.client.driver.local_tick.to_u32() }
     s.local.world.tick().to_u32()
 }
 
@@ -63,13 +63,12 @@ fn network_input(controls:mycelium.render.InputBridge) -> mycelium.net.PlayerInp
     input
 }
 
-pub fn Session.failed(s:Session) -> bool { s.client.rejected.is_some() || s.client.disconnected }
+pub fn Session.failed(s:Session) -> bool { s.client.driver.rejected.is_some() || s.client.driver.disconnected }
 
 // Both fallback markers follow the same presentation sample as a mesh.
 pub fn Session.avatar_pose(s:Session) -> Option<mycelium.api.WorldTransform3d> {
     let id = s.client.avatar()?
-    if s.gpu.is_empty() { s.scene.remote_roots.lookup(id) }
-    else { s.gpu[0].presentation.remote_roots.lookup(id) }
+    s.media.presentation.remote_roots.lookup(id)
 }
 pub fn actor_position(mut world:mycelium.ecs.World,avatar:Option<mycelium.api.WorldTransform3d>,
     local_actor:(mycelium.ecs.SystemView,(f32,f32) -> ()) -> ()) -> Option<(f32,f32)> {
@@ -83,18 +82,14 @@ pub fn actor_position(mut world:mycelium.ecs.World,avatar:Option<mycelium.api.Wo
     pos
 }
 
-/// The network and standalone worlds trade places only during frame encoding.
 pub fn Session.simulation(s:Session) -> view mycelium.sim.Simulation {
-    if s.connected { return s.client.sim }
-    if !s.gpu.is_empty() { return s.gpu[0].sim }
+    if s.is_online() { return s.client.sim }
     s.local
 }
 
-/// Borrow the same simulation the next frame will present. Network clients
-/// present their replica, and a GPU session owns its own live simulation.
+/// Borrow the same simulation the next frame will present.
 pub fn Session.with_simulation(mut s:Session,apply:(mut mycelium.sim.Simulation) -> i32) -> i32 {
-    if s.connected { return apply(mut s.client.sim) }
-    if !s.gpu.is_empty() { return apply(mut s.gpu[0].sim) }
+    if s.is_online() { return apply(mut s.client.sim) }
     apply(mut s.local)
 }
 
@@ -110,20 +105,19 @@ pub fn Session.render_status(s:Session) -> Option<view mycelium.render.gpu.Rende
 
 pub fn Session.visual_failure(s:Session) -> Option<mycelium.schema.ChunkCoord> {
     // While awaiting welcome the GPU still presents the standalone scene.
-    if s.client.welcome.is_some() { return s.client.sim.visual_failure() }
+    if s.client.driver.welcome.is_some() { return s.client.sim.visual_failure() }
     if s.gpu.is_empty() { return .None }
-    s.gpu[0].sim.visual_failure()
+    s.local.visual_failure()
 }
 
 pub fn Session.camera(s:Session) -> Option<mycelium.render.gpu.Camera3d> {
-    if s.connected && s.client.welcome.is_none() { return .None }
-    if s.gpu.is_empty() || !s.gpu[0].presentation.has_camera { return .None }
-    .Some(s.gpu[0].presentation.primary.clone())
+    if s.connected && s.client.driver.welcome.is_none() { return .None }
+    if s.gpu.is_empty() || !s.media.presentation.has_camera { return .None }
+    .Some(s.media.presentation.primary.clone())
 }
 
 pub fn Session.asset_source(s:Session) -> view mycelium.render.AssetSource {
-    if s.gpu.is_empty() { return s.assets }
-    s.gpu[0].assets
+    s.media.assets
 }
 
 pub fn actor_sprite(point:(f32,f32),w:u32,h:u32) -> mycelium.render.gpu.Sprite {
@@ -154,29 +148,33 @@ pub fn Session.render_gpu(mut s:Session,encoder:u64,target:u64,w:u32,h:u32,dt_ms
     let pad:Option<view sgl.input.Gamepad> = if s.pads.gamepads().is_empty() { .None } else { s.pads.gamepad(s.pads.gamepads()[0].id) }
     let dt = std.num.min(dt_ms,250.0).to_f64()
     let preview = !s.connected && !s.gpu[0].is_loading() && history.is_some()
-    let online = s.connected && s.client.welcome.is_some()
-    s.gpu[0].apply_events(s.events,pad,dt/1000.0,!preview && !online)
-    s.events.clear()
+    let online = s.connected && s.client.driver.welcome.is_some()
+    s.apply_input(pad,dt/1000.0,!preview && !online)
     if s.connected {
         s.advance_with(dt,run,generate)
         if s.failed() { return -2 }
     }
-    let online = s.client.welcome.is_some()
+    let online = s.client.driver.welcome.is_some()
     let frame = mycelium.client.Frame {encoder,elapsed_seconds:elapsed,dt_seconds:dt/1000.0,
         target:sgl.r3d.ViewTarget {view_id:target,size:[w,h],format:s.config.format}}
     let avatar = s.avatar_pose()
-    if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
     // Network prediction owns online ticks. Presentation still needs real dt
     // for emission, particle integration, camera motion and the audio mixer.
-    if !s.connected && !preview && (try s.gpu[0].advance_frame_with(frame.dt_seconds,run,generate)).is_err() { return -4 }
+    if !s.connected && !preview && (try s.gpu[0].advance_frame_with(mut s.media,mut s.local,frame.dt_seconds,run,generate)).is_err() { return -4 }
     // Opening the picker pauses standalone play at the committed tick.
     let options = mycelium.client.PresentOptions {picking,snap:(picking || s.paused) && !s.connected,
         recover_visuals:supervised,hide_hud:display.hide_hud,hover:display.hover}
-    let result = try s.gpu[0].present_frame([],frame,{ mut world =>
-        let point = actor_position(mut world,avatar,local_actor) ?? return .None
-        .Some(actor_sprite(point,w,h))
-    },generate,camera,if preview { history } else { .None },options)
-    if online { std.mem.swap(mut s.client.sim,mut s.gpu[0].sim) }
+    let result = if online {
+        try s.gpu[0].present_frame(mut s.media,mut s.client.sim,[],frame,{ mut world =>
+            let point = actor_position(mut world,avatar,local_actor) ?? return .None
+            .Some(actor_sprite(point,w,h))
+        },generate,camera,.None,options)
+    } else {
+        try s.gpu[0].present_frame(mut s.media,mut s.local,[],frame,{ mut world =>
+            let point = actor_position(mut world,.None,local_actor) ?? return .None
+            .Some(actor_sprite(point,w,h))
+        },generate,camera,if preview { history } else { .None },options)
+    }
     if !supervised && s.gpu[0].bridge.render_status().failed_uploads != 0 {
         if result is .Ok(.Rendered) { let _ = s.gpu[0].settle_frame(false) }
         return -3
@@ -200,9 +198,8 @@ pub fn Session.settle_gpu(mut s:Session,submitted:u32) -> i32 needs { sgl.gpu.Dr
 }
 pub fn Session.set_paused(mut s:Session,paused:bool) {
     s.paused = paused
-    if s.gpu.is_empty() { s.audio.set_paused(paused) }
-    else { s.gpu[0].audio.set_paused(paused) }
+    s.media.audio.set_paused(paused)
 }
 pub fn Session.mix_audio(mut s:Session,mut samples:[f32]) {
-    if s.gpu.is_empty() { s.audio.mix(mut samples) } else { s.gpu[0].mix_offline(mut samples) }
+    s.media.audio.mix(mut samples)
 }

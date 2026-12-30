@@ -14,8 +14,9 @@ pub linear struct DevSession {
     priv reported_shaders: Map<u64,u64> = Map.new<u64,u64>(),
     priv load_blocker:Option<(mycelium.schema.AssetId,mycelium.render.gpu.UploadKind,u64)> = .None,
     pub ticket: str = "", priv capture_enabled:bool = true, pub outgoing: Vec<mycelium.protocol.GameMessage> = [],
-    pub picking: Option<mycelium.director.Observation> = .None,
-    priv pick_scratch:Option<mycelium.director.Readback> = .None,
+    priv hover_epoch:u64 = 1, priv scene_serial:u64 = 1,
+    priv hover_cache:Option<mycelium.render.gpu.HoverSample> = .None,
+    priv hover_sent:Option<(u64,u64,u32,u32)> = .None, priv hover_inflight:bool = false,
     priv jobs:Option<std.sync.Sink<Experiment>> = .None, priv completed:std.sync.Channel<Completion>, priv results:std.sync.Sink<Completion>,
     priv batches:Vec<Batch> = [], priv observations:Vec<PendingView> = [],
     priv instructions:Vec<PendingInstruction> = [],
@@ -36,11 +37,8 @@ pub fn DevSession.new(gpu: sgl.r3d.UploadContext,config: mycelium.client.Config,
     errdefer mycelium.director.gpu.DirectorHud.release(move hud)
     let inner = config.clone()
     inner.format = .Rgba8Unorm
-    let session = mycelium.client.Session.new(gpu,inner) ?? fail error("client initialization failed")
-    if role != .Standalone {
-        mycelium.sim.Simulation.release(std.mem.replace(mut session.sim,
-            mycelium.sim.Simulation.with_header(config.seed,config.tick_hz,role,config.chunk_size,config.header)))
-    }
+    let sim = mycelium.sim.Simulation.with_header(config.seed,config.tick_hz,role,config.chunk_size,config.header)
+    let session = mycelium.client.Session.with_simulation(gpu,inner,move sim) ?? fail error("client initialization failed")
     session.input.tab_releases_lock = true
     session.sim.world.enable_trace()
     mycelium.director.record_history(mut session.sim)
@@ -71,7 +69,7 @@ pub fn DevSession.leave_preview(mut s: DevSession) {
     s.playing_back = false
     s.play_until = 0
     if s.preview.take() is .Some(p) { mycelium.director.HistoryPreview.release(move p) }
-    if s.director.mode == .HistoryPreview { s.director.mode = .Director; s.invalidate_observation(); s.picking = .None; s.focus_dirty = true }
+    if s.director.mode == .HistoryPreview { s.director.mode = .Director; s.invalidate_observation(); s.invalidate_hover(); s.focus_dirty = true }
 }
 pub fn DevSession.scrub_history(mut s: DevSession,tick: u64,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) fails { mycelium.director.Error } {
     s.scrub_history_with(tick,run,mycelium.sim.no_generator)?
@@ -85,7 +83,7 @@ pub fn DevSession.scrub_history_with(mut s: DevSession,tick: u64,run: (u64,mycel
     let old = std.mem.replace(mut s.preview,.Some(move p))
     if move old is .Some(previous) { mycelium.director.HistoryPreview.release(move previous) }
     s.invalidate_observation()
-    s.picking = .None
+    s.invalidate_hover()
     s.playing_back = false
     s.play_until = 0
     s.drawer.open = false
@@ -125,7 +123,7 @@ pub fn DevSession.toggle(mut s: DevSession) {
     s.pointer_held = false
     s.hud.cancel()
     s.refresh = s.director.mode == .Playing
-    s.picking = .None
+    s.invalidate_hover()
     s.director.toggle(s.session.sim.world.role(),s.session.presentation.primary)
 }
 priv fn DevSession.widgets(mut s:DevSession,event:mycelium.director.gpu.Gesture,encoder:Option<u64> = .None)
@@ -181,8 +179,9 @@ priv fn DevSession.key_action(mut s:DevSession,k:mycelium.schema.KeyToken,down:b
 priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> mycelium.director.Action needs { std.sys.Fs,sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.director.Error } {
+    if e is .Resize {..} { s.invalidate_hover() }
     if e is .Focus {focused} {
-        if !focused { s.discard_game_input() }
+        if !focused { s.invalidate_hover(); s.discard_game_input() }
         let _ = s.session.handle_event(e)
         if focused { return .Ignore }
         s.modifiers = 0
@@ -304,14 +303,18 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
     s.pool.expire(std.sys.Clock.now()/1000000000)
     s.events.clear()
     let old_pose = s.director.camera.pose
-    let old_fov = s.director.camera.lens.fov_y_degrees
-    let refresh_hover = s.picking.is_some() || s.playing_back
+    let old_lens = s.director.camera.lens
+    let old_tick = s.tick()
+    let replica_changed = network && s.preview.is_none() && s.session.presentation.tick != old_tick
+    let was_playing_back = s.playing_back
+    let was_loading = s.session.is_loading()
+    if was_loading { s.invalidate_hover() }
     if s.playing_back && (try s.play_history(frame.dt_seconds,run,generate)) is .Err(e) {
         s.playing_back = false
         s.director.editor.error = e.message.clone()
     }
     // After a seek, a stationary pointer needs a ray against the new preview.
-    if s.director.mode != .Playing && refresh_hover && !s.pointer_held && !s.scrubbing && !s.director.flight.look && !s.hud.over {
+    if s.director.mode != .Playing && was_playing_back && !s.pointer_held && !s.scrubbing && !s.director.flight.look && !s.hud.over {
         s.update_hover(s.director.cursor.x,s.director.cursor.y)
     }
     for e in events {
@@ -353,7 +356,11 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
         s.report_loading()
     }
     if !network { s.report_rollback(start) }
-    if old_pose != s.director.camera.pose || old_fov != s.director.camera.lens.fov_y_degrees { s.camera_changed = true }
+    let moved = old_pose != s.director.camera.pose || old_lens != s.director.camera.lens
+    if moved { s.camera_changed = true }
+    // Network hosts poll before this function. Their replica may have advanced before old_tick.
+    if moved || old_tick != s.tick() || replica_changed { s.scene_serial += 1 }
+    if !was_loading && (outcome == .LoadingGate || s.session.is_loading()) { s.invalidate_hover() }
     if s.focus_dirty || s.focus_clips != s.director.clips.len() { s.publish_focus() }
     if outcome == .Rendered {
         s.pending = true
@@ -377,6 +384,8 @@ pub fn DevSession.report_rollback(mut s:DevSession,start:u64) {
     s.outgoing.push(.SystemPanicked { tick:s.session.sim.world.tick(),system_slug:"simulation",message:s.director.error.clone(),rolled_back:true })
 }
 pub fn DevSession.settle_frame(mut s: DevSession,submitted: bool) -> bool needs { sgl.gpu.Driver } {
+    if s.hover_inflight && !submitted { s.hover_sent = .None }
+    s.hover_inflight = false
     if !s.pending { return false }
     let ok = if !s.interactive { s.session.settle_frame(submitted) } else if submitted { s.session.bridge.finish_frame() }
         else { s.session.bridge.discard_frame() }
@@ -469,7 +478,7 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
             if !advance_dev(mut session,mut loader,mut outgoing,mut d,step_dt,run,generate,failure)? { return .SkippedOccluded }
         }
         let outcome = try present_game(mut session,loader,chunks,frame,generate)
-        if !interactive { d.camera = session.presentation.primary.clone() }
+        if !interactive { d.camera = session.presentation.primary.clone(); d.camera.lens.camera_cut = false }
         if outcome is .Ok(value) { return value }
         fail error(if interactive { "director load failed" } else { "client frame failed" })
     }
@@ -497,32 +506,4 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
         if (try mycelium.client.draw_residents(mut session.bridge,session.presentation,session.assets,session.sim,chunks,render,false)).is_err() { fail error("director render failed") }
     }
     .Rendered
-}
-
-/// The native host refills these buffers after the next GPU submission.
-pub fn DevSession.take_pick_buffer(mut s:DevSession) -> mycelium.director.Readback {
-    if s.picking.take() is .Some(previous) { return move previous.frame }
-    s.pick_scratch.take() ?? mycelium.director.Readback {rgba:[]}
-}
-
-/// The host feeds the last completed ID/depth/normal copy, paired with the
-/// camera and source snapshot that were active when that copy was encoded.
-priv fn DevSession.update_hover(mut s:DevSession,x:f32,y:f32) {
-    s.director.hover_source = .None
-    let .Some(sample) = s.picking else {
-        let hit = if s.preview is .Some(p) { mycelium.director.pick_ray(p.simulation(),s.director.camera,s.session.size,x,y) }
-            else { mycelium.director.pick_ray(s.session.sim,s.director.camera,s.session.size,x,y) }
-        s.director.hover = hit
-        if hit is .Some(h) && h.entity is .Some(id) && s.session.bridge.instance(id) is .Some(instance) {
-            s.director.hover_source = .Some(mycelium.render.gpu.Pick {instance:.Some(instance),entity:h.entity,lineage:h.lineage})
-        }
-        return
-    }
-    s.director.hover = .None
-    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= sample.request.width.to_f32() || y >= sample.request.height.to_f32() { return }
-    s.director.hover = sample.frame.pick(sample.request,x.to_u32(),y.to_u32(),s.session.sim.world.chunk_size())
-    if s.director.hover.is_some() {
-        let source = sample.frame.ids[y.to_u64()*sample.request.width.to_u64()+x.to_u64()]
-        s.director.hover_source = sample.frame.sources[source.to_u64()-1]
-    }
 }

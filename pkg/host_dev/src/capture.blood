@@ -39,7 +39,7 @@ fn Offscreen.open(size:[u32;2],clip:bool) -> Offscreen
     errdefer mycelium.host.release_target(target)
     let timing:Option<bool> = if clip { .Some(enable_timing(raw)) } else { .None }
     let bridge = capture_bridge(raw,device,target)?
-    let staging = Readback {ring:sgl.r3d.ReadbackRing.new(4)}
+    let staging = Readback.new()
     Offscreen {stream:(0,0,0),raw,device,target,timing,bridge:move bridge,staging:move staging}
 }
 
@@ -81,15 +81,15 @@ pub fn Capture.submit_chunks(mut c:Capture,scene:mycelium.render.gpu.Presentatio
 fn Offscreen.draw(mut s:Offscreen,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
     camera:mycelium.render.gpu.Camera3d,clip:bool,frame_time_ms:f32,elapsed_seconds:f64,chunks:[mycelium.api.ChunkVisualMesh])
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
-    let enc = Device.Capture(s.raw).encoder()?
+    let enc = capture_encoder(s.raw)?
     let submitted = false
     defer { if !submitted { sgl.host.Gpu.encoder_drop(enc) } }
     let target = s.target
-    let frame = mycelium.render.gpu.Frame {encoder:enc,target,director:.Some(camera.clone()),picking:!clip,frame_time_ms,elapsed_seconds}
+    let frame = mycelium.render.gpu.Frame {encoder:enc,target,director:.Some(camera.clone()),picking:!clip,camera_cut:!clip,frame_time_ms,elapsed_seconds}
     // Each pass must remove at least one outstanding upload from this frozen scene.
     let previous = std.u64.MAX
     loop {
-        s.bridge.prepare(scene,assets,chunks,frame,[]) ?? fail std.sys.io(.Invalid,"capture preparation failed")
+        s.bridge.prepare(scene,assets,chunks,frame) ?? fail std.sys.io(.Invalid,"capture preparation failed")
         let status = s.bridge.render_status()
         if status.failed_uploads != 0 { fail std.sys.io(.Invalid,"capture asset upload failed") }
         if status.pending == 0 { break }
@@ -108,7 +108,7 @@ fn Offscreen.draw(mut s:Offscreen,scene:mycelium.render.gpu.Presentation,assets:
     s.bridge.copy_geometry_stats(mut s.stats,enc) ?? fail std.sys.io(.Invalid,"capture counters")
     errdefer { let _ = try s.stats.finish([],false) }
     submitted = true
-    if !Device.Capture(s.raw).submit(enc) { let _ = s.bridge.discard_frame(); fail std.sys.io(.Invalid,"capture submission") }
+    if sgl.host.Native.encoder_submit(s.raw,enc) == 0 { let _ = s.bridge.discard_frame(); fail std.sys.io(.Invalid,"capture submission") }
     if count > 0 {
         sgl.host.Native.timing_mark_submitted(s.raw,slot,count)
         s.awaiting = true
@@ -144,7 +144,7 @@ pub fn Capture.collect(mut c:Capture,camera:mycelium.render.gpu.Camera3d,mut rgb
         ms = mycelium.host.elapsed_gpu(ticks[..count.to_u64()],sgl.host.Native.gpu_timestamp_period(s.raw))
     }
     let bytes = s.stats.copy_bytes()
-    s.staging.read(.Capture(s.raw),(s.stats.buffer(),bytes,0))?
+    s.staging.read(s.raw,(s.stats.buffer(),bytes,0))?
     s.stats.finish(s.staging.raw[..bytes],true) ?? fail std.sys.io(.Invalid,"capture counter readback")
     let geometry = s.stats.latest ?? fail std.sys.io(.Invalid,"missing capture counters")
     let status = s.bridge.render_status()
@@ -159,12 +159,12 @@ pub fn Capture.collect(mut c:Capture,camera:mycelium.render.gpu.Camera3d,mut rgb
         if stream.1 == rgba.len() {
             if sgl.host.Native.read_buffer(s.raw,stream.0,stream.1,mut rgba) == 0 { fail std.sys.io(.Invalid,"clip readback") }
         } else {
-            s.staging.read(.Capture(s.raw),stream)?
+            s.staging.read(s.raw,stream)?
             for y in 0..h {
                 let start = y*stream.2.to_u64()
                 let _ = std.slice.copy_bytes(mut rgba[y*row..(y+1)*row],s.staging.raw[start..start+row])
             }
         }
-    } else { s.staging.download(.Capture(s.raw),s.device,s.bridge,camera,.Some(target),mut pixels)? }
+    } else { s.staging.download(s.raw,s.device,s.bridge,camera,target,mut pixels)? }
     .Some(move pixels)
 }

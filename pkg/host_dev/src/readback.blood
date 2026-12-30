@@ -5,72 +5,53 @@ pub linear struct Readback {
     priv ring:sgl.r3d.ReadbackRing,
     priv raw:Vec<u8> = [], priv sources:mycelium.render.gpu.Sources = mycelium.render.gpu.Sources.new(),
 }
-pub fn Readback.new() -> Readback { Readback {ring:sgl.r3d.ReadbackRing.new(3)} }
+pub fn Readback.new() -> Readback { Readback {ring:mycelium.render.gpu.capture_readback_ring()} }
 pub fn Readback.release(move r:Readback) needs { sgl.gpu.Driver } {
     let Readback {ring,..} = move r
     ring.release()
 }
 
-@derive(Copy)
-enum Device { Window(view sgl.host.Window), Capture(u64) }
-fn Device.encoder(n:Device) -> u64 needs { sgl.host.Native } fails { std.sys.IoError } {
-    let enc = match n { .Window(w) => w.encoder_new(), .Capture(raw) => sgl.host.Native.encoder_new(raw) }
+fn capture_encoder(raw:u64) -> u64 needs { sgl.host.Native } fails { std.sys.IoError } {
+    let enc = sgl.host.Native.encoder_new(raw)
     if enc == 0 { fail std.sys.io(.Invalid,"GPU encoder") }
     enc
 }
-fn Device.submit(n:Device,enc:u64) -> bool needs { sgl.host.Native } {
-    match n { .Window(w) => w.encoder_submit(enc), .Capture(raw) => sgl.host.Native.encoder_submit(raw,enc) != 0 }
-}
-fn Readback.read(mut r:Readback,n:Device,stream:(u64,u64,u32)) needs { sgl.host.Native } fails { std.sys.IoError } {
+fn Readback.read(mut r:Readback,raw:u64,stream:(u64,u64,u32)) needs { sgl.host.Native } fails { std.sys.IoError } {
     let (buffer,len,_) = stream
     if r.raw.len() < len { r.raw = Vec.zeroed_u8(len) }
-    let ok = match n {
-        .Window(w) => w.read_buffer(buffer,len,mut r.raw[..len]),
-        .Capture(raw) => sgl.host.Native.read_buffer(raw,buffer,len,mut r.raw[..len]) != 0,
-    }
-    if !ok { fail std.sys.io(.Invalid,"GPU readback") }
-}
-pub fn Readback.hover(mut r:Readback,n:mycelium.host.NativeGpu,b:mycelium.render.gpu.RenderBridge,
-    camera:mycelium.render.gpu.Camera3d,mut out:mycelium.director.Readback)
-    needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
-    let .Some(w) = n.window_view() else { fail std.sys.io(.Invalid,"missing window") }
-    r.download(.Window(w),n.context.device,b,camera,.None,mut out)?
+    if sgl.host.Native.read_buffer(raw,buffer,len,mut r.raw[..len]) == 0 { fail std.sys.io(.Invalid,"GPU readback") }
 }
 
-// Copy only after the matching render submission has settled. Keep one slot
-// per channel so a warmed hover never changes a staging buffer’s format.
-fn Readback.download(mut r:Readback,n:Device,device:u64,b:mycelium.render.gpu.RenderBridge,
-    camera:mycelium.render.gpu.Camera3d,color:Option<sgl.r3d.ViewTarget>,mut out:mycelium.director.Readback)
+// The four attachments must remain alive together until the encoder submits.
+fn Readback.download(mut r:Readback,raw:u64,device:u64,b:mycelium.render.gpu.RenderBridge,
+    camera:mycelium.render.gpu.Camera3d,color:sgl.r3d.ViewTarget,mut out:mycelium.director.Readback)
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
     let bad = std.sys.io(.Invalid,"GPU diagnostic textures")
-    let src = b.diagnostic_target(0,.SourceId) ?? fail bad
-    let z = b.diagnostic_target(0,.Depth) ?? fail bad
-    let normal = b.diagnostic_target(0,.Normal) ?? fail bad
-    let enc = n.encoder()?
+    let src = b.diagnostic_target(.SourceId) ?? fail bad
+    let z = b.diagnostic_target(.Depth) ?? fail bad
+    let normal = b.diagnostic_target(.Normal) ?? fail bad
+    let enc = capture_encoder(raw)?
     let submitted = false
     defer { if !submitted { sgl.host.Gpu.encoder_drop(enc) } }
     let ids = r.ring.encode(device,enc,src) ?? fail bad
     let depth = r.ring.encode(device,enc,z) ?? fail bad
     let normals = r.ring.encode(device,enc,normal) ?? fail bad
-    let rgba = if color is .Some(target) { r.ring.encode(device,enc,target) ?? fail bad } else { (0u64,0u64,0u32) }
+    let rgba = r.ring.encode(device,enc,color) ?? fail bad
     submitted = true
-    if !n.submit(enc) { fail bad }
+    if sgl.host.Native.encoder_submit(raw,enc) == 0 { fail bad }
     let w = src.size[0]
     let h = src.size[1]
-    r.read(n,ids)?
+    r.read(raw,ids)?
     mycelium.render.gpu.unpack_source_ids(r.raw[..ids.1],w,h,ids.2,mut out.ids) ?? fail bad
-    r.read(n,depth)?
+    r.read(raw,depth)?
     mycelium.render.gpu.unpack_depth32f_linear(r.raw[..depth.1],w,h,depth.2,camera,mut out.depth) ?? fail bad
-    r.read(n,normals)?
+    r.read(raw,normals)?
     mycelium.render.gpu.unpack_normals_rgba16f(r.raw[..normals.1],w,h,normals.2,mut out.normals) ?? fail bad
-    if color is .Some(target) {
-        r.read(n,rgba)?
-        let image = sgl.r3d.PostOutput.texture(target).decode(r.raw[..rgba.1]) ?? fail bad
-        out.rgba = move image.rgba8
-    }
+    r.read(raw,rgba)?
+    let image = sgl.r3d.PostOutput.texture(color).decode(r.raw[..rgba.1]) ?? fail bad
+    out.rgba = move image.rgba8
     out.origin = b.render_origin_chunk
     b.snapshot_sources(mut r.sources)
     out.sources.clear()
     for source in r.sources.entries() { out.sources.push(source) }
 }
-

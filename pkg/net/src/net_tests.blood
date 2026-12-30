@@ -28,7 +28,7 @@ test "network handshake rejects bad hashes versions and truncated payloads" {
         defer NetServer.release(move s)
         defer NetClient.release(move c)
         for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
-        assert c.rejected == .Some(reason) && s.players() == 0
+        assert c.driver.rejected == .Some(reason) && s.players() == 0
     }
 }
 test "network generation skew waits for installed logic and rejects release mismatch" {
@@ -41,13 +41,13 @@ test "network generation skew waits for installed logic and rejects release mism
         defer NetServer.release(move s)
         defer NetClient.release(move c)
         for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
-        assert c.welcome.is_none() && s.players() == 0
-        if gen == 0 { assert c.rejected == .Some(.InvalidHandshake); continue }
-        assert c.rejected == .Some(.DevGenerationSkew { expected: 9, got: gen })
+        assert c.driver.welcome.is_none() && s.players() == 0
+        if gen == 0 { assert c.driver.rejected == .Some(.InvalidHandshake); continue }
+        assert c.driver.rejected == .Some(.DevGenerationSkew { expected: 9, got: gen })
         c.set_logic_generation(9,c.sim.replication_schema_digest())
         for t in 5..10 { memory_tick(mut s,mut c,mut server,mut client,t) }
-        if gen == 7 { assert c.welcome.is_none() && s.players() == 0; continue }
-        assert c.welcome is .Some(first) && first.logic_generation == 9 && c.avatar().is_some()
+        if gen == 7 { assert c.driver.welcome.is_none() && s.players() == 0; continue }
+        assert c.driver.welcome is .Some(first) && first.logic_generation == 9 && c.avatar().is_some()
         client.send(sgl.net.RELIABLE_ORDERED,[SPAWN,1],10)?
         client.send(fast_lane(),[DELTA,0],10)?
         client.send(fast_lane(),[INPUT,8,1],10)?
@@ -65,10 +65,10 @@ test "network generation skew waits for installed logic and rejects release mism
     defer NetServer.release(move s)
     defer NetClient.release(move c)
     for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t*16) }
-    assert c.welcome.is_none() && c.rejected == .Some(.DevGenerationSkew { expected: 8, got: 9 })
+    assert c.driver.welcome.is_none() && c.driver.rejected == .Some(.DevGenerationSkew { expected: 8, got: 9 })
     s.set_logic_generation(9,s.sim.replication_schema_digest())
     for t in 5..30 { memory_tick(mut s,mut c,mut server,mut client,t*16) }
-    assert c.welcome is .Some(w) && w.logic_generation == 9 && s.players() == 1
+    assert c.driver.welcome is .Some(w) && w.logic_generation == 9 && s.players() == 1
 }
 test "network quantized poses preserve signed chunks and all four quaternion hemispheres" {
     let raw = [0u8;52]
@@ -104,7 +104,7 @@ test "network memory duplex warmed ticks" {
     defer NetClient.release(move c)
     for t in 0..20 { memory_tick(mut s,mut c,mut server,mut client,t) }
     for t in 20..50 { memory_tick(mut s,mut c,mut server,mut client,t) }
-    assert c.confirmed == 49 && s.players() == 1
+    assert c.confirmed_tick() == 49 && s.players() == 1
 }
 
 fn staircase(mut s: mycelium.sim.Simulation) {
@@ -175,7 +175,7 @@ test "network predicted stair climb and seam crossing under loss jitter and reor
         let active = t >= 80 && t < 202
         input.actions[0] = mycelium.ecs.Action { hash: 17, held: active, value: if active { 6.0 } else { 0.0 } }
         let own = c.avatar()
-        let player = if c.welcome is .Some(w) { w.player_id } else { 0u32 }
+        let player = if c.driver.welcome is .Some(w) { w.player_id } else { 0u32 }
         c.poll_and_step(mut a,now,input,{ index,frame,_,mut v,mut q =>
             if frame.is_prediction_step { replay = true; assert index == 0 }
             walk(index,own,player,mut v,mut q)
@@ -199,7 +199,7 @@ test "network predicted stair climb and seam crossing under loss jitter and reor
             if pose.local.position.y > 2.09 { climbed = true }
             if t == 81 && pose_of(c.sim.world,local).local.position.x > pose.local.position.x { predicted = true }
             if t > 100 && t < 190 {
-                let latest = other.replicas.latest
+                let latest = other.driver.replicas.latest
                 if other.remote_position(id,latest+2,0.0) is .Some(.Interpolated(last)) &&
                     other.remote_position(id,latest+6,0.0) is .Some(.Extrapolated(limit)) &&
                     other.remote_position(id,latest+16,0.0) is .Some(.Held(held)) &&
@@ -211,7 +211,7 @@ test "network predicted stair climb and seam crossing under loss jitter and reor
         }
     }
     assert climbed && predicted && replay && interpolated && bounded
-    let .Some(w) = c.welcome else { assert false; return }
+    let .Some(w) = c.driver.welcome else { assert false; return }
     let .Some(id) = w.avatar_entity else { assert false; return }
     let .Some(local) = c.avatar() else { assert false; return }
     let end = pose_of(s.sim.world,id)
@@ -247,7 +247,7 @@ test "network memory duplex and server mux reuse storage across warmed ticks" {
     let before = std.perf.heap_allocs()
     warmed_net(mut s,mut c,mut server,mut client)
     assert std.perf.heap_allocs() == before
-    assert c.confirmed == 49 && s.players() == 1 && s.invalid_packets == 0
+    assert c.confirmed_tick() == 49 && s.players() == 1 && s.invalid_packets == 0
     assert c.avatar() is .Some(id) && pose_of(c.sim.world,id).local.position.x == 48.0/16.0
 }
 
@@ -431,10 +431,10 @@ test "network rotation at a held quarter turn does not replay matching predictio
     let input = PlayerInputFrame { aim: mycelium.api.PlayerAim { yaw: std.f32.PI/2.0, pitch: 0.1 } }
     for t in 0..31 {
         // Initial confirmations predate the client's first recorded input.
-        if t == 16 { c.replayed = 0 }
+        if t == 16 { c.driver.replayed = 0 }
         c.poll_and_step(mut client,t,input,face_aim)
         s.poll_and_step(mut server,t,face_aim)
-        if t >= 16 { assert c.replayed == 0 }
+        if t >= 16 { assert c.driver.replayed == 0 }
     }
     assert c.confirmed_tick() == 30
     assert pose_of(s.sim.world,s.avatar(1).get()?).local.rotation == input.aim.look_quat()

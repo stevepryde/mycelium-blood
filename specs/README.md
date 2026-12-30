@@ -11,11 +11,11 @@ Every boundary has one owning contract below. Keep requirement and decision iden
 | Package DAG, capability/FFI boundary, threading, and budgets | [Architecture](architecture.md) | `ARCH-1`..`ARCH-12` |
 | Pure-Blood RON, schema reflection, CoW ECS, dylib hot-reload, rollback, rewind, forks, and causal trace | [ECS and Hot Reload](ecs-and-hot-reload.md) | `RON-1`..`RON-4`, `ECS-1`..`ECS-12`, `HOT-1`..`HOT-5` |
 | Chunked large-world coordinates, `ProcGen ⊕ Stamps`, prefabs, partitioned `sgl.physics`, and tiled NavMesh | [World and Procedural Generation](world-and-procgen.md) | `WORLD-1`..`WORLD-5`, `PG-1`..`PG-4`, `PHYS-1`..`PHYS-5`, `NAV-1`..`NAV-3` |
-| `sgl.r3d`/`sgl.r2d` bridge, floating origin, multi-view `AgentView`, GPU readback ring, offline PCM audio, and MP4 capture | [Rendering and Media](rendering-and-media.md) | `REN-1`..`REN-13`, `CAP-1`..`CAP-7` |
+| `sgl.r3d`/`sgl.r2d` bridge, floating origin, isolated worker capture, GPU readback rings, offline PCM audio, and MP4 capture | [Rendering and Media](rendering-and-media.md) | `REN-1`..`REN-13`, `CAP-1`..`CAP-6` |
 | Out-of-process `mycelium.dev` MCP host, Director Mode (`@pin`/`@zone`, rewind, `@tune`), `audit_region`, forks, and autonomous play | [Director and Agent Loop](director-and-agent.md) | `DEV-1`..`DEV-4`, `DIR-1`..`DIR-7`, `AGT-1`..`AGT-12` |
 | `standalone` / `server` / `client` roles, `sgl.core` prediction, and chunk-AOI quantized replication over `sgl.net` | [Multiplayer](multiplayer.md) | `NET-1`..`NET-10` |
 | Game workspace layout, `myce` CLI, automated asset daemon, `game.bundle`, licence notices, and release exports | [Projects and Export](projects-and-export.md) | `PROJ-1`..`PROJ-8` |
-| Durable architectural decisions and rationale | [Decisions](decisions.md) | `D-1`..`D-50` |
+| Durable architectural decisions and rationale | [Decisions](decisions.md) | `D-1`..`D-57` |
 
 ---
 
@@ -44,9 +44,9 @@ Build the workspace in four ordered phases so each phase yields a verified, test
 ### Phase 3 — Director Mode (`@pin`/`@zone`) & Multimodal Agent Superpowers
 - **Packages:** `mycelium.director`, `mycelium.client_dev`, capture/QA extensions in `mycelium.render`, `mycelium.world`, and `mycelium.dev`.
 - **Deliverables:**
-  - `Tab`-toggled Director Mode (`sgl.r2d` UI + overlays + `sgl.r3d` outlines): flycam, hybrid 3D ray + GPU `SourceId` picking, `@pin` / `@zone` spatial deixis with `Lineage`, read-only 60 s rewind preview, `@tune` drawer with commit-to-source writer, and `AgentView` PiP (`DIR-1`..`DIR-7`).
-  - Independent offscreen `AgentView` in single-pass `sgl.r3d.Renderer.render`, persistent triple-buffered GPU readback ring (RGB, Annotated `@id`, Depth, Normal, `SourceId`), `audit_region` QA lints, tactical JSON sequence runner, deterministic fixed-`dt` `sgl.capture` MP4 + `sgl.audio` offline PCM recorder, and automated asset ingestion daemon (`REN-11`, `REN-12`, `CAP-1`..`CAP-7`, `AGT-3`..`AGT-11`, `PROJ-3`..`PROJ-5`).
-- **Exit Gate:** Human pins a floating prop `@1` and paints `@zone_1` in Director Mode; an agent reads `get_director_focus`, inspects via `AgentView` without moving the human's camera, fixes the region/generator, passes `audit_region` with zero lints, runs a bot across the edited area, and records a verified MP4 + audio telemetry clip.
+  - `Tab`-toggled Director Mode (`sgl.r2d` UI + overlays + `sgl.r3d` outlines): flycam, hybrid 3D ray + GPU `SourceId` picking, `@pin` / `@zone` spatial deixis with `Lineage`, read-only 60 s rewind preview, `@tune` drawer with commit-to-source writer, and the latest worker observation in PiP (`DIR-1`..`DIR-7`).
+  - Single-view rendering with a three-slot cursor readback ring and persistent offscreen capture workers (RGB, annotated `@id`, depth, normal, `SourceId`), `audit_region` QA lints, tactical JSON sequence runner, deterministic fixed-`dt` `sgl.capture` MP4 + `sgl.audio` offline PCM recorder, and automated asset ingestion daemon (`REN-11`, `REN-12`, `CAP-1`..`CAP-6`, `AGT-3`..`AGT-11`, `PROJ-3`..`PROJ-5`).
+- **Exit Gate:** Human pins a floating prop `@1` and paints `@zone_1` in Director Mode; an agent reads `get_director_focus`, inspects via `observe_view` without moving the human's camera, fixes the region/generator, passes `audit_region` with zero lints, runs a bot across the edited area, and records a verified MP4 + audio telemetry clip.
 
 ### Phase 4 — Predicted Chunk-AOI Multiplayer & Production Export Pipeline
 - **Packages:** Netcode modules in `mycelium.net` / `mycelium.engine`, full `myce export` targets in `mycelium.dev` and `myce`.

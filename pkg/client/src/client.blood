@@ -4,6 +4,35 @@ namespace mycelium.client
 @derive(Copy, Eq)
 enum LoadingHud { Progress, Requested, Game }
 
+struct MediaState {
+    player_id:u32, headless:bool, setup_tick:bool,
+    pointer:mycelium.schema.PresentationInput = mycelium.schema.PresentationInput {},
+    focused:bool = true, occluded:bool = false, closed:bool = false,
+    paused:bool = false, alpha:f32 = 1.0,
+    reset_clock:sgl.core.FixedClock, fraction_ns:f64 = 0.0,
+}
+@derive(Copy)
+struct FrameState {
+    peak_pending:u64 = 0, loading_gate:bool = true, pending_frame:bool = false,
+    loading_hud:LoadingHud = .Progress,
+}
+
+/// Input, audio and extraction can start before a GPU is available.
+pub struct ClientMedia {
+    pub presentation: mycelium.render.gpu.Presentation = mycelium.render.gpu.Presentation.new(),
+    pub assets: mycelium.render.AssetSource = mycelium.render.AssetSource.new(),
+    pub input: mycelium.render.InputBridge,
+    pub audio: mycelium.render.AudioBridge = mycelium.render.AudioBridge.offline(),
+    pub audio_preloads_per_frame: u64 = 24,
+    pub size: [u32; 2], pub scale_factor: f32 = 1.0,
+    pub network_player: Option<u32> = .None,
+    priv state:MediaState,
+}
+pub linear struct GpuPresenter {
+    pub bridge:mycelium.render.gpu.RenderBridge, pub request_timing:bool = true,
+    priv frames:FrameState = FrameState {},
+}
+
 /// The shell owns the device, surface, encoder and submission. The simulation's
 /// clock is the single source of interpolation time for presentation extraction.
 pub linear struct Session {
@@ -16,34 +45,44 @@ pub linear struct Session {
     pub audio_preloads_per_frame: u64 = 24,
     pub size: [u32; 2], pub scale_factor: f32 = 1.0, pub request_timing:bool = true,
     pub network_player: Option<u32> = .None,
-    priv player_id: u32, priv headless: bool, priv retry_seconds: f64,
+    priv state:MediaState, priv frames:FrameState = FrameState {},
+    priv retry_seconds:f64,
     priv audio_output: Option<sgl.audio.Output> = .None,
     priv retry_in: f64 = 0.0, priv audio_drain_rem: f64 = 0.0, priv audio_scratch: [f32; 1600] = [0.0; 1600],
-    priv pointer: mycelium.schema.PresentationInput = mycelium.schema.PresentationInput {},
-    priv focused: bool = true, priv occluded: bool = false, priv closed: bool = false,
-    priv peak_pending:u64 = 0,
-    priv loading_gate: bool = true, priv pending_frame: bool = false,
-    priv setup_tick: bool, priv loading_hud: LoadingHud = .Progress,
-    priv paused: bool = false, priv alpha: f32 = 1.0,
-    priv reset_clock: sgl.core.FixedClock, priv fraction_ns: f64 = 0.0,
 }
 
-pub fn Session.new(gpu: sgl.r3d.UploadContext, config: Config) -> Session
-    needs { sgl.gpu.Driver } fails { Error } {
+pub fn ClientMedia.new(config:Config) -> ClientMedia fails { Error } {
     let clock = config.clock()?
     let input = try { mycelium.render.InputBridge.new(config.input, config.actions)? }
         catch { e => fail .Binding(e) }
-    let sim = mycelium.sim.Simulation.with_header(config.seed, config.tick_hz, .Standalone, config.chunk_size,config.header)
-    errdefer mycelium.sim.Simulation.release(move sim)
-    sim.clock = clock
-    let scale_factor = mycelium.render.gpu.display_scale(config.scale_factor)
-    let bridge = try { mycelium.render.gpu.RenderBridge.new(gpu, config.format, config.size, config.graphics, scale_factor)? }
+    ClientMedia {input:move input,size:config.size,scale_factor:mycelium.render.gpu.display_scale(config.scale_factor),
+        state:MediaState {reset_clock:clock,player_id:config.player_id,headless:config.headless,setup_tick:config.setup_tick}}
+}
+pub fn GpuPresenter.new(gpu:sgl.r3d.UploadContext,format:sgl.gpu.TextureFormat,size:[u32;2],
+    graphics:mycelium.api.GraphicsSettings3d,scale_factor:f32) -> GpuPresenter needs { sgl.gpu.Driver } fails { Error } {
+    let bridge = try { mycelium.render.gpu.RenderBridge.new(gpu,format,size,graphics,scale_factor)? }
         catch { e => fail .Scene(e) }
-    Session {
-        sim: move sim, reset_clock: clock, input: move input, bridge: move bridge,
-        size: config.size, scale_factor, player_id: config.player_id, headless: config.headless,
-        retry_seconds: config.audio_retry_seconds, setup_tick: config.setup_tick,
-    }
+    GpuPresenter {bridge:move bridge}
+}
+pub fn GpuPresenter.release(move g:GpuPresenter) needs { sgl.gpu.Driver } {
+    let GpuPresenter {bridge,..} = move g
+    bridge.release()
+}
+pub fn Session.new(gpu: sgl.r3d.UploadContext, config: Config) -> Session
+    needs { sgl.gpu.Driver } fails { Error } {
+    let _ = config.clock()?
+    let sim = mycelium.sim.Simulation.with_header(config.seed, config.tick_hz, .Standalone, config.chunk_size,config.header)
+    Session.with_simulation(gpu,config,move sim)?
+}
+pub fn Session.with_simulation(gpu:sgl.r3d.UploadContext,config:Config,move sim:mycelium.sim.Simulation)
+    -> Session needs { sgl.gpu.Driver } fails { Error } {
+    errdefer mycelium.sim.Simulation.release(move sim)
+    let ClientMedia {input,state,size,scale_factor,presentation,assets,audio,..} = ClientMedia.new(config)?
+    sim.clock = state.reset_clock
+    let GpuPresenter {bridge,..} = GpuPresenter.new(gpu,config.format,size,config.graphics,scale_factor)?
+    Session {sim:move sim,state:move state,input:move input,bridge:move bridge,size,scale_factor,
+        presentation:move presentation,assets:move assets,audio:move audio,
+        retry_seconds:config.audio_retry_seconds}
 }
 
 pub fn Session.release(move s: Session) needs { sgl.gpu.Driver, sgl.audio.Driver } {
@@ -53,88 +92,121 @@ pub fn Session.release(move s: Session) needs { sgl.gpu.Driver, sgl.audio.Driver
     mycelium.sim.Simulation.release(move sim)
 }
 
-/// A game request presents the HUD for one frame before any 3D work.
-pub fn Session.request_scene_load(mut s: Session, game_hud: bool = false) {
-    s.loading_gate = true
-    s.loading_hud = if game_hud { .Requested } else { .Progress }
-    s.peak_pending = 0
-    if s.sim.world.role() == .Standalone {
-        s.sim.clock = s.reset_clock
-        s.fraction_ns = 0.0
-    }
-    s.request_timing = true
-    s.presentation.reset_history()
-}
-pub fn Session.is_loading(s: Session) -> bool { s.loading_gate }
 
-/// A false result leaves the event with the shell (e.g. an activation click).
-pub fn Session.handle_event(mut s: Session, event: Event, bind_world: bool = true) -> bool {
+priv fn reset_scene(mut state:MediaState,mut presentation:mycelium.render.gpu.Presentation,mut sim:mycelium.sim.Simulation) {
+    if sim.world.role() == .Standalone {
+        sim.clock = state.reset_clock
+        state.fraction_ns = 0.0
+    }
+    presentation.reset_history()
+}
+priv fn request_load(mut frames:FrameState,mut timing:bool,game_hud:bool) {
+    frames.loading_gate = true
+    frames.loading_hud = if game_hud { .Requested } else { .Progress }
+    frames.peak_pending = 0
+    timing = true
+}
+pub fn ClientMedia.reset_for_scene_load(mut m:ClientMedia,mut sim:mycelium.sim.Simulation) {
+    reset_scene(mut m.state,mut m.presentation,mut sim)
+}
+pub fn GpuPresenter.request_scene_load(mut g:GpuPresenter,mut m:ClientMedia,mut sim:mycelium.sim.Simulation,game_hud:bool = false) {
+    request_load(mut g.frames,mut g.request_timing,game_hud)
+    m.reset_for_scene_load(mut sim)
+}
+pub fn Session.request_scene_load(mut s:Session,game_hud:bool = false) {
+    request_load(mut s.frames,mut s.request_timing,game_hud)
+    reset_scene(mut s.state,mut s.presentation,mut s.sim)
+}
+pub fn Session.is_loading(s:Session) -> bool { s.frames.loading_gate }
+pub fn GpuPresenter.is_loading(g:GpuPresenter) -> bool { g.frames.loading_gate }
+
+priv fn handle_event(mut state:MediaState,mut sim:mycelium.sim.Simulation,mut input:mycelium.render.InputBridge,mut size:[u32;2],mut scale_factor:f32,network_player:Option<u32>,
+    event: Event, bind_world: bool = true) -> (bool,bool) {
     match event {
         .Key { token, down, repeat } => {
-            if repeat { return false }
-            return s.input.button(.Key(token), down)
+            if repeat { return (false,false) }
+            return (input.button(.Key(token), down),false)
         }
         .PointerMove { x, y, dx, dy } => {
-            if !s.focused { return false }
-            s.pointer.cursor_position = math.Vec2.new(x, y)
-            s.input.motion(dx, dy)
-            return s.input.locked
+            if !state.focused { return (false,false) }
+            state.pointer.cursor_position = math.Vec2.new(x, y)
+            input.motion(dx, dy)
+            return (input.locked,false)
         }
         .MouseButton { button, down, x, y } => {
-            if !s.focused { return false }
-            s.pointer.cursor_position = math.Vec2.new(x, y)
-            let .Some(token) = mouse_token(button) else { return false }
-            if down && button == 0 && !s.input.locked && !s.paused && !s.headless {
-                s.input.capture(true)
-                return true
+            if !state.focused { return (false,false) }
+            state.pointer.cursor_position = math.Vec2.new(x, y)
+            let .Some(token) = mouse_token(button) else { return (false,false) }
+            if down && button == 0 && !input.locked && !state.paused && !state.headless {
+                input.capture(true)
+                return (true,false)
             }
-            return s.input.button(.MouseButton { token }, down)
+            return (input.button(.MouseButton { token }, down),false)
         }
-        .Scroll { .. } | .Text { .. } => return false
-        .Resize { width, height, scale_factor } => {
-            if width == 0 || height == 0 { return false }
-            s.size = [width, height]
-            s.scale_factor = mycelium.render.gpu.display_scale(scale_factor)
-            s.request_timing = true
+        .Scroll { .. } | .Text { .. } => return (false,false)
+        .Resize { width, height, scale_factor:scale } => {
+            if width == 0 || height == 0 { return (false,false) }
+            size = [width, height]
+            scale_factor = mycelium.render.gpu.display_scale(scale)
+            return (true,true)
         }
         .Focus { focused } => {
-            s.focused = focused
-            s.input.focus(focused)
+            state.focused = focused
+            input.focus(focused)
             if !focused {
                 // A suspended window may receive no more frames or fixed ticks.
-                s.input.consume_tick()
+                input.consume_tick()
                 if bind_world {
-                    if s.sim.world.role() != .Client { s.input.apply(mut s.sim.world, s.player_id) }
-                    else if s.network_player is .Some(player) { s.input.apply(mut s.sim.world, player) }
+                    if sim.world.role() != .Client { input.apply(mut sim.world, state.player_id) }
+                    else if network_player is .Some(player) { input.apply(mut sim.world, player) }
                 }
             }
         }
-        .Occluded { occluded } => { s.occluded = occluded }
-        .PointerLockChanged { locked } => s.input.capture(locked)
-        .CloseRequested => { s.closed = true }
+        .Occluded { occluded } => { state.occluded = occluded }
+        .PointerLockChanged { locked } => input.capture(locked)
+        .CloseRequested => { state.closed = true }
     }
-    true
+    (true,false)
+}
+pub fn Session.handle_event(mut s:Session,event: Event, bind_world: bool = true) -> bool {
+    let (handled,resized) = handle_event(mut s.state,mut s.sim,mut s.input,mut s.size,mut s.scale_factor,s.network_player,event,bind_world)
+    if resized { s.request_timing = true }
+    handled
+}
+pub fn ClientMedia.handle_event(mut m:ClientMedia,mut sim:mycelium.sim.Simulation,event: Event, bind_world: bool = true) -> (bool,bool) {
+    handle_event(mut m.state,mut sim,mut m.input,mut m.size,mut m.scale_factor,m.network_player,event,bind_world)
 }
 
 fn safe_dt(dt: f64) -> f64 {
     if !dt.is_finite() || dt <= 0.0 { 0.0 } else { std.num.min(dt, 1.0) }
 }
 
-pub fn Session.apply_events(mut s: Session, events: [Event],
-    pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) {
+priv fn apply_events(mut state:MediaState,mut sim:mycelium.sim.Simulation,mut input:mycelium.render.InputBridge,mut size:[u32;2],mut scale_factor:f32,network_player:Option<u32>,
+    events: [Event],
+    pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) -> bool {
     let dt = safe_dt(dt_seconds).to_f32()
-    s.input.begin_frame()
+    let resized = false
+    input.begin_frame()
     for event in events {
-        let _ = s.handle_event(event, bind_world)
-        if s.closed { return }
+        if handle_event(mut state,mut sim,mut input,mut size,mut scale_factor,network_player,event,bind_world).1 { resized = true }
+        if state.closed { return resized }
     }
-    s.input.gamepad(pad, dt)
-    if !bind_world { return }
+    input.gamepad(pad, dt)
+    if !bind_world { return resized }
     // Network prediction binds the server-assigned player when it ticks.
-    if s.sim.world.role() != .Client { s.input.apply(mut s.sim.world, s.player_id) }
-    s.pointer.viewport_size = math.Vec2.new(s.size[0].to_f32(), s.size[1].to_f32())
-    s.pointer.frame_time_ms = dt * 1000.0
-    s.sim.world.set_presentation_input(s.pointer)
+    if sim.world.role() != .Client { input.apply(mut sim.world, state.player_id) }
+    state.pointer.viewport_size = math.Vec2.new(size[0].to_f32(), size[1].to_f32())
+    state.pointer.frame_time_ms = dt * 1000.0
+    sim.world.set_presentation_input(state.pointer)
+    resized
+}
+pub fn Session.apply_events(mut s:Session,events: [Event],
+    pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) {
+    if apply_events(mut s.state,mut s.sim,mut s.input,mut s.size,mut s.scale_factor,s.network_player,events,pad,dt_seconds,bind_world) { s.request_timing = true }
+}
+pub fn ClientMedia.apply_events(mut m:ClientMedia,mut sim:mycelium.sim.Simulation,events: [Event],
+    pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) -> bool {
+    apply_events(mut m.state,mut sim,mut m.input,mut m.size,mut m.scale_factor,m.network_player,events,pad,dt_seconds,bind_world)
 }
 
 fn gameplay_paused(mut world: mycelium.ecs.World) -> bool {
@@ -156,53 +228,84 @@ fn gameplay_paused(mut world: mycelium.ecs.World) -> bool {
 
 /// After apply_events, advance once. Synchronize scene assets and chunks
 /// against the resulting world before calling present_frame.
-pub fn Session.advance_frame(mut s: Session, dt_seconds: f64,
+priv fn advance_frame(mut state:MediaState,mut sim:mycelium.sim.Simulation,mut input:mycelium.render.InputBridge,mut presentation:mycelium.render.gpu.Presentation,loading_gate:bool,pending_frame:bool,
+    dt_seconds: f64,
+    step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> bool fails { Error } {
+    if pending_frame { fail .InvalidState }
+    if state.closed { return false }
+    let requested = false
+    let dt = safe_dt(dt_seconds)
+    let steps = if loading_gate {
+        if sim.world.role() == .Standalone { sim.clock = state.reset_clock }
+        // The setup tick is part of the simulation, even on a zero-dt frame.
+        // Keep the request and pending taps on rollback so it can be retried.
+        if state.setup_tick && sim.world.tick() == 0 && sim.world.role() == .Standalone &&
+            !sim.world.manifest().systems.is_empty() { 1u32 } else { 0u32 }
+    } else {
+        // Scale nominal ticks to SGL's rounded nanosecond period. Carry the
+        // rounding error so two half frames consume exactly one whole tick.
+        let ns = dt * sim.world.tick_hz().to_f64() * sim.clock.fixed_step().ns.to_f64() + state.fraction_ns
+        let rounded = (ns + 0.5).to_u64()
+        state.fraction_ns = ns - rounded.to_f64()
+        sim.clock.begin_frame(std.time.nanos(rounded))
+        // Count bounded steps first so only the final pair of poses is sampled.
+        while sim.clock.step() {}
+        sim.clock.steps_this_frame
+    }
+    for i in 0..steps {
+        if i > 0 && i + 1 == steps { presentation.capture_previous(mut sim) }
+        if i == 0 { input.apply_taps(mut sim.world, state.player_id) }
+        sim.step_tick_with(step_fn,generate)
+        if sim.faulted { fail .InvalidState }
+        if i == 0 {
+            input.consume_tick()
+            if steps > 1 { input.apply(mut sim.world, state.player_id) }
+        }
+        if sim.world.scene_load_requested() {
+            requested = true
+            break
+        }
+    }
+    state.setup_tick = false
+    if !requested && !loading_gate { sim.clock.finish() }
+    state.paused = gameplay_paused(mut sim.world)
+    state.alpha = if state.paused || loading_gate || requested { 1.0 } else { sim.clock.alpha }
+    requested
+}
+pub fn ClientMedia.advance_frame(mut m:ClientMedia,mut sim:mycelium.sim.Simulation,loading_gate:bool,pending_frame:bool,dt_seconds: f64,
+    step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> bool fails { Error } {
+    m.advance_frame_with(mut sim,loading_gate,pending_frame,dt_seconds,step_fn,mycelium.sim.no_generator)?
+}
+pub fn ClientMedia.advance_frame_with(mut m:ClientMedia,mut sim:mycelium.sim.Simulation,loading_gate:bool,pending_frame:bool,dt_seconds: f64,
+    step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> bool fails { Error } {
+    advance_frame(mut m.state,mut sim,mut m.input,mut m.presentation,loading_gate,pending_frame,dt_seconds,step_fn,generate)?
+}
+pub fn Session.advance_frame(mut s:Session,dt_seconds: f64,
     step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
         mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) fails { Error } {
     s.advance_frame_with(dt_seconds,step_fn,mycelium.sim.no_generator)?
 }
-pub fn Session.advance_frame_with(mut s: Session, dt_seconds: f64,
+pub fn Session.advance_frame_with(mut s:Session,dt_seconds: f64,
     step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
         mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) fails { Error } {
-    if s.pending_frame { fail .InvalidState }
-    if s.closed { return }
-    let dt = safe_dt(dt_seconds)
-    let steps = if s.loading_gate {
-        if s.sim.world.role() == .Standalone { s.sim.clock = s.reset_clock }
-        // The setup tick is part of the simulation, even on a zero-dt frame.
-        // Keep the request and pending taps on rollback so it can be retried.
-        if s.setup_tick && s.sim.world.tick() == 0 && s.sim.world.role() == .Standalone &&
-            !s.sim.world.manifest().systems.is_empty() { 1u32 } else { 0u32 }
-    } else {
-        // Scale nominal ticks to SGL's rounded nanosecond period. Carry the
-        // rounding error so two half frames consume exactly one whole tick.
-        let ns = dt * s.sim.world.tick_hz().to_f64() * s.sim.clock.fixed_step().ns.to_f64() + s.fraction_ns
-        let rounded = (ns + 0.5).to_u64()
-        s.fraction_ns = ns - rounded.to_f64()
-        s.sim.clock.begin_frame(std.time.nanos(rounded))
-        // Count bounded steps first so only the final pair of poses is sampled.
-        while s.sim.clock.step() {}
-        s.sim.clock.steps_this_frame
-    }
-    for i in 0..steps {
-        if i > 0 && i + 1 == steps { s.presentation.capture_previous(mut s.sim) }
-        if i == 0 { s.input.apply_taps(mut s.sim.world, s.player_id) }
-        s.sim.step_tick_with(step_fn,generate)
-        if s.sim.faulted { fail .InvalidState }
-        if i == 0 {
-            s.input.consume_tick()
-            if steps > 1 { s.input.apply(mut s.sim.world, s.player_id) }
-        }
-        if s.sim.world.scene_load_requested() {
-            s.request_scene_load(true)
-            break
-        }
-    }
-    s.setup_tick = false
-    if !s.loading_gate { s.sim.clock.finish() }
-    s.paused = gameplay_paused(mut s.sim.world)
-    s.alpha = if s.paused || s.loading_gate { 1.0 } else { s.sim.clock.alpha }
+    if advance_frame(mut s.state,mut s.sim,mut s.input,mut s.presentation,s.frames.loading_gate,s.frames.pending_frame,dt_seconds,step_fn,generate)? { s.request_scene_load(true) }
+}
+pub fn GpuPresenter.advance_frame(mut g:GpuPresenter,mut m:ClientMedia,mut sim:mycelium.sim.Simulation,dt_seconds: f64,
+    step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) fails { Error } {
+    g.advance_frame_with(mut m,mut sim,dt_seconds,step_fn,mycelium.sim.no_generator)?
+}
+pub fn GpuPresenter.advance_frame_with(mut g:GpuPresenter,mut m:ClientMedia,mut sim:mycelium.sim.Simulation,dt_seconds: f64,
+    step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) fails { Error } {
+    if m.advance_frame_with(mut sim,g.frames.loading_gate,g.frames.pending_frame,dt_seconds,step_fn,generate)? { g.request_scene_load(mut m,mut sim,true) }
 }
 
 /// Called once per host frame. The callback runs for each scheduled system in
@@ -220,7 +323,7 @@ pub fn Session.encode_frame_with(mut s: Session, events: [Event],
         mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
-    if s.pending_frame { fail .InvalidState }
+    if s.frames.pending_frame { fail .InvalidState }
     s.apply_events(events, pad, frame.dt_seconds)
     s.encode_after_input(chunks,frame,{ _ => .None },step_fn,generate)?
 }
@@ -238,13 +341,20 @@ pub fn Session.encode_after_input(mut s: Session, chunks: [mycelium.api.ChunkVis
 
 /// Called exactly once per live extraction, including interactive Director
 /// frames. Historical previews have a separate presentation and sound cursor.
-pub fn Session.sync_audio(mut s:Session,dt:f64) -> mycelium.render.AudioPreloads {
-    let f = s.presentation
+priv fn sync_audio(presentation:mycelium.render.gpu.Presentation,mut audio:mycelium.render.AudioBridge,assets:mycelium.render.AssetSource,audio_preloads_per_frame:u64,loading_gate:bool,
+    dt:f64) -> mycelium.render.AudioPreloads {
+    let f = presentation
     let listener = mycelium.render.Listener3d { pose:f.primary.pose }
-    s.audio.apply_settings(f.audio)
-    let admission = s.audio.preload_scene(s.assets,f.preloads,s.audio_preloads_per_frame,f.emitters.len())
-    if !s.loading_gate { s.audio.sync(s.assets,listener,f.size,f.emitters,f.sounds,safe_dt(dt).to_f32()) }
+    audio.apply_settings(f.audio)
+    let admission = audio.preload_scene(assets,f.preloads,audio_preloads_per_frame,f.emitters.len())
+    if !loading_gate { audio.sync(assets,listener,f.size,f.emitters,f.sounds,safe_dt(dt).to_f32()) }
     admission
+}
+pub fn Session.sync_audio(mut s:Session,dt:f64) -> mycelium.render.AudioPreloads {
+    sync_audio(s.presentation,mut s.audio,s.assets,s.audio_preloads_per_frame,s.frames.loading_gate,dt)
+}
+pub fn ClientMedia.sync_audio(mut m:ClientMedia,loading_gate:bool,dt:f64) -> mycelium.render.AudioPreloads {
+    sync_audio(m.presentation,mut m.audio,m.assets,m.audio_preloads_per_frame,loading_gate,dt)
 }
 
 @derive(Copy)
@@ -253,49 +363,50 @@ pub struct PresentOptions {
     pub snap:bool = false, pub picking:bool = false, pub recover_visuals:bool = false,
 }
 
-pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
+priv fn present_frame(mut frames:FrameState,mut bridge:mycelium.render.gpu.RenderBridge,state:MediaState,mut sim:mycelium.sim.Simulation,mut presentation:mycelium.render.gpu.Presentation,mut audio_bridge:mycelium.render.AudioBridge,assets:mycelium.render.AssetSource,audio_preloads_per_frame:u64,scale_factor:f32,
+    chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
     fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>,
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     camera:Option<mycelium.render.gpu.Camera3d> = .None,
     history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
     options:PresentOptions = PresentOptions {}) -> FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
-    if s.pending_frame { fail .InvalidState }
-    if s.closed { return .Closed }
+    if frames.pending_frame { fail .InvalidState }
+    if state.closed { return .Closed }
     let dt = safe_dt(frame.dt_seconds)
-    if s.loading_hud == .Requested {
+    if frames.loading_hud == .Requested {
         if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
-        try { s.bridge.prepare_loading_hud(mut s.presentation,mut s.sim.world,s.assets,frame.target.size)? }
+        try { bridge.prepare_loading_hud(mut presentation,mut sim.world,assets,frame.target.size)? }
             catch { e => fail .Scene(e) }
-        s.loading_hud = .Game
+        frames.loading_hud = .Game
         return .LoadingGate
     }
     // Loading belongs to the live scene. The tick that requests it may
     // already have a Director view or history presentation queued.
-    let live_load = s.loading_gate
+    let live_load = frames.loading_gate
     // A supplied presentation owns its stream, even if it has no meshes.
     let preview = !live_load && history.is_some()
     let audio = mycelium.render.AudioPreloads {}
     if !preview {
-        s.presentation.extract(mut s.sim, s.paused || live_load || options.snap, .Clock, live_load)
-        let origin = if !live_load && camera is .Some(c) { c.pose.chunk } else { s.presentation.primary.pose.chunk }
-        if chunks.is_empty() && !s.sim.stream_visuals(origin,generate,mycelium.sim.VISUAL_JOBS_PER_FRAME)
-            && (!options.recover_visuals || s.sim.visual_failure().is_none()) { fail .InvalidState }
-        if (!live_load || s.loading_hud == .Progress) && !s.presentation.has_camera &&
-            s.presentation.actors.is_empty() && s.presentation.sprites.is_empty() && s.presentation.texts.is_empty()
-            && fallback(mut s.sim.world) is .Some(sprite) {
-            s.presentation.sprites.push(sprite)
+        presentation.extract(mut sim, state.paused || live_load || options.snap, .Clock, live_load)
+        let origin = if !live_load && camera is .Some(c) { c.pose.chunk } else { presentation.primary.pose.chunk }
+        if chunks.is_empty() && !sim.stream_visuals(origin,generate,mycelium.sim.VISUAL_JOBS_PER_FRAME)
+            && (!options.recover_visuals || sim.visual_failure().is_none()) { fail .InvalidState }
+        if (!live_load || frames.loading_hud == .Progress) && !presentation.has_camera &&
+            presentation.actors.is_empty() && presentation.sprites.is_empty() && presentation.texts.is_empty()
+            && fallback(mut sim.world) is .Some(sprite) {
+            presentation.sprites.push(sprite)
         }
-        audio = s.sync_audio(dt)
+        audio = sync_audio(presentation,mut audio_bridge,assets,audio_preloads_per_frame,frames.loading_gate,dt)
     }
     let (f,source): (view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation) =
-        if !live_load && history is .Some(pair) { pair } else { (s.presentation,s.sim) }
+        if !live_load && history is .Some(pair) { pair } else { (presentation,sim) }
 
     if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
     let picking = options.picking && !live_load
     let render = mycelium.render.gpu.Frame {
-        encoder: frame.encoder, target: frame.target, scale_factor: if picking { 1.0 } else { s.scale_factor },
-        loading_gate: s.loading_gate, audio,
+        encoder: frame.encoder, target: frame.target, scale_factor: if picking { 1.0 } else { scale_factor },
+        loading_gate: frames.loading_gate, audio,
         pending_chunks:if chunks.is_empty() { source.visual_pending() } else { 0 },
         hide_hud:options.hide_hud && !live_load,hover:if live_load { .None } else { options.hover },
         director:if live_load { .None } else { camera.clone() }, picking, camera2d: frame.camera2d, frame_time_ms: dt.to_f32() * 1000.0,
@@ -303,37 +414,75 @@ pub fn Session.present_frame(mut s: Session, chunks: [mycelium.api.ChunkVisualMe
             frame.elapsed_seconds
         } else { 0.0 },
     }
-    if s.loading_gate {
+    if frames.loading_gate {
         // The shell supplies a throwaway encoder for loading and never submits it.
         // On .LoadingGate it presents the loading HUD in a separate pass.
-        try { draw_residents(mut s.bridge, f, s.assets, source, chunks, render, true)? } catch { e => fail .Scene(e) }
-        let status = s.bridge.render_status()
-        s.peak_pending = std.num.max(s.peak_pending,status.pending)
-        s.loading_gate = status.pending != 0 || status.failed_uploads != 0
+        try { draw_residents(mut bridge, f, assets, source, chunks, render, true)? } catch { e => fail .Scene(e) }
+        let status = bridge.render_status()
+        frames.peak_pending = std.num.max(frames.peak_pending,status.pending)
+        frames.loading_gate = status.pending != 0 || status.failed_uploads != 0
         return .LoadingGate
     }
-    if s.occluded { return .SkippedOccluded }
-    try { draw_residents(mut s.bridge, f, s.assets, source, chunks, render, false)? } catch { e => fail .Scene(e) }
-    s.pending_frame = true
+    if state.occluded { return .SkippedOccluded }
+    try { draw_residents(mut bridge, f, assets, source, chunks, render, false)? } catch { e => fail .Scene(e) }
+    frames.pending_frame = true
     .Rendered
 }
-
-/// Uses a fresh encoder. A loading overlay never commits scene or probe state.
-pub fn Session.draw_loading(mut s:Session,encoder:u64,target:sgl.r3d.ViewTarget) -> bool needs { sgl.gpu.Driver } {
-    (try s.bridge.draw_loading(encoder,target,s.peak_pending,s.loading_hud == .Game)).is_ok()
+pub fn Session.present_frame(mut s:Session,chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
+    fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    camera:Option<mycelium.render.gpu.Camera3d> = .None,
+    history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
+    options:PresentOptions = PresentOptions {}) -> FrameOutcome
+    needs { sgl.gpu.Driver } fails { Error } {
+    present_frame(mut s.frames,mut s.bridge,s.state,mut s.sim,mut s.presentation,mut s.audio,s.assets,s.audio_preloads_per_frame,s.scale_factor,chunks,frame,fallback,generate,camera,history,options)?
+}
+pub fn GpuPresenter.present_frame(mut g:GpuPresenter,mut m:ClientMedia,mut sim:mycelium.sim.Simulation,chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
+    fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    camera:Option<mycelium.render.gpu.Camera3d> = .None,
+    history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
+    options:PresentOptions = PresentOptions {}) -> FrameOutcome
+    needs { sgl.gpu.Driver } fails { Error } {
+    present_frame(mut g.frames,mut g.bridge,m.state,mut sim,mut m.presentation,mut m.audio,m.assets,m.audio_preloads_per_frame,m.scale_factor,chunks,frame,fallback,generate,camera,history,options)?
 }
 
-pub fn Session.settle_frame(mut s: Session, submitted: bool) -> bool needs { sgl.gpu.Driver } {
-    if !s.pending_frame { return false }
-    let settled = if submitted { s.bridge.finish_frame() } else { s.bridge.discard_frame() }
-    if settled { s.pending_frame = false }
+priv fn draw_loading(mut bridge:mycelium.render.gpu.RenderBridge,frames:FrameState,
+    encoder:u64,target:sgl.r3d.ViewTarget) -> bool needs { sgl.gpu.Driver } {
+    (try bridge.draw_loading(encoder,target,frames.peak_pending,frames.loading_hud == .Game)).is_ok()
+}
+pub fn Session.draw_loading(mut s:Session,encoder:u64,target:sgl.r3d.ViewTarget) -> bool needs { sgl.gpu.Driver } {
+    draw_loading(mut s.bridge,s.frames,encoder,target)
+}
+pub fn GpuPresenter.draw_loading(mut g:GpuPresenter,encoder:u64,target:sgl.r3d.ViewTarget) -> bool needs { sgl.gpu.Driver } {
+    draw_loading(mut g.bridge,g.frames,encoder,target)
+}
+
+priv fn settle_frame(mut bridge:mycelium.render.gpu.RenderBridge,mut frames:FrameState,
+    submitted: bool) -> bool needs { sgl.gpu.Driver } {
+    if !frames.pending_frame { return false }
+    let settled = if submitted { bridge.finish_frame() } else { bridge.discard_frame() }
+    if settled { frames.pending_frame = false }
     settled
 }
+pub fn Session.settle_frame(mut s:Session,submitted: bool) -> bool needs { sgl.gpu.Driver } {
+    settle_frame(mut s.bridge,mut s.frames,submitted)
+}
+pub fn GpuPresenter.settle_frame(mut g:GpuPresenter,submitted: bool) -> bool needs { sgl.gpu.Driver } {
+    settle_frame(mut g.bridge,mut g.frames,submitted)
+}
 
-pub fn Session.record_gpu_timing(mut s: Session, frame: u64, gpu_ms: f64) {
+priv fn record_gpu_timing(mut bridge:mycelium.render.gpu.RenderBridge,
+    frame: u64, gpu_ms: f64) {
     if gpu_ms.is_finite() && gpu_ms >= 0.0 {
-        s.bridge.report_timing(sgl.r3d.FrameTime { frame, total_ms: gpu_ms, last: 0, passes: [] })
+        bridge.report_timing(sgl.r3d.FrameTime { frame, total_ms: gpu_ms, last: 0, passes: [] })
     }
+}
+pub fn Session.record_gpu_timing(mut s:Session,frame: u64, gpu_ms: f64) {
+    record_gpu_timing(mut s.bridge,frame,gpu_ms)
+}
+pub fn GpuPresenter.record_gpu_timing(mut g:GpuPresenter,frame: u64, gpu_ms: f64) {
+    record_gpu_timing(mut g.bridge,frame,gpu_ms)
 }
 
 fn safe_audio_dt(dt: f64) -> f64 {
@@ -356,7 +505,7 @@ fn Session.drain_audio(mut s: Session, dt: f64) {
 /// Offline PCM belongs exclusively to mix_offline. Skip missed live cues
 /// before a reconnect, including the interval that expires the retry timer.
 pub fn Session.pump_audio(mut s: Session, dt_seconds: f64) needs { sgl.audio.Driver } {
-    if s.headless { return }
+    if s.state.headless { return }
     let dt = safe_audio_dt(dt_seconds)
     let retrying = s.retry_in > 0.0
     if retrying {
@@ -382,9 +531,9 @@ pub fn Session.mix_offline(mut s: Session, mut stereo: [f32]) { s.audio.mix(mut 
 pub fn Session.status(s: Session) -> Status {
     let render = s.bridge.render_status()
     Status {
-        tick: s.sim.world.tick(), frame: render.frame, alpha: s.alpha,
-        paused: s.paused, loading_gate: s.loading_gate, focused: s.focused,
-        occluded: s.occluded, closed: s.closed, pointer_locked: s.input.locked,
+        tick: s.sim.world.tick(), frame: render.frame, alpha: s.state.alpha,
+        paused: s.state.paused, loading_gate: s.frames.loading_gate, focused: s.state.focused,
+        occluded: s.state.occluded, closed: s.state.closed, pointer_locked: s.input.locked,
         audio_connected: s.audio_output.is_some(), render: render.to_owned(),
     }
 }
@@ -394,8 +543,8 @@ fn draw_residents(mut bridge:mycelium.render.gpu.RenderBridge,f:mycelium.render.
     frame:mycelium.render.gpu.Frame,prepare:bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let result = source.with_visual_meshes({ meshes =>
         let visible = if chunks.is_empty() { meshes } else { chunks }
-        if prepare { try bridge.prepare(f,assets,visible,frame,[]) }
-        else { try bridge.render_frame(f,assets,visible,frame,[]) }
+        if prepare { try bridge.prepare(f,assets,visible,frame) }
+        else { try bridge.render_frame(f,assets,visible,frame) }
     })
     if result is .Err(e) { fail e }
 }

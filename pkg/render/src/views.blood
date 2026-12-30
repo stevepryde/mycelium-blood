@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
-@derive(Copy)
-struct AgentSlot {
-    cut_frame:Option<u64> = .None, cut_tick:Option<u64> = .None,
-}
-pub struct AgentView {
-    pub camera:Camera3d, pub target:sgl.r3d.ViewTarget, pub active:bool = true,
-}
 pub fn display_scale(scale:f32) -> f32 {
     if scale.is_finite() { std.num.clamp(scale,1.0,8.0) } else { 1.0 }
 }
@@ -17,7 +10,7 @@ pub struct Frame {
     pub pending_chunks:u64 = 0,
     pub audio:mycelium.render.AudioPreloads = mycelium.render.AudioPreloads {},
     pub encoder:u64, pub target:sgl.r3d.ViewTarget, pub director:Option<Camera3d> = .None,
-    pub picking:bool = false, pub loading_gate:bool = false, pub camera2d:Camera2d = Camera2d {},
+    pub camera_cut:bool = false, pub picking:bool = false, pub loading_gate:bool = false, pub camera2d:Camera2d = Camera2d {},
     pub hover:Option<Pick> = .None,
     pub hide_hud:bool = false,
     pub elapsed_seconds:f64 = 0.0, pub frame_time_ms:f32 = 16.666666,
@@ -66,7 +59,7 @@ fn configure(mut v:sgl.r3d.ViewFrame, target:sgl.r3d.ViewTarget, camera:Camera3d
     v.settings = settings
     v.output = .External(sgl.r3d.PostOutput.texture(target))
 }
-fn RenderBridge.configure_views(mut b:RenderBridge,f:Presentation,frame:Frame,agents:[AgentView]) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+fn RenderBridge.configure_view(mut b:RenderBridge,f:Presentation,frame:Frame) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let target = frame.target
     if target.format != b.format || target.view_id == 0 || target.size[0] == 0 || target.size[1] == 0 { fail .InvalidFrame }
     let primary = frame.director.clone() ?? f.primary.clone()
@@ -83,7 +76,7 @@ fn RenderBridge.configure_views(mut b:RenderBridge,f:Presentation,frame:Frame,ag
     defer b.views[0].input.hdr_effect = move effect
     let is_director = frame.director.is_some()
     if !primary.lens.camera_cut { b.cut_tick = .None }
-    if (primary.lens.camera_cut && b.cut_tick != .Some(f.tick)) || b.director != is_director { b.cut = true }
+    if frame.camera_cut || (primary.lens.camera_cut && b.cut_tick != .Some(f.tick)) || b.director != is_director { b.cut = true }
     b.director = is_director
     if primary.lens.camera_cut { b.cut_tick = .Some(f.tick) }
     let lighting = b.resolve_lighting(f,settings)
@@ -94,39 +87,7 @@ fn RenderBridge.configure_views(mut b:RenderBridge,f:Presentation,frame:Frame,ag
         let outline = b.highlight(hit)?
         b.views[0].input.outline = outline
     }
-    let secondary = settings
-    secondary.scene_resolution = .Full
-    secondary.antialiasing = .Smaa
-    secondary.shadow_quality = .Low
-    secondary.diagnostics.capture_source_id = true
-    let i = 1u64
-    for agent in agents {
-        if !agent.active { continue }
-        if !(agent.target.format is .Bgra8Unorm | .Rgba8Unorm) || agent.target.view_id == 0 ||
-            agent.target.size[0] == 0 || agent.target.size[1] == 0 { fail .InvalidFrame }
-        if i == b.views.len() {
-            b.views.push(new_view(b.renderer,agent.target,secondary)?)
-            b.agent_views.push(AgentSlot {})
-        }
-        let changed = b.views[i].output is .External(old) && old.target.format == agent.target.format &&
-            old.target.view_id != agent.target.view_id
-        if !agent.camera.lens.camera_cut { b.agent_views[i-1].cut_tick = .None }
-        if changed || (agent.camera.lens.camera_cut && b.agent_views[i-1].cut_tick != .Some(f.tick)) {
-            b.agent_views[i-1].cut_frame = .Some(b.status.frame)
-        }
-        if agent.camera.lens.camera_cut { b.agent_views[i-1].cut_tick = .Some(f.tick) }
-        configure(mut b.views[i],agent.target,agent.camera,b.render_origin_chunk,f.size,lighting,frame,secondary,
-            b.agent_views[i-1].cut_frame == .Some(b.status.frame))?
-        i += 1
-    }
-    while b.views.len() > i {
-        let .Ok(v) = try b.views.pop() else { fail .InvalidFrame }
-        sgl.r3d.ViewFrame.release(move v)
-    }
-    b.agent_views.truncate(i-1)
-    b.status.views = i
 }
-pub fn RenderBridge.diagnostic_target(b:RenderBridge,index:u64,kind:sgl.r3d.DiagnosticTarget) -> Option<sgl.r3d.ViewTarget> {
-    if index >= b.views.len() { return .None }
-    b.views[index].view.diagnostic_target(kind)
+pub fn RenderBridge.diagnostic_target(b:RenderBridge,kind:sgl.r3d.DiagnosticTarget) -> Option<sgl.r3d.ViewTarget> {
+    b.views[0].view.diagnostic_target(kind)
 }

@@ -19,8 +19,8 @@ an encoder.
    with the presentation's emitters and fresh sounds. `AudioBridge.offline`
    and `mix` need no device. The native host can opt into `open_output`
    and retain the output returned by `pump`.
-4. Call `render_frame` with the complete desired chunk mesh set, primary
-   target and optional offscreen views. Change the chunk generation when
+4. Call `render_frame` with the complete desired chunk mesh set, one
+   target and the active camera. Change the chunk generation when
    geometry or its material changes. The loading gate can reuse a frozen
    presentation and call `prepare` to compile without submitting a frame.
    The primary pass composites sprites through the retained 2D renderer.
@@ -59,12 +59,19 @@ engine=$PWD
 
 ## Capture
 
-Use one `mycelium.render.StagingRing` per stream. Rings placed in
-`bridge.captures` are released by the bridge. Acquire a slot and encode
-the copy, then request mapping on the host after submission. Signal
-`mapped(buffer, ok)` from the completion path. Poll ready slots, consume
-the padded bytes, unmap and recycle. A full ring returns no slot. Resize
-only while idle.
+Each bridge drives one view. Native Director hover uses a three-slot
+`mycelium.render.gpu.HoverRing`. Encode a changed cursor or scene on the
+active frame encoder and call `settle` with the submission result. Before
+dispatching the next frame’s input, call `drain_latest` with the current
+epoch. It skips stale slots and reads one pixel from the latest valid frame.
+The ID and normal copies are 1×1. The full depth plane stays on the GPU,
+which copies one depth word into the readback slot.
+
+Persistent headless capture workers own separate bridges. Call
+`capture_readback_ring()` for stills so all four attachments remain alive
+through submission. Set `Frame.camera_cut` for each still angle, even at the
+same tick. Clips reuse one slot and preserve temporal history. Apply
+`mycelium.render.gpu.annotate_rgba` to a copy of the clean worker image.
 
 For picking, save `snapshot_sources` alongside each pending readback.
 Resolve the first Rg32Uint word against that snapshot, so later slot reuse
@@ -78,7 +85,7 @@ The mock records commands but does not rasterize pixels.
 
 The guarded test suite measures extraction/preparation and complete submitted
 frames (including `sgl.r3d`, `sgl.r2d`, `sgl.audio`, `sgl.input`, and
-`StagingRing` readback) under `@budget(max_heap_allocs: 0)` and
+`ReadbackRing` and `HoverRing` readback) under `@budget(max_heap_allocs: 0)` and
 `sgl.gpu_mock.Record.resources()`, requiring zero CPU heap allocations and zero
 GPU resource creations once warmed, plus zero leaked GPU handles on release.
 Extraction visits the borrowed ECS sound ring and reuses the event batch,

@@ -27,16 +27,6 @@ fn collect(mut p:mycelium.host.Project,cache:mycelium.client_dev.LiveAssetCache,
     }
 }
 
-fn hover(mut s:mycelium.client_dev.DevSession,n:mycelium.host.NativeGpu,mut staging:Readback)
-    needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
-    if s.director.mode == .Playing || s.session.bridge.diagnostic_target(0,.SourceId).is_none() { return }
-    let camera = s.director.camera.clone()
-    let pixels = s.take_pick_buffer()
-    staging.hover(n,s.session.bridge,camera,mut pixels)?
-    let request = mycelium.director.ViewRequest {camera,width:s.session.size[0],height:s.session.size[1],director:true}
-    s.picking = .Some(mycelium.director.Observation {request,frame:move pixels})
-}
-
 fn poll_network<G:Game>(mut peer:mycelium.host.Network,mut session:mycelium.client.Session,mut loader:mycelium.loader.LogicLoader,
     mut outgoing:Vec<mycelium.protocol.GameMessage>,game:G)
     -> bool needs { std.sys.Clock,mycelium.loader.Native } fails { std.sys.IoError } {
@@ -66,14 +56,22 @@ fn drive<G:Game>(mut dev:mycelium.client_dev.DevSession,mut n:mycelium.host.Nati
     poll:(mut mycelium.client_dev.DevSession) -> Result<bool,std.sys.IoError>)
     needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Stdio,mycelium.loader.Native,
         sgl.host.Native,sgl.gpu.Driver,sgl.audio.Driver,sgl.input.Driver } fails { std.sys.IoError } {
-    let staging = Readback.new()
-    defer staging.release()
+    let hover_ring = mycelium.render.gpu.HoverRing.new()
+    defer hover_ring.release()
     let still = Capture.new()
     defer still.release()
     let network = !o.connect.is_empty()
     let hz = if network { dev.session.sim.world.tick_hz() } else { 60u32 }
     let steps = 0u64
     while !dev.shutdown && (steps < (o.ticks ?? std.u64.MAX) || (steps > 0 && !network && dev.session.is_loading())) {
+        // Drain the previous submission after pacing, before input can act on it.
+        if !o.headless && hover_ring.has_submitted() {
+            if n.window_view() is .Some(w) {
+                if hover_ring.drain_latest(dev.hover_epoch(),{ buf,mut dst => w.read_buffer(buf,dst.len(),mut dst) }) is .Some(sample) {
+                    dev.apply_hover_sample(sample)
+                }
+            } else { hover_ring.invalidate_before(std.u64.MAX) }
+        }
         let before = dev.session.sim.world.tick()
         let advanced = match poll(mut dev) { .Ok(value) => value, .Err(e) => fail e }
         let active = n.begin(mut dev.session,network)?
@@ -84,12 +82,17 @@ fn drive<G:Game>(mut dev:mycelium.client_dev.DevSession,mut n:mycelium.host.Nati
         },network,{ i,ctx,_,mut out => Game.generate(game,i,ctx,mut out); true },
             { frame,r,assets,mut pixels => capture(mut still,assets,frame,r,mut pixels) })
         if dev.shutdown || dev.director.mode != .Playing || dev.director.locked { dev.session.input.capture(false) }
+        if !o.headless && result is .Ok(.Rendered) && dev.hover_request() is .Some(req) {
+            if !hover_ring.encode(n.context.device,active.frame.encoder,dev.session.bridge,req) {
+                dev.cancel_hover_request()
+            }
+        }
         let submitted = display(mut n,move active,mut dev.session,mut dev.hud,result is .Ok(.Rendered),result is .Ok(.LoadingGate))
+        hover_ring.settle(submitted && result is .Ok(.Rendered))
         if result is .Ok(.LoadingGate) && !submitted { fail std.sys.io(.Invalid,"loading display") }
         if result is .Err(e) { fail std.sys.io(.Invalid,e.message) }
         if result is .Ok(.Rendered) {
             if !dev.settle_frame(submitted) || !submitted { fail std.sys.io(.Invalid,"GPU submission") }
-            if !o.headless { hover(mut dev,n,mut staging)? }
         }
         service_clipboard(mut dev)
         dev.session.pump_audio(dt)
@@ -153,7 +156,7 @@ fn start<G:Game + std.Shareable + std.Copy>(manifest:mycelium.api.ModuleManifest
                 width: o.width, height: o.height, connect: o.connect.clone(), name: o.name.clone(),
             }
             let replica = game
-            mycelium.host.with_server(o,project.config,{ mut peer =>
+            mycelium.host.with_server(o,{ mut peer =>
                 try drive(mut dev,mut n,game,client_opts,{ mut live =>
                     let start = live.outgoing.len()
                     let result = try poll_network(mut peer,mut live.session,mut live.loader,mut live.outgoing,replica)

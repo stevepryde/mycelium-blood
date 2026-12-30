@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+fn DevSession.invalidate_hover(mut s:DevSession) {
+    s.hover_epoch += 1
+    s.scene_serial += 1
+    s.hover_cache = .None
+    s.hover_sent = .None
+    s.hover_inflight = false
+    s.director.hover = .None
+    s.director.hover_source = .None
+}
+pub fn DevSession.hover_epoch(s:DevSession) -> u64 { s.hover_epoch }
+priv fn DevSession.pixel(s:DevSession,x:f32,y:f32) -> Option<(u32,u32)> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 ||
+        x >= s.session.size[0].to_f32() || y >= s.session.size[1].to_f32() { return .None }
+    .Some((x.to_u32(),y.to_u32()))
+}
+priv fn DevSession.can_hover(s:DevSession) -> bool {
+    !s.pointer_held && !s.scrubbing && !s.director.flight.look && !s.hud.over
+}
+pub fn DevSession.hover_request(mut s:DevSession) -> Option<mycelium.render.gpu.HoverRequest> {
+    if !s.interactive || s.shutdown || s.director.mode == .Playing || s.session.is_loading() ||
+        !s.can_hover() || s.director.editor.compare { return .None }
+    let status = s.session.status()
+    if !status.focused || status.occluded { return .None }
+    let (x,y) = s.pixel(s.director.cursor.x,s.director.cursor.y)?
+    let key = (s.hover_epoch,s.scene_serial,x,y)
+    if s.hover_sent == .Some(key) { return .None }
+    s.hover_sent = .Some(key)
+    s.hover_inflight = true
+    .Some(mycelium.render.gpu.HoverRequest {epoch:s.hover_epoch,scene_serial:s.scene_serial,x,y,
+        camera:s.director.camera.clone(),chunk_size:s.session.sim.world.chunk_size()})
+}
+pub fn DevSession.cancel_hover_request(mut s:DevSession) {
+    if s.hover_inflight {
+        s.hover_sent = .None
+        s.hover_inflight = false
+    }
+}
+pub fn DevSession.apply_hover_sample(mut s:DevSession,sample:mycelium.render.gpu.HoverSample) {
+    if sample.epoch != s.hover_epoch || sample.scene_serial != s.scene_serial ||
+        s.director.mode == .Playing || s.session.is_loading() { return }
+    s.hover_cache = .Some(sample)
+    if s.can_hover() && s.pixel(s.director.cursor.x,s.director.cursor.y) == .Some((sample.x,sample.y)) {
+        s.director.hover = sample.hit
+        s.director.hover_source = sample.source
+    }
+}
+fn DevSession.update_hover(mut s:DevSession,x:f32,y:f32) {
+    s.director.hover = .None
+    s.director.hover_source = .None
+    let .Some((px,py)) = s.pixel(x,y) else { return }
+    if s.hover_cache is .Some(sample) && sample.epoch == s.hover_epoch &&
+        sample.scene_serial == s.scene_serial && sample.x == px && sample.y == py {
+        s.director.hover = sample.hit
+        s.director.hover_source = sample.source
+        return
+    }
+    // New pixels get an immediate physics hit until the matching GPU read arrives.
+    let hit = if s.preview is .Some(p) { mycelium.director.pick_ray(p.simulation(),s.director.camera,s.session.size,x,y) }
+        else { mycelium.director.pick_ray(s.session.sim,s.director.camera,s.session.size,x,y) }
+    s.director.hover = hit
+    if hit is .Some(h) && h.entity is .Some(id) && s.session.bridge.instance(id) is .Some(instance) {
+        s.director.hover_source = .Some(mycelium.render.gpu.Pick {instance:.Some(instance),entity:h.entity,lineage:h.lineage})
+    }
+}

@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render.gpu
+
+pub const HOVER_RING_SLOTS: u64 = 3
+pub const HOVER_ROW_PITCH: u32 = 256         // WebGPU COPY_BYTES_PER_ROW_ALIGNMENT & D3D12 row pitch alignment
+pub const HOVER_ID_OFFSET: u64 = 0           // 1x1 Rg32Uint (8 B); object slot + 1 in bytes 0..4
+pub const HOVER_NORMAL_OFFSET: u64 = 512     // 1x1 Rgba16Float (8 B); packed octahedral rg in bytes 512..516 (512-B D3D12 placement aligned)
+pub const HOVER_DEPTH_OFFSET: u64 = 1024     // 1x u32 Depth32Float bits via copy_buffer (4 B in bytes 1024..1028)
+pub const HOVER_READ_BYTES: u64 = 1028       // Exact prefix read back to CPU stack [u8; 1028]
+pub const HOVER_SLOT_BYTES: u64 = 1536       // Fixed 3 * 512 B per-slot MAP_READ | COPY_DST buffer (never resized on window resize)
+
+@derive(Copy, Eq)
+pub enum HoverSlotState { Free, Encoded, Submitted }
+
+pub struct HoverRequest {
+    pub epoch: u64,
+    pub scene_serial: u64,
+    pub x: u32,
+    pub y: u32,
+    pub camera: Camera3d,
+    pub chunk_size: f32,
+}
+
+@derive(Copy)
+pub struct HoverSample {
+    pub epoch: u64,
+    pub scene_serial: u64,
+    pub x: u32,
+    pub y: u32,
+    pub hit: Option<PickHit>,
+    pub source: Option<Pick>,
+}
+
+struct HoverSlot {
+    buffer: u64 = 0,
+    state: HoverSlotState = .Free,
+    sequence: u64 = 0,
+    epoch: u64 = 0,
+    scene_serial: u64 = 0,
+    x: u32 = 0,
+    y: u32 = 0,
+    size: [u32; 2] = [0, 0],
+    camera: Camera3d = Camera3d {},
+    origin: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
+    chunk_size: f32 = 32.0,
+    sources: Sources = Sources.new(),
+}
+
+pub linear struct HoverRing {
+    priv device: u64 = 0,
+    priv depth_plane: u64 = 0,
+    priv depth_capacity: u64 = 0,
+    priv next_sequence: u64 = 0,
+    priv cursor: u64 = 0,
+    priv slots: [HoverSlot; 3] = [HoverSlot {}, HoverSlot {}, HoverSlot {}],
+    priv scratch: PickScratch = PickScratch.single_pixel(),
+}
+
+pub fn HoverRing.new() -> HoverRing { HoverRing {} }
+priv fn HoverRing.clear_buffers(mut r:HoverRing) needs { sgl.gpu.Driver } {
+    if r.depth_plane != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,r.depth_plane) }
+    r.depth_plane = 0
+    r.depth_capacity = 0
+    for slot in mut r.slots {
+        if slot.buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,slot.buffer) }
+        slot.buffer = 0
+        slot.state = .Free
+    }
+}
+pub fn HoverRing.release(move r:HoverRing) needs { sgl.gpu.Driver } {
+    r.clear_buffers()
+    let HoverRing {..} = move r
+}
+pub fn HoverRing.has_submitted(r:HoverRing) -> bool {
+    for slot in r.slots { if slot.state == .Submitted { return true } }
+    false
+}
+pub fn HoverRing.invalidate_before(mut r:HoverRing,min_epoch:u64) {
+    for slot in mut r.slots {
+        if slot.state == .Submitted && slot.epoch < min_epoch { slot.state = .Free }
+    }
+}
+priv fn HoverRing.available(r:HoverRing) -> Option<u64> {
+    let oldest:Option<u64> = .None
+    for offset in 0..HOVER_RING_SLOTS {
+        let i = (r.cursor+offset)%HOVER_RING_SLOTS
+        if r.slots[i].state == .Free { return .Some(i) }
+        if r.slots[i].state != .Submitted { continue }
+        if oldest is .Some(j) && r.slots[i].sequence >= r.slots[j].sequence { continue }
+        oldest = .Some(i)
+    }
+    oldest
+}
+pub fn HoverRing.encode(mut r:HoverRing,device:u64,encoder:u64,b:RenderBridge,req:HoverRequest) -> bool needs { sgl.gpu.Driver } {
+    if device == 0 || encoder == 0 || !req.chunk_size.is_finite() || req.chunk_size <= 0.0 { return false }
+    let src = b.diagnostic_target(.SourceId) ?? return false
+    let normal = b.diagnostic_target(.Normal) ?? return false
+    let depth = b.diagnostic_target(.Depth) ?? return false
+    if src.texture == 0 || normal.texture == 0 || depth.texture == 0 ||
+        src.format != .Rg32Uint || normal.format != .Rgba16Float || depth.format != .Depth32Float ||
+        src.size != normal.size || src.size != depth.size || req.x >= src.size[0] || req.y >= src.size[1] { return false }
+    let pitch = sgl.r3d.row_pitch(depth.size[0],.Depth32Float) ?? return false
+    let needed = pitch.to_u64()*depth.size[1].to_u64()
+    let i = r.available() ?? return false
+    if r.device != 0 && r.device != device { r.clear_buffers() }
+    r.device = device
+    if needed > r.depth_capacity {
+        let plane = sgl.gpu.Driver.buffer(device,needed,sgl.gpu.BUF_COPY_SRC | sgl.gpu.BUF_COPY_DST)
+        if plane == 0 { return false }
+        if r.depth_plane != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,r.depth_plane) }
+        r.depth_plane = plane
+        r.depth_capacity = needed
+    }
+    if r.slots[i].buffer == 0 {
+        // MAP_READ | COPY_DST, as in sgl.r3d.ReadbackRing.
+        r.slots[i].buffer = sgl.gpu.Driver.buffer(device,HOVER_SLOT_BYTES,9)
+        if r.slots[i].buffer == 0 { return false }
+    }
+    let buf = r.slots[i].buffer
+    sgl.gpu.Driver.copy_texture_to_buffer(encoder,src.texture,0,0,req.x,req.y,1,1,buf,HOVER_ID_OFFSET,HOVER_ROW_PITCH,1)
+    sgl.gpu.Driver.copy_texture_to_buffer(encoder,normal.texture,0,0,req.x,req.y,1,1,buf,HOVER_NORMAL_OFFSET,HOVER_ROW_PITCH,1)
+    // D3D12 and WebGPU require the whole depth subresource. Only one word leaves the device.
+    sgl.gpu.Driver.copy_texture_to_buffer(encoder,depth.texture,0,0,0,0,depth.size[0],depth.size[1],r.depth_plane,0,pitch,depth.size[1])
+    sgl.gpu.Driver.copy_buffer(encoder,r.depth_plane,req.y.to_u64()*pitch.to_u64()+4*req.x.to_u64(),buf,HOVER_DEPTH_OFFSET,4)
+    r.next_sequence += 1
+    r.cursor = (i+1)%HOVER_RING_SLOTS
+    b.snapshot_sources(mut r.slots[i].sources)
+    r.slots[i].sequence = r.next_sequence
+    r.slots[i].state = .Encoded
+    r.slots[i].epoch = req.epoch
+    r.slots[i].scene_serial = req.scene_serial
+    r.slots[i].x = req.x
+    r.slots[i].y = req.y
+    r.slots[i].size = src.size
+    r.slots[i].camera = req.camera.clone()
+    r.slots[i].origin = b.render_origin_chunk
+    r.slots[i].chunk_size = req.chunk_size
+    true
+}
+pub fn HoverRing.settle(mut r:HoverRing,submitted:bool) {
+    for slot in mut r.slots {
+        if slot.state == .Encoded { slot.state = if submitted { .Submitted } else { .Free } }
+    }
+}
+pub fn HoverRing.drain_latest(mut r:HoverRing,min_epoch:u64,read_fn:(u64,mut [u8]) -> bool) -> Option<HoverSample> {
+    r.invalidate_before(min_epoch)
+    let latest:Option<u64> = .None
+    for i in 0..HOVER_RING_SLOTS {
+        if r.slots[i].state != .Submitted { continue }
+        r.slots[i].state = .Free
+        if latest is .Some(j) && r.slots[i].sequence < r.slots[j].sequence { continue }
+        latest = .Some(i)
+    }
+    let i = latest?
+    let raw = [0u8;1028]
+    if !read_fn(r.slots[i].buffer,mut raw[..HOVER_READ_BYTES]) { return .None }
+    let slot = r.slots[i]
+    let pair = unproject_pick_sample(slot.x,slot.y,slot.size,std.bytes.load_u32_le(raw,HOVER_ID_OFFSET),
+        std.bytes.load_u32_le(raw,HOVER_DEPTH_OFFSET),.Some(std.bytes.load_u32_le(raw,HOVER_NORMAL_OFFSET)),
+        slot.camera,slot.origin,slot.chunk_size,slot.sources,mut r.scratch)
+    let sample = HoverSample {epoch:slot.epoch,scene_serial:slot.scene_serial,x:slot.x,y:slot.y,hit:.None,source:.None}
+    if pair is .Some((hit,source)) { sample.hit = .Some(hit); sample.source = .Some(source) }
+    .Some(sample)
+}

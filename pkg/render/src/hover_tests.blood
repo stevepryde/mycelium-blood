@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
-test "Director hover follows replaced instances without leaking into the agent view" {
+test "Director hover follows replaced instances" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
         let b = test_bridge()?
@@ -10,31 +10,29 @@ test "Director hover follows replaced instances without leaking into the agent v
         let frame = test_frame()
         frame.director = .Some(Camera3d {})
         let assets = mycelium.render.AssetSource.new()
-        let agents = [AgentView {camera:Camera3d {},target:sgl.r3d.ViewTarget {view_id:52,size:[64;2],format:.Rgba8Unorm}}]
-        b.prepare(f,assets,[],frame,agents)?
+        b.prepare(f,assets,[],frame)?
         let .Some(hit) = b.pick(1) else { fail sgl.r3d.SceneError.UnknownInstance }
         frame.hover = .Some(hit)
-        b.render_frame(f,assets,[],frame,agents)?
+        b.render_frame(f,assets,[],frame)?
         assert b.finish_frame()
         f.actors[0].mobility = .Moving
-        b.prepare(f,assets,[],frame,agents)?
+        b.prepare(f,assets,[],frame)?
         let .Some(current) = b.instance(f.actors[0].id) else { fail sgl.r3d.SceneError.UnknownInstance }
         let .Some(outline) = b.views[0].input.outline else { fail sgl.r3d.SceneError.UnknownSelection }
         assert hit.instance is .Some(previous) && current != previous
-        assert b.views[1].input.outline.is_none()
         // Browser Select starts on the game camera, before a free flight.
         frame.director = .None
         frame.picking = true
-        b.prepare(f,assets,[],frame,agents)?
+        b.prepare(f,assets,[],frame)?
         let .Some(selected) = b.views[0].input.outline else { fail sgl.r3d.SceneError.UnknownSelection }
-        assert selected.selection == outline.selection && b.views[1].input.outline.is_none()
+        assert selected.selection == outline.selection
         f.actors.clear()
-        b.prepare(f,assets,[],frame,agents)?
+        b.prepare(f,assets,[],frame)?
         assert b.views[0].input.outline.is_none()
     }
 }
 
-test "half-resolution gameplay keeps picking and independent agent diagnostics on their output grids" {
+test "half-resolution gameplay keeps picking on the output grid" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
         let b = test_bridge()?
@@ -44,20 +42,143 @@ test "half-resolution gameplay keeps picking and independent agent diagnostics o
         let assets = mycelium.render.AssetSource.new()
         let frame = test_frame()
         frame.target.size = [128,96]
-        let agents = [AgentView {camera:Camera3d {},target:sgl.r3d.ViewTarget {view_id:52,size:[80,60],format:.Rgba8Unorm}}]
         for picking in [false,true] {
             frame.picking = picking
-            b.prepare(f,assets,[],frame,agents)?
+            b.prepare(f,assets,[],frame)?
             b.render_prepared(f,frame)?
             assert b.finish_frame()
             if picking {
-                assert b.diagnostic_target(0,.SourceId) is .Some(ids) && ids.size == [128,96]
+                assert b.diagnostic_target(.SourceId) is .Some(ids) && ids.size == [128,96]
             } else {
-                assert b.diagnostic_target(0,.Depth) is .Some(depth) && depth.size == [64,48]
+                assert b.diagnostic_target(.Depth) is .Some(depth) && depth.size == [64,48]
             }
-            assert b.diagnostic_target(1,.SourceId) is .Some(agent) && agent.size == [80,60]
         }
-        agents[0].target.view_id = 0
-        assert (try b.prepare(f,assets,[],frame,agents)) is .Err(.InvalidFrame)
+        frame.target.view_id = 0
+        assert (try b.prepare(f,assets,[],frame)) is .Err(.InvalidFrame)
+    }
+}
+
+priv fn hover_pixel(mut dst:[u8],near:f32) -> bool {
+    if dst.len() != 1028 { return false }
+    std.bytes.store_u32_le_slice(mut dst,0,1)
+    std.bytes.store_u32_le_slice(mut dst,512,0x3c000000)
+    std.bytes.store_u32_le_slice(mut dst,1024,(near/3.0).to_bits())
+    true
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hover_cycles(mut ring:HoverRing,b:RenderBridge,req:HoverRequest) needs { sgl.gpu.Driver } {
+    for _ in 0..20 {
+        assert ring.encode(1,1,b,req)
+        ring.settle(true)
+        let sample = ring.drain_latest(1,{ _,mut dst => hover_pixel(mut dst,req.camera.lens.near) })
+        assert sample is .Some(s) && s.hit.is_some()
+    }
+}
+
+test "hover stages one texel per channel, retains three independent slots and reuses the depth plane after resize" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        errdefer b.release()
+        let ring = HoverRing.new()
+        errdefer ring.release()
+        let f = populated(mut b)?
+        let assets = mycelium.render.AssetSource.new()
+        let frame = test_frame()
+        frame.picking = true
+        frame.target.size = [73,61]
+        let req = HoverRequest {epoch:1,scene_serial:1,x:13,y:17,camera:f.primary.clone(),chunk_size:32.0}
+        let buffers = [0u64;3]
+        let plane = 0u64
+        for i in 0..3 {
+            b.render_frame(f,assets,[],frame)?
+            let first = sgl.gpu_mock.Record.copies()
+            req.scene_serial = i+1
+            assert ring.encode(1,frame.encoder,b,req)
+            assert sgl.gpu_mock.Record.copies() == first+4
+            let row = sgl.gpu_mock.CopyRegion {}
+            for j in 0..2 {
+                sgl.gpu_mock.Record.copy_region(first+j.to_u32(),mut row)
+                let kind:sgl.r3d.DiagnosticTarget = if j == 0 { .SourceId } else { .Normal }
+                assert b.diagnostic_target(kind) is .Some(t) && row.src == t.texture
+                assert row.w == 1 && row.h == 1 && row.x == 13 && row.y == 17 && row.pitch == 256 && row.rows == 1
+                if j == 0 { buffers[i] = row.dst }
+                assert row.dst_offset == j*512 && row.dst == buffers[i] && row.dst != 0
+            }
+            for j in 0..i { assert buffers[j] != buffers[i] }
+            sgl.gpu_mock.Record.copy_region(first+2,mut row)
+            assert b.diagnostic_target(.Depth) is .Some(t) && row.src == t.texture
+            if i == 0 { plane = row.dst }
+            assert plane != 0 && row.dst == plane && row.x == 0 && row.y == 0 && row.w == 73 && row.h == 61
+            assert row.pitch == 512 && row.rows == 61 && row.dst_offset == 0
+            sgl.gpu_mock.Record.copy_region(first+3,mut row)
+            assert row.src == plane && row.src_offset == 8756 && row.dst == buffers[i] && row.dst_offset == 1024 && row.size == 4
+            assert b.finish_frame()
+            ring.settle(true)
+        }
+        assert sgl.gpu_mock.Record.buffers(1536) == 3
+        let reads = 0u64
+        let latest = ring.drain_latest(1,{ buf,mut dst => reads += 1; buf == buffers[2] && hover_pixel(mut dst,0.1) })
+        assert reads == 1 && latest is .Some(s) && s.scene_serial == 3 && s.hit is .Some(h) && h.normal == math.Vec3.Y
+        assert !ring.has_submitted()
+        for size in [[37u32,31],[73,61]] {
+            frame.target.size = size
+            b.render_frame(f,assets,[],frame)?
+            let gpu = sgl.gpu_mock.Record.resources()
+            let heap = std.perf.heap_allocs()
+            let copies = std.perf.buffer_copies()
+            hover_cycles(mut ring,b,req)
+            assert std.perf.heap_allocs() == heap && std.perf.buffer_copies() == copies
+            assert sgl.gpu_mock.Record.resources() == gpu
+            assert b.finish_frame()
+        }
+        for _ in 0..3 { assert ring.encode(1,1,b,req) }
+        ring.invalidate_before(2)
+        assert !ring.encode(1,1,b,req)
+        ring.settle(false)
+        assert !ring.has_submitted() && ring.encode(1,1,b,req)
+        ring.settle(true)
+        assert ring.drain_latest(2,{ _,_ => reads += 1; true }).is_none() && reads == 1
+        ring.release()
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "a delayed hover uses the submitting camera, origin and source after scene slot reuse" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let ring = HoverRing.new()
+        defer ring.release()
+        let f = populated(mut b)?
+        let old = f.actors[0].id
+        let next = f.actors[1].id
+        f.actors.truncate(1)
+        let assets = mycelium.render.AssetSource.new()
+        let frame = test_frame()
+        frame.picking = true
+        frame.target.size = [65,65]
+        f.primary.pose.chunk = mycelium.schema.ChunkCoord.new(100,0,-50)
+        f.primary.pose.local.position = math.Vec3.new(4.0,5.0,8.0)
+        f.actors[0].pose.chunk = f.primary.pose.chunk
+        b.render_frame(f,assets,[],frame)?
+        let req = HoverRequest {epoch:7,scene_serial:2,x:32,y:32,camera:f.primary.clone(),chunk_size:32.0}
+        assert ring.encode(1,1,b,req) && b.finish_frame()
+        ring.settle(true)
+        f.primary.pose.chunk.x = 105
+        f.primary.pose.local.position.x = 12.0
+        f.actors[0].id = next
+        f.actors[0].pose.chunk = f.primary.pose.chunk
+        b.render_frame(f,assets,[],frame)?
+        assert b.finish_frame() && b.render_origin_chunk.x == 105 && b.pick(1) is .Some(p) && p.entity == .Some(next)
+        let result = ring.drain_latest(7,{ _,mut dst => hover_pixel(mut dst,0.1) })
+        let .Some(sample) = result else { assert false; return }
+        assert sample.source is .Some(p) && p.entity == .Some(old)
+        let .Some(hit) = sample.hit else { assert false; return }
+        assert hit.entity == .Some(old) && hit.world_pos.chunk == mycelium.schema.ChunkCoord.new(100,0,-50)
+        assert hit.world_pos.local.sub(math.Vec3.new(4.0,5.0,5.0)).length() < 0.0001
     }
 }

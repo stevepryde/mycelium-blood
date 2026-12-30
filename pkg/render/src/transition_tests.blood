@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
-test "BGRA compositing preserves primary history, HDR parameters persist and AgentView cuts settle once" {
+test "BGRA compositing preserves primary history, HDR parameters persist and ECS cuts settle once" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
         let settings = mycelium.api.GraphicsSettings3d {preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:.Off}
@@ -13,31 +13,24 @@ test "BGRA compositing preserves primary history, HDR parameters persist and Age
         b.load_effect(a,key)?
         let frame = test_frame()
         frame.target.format = .Bgra8Unorm
-        let agents = Vec.new<AgentView>()
-        agents.push(AgentView {camera:Camera3d {},target:sgl.r3d.ViewTarget {view_id:52,size:[64;2],format:.Rgba8Unorm}})
-        agents[0].camera.lens.camera_cut = true
         let f = Presentation {}
-        b.render_frame(f,a,[],frame,agents)?
-        assert b.views[1].input.camera_cut && b.discard_frame()
-        b.render_frame(f,a,[],frame,agents)?
-        assert b.views[1].input.camera_cut && b.finish_frame()
+        f.primary.lens.camera_cut = true
+        b.render_frame(f,a,[],frame)?
+        assert b.views[0].input.camera_cut && b.discard_frame()
+        b.render_frame(f,a,[],frame)?
+        assert b.views[0].input.camera_cut && b.finish_frame()
         let sprite = Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {}}
         f.sprites.push(sprite)
-        b.render_frame(f,a,[],frame,agents)?
-        assert b.views[0].view.stats().history_valid && !b.views[1].input.camera_cut && b.finish_frame()
-        agents[0].target.format = .Bgra8Unorm
-        agents[0].target.view_id = 53
+        b.render_frame(f,a,[],frame)?
+        assert b.views[0].view.stats().history_valid && !b.views[0].input.camera_cut && b.finish_frame()
         f.sprites.clear()
-        b.render_frame(f,a,[],frame,agents)?
-        assert !b.views[1].input.camera_cut && b.views[1].view.stats().history_valid && b.finish_frame()
-        agents[0].target.view_id = 54
-        b.render_frame(f,a,[],frame,agents)?
-        assert b.views[1].input.camera_cut && !b.views[1].view.stats().history_valid && b.finish_frame()
+        b.render_frame(f,a,[],frame)?
+        assert !b.views[0].input.camera_cut && b.views[0].view.stats().history_valid && b.finish_frame()
         for i in 0..12 {
             if i%2 == 0 { f.sprites.push(sprite) } else { f.sprites.clear() }
             let heap = std.perf.heap_allocs()
             let gpu = sgl.gpu_mock.Record.resources()
-            b.render_frame(f,a,[],frame,agents)?
+            b.render_frame(f,a,[],frame)?
             assert b.finish_frame()
             if i >= 8 {
                 assert sgl.gpu_mock.Record.resources() == gpu
@@ -58,14 +51,14 @@ test "lights and live probes restore exact chunk-local coordinates after a dista
         let p = math.Vec3.new(0.123,0.0,0.123)
         f.lights[0].pose.local.position = p
         let probe = b.add_probe(LiveSpecularProbe3d {position:mycelium.api.WorldPos3d {local:p},half_extent:math.Vec3.ONE,face_size:64},32.0)?
-        b.prepare(f,a,[],test_frame(),[])?
+        b.prepare(f,a,[],test_frame())?
         let .Some(lamp) = b.lights[slot(f.lights[0].id)] else { assert false; return }
         let id = lamp.id
         f.primary.pose.chunk = mycelium.schema.ChunkCoord.new(30000,0,-25000)
-        b.prepare(f,a,[],test_frame(),[])?
+        b.prepare(f,a,[],test_frame())?
         assert b.scene.light(id)?.position.x < -900000.0 && b.scene.live_specular_probe(probe)?.center.z > 700000.0
         f.primary.pose.chunk = mycelium.schema.ChunkCoord.ZERO
-        b.prepare(f,a,[],test_frame(),[])?
+        b.prepare(f,a,[],test_frame())?
         assert b.scene.light(id)?.position == p && b.scene.live_specular_probe(probe)?.center == p
     }
 }
@@ -85,11 +78,11 @@ test "a spot cookie shares the upload budget and a failed second light cannot ke
         f.lights[0].light.shape = 1
         f.lights[0].light.cookie = key
         b.budget.max_upload_bytes_per_frame = 0
-        b.render_frame(f,a,[],test_frame(),[])?
+        b.render_frame(f,a,[],test_frame())?
         assert b.finish_frame() && b.status.pending == 1 && b.fx.images.is_empty()
         let bytes = sgl.gpu_mock.Record.upload_bytes()
         b.budget.max_upload_bytes_per_frame = 8400
-        b.prepare(f,a,[],test_frame(),[])?
+        b.prepare(f,a,[],test_frame())?
         let attempt = b.scene.begin_frame()
         b.scene.prepare_frame()?
         assert b.scene.finish_frame(attempt) && sgl.gpu_mock.Record.upload_bytes()-bytes == b.status.upload_bytes
@@ -97,9 +90,9 @@ test "a spot cookie shares the upload budget and a failed second light cannot ke
         let id = lamp.id
         assert b.scene.light(id)?.cookie.is_some() && b.status.upload_bytes == 8400
         f.lights.push(Lamp {id:f.actors[1].id,pose:mycelium.api.WorldTransform3d {},light:mycelium.api.PointSpotLight3d {range:-1.0}})
-        assert (try b.prepare(f,a,[],test_frame(),[])) is .Err(.InvalidLight)
+        assert (try b.prepare(f,a,[],test_frame())) is .Err(.InvalidLight)
         f.lights.clear()
-        b.prepare(f,a,[],test_frame(),[])?
+        b.prepare(f,a,[],test_frame())?
         assert (try b.scene.light(id)) is .Err(.UnknownLight) && b.fx.images.is_empty()
     }
 }
@@ -114,27 +107,32 @@ test "invalid closest geometry cannot consume a one-chunk admission" {
         b.budget.max_chunk_uploads_per_frame = 1
         let f = Presentation {}
         let a = mycelium.render.AssetSource.new()
-        b.prepare(f,a,chunks,test_frame(),[])?
+        b.prepare(f,a,chunks,test_frame())?
         assert b.status.failed_uploads == 1 && b.status.admitted == 1 && b.stream.residents[0].key.chunk.x == 1
-        b.prepare(f,a,chunks,test_frame(),[])?
+        b.prepare(f,a,chunks,test_frame())?
         assert b.status.failed_uploads == 0 && b.status.admitted == 1 && b.stream.residents[1].key.chunk.x == 2
     }
 }
 
-test "an AgentView can cut twice on a frozen tick" {
+test "turntable stills cut at every angle on a frozen tick" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
         sgl.gpu_mock.Record.reset(67108864)
         let b = test_bridge()?
         defer RenderBridge.release(move b)
         let a = mycelium.render.AssetSource.new()
         let f = Presentation {tick:12}
-        let agents = Vec.new<AgentView>()
-        agents.push(AgentView {camera:Camera3d {},target:sgl.r3d.ViewTarget {view_id:52,size:[64;2],format:.Rgba8Unorm}})
-        for cut in [true,false,true] {
-            agents[0].camera.lens.camera_cut = cut
-            b.render_frame(f,a,[],test_frame(),agents)?
-            assert b.views[1].input.camera_cut == cut
-            assert b.finish_frame()
+        let frame = test_frame()
+        frame.picking = true
+        let cameras = turntable_4_cameras(mycelium.api.WorldPos3d {},4.0,0.0,60.0)
+        for cut in [true,false] {
+            frame.camera_cut = cut
+            for camera in cameras {
+                frame.director = .Some(camera.clone())
+                b.render_frame(f,a,[],frame)?
+                assert b.views[0].input.camera_cut == cut
+                assert b.views[0].view.stats().history_valid == !cut
+                assert b.finish_frame()
+            }
         }
     }
 }
@@ -148,15 +146,15 @@ test "a missing cookie during a distant trip cannot leave a stationary lamp roun
         let p = math.Vec3.new(0.123,0.0,0.123)
         f.lights[0].pose.local.position = p
         f.lights[0].light.shape = 1
-        b.prepare(f,a,[],test_frame(),[])?
+        b.prepare(f,a,[],test_frame())?
         let .Some(lamp) = b.lights[slot(f.lights[0].id)] else { assert false; return }
         let id = lamp.id
         f.primary.pose.chunk = mycelium.schema.ChunkCoord.new(30000,0,-25000)
         f.lights[0].light.cookie = mycelium.schema.AssetId {value:444}
-        assert (try b.prepare(f,a,[],test_frame(),[])) is .Err(.MissingImage)
+        assert (try b.prepare(f,a,[],test_frame())) is .Err(.MissingImage)
         f.primary.pose.chunk = mycelium.schema.ChunkCoord.ZERO
         f.lights[0].light.cookie = mycelium.schema.AssetId.NONE
-        b.prepare(f,a,[],test_frame(),[])?
+        b.prepare(f,a,[],test_frame())?
         assert b.scene.light(id)?.position == p
     }
 }
@@ -177,14 +175,14 @@ test "transferring a cached cookie between lights avoids uncharged atlas reuploa
         f.lights[0].light.shape = 1
         f.lights[0].light.cookie = key
         f.lights.push(second)
-        b.render_frame(f,a,[],test_frame(),[])?
+        b.render_frame(f,a,[],test_frame())?
         assert b.finish_frame() && b.fx.images.len() == 1
         let resources = sgl.gpu_mock.Record.resources()
         let uploads = sgl.gpu_mock.Record.uploads()
         b.budget.max_upload_bytes_per_frame = 0
         f.lights[0].light.cookie = mycelium.schema.AssetId.NONE
         f.lights[1].light.cookie = key
-        b.prepare(f,a,[],test_frame(),[])?
+        b.prepare(f,a,[],test_frame())?
         let .Some(recipient) = b.lights[slot(f.lights[1].id)] else { assert false; return }
         assert b.scene.light(recipient.id)?.cookie is .Some(cookie) && cookie.image == b.fx.images[0].id
         assert sgl.gpu_mock.Record.resources() == resources && sgl.gpu_mock.Record.uploads() == uploads
@@ -201,11 +199,11 @@ test "a probe authored far from the initial origin recovers its exact local cent
         let p = mycelium.api.WorldPos3d {chunk:mycelium.schema.ChunkCoord.new(900000,0,0),local:math.Vec3.new(0.123,0.0,0.0)}
         let id = b.add_probe(LiveSpecularProbe3d {position:p,half_extent:math.Vec3.ONE,face_size:64},f.size)?
         f.primary.pose.chunk = p.chunk
-        b.prepare(f,mycelium.render.AssetSource.new(),[],test_frame(),[])?
+        b.prepare(f,mycelium.render.AssetSource.new(),[],test_frame())?
         assert b.scene.live_specular_probe(id)?.center.x == 0.123
         b.remove_probe(id)?
         f.primary.pose.chunk = mycelium.schema.ChunkCoord.ZERO
-        b.prepare(f,mycelium.render.AssetSource.new(),[],test_frame(),[])?
+        b.prepare(f,mycelium.render.AssetSource.new(),[],test_frame())?
     }
 }
 test "failed light admission and deferred cookie uploads respect a zero-byte retry" {
@@ -220,20 +218,20 @@ test "failed light admission and deferred cookie uploads respect a zero-byte ret
         let lamp = Lamp {id:mycelium.schema.EntityId.new(1,1).get()?,pose:mycelium.api.WorldTransform3d {},
             light:mycelium.api.PointSpotLight3d {shape:1,cookie:key,range:-1.0}}
         f.lights.push(lamp)
-        assert (try b.prepare(f,a,[],test_frame(),[])) is .Err(.InvalidLight)
+        assert (try b.prepare(f,a,[],test_frame())) is .Err(.InvalidLight)
         assert b.fx.images.is_empty()
         f.lights[0].light.range = 10.0
         for cached in [false,true] {
             if cached {
                 b.budget.max_upload_bytes_per_frame = 8400
-                b.prepare(f,a,[],test_frame(),[])?
+                b.prepare(f,a,[],test_frame())?
                 assert b.fx.images.len() == 1
-                b.prepare(f,a,[],test_frame(),[])?
+                b.prepare(f,a,[],test_frame())?
                 assert b.status.upload_bytes == 8400 && b.status.pending == 0
             }
             b.budget.max_upload_bytes_per_frame = 0
             let bytes = sgl.gpu_mock.Record.upload_bytes()
-            b.prepare(f,a,[],test_frame(),[])?
+            b.prepare(f,a,[],test_frame())?
             let attempt = b.scene.begin_frame()
             b.scene.prepare_frame()?
             assert b.scene.finish_frame(attempt)
@@ -254,11 +252,11 @@ test "surface transfer and loading overlays follow the swapchain format" {
             frame.target.format = format
             let f = Presentation.new()
             let assets = mycelium.render.AssetSource.new()
-            b.render_frame(f,assets,[],frame,[])?
+            b.render_frame(f,assets,[],frame)?
             assert b.finish_frame()
             assert b.views[0].output is .External(output) && output.encodes_srgb == !format.is_srgb()
             frame.loading_gate = true
-            b.prepare(f,assets,[],frame,[])?
+            b.prepare(f,assets,[],frame)?
             b.draw_loading(2,frame.target,1,false)?
             let draw = sgl.gpu_mock.Draw {}
             sgl.gpu_mock.Record.draw(sgl.gpu_mock.Record.passes()-1,0,mut draw)
@@ -280,7 +278,7 @@ test "a timed clip releases its query before a still reuses the capture bridge" 
         frame.director = .Some(Camera3d {})
         for clip in [true,false] {
             frame.picking = !clip
-            b.prepare(scene,assets,[],frame,[])?
+            b.prepare(scene,assets,[],frame)?
             let count = b.render_capture(scene,frame,if clip { 7u64 } else { 0u64 },sgl.r3d.MAX_TIMED_PASSES*2)?
             assert b.finish_frame()
             if clip {
