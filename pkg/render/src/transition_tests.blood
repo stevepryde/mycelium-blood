@@ -241,3 +241,58 @@ test "failed light admission and deferred cookie uploads respect a zero-byte ret
         }
     }
 }
+
+test "surface transfer and loading overlays follow the swapchain format" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        let gpu = sgl.r3d.UploadContext {device:1,queue:2}
+        let formats:[sgl.gpu.TextureFormat;4] = [.Bgra8Unorm,.Rgba8Unorm,.Bgra8UnormSrgb,.Rgba8UnormSrgb]
+        for format in formats {
+            sgl.gpu_mock.Record.reset(67108864)
+            let b = RenderBridge.new(gpu,format,[64;2],mycelium.api.GraphicsSettings3d {})?
+            defer b.release()
+            let frame = test_frame()
+            frame.target.format = format
+            let f = Presentation.new()
+            let assets = mycelium.render.AssetSource.new()
+            b.render_frame(f,assets,[],frame,[])?
+            assert b.finish_frame()
+            assert b.views[0].output is .External(output) && output.encodes_srgb == !format.is_srgb()
+            frame.loading_gate = true
+            b.prepare(f,assets,[],frame,[])?
+            b.draw_loading(2,frame.target,1,false)?
+            let draw = sgl.gpu_mock.Draw {}
+            sgl.gpu_mock.Record.draw(sgl.gpu_mock.Record.passes()-1,0,mut draw)
+            assert sgl.gpu_mock.Record.format(draw.pipeline) == format.code()
+            let wrong = sgl.r3d.ViewTarget {view_id:1,size:[64;2],format:if format == .Rgba8Unorm { .Bgra8Unorm } else { .Rgba8Unorm }}
+            assert (try b.draw_loading(3,wrong,1,false)) is .Err(.InvalidFrame)
+        }
+    }
+}
+
+test "a timed clip releases its query before a still reuses the capture bridge" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let scene = Presentation.new()
+        let assets = mycelium.render.AssetSource.new()
+        let frame = test_frame()
+        frame.director = .Some(Camera3d {})
+        for clip in [true,false] {
+            frame.picking = !clip
+            b.prepare(scene,assets,[],frame,[])?
+            let count = b.render_capture(scene,frame,if clip { 7u64 } else { 0u64 },sgl.r3d.MAX_TIMED_PASSES*2)?
+            assert b.finish_frame()
+            if clip {
+                assert count > 0
+                let timing = b.take_timing(sgl.r3d.GpuTiming.new(0,0))
+                assert timing.query == 0
+                let _ = b.take_timing(move timing)
+            } else { assert b.query_count() == 0 }
+        }
+        // A planning encoder cannot render, even if the host already acquired a query.
+        frame.loading_gate = true
+        assert (try b.render_capture(scene,frame,8,sgl.r3d.MAX_TIMED_PASSES*2)) is .Err(.InvalidFrame)
+        assert b.take_timing(sgl.r3d.GpuTiming.new(0,0)).query == 0
+    }
+}
