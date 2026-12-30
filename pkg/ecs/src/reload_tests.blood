@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+test "code reloads widen prefab health and keep new fields inheriting defaults" {
+    let w = World.new(7, 60, .Standalone)
+    defer w.release()
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { components: [health(false)] })?
+    let id = w.resolve_id("health").get()?
+    let a = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let b = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    for e in [a, b] {
+        assert w.insert_raw(e, id, [80u8, 0, 0, 0])
+        assert w.set_authored(e, id, [80u8, 0, 0, 0])
+    }
+    assert w.insert_raw(b, id, [7u8, 0, 0, 0])
+    let snap = w.snapshot()
+    defer snap.release()
+    let original = w.state_digest()
+    let m = mycelium.api.ModuleManifest { components: [health(true)] }
+    m.components[0].default_bytes.put_u64_le(0, 120)
+    let _ = w.apply_module_manifest(m)?
+    let row = [0u8; 16]
+    assert w.read_raw(a, id, mut row) && std.bytes.load_u64_le(row, 0) == 80
+    assert std.bytes.load_u32_le(row, 8) == 25.0f32.to_bits()
+    m.components[0].default_bytes.put_u64_le(0, 150)
+    m.components[0].default_bytes.put_u32_le(8, 40.0f32.to_bits())
+    let _ = w.apply_module_manifest(m)?
+    assert w.read_raw(a, id, mut row) && std.bytes.load_u64_le(row, 0) == 80
+    assert std.bytes.load_u32_le(row, 8) == 40.0f32.to_bits()
+    assert w.read_raw(b, id, mut row) && std.bytes.load_u64_le(row, 0) == 7
+    assert std.bytes.load_u32_le(row, 8) == 40.0f32.to_bits()
+    let _ = w.apply_authored(m, AuthoredBaselineStore {})?
+    assert w.read_raw(a, id, mut row) && std.bytes.load_u64_le(row, 0) == 150
+    w.restore(snap)
+    assert w.state_digest() == original
+    let _ = w.apply_module_manifest(m)?
+    assert w.read_raw(a, id, mut row) && std.bytes.load_u64_le(row, 0) == 80
+}
+
+test "same-layout tuner refresh updates inherited fields and preserves pending edits" {
+    let w = World.new(3, 60, .Standalone)
+    defer w.release()
+    let row = Vec.zeroed_u8(8)
+    row.put_u32_le(0, 5.0f32.to_bits())
+    row.put_u32_le(4, 3.0f32.to_bits())
+    let m = mycelium.api.ModuleManifest { tuners: [mycelium.schema.Descriptor.new("movement", 4, [
+        mycelium.schema.FieldDescriptor.new("speed", .F32, 0),
+        mycelium.schema.FieldDescriptor.new("jump", .F32, 4),
+    ], row.clone())] }
+    let hash = m.tuners[0].slug_hash
+    let _ = w.apply_module_manifest(m)?
+    row.put_u32_le(4, 9.0f32.to_bits())
+    assert w.write_tuner_raw(hash, row)
+    m.tuners[0].default_bytes.put_u32_le(0, 8.0f32.to_bits())
+    let _ = w.apply_module_manifest(m)?
+    let tuners = w.tuners()
+    let live = tuners.read(hash).get()?
+    assert std.bytes.load_u32_le(live, 0) == 8.0f32.to_bits()
+    assert std.bytes.load_u32_le(live, 4) == 9.0f32.to_bits()
+    assert tuners.is_dirty(hash) && std.bytes.eq(tuners.baseline(hash).get()?, m.tuners[0].default_bytes)
+}
+
+test "baseline churn reclaims bytes without losing adjacent generations or components" {
+    let store = AuthoredBaselineStore {}
+    let hp = mycelium.schema.ComponentId { value: 4 }
+    let shield = mycelium.schema.ComponentId { value: 8 }
+    let old = mycelium.schema.EntityId.new(1, 1).get()?
+    let current = mycelium.schema.EntityId.new(1, 2).get()?
+    store.set(old, hp, [47u8])
+    let wide = [23u8; 1024]
+    for _ in 0..100 {
+        store.set(current, hp, wide)
+        store.set(current, shield, [19u8, 31])
+        store.set(current, hp, [81u8])
+        assert std.bytes.eq(store.get(current, shield).get()?, [19u8, 31])
+        assert store.remove(current, hp) && store.remove(current, shield)
+        assert !store.contains(current, hp) && store.get(old, hp).get()?[0] == 47
+    }
+    assert store.bytes.len() < wide.len()
+}
+
+test "recycling an arena drops stale asset paths and retains the first normalized alias" {
+    let w = World.new(1, 60, .Standalone)
+    defer w.release()
+    let _ = w.intern_symbol("./models/fern.glb")
+    let first = w.fork()
+    let _ = first.intern_symbol("models/fern.glb")
+    let _ = first.intern_symbol("models/oak.glb")
+    first.release()
+    let second = w.fork()
+    defer second.release()
+    let _ = second.intern_symbol("models/pine.glb")
+    let first_alias = false
+    second.visit({ v,_ =>
+        first_alias = v.resolve_asset_path(mycelium.schema.AssetId.from_path("models/fern.glb")) == .Some("./models/fern.glb")
+        assert v.resolve_asset_path(mycelium.schema.AssetId.from_path("models/pine.glb")) == .Some("models/pine.glb")
+        assert v.resolve_asset_path(mycelium.schema.AssetId.from_path("models/oak.glb")).is_none()
+    })
+    assert first_alias
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn read_probe(v: SystemView, e: mycelium.schema.EntityId) {
+    assert mycelium.api.LiveSpecularProbe3d.ROWS.get(v, e) is .Some(probe) && probe.face_size == 256
+}
+
+test "typed component reads with a long slug allocate nothing after reload" {
+    let w = World.new(1, 60, .Standalone)
+    defer w.release()
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    w.visit({ v, mut q =>
+        mycelium.api.LiveSpecularProbe3d.ROWS.insert(v, mut q, e, mycelium.api.LiveSpecularProbe3d { face_size: 256 })
+    })
+    let _ = w.apply_module_manifest(mycelium.api.ModuleManifest { components: [health(false)] })?
+    w.visit({ v,_ =>
+        assert v.component_id_hashed("other", mycelium.schema.fnv1a_64("health")).is_none()
+        read_probe(v, e)
+    })
+}

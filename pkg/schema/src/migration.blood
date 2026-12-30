@@ -28,13 +28,47 @@ pub fn can_widen(src: FieldKind, dst: FieldKind) -> bool {
     }
 }
 
+priv fn same_fields_layout(a: [FieldDescriptor], b: [FieldDescriptor]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].offset != b[i].offset || a[i].size != b[i].size ||
+            !a[i].kind.same_layout(b[i].kind) { return false }
+    }
+    true
+}
+
+/// Match layout_hash recursively. Slider metadata never changes a stored row.
+pub fn FieldKind.same_layout(a: FieldKind, b: FieldKind) -> bool {
+    match a {
+        .Array { elem, len, stride } => {
+            let .Array { elem: other, len: n, stride: step } = b else { return false }
+            if elem.is_empty() || other.is_empty() { return elem.is_empty() == other.is_empty() && len == n && stride == step }
+            len == n && stride == step && elem.view().same_layout(other.view())
+        },
+        .Record { slug, size, fields } => {
+            let .Record { slug: name, size: width, fields: other } = b else { return false }
+            slug == name && size == width && same_fields_layout(fields, other)
+        },
+        .Enum { slug, size, variants } => {
+            let .Enum { slug: name, size: width, variants: other } = b else { return false }
+            if slug != name || size != width || variants.len() != other.len() { return false }
+            for i in 0..variants.len() {
+                if variants[i].name != other[i].name || variants[i].discriminant != other[i].discriminant ||
+                    !same_fields_layout(variants[i].fields, other[i].fields) { return false }
+            }
+            true
+        },
+        _ => a == b,
+    }
+}
+
 pub fn MigrationPlan.compute(old: Descriptor, new: Descriptor) -> MigrationPlan {
     let ops = Vec.new<FieldMigrationOp>()
     let notices = Vec.new<str>()
     for f in new.fields {
         if old.field(f.name) is .Some(prev) {
             // Opaque handles such as SliceId migrate only as the same kind, never as integers.
-            if prev.kind == f.kind && prev.size == f.size {
+            if prev.kind.same_layout(f.kind) && prev.size == f.size {
                 ops.push(.CopyExact { old_offset: prev.offset, new_offset: f.offset, size: f.size })
                 continue
             }

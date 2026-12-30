@@ -337,20 +337,15 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
         s.live_seconds += f.dt_seconds
     }
     f.elapsed_seconds = s.material_seconds()
-    let outcome = encode(mut s.session,mut s.loader,mut s.director,mut s.preview,mut s.history_frame,
+    let start = s.outgoing.len()
+    let outcome = encode(mut s.session,mut s.loader,mut s.outgoing,mut s.director,mut s.preview,mut s.history_frame,
         s.events,pad,chunks,f,frame.dt_seconds,network,mut s.interactive,run,generate)?
     if outcome == .LoadingGate || outcome == .Rendered {
         s.report_visuals()
         s.report_shaders()
         s.report_loading()
     }
-    if s.session.sim.faulted {
-        let msg = if s.loader.last_fault() is .Some(fault) { fault.to_owned() }
-            else { mycelium.loader.SystemFault { slug:"simulation",code:0,message:"tick rolled back" } }
-        s.director.error = msg.message.clone()
-        s.outgoing.push(.SystemPanicked { tick:s.session.sim.world.tick(),system_slug:msg.slug,message:msg.message,rolled_back:true })
-        s.session.sim.faulted = false
-    }
+    if !network { s.report_rollback(start) }
     if old_pose != s.director.camera.pose || old_fov != s.director.camera.lens.fov_y_degrees { s.camera_changed = true }
     if s.focus_dirty || s.focus_clips != s.director.clips.len() { s.publish_focus() }
     if outcome == .Rendered {
@@ -361,6 +356,16 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
         s.hud.present(frame.encoder,frame.target)
     }
     outcome
+}
+/// Only a failure without a native trap needs a generic rollback notification.
+pub fn DevSession.report_rollback(mut s:DevSession,start:u64) {
+    if !s.session.sim.faulted { return }
+    s.session.sim.faulted = false
+    for msg in s.outgoing[start..] {
+        if msg is .SystemPanicked { message,.. } { s.director.error = message.clone(); return }
+    }
+    s.director.error = "tick rolled back"
+    s.outgoing.push(.SystemPanicked { tick:s.session.sim.world.tick(),system_slug:"simulation",message:s.director.error.clone(),rolled_back:true })
 }
 pub fn DevSession.settle_frame(mut s: DevSession,submitted: bool) -> bool needs { sgl.gpu.Driver } {
     if !s.pending { return false }
@@ -393,7 +398,7 @@ priv fn present_game(mut session:mycelium.client.Session,loader:mycelium.loader.
         .None,.None,mycelium.client.PresentOptions {recover_visuals:true})?
 }
 
-priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.LogicLoader,mut d: mycelium.director.Director,
+priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.LogicLoader,mut outgoing:Vec<mycelium.protocol.GameMessage>,mut d: mycelium.director.Director,
     mut preview: Option<mycelium.director.HistoryPreview>,mut history: mycelium.render.gpu.Presentation,
     events: [mycelium.client.Event],pad: Option<view sgl.input.Gamepad>,chunks: [mycelium.api.ChunkVisualMesh],
     frame: mycelium.client.Frame,dt:f64,network:bool,mut interactive: bool,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
@@ -406,7 +411,7 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
         if !network {
             let step = try session.advance_frame(frame.dt_seconds,{ i,f,ids,mut v,mut q =>
                 if loader.is_loaded() {
-                    run_loaded_system(mut loader,i,f,ids,mut v,mut q)
+                    if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
                 } else { run(i,f,ids,mut v,mut q) }
             })
             if session.sim.faulted { return .SkippedOccluded }
@@ -421,9 +426,10 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
     if !d.paused && !network && d.mode != .HistoryPreview {
         let result = try session.advance_frame(frame.dt_seconds,{ i,f,ids,mut v,mut q =>
             if loader.is_loaded() {
-                run_loaded_system(mut loader,i,f,ids,mut v,mut q)
+                if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
             } else { run(i,f,ids,mut v,mut q) }
         })
+        if session.sim.faulted { return .SkippedOccluded }
         if result.is_err() { fail error("director tick failed") }
     }
     if session.is_loading() && preview.is_none() {

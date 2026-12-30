@@ -31,6 +31,7 @@ pub struct SystemView {
     priv domain: mycelium.api.SystemDomain = .Authority, priv role: mycelium.api.SimRole,
     priv phase: mycelium.api.SystemPhase, priv system: str = "",
     priv predicted_rng: sgl.core.SplitMix64 = sgl.core.SplitMix64.new(0),
+    priv fault_message: Option<str> = .None,
     priv write_faulted: bool = false, priv wrote_pages: bool = false,
 }
 /// A direct visit has no tick transaction. Restore a snapshot or repair the
@@ -75,6 +76,9 @@ impl mycelium.api.WorldView for SystemView {
         .Some(h.flags)
     }
     fn component_id(w: SystemView, slug: str) -> Option<mycelium.schema.ComponentId> { w.pools.generations.entries[w.state.generation].data.registry.resolve_id(slug) }
+    fn component_id_hashed(w: SystemView, slug: str, hash: u64) -> Option<mycelium.schema.ComponentId> {
+        w.pools.generations.entries[w.state.generation].data.registry.resolve_hashed(slug, hash)
+    }
     fn read_component(w: SystemView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, mut row: [u8]) -> bool {
         let .Some(data) = w.component_row(entity, id) else { return false }
         if data.len() != row.len() { return false }
@@ -347,6 +351,7 @@ pub fn World.step_with_context<C>(mut w: World, mut context: C,
     w.committed.clear()
     w.load_requested = false
     let load_requested = false
+    let fault_message: Option<str> = .None
     let fault: Option<u64> = .None
     {
         let p = checkout(w.host)
@@ -362,6 +367,7 @@ pub fn World.step_with_context<C>(mut w: World, mut context: C,
         for phase in PHASES {
             let failed = w.state.dispatch(mut p, mut w.trace, phase, paused, true, clear_aim, { index, frame, ids, mut v, mut q =>
                 run(context, index, frame, ids, mut v, mut q)
+                if v.fault_message.is_some() { fault_message = v.fault_message.take() }
                 if q.load_requested { load_requested = true }
             })
             if phase == .Physics && !paused && failed.is_none() {
@@ -409,7 +415,10 @@ pub fn World.step_with_context<C>(mut w: World, mut context: C,
         before.references(mut p, false)
         w.rollback = .Some(move before)
     }
-    if fault is .Some(index) { w.fault(index, if index == std.u64.MAX { "physics fault" } else { "invalid component write" }) }
+    if fault is .Some(index) {
+        if fault_message is .Some(message) { w.fault(index, message) }
+        else { w.fault(index, if index == std.u64.MAX { "physics fault" } else { "invalid component write" }) }
+    }
 }
 /// Indexed dispatch for modules with an existing host binding. LogicModule
 /// itself has no host injection operation. Use step_with for owned adapters.

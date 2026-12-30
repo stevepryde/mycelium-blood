@@ -31,12 +31,17 @@ priv fn hash_descriptors(mut h: sgl.core.StateHasher, rows: [mycelium.schema.Des
     }
 }
 
-/// Deterministic digest over a ModuleManifest's component layouts, system
+/// Deterministic digest over a ModuleManifest's header, component layouts, system
 /// phases/domains, events, tuners, intents, procgen stages, and probes so
 /// loaders verify exact layout and domain compatibility against any World in O(1).
 pub fn manifest_digest(m: mycelium.api.ModuleManifest) -> sgl.core.Digest {
     let h = sgl.core.StateHasher.new()
-    h.bytes("mycelium.manifest_bind.v1:")
+    h.bytes("mycelium.manifest_bind.v2:")
+    h.u64(m.header.magic)
+    h.u32(m.header.abi_version)
+    h.u32(m.header.reserved)
+    h.u64(m.header.compiler_version_hash)
+    h.bytes(m.header.engine_api_hash)
     hash_descriptors(mut h, m.components)
     hash_descriptors(mut h, m.events)
     hash_descriptors(mut h, m.tuners)
@@ -51,6 +56,16 @@ pub fn manifest_digest(m: mycelium.api.ModuleManifest) -> sgl.core.Digest {
         for dep in s.before { h.bytes(dep); h.u8(0) }
         h.u64(s.after.len())
         for dep in s.after { h.bytes(dep); h.u8(0) }
+    }
+    h.u64(m.procgen_stages.len())
+    for stage in m.procgen_stages {
+        h.bytes(stage.slug)
+        h.i32(stage.priority)
+    }
+    h.u64(m.probes.len())
+    for probe in m.probes {
+        h.bytes(probe.slug)
+        h.bytes(probe.description)
     }
     h.finish()
 }
@@ -112,7 +127,8 @@ fn prepare(old: Generation, p: Pools, s: State, m: mycelium.api.ModuleManifest) 
     for t in mut u.tuners.rows {
         for previous in p.tuners.entries[s.tuners].data.rows {
             if t.schema.slug != previous.schema.slug { continue }
-            if previous.schema.layout_hash() == t.schema.layout_hash() {
+            if previous.schema.layout_hash() == t.schema.layout_hash() &&
+                std.bytes.eq(previous.schema.default_bytes, t.schema.default_bytes) {
                 t.disk = previous.disk.clone()
                 t.live = previous.live.clone()
             } else {
@@ -127,10 +143,32 @@ fn prepare(old: Generation, p: Pools, s: State, m: mycelium.api.ModuleManifest) 
 }
 fn Upgrade.mark_overrides(mut u: Upgrade, a: AuthoredBaselineStore, b: AuthoredBaselineStore) {
     for s in a.slots {
+        if !s.live { continue }
         let row = a.bytes[s.start..s.start + s.len]
-        if b.get(s.entity, s.id) is .Some(other) && std.bytes.eq(row, other) { continue }
-        u.refresh[s.id.value.to_u64()] = true
+        if b.get(s.key.entity, s.key.id) is .Some(other) && std.bytes.eq(row, other) { continue }
+        u.refresh[s.key.id.value.to_u64()] = true
     }
+}
+
+// On a code reload migrate the prefab against the old and new code defaults
+// first. Then compare live fields against the still-borrowed old prefab.
+fn AuthoredBaselineStore.migrate(mut a: AuthoredBaselineStore, entity: mycelium.schema.EntityId,
+    id: mycelium.schema.ComponentId, plan: mycelium.schema.MigrationPlan, overrides: AuthoredBaselineStore,
+    replace: bool, live: [u8], mut out: [u8], mut scratch: Vec<u8>) {
+    let before = a.get(entity, id)
+    if !replace && before is .Some(authored) {
+        scratch.resize_u8(out.len(), 0)
+        let base = try plan.migrate_row(authored, .None, .None, mut scratch.view_of_mut())
+        assert base.is_ok()
+        let result = try plan.migrate_row(live, before, .Some(scratch.view_of()), mut out)
+        assert result.is_ok()
+        a.set(entity, id, scratch.view_of())
+        return
+    }
+    let after: Option<[u8]> = if replace { overrides.get(entity, id) } else { .None }
+    let result = try plan.migrate_row(live, before, after, mut out)
+    assert result.is_ok()
+    // apply_authored installs the complete replacement store after both passes.
 }
 
 // The schema plan compares individual fields, so damage to one field never
@@ -141,6 +179,7 @@ fn State.refresh_defaults(mut s: State, mut p: Pools, mut u: Upgrade, overrides:
         u.mark_overrides(previous, overrides)
         u.mark_overrides(overrides, previous)
     }
+    let migrated_baseline = Vec.new<u8>()
     for i in 0..u.refresh.len() {
         if !u.refresh[i] || u.plans[i].is_some() || !u.generation.registry.rows[i].active { continue }
         let id = mycelium.schema.ComponentId { value: i.to_u16() }
@@ -148,6 +187,7 @@ fn State.refresh_defaults(mut s: State, mut p: Pools, mut u: Upgrade, overrides:
         let next = u.generation.registry.rows[i].descriptor
         let plan = mycelium.schema.MigrationPlan.compute(old, next)
         let out = Vec.zeroed_u8(next.size)
+        if !replace { s.baseline = detach_baseline(mut p.baselines, s.baseline) }
         for t in mut s.storage.tables {
             let .Some(col) = t.layout.column_index(id) else { continue }
             let c = t.layout.columns[col]
@@ -156,12 +196,10 @@ fn State.refresh_defaults(mut s: State, mut p: Pools, mut u: Upgrade, overrides:
                 for k in 0..n {
                     let page = p.pages.pages[t.pages[j].value.to_u64()]
                     let entity = page.entities[k]
-                    let before = previous.get(entity, id)
-                    let after = if replace { overrides.get(entity, id) } else { before }
                     let at = c.offset + k * c.size
                     let live = page.bytes[at..at+c.size]
-                    let migrated = try plan.migrate_row(live, before, after, mut out.view_of_mut())
-                    assert migrated.is_ok()
+                    p.baselines.entries[s.baseline].data.migrate(entity, id, plan, overrides, replace,
+                        live, mut out.view_of_mut(), mut migrated_baseline)
                     if std.bytes.eq(live, out) { continue }
                     t.write(mut p.pages, Location { page_idx: j.to_u32(), row_idx: k.to_u32() }, col, s.tick, out)
                     u.report.rewritten_rows += 1
@@ -177,7 +215,7 @@ fn Upgrade.affected(u: Upgrade, t: ArchetypeTable) -> bool {
     }
     false
 }
-fn State.rewrite(mut s: State, mut p: Pools, mut u: Upgrade, overrides: AuthoredBaselineStore) {
+fn State.rewrite(mut s: State, mut p: Pools, mut u: Upgrade, overrides: AuthoredBaselineStore, replace: bool) {
     let old = Vec.new<ArchetypeTable>()
     for t in mut s.storage.tables {
         if u.affected(t) {
@@ -186,6 +224,7 @@ fn State.rewrite(mut s: State, mut p: Pools, mut u: Upgrade, overrides: Authored
     }
     if old.is_empty() { return }
     s.baseline = detach_baseline(mut p.baselines, s.baseline)
+    let migrated_baseline = Vec.new<u8>()
     for src in old {
         let ids = Vec.new<mycelium.schema.ComponentId>()
         for c in src.layout.columns {
@@ -210,12 +249,8 @@ fn State.rewrite(mut s: State, mut p: Pools, mut u: Upgrade, overrides: Authored
                     let live = p.pages.pages[source].bytes[start..start + c.size]
                     let pos = out.start(loc)
                     if u.plans[c.id.value.to_u64()] is .Some(plan) {
-                        let before = p.baselines.entries[s.baseline].data.get(entity, c.id)
-                        let after = overrides.get(entity, c.id)
-                        let migrated = try plan.migrate_row(live, before, after, mut bytes[pos..pos + out.size])
-                        assert migrated.is_ok()
-                        let _ = p.baselines.entries[s.baseline].data.remove(entity, c.id)
-                        if after is .Some(row) { p.baselines.entries[s.baseline].data.set(entity, c.id, row) }
+                        p.baselines.entries[s.baseline].data.migrate(entity, c.id, plan, overrides, replace,
+                            live, mut bytes[pos..pos + out.size], mut migrated_baseline)
                     } else {
                         bytes.copy_from_slice(pos, live, 0, c.size)
                     }
@@ -251,15 +286,16 @@ fn World.upgrade(mut w: World, m: mycelium.api.ModuleManifest, overrides: Author
     let p = checkout(w.host)
     defer checkin(w.host, move p)
     for s in overrides.slots {
-        let .Some(h) = w.state.directory.lookup(p.slots, s.entity) else { fail .InvalidDescriptor }
-        if w.state.storage.read(p.pages, h.location, s.id).is_none() { fail .InvalidDescriptor }
-        let .Some(d) = u.generation.registry.descriptor(s.id) else { fail .InvalidDescriptor }
+        if !s.live { continue }
+        let .Some(h) = w.state.directory.lookup(p.slots, s.key.entity) else { fail .InvalidDescriptor }
+        if w.state.storage.read(p.pages, h.location, s.key.id).is_none() { fail .InvalidDescriptor }
+        let .Some(d) = u.generation.registry.descriptor(s.key.id) else { fail .InvalidDescriptor }
         let row = overrides.bytes[s.start..s.start + s.len]
         if (try mycelium.schema.validate_finite_bytes(d, row)).is_err() { fail .InvalidDescriptor }
     }
     w.spatial_sync = .None
     w.state.refresh_defaults(mut p, mut u, overrides, replace)
-    if u.report.changed + u.report.removed > 0 { w.state.rewrite(mut p, mut u, overrides) }
+    if u.report.changed + u.report.removed > 0 { w.state.rewrite(mut p, mut u, overrides, replace) }
     if replace && u.refresh.contains(true) {
         let _ = pool_drop_ref(mut p.baselines, w.state.baseline)
         w.state.baseline = pool_add(mut p.baselines, overrides.clone())

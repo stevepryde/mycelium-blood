@@ -10,6 +10,7 @@ pub const LOCAL_BLOB_BIT: u64 = 0x8000000000000000
 struct HandleTable {
     priv symbols: Vec<str> = [],
     priv names: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    priv assets: Map<mycelium.schema.AssetId, u32> = Map.new<mycelium.schema.AssetId, u32>(),
     priv blobs: Vec<Blob> = [],
 }
 struct Arena {
@@ -38,6 +39,8 @@ fn HandleTable.intern_symbol(mut a: HandleTable, text: str, bit: u32) -> myceliu
     assert a.symbols.len() + 1 < LOCAL_SYMBOL_BIT.to_u64()
     let value = (a.symbols.len() + 1).to_u32() | bit
     a.names.insert(text.clone(), value)
+    // Normalized aliases resolve to the first spelling interned.
+    let _ = a.assets.ensure(mycelium.schema.AssetId.from_path(text), value)
     a.symbols.push(text.clone())
     mycelium.schema.SymbolId { value }
 }
@@ -47,7 +50,13 @@ fn HandleTable.refill(mut dst: HandleTable, src: HandleTable, bit: u32) {
     while common < dst.symbols.len() && common < src.symbols.len() && dst.symbols[common] == src.symbols[common] {
         common += 1
     }
-    for name in dst.symbols[common..] { let _ = dst.names.remove(name) }
+    for name in dst.symbols[common..] {
+        let _ = dst.names.remove(name)
+        let asset = mycelium.schema.AssetId.from_path(name)
+        if dst.assets.lookup(asset) is .Some(value) && (value & ~LOCAL_SYMBOL_BIT).to_u64() > common {
+            let _ = dst.assets.remove(asset)
+        }
+    }
     dst.symbols.truncate(common)
     for name in src.symbols[common..] { let _ = dst.intern_symbol(name, bit) }
     dst.blobs.clear()
@@ -55,13 +64,8 @@ fn HandleTable.refill(mut dst: HandleTable, src: HandleTable, bit: u32) {
 }
 fn Arena.resolve_asset_path(a: Arena, id: mycelium.schema.AssetId) -> Option<view str> from { a } {
     if id.is_none() { return .None }
-    for path in a.authority.symbols {
-        if mycelium.schema.AssetId.from_path(path) == id { return .Some(path) }
-    }
-    for path in a.local.symbols {
-        if mycelium.schema.AssetId.from_path(path) == id { return .Some(path) }
-    }
-    .None
+    let value = a.authority.assets.lookup(id) ?? a.local.assets.lookup(id)?
+    a.resolve_symbol(mycelium.schema.SymbolId { value })
 }
 fn Arena.alloc_blob(mut a: Arena, mut store: PageStore, data: [u8], local: bool) -> mycelium.schema.BlobId {
     if data.is_empty() { return mycelium.schema.BlobId.EMPTY }

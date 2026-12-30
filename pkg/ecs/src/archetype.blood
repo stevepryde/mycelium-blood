@@ -174,59 +174,75 @@ fn ArchetypeStorage.transition(mut a: ArchetypeStorage, mut store: PageStore, re
     loc
 }
 
-@derive(Copy, Eq)
-struct BaselineSlot { entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, start: u64, len: u64 }
+@derive(Copy, Eq, Hash)
+struct BaselineKey { entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId }
+@derive(Copy)
+struct BaselineSlot { key: BaselineKey, start: u64, len: u64, live: bool = true }
 
 pub struct AuthoredBaselineStore {
+    priv index: Map<BaselineKey, u64> = Map.new<BaselineKey, u64>(),
     priv slots: Vec<BaselineSlot> = [],
     priv bytes: Vec<u8> = [],
-}
-priv fn AuthoredBaselineStore.find(a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> Option<u64> {
-    for i in 0..a.slots.len() {
-        let s = a.slots[i]
-        if s.entity == entity && s.id == id { return .Some(i) }
-    }
-    .None
+    priv dead: u64 = 0,
 }
 pub fn AuthoredBaselineStore.contains(a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> bool {
-    a.find(entity, id).is_some()
+    a.index.contains(BaselineKey { entity, id })
 }
 pub fn AuthoredBaselineStore.set(mut a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) {
-    if a.find(entity, id) is .Some(i) {
+    let key = BaselineKey { entity, id }
+    if a.index.lookup(key) is .Some(i) {
         let s = a.slots[i]
         if s.len == row.len() {
             a.bytes.copy_from_slice(s.start, row, 0, row.len())
             return
         }
-        let start = a.bytes.len()
-        for b in row { a.bytes.push(b) }
-        a.slots[i] = BaselineSlot { entity, id, start, len: row.len() }
-        return
+        let _ = a.remove(entity, id)
     }
-    let start = a.bytes.len()
-    for b in row { a.bytes.push(b) }
-    a.slots.push(BaselineSlot { entity, id, start, len: row.len() })
+    a.index.insert(key, a.slots.len())
+    a.slots.push(BaselineSlot { key, start: a.bytes.len(), len: row.len() })
+    a.bytes.push_bytes(row)
 }
 pub fn AuthoredBaselineStore.remove(mut a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> bool {
-    let .Some(i) = a.find(entity, id) else { return false }
-    let last = a.slots.len() - 1
-    if i != last { a.slots[i] = a.slots[last] }
-    let _ = a.slots.try_pop()
+    let .Some(i) = a.index.remove(BaselineKey { entity, id }) else { return false }
+    a.slots[i].live = false
+    a.dead += a.slots[i].len
+    // Slots stay in byte order so both buffers can be packed in place.
+    // Count slot storage too, including zero-width components.
+    let width = std.mem.size_of<BaselineSlot>()
+    if a.dead + (a.slots.len() - a.index.len()) * width > (a.bytes.len() + a.slots.len() * width) / 2 {
+        let pos = 0u64
+        let n = 0u64
+        for j in 0..a.slots.len() {
+            let slot = a.slots[j]
+            if !slot.live { continue }
+            a.bytes.copy_within(pos, slot.start, slot.len)
+            a.slots[n] = BaselineSlot { start: pos, ..slot }
+            let _ = a.index.modify(slot.key, { mut at => at = n })
+            pos += slot.len
+            n += 1
+        }
+        a.slots.truncate(n)
+        a.bytes.truncate(pos)
+        a.dead = 0
+    }
     true
 }
 pub fn AuthoredBaselineStore.get(a: AuthoredBaselineStore, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId) -> Option<[u8]> from { a } {
-    let i = a.find(entity, id)?
+    let i = a.index.lookup(BaselineKey { entity, id })?
     let s = a.slots[i]
     .Some(a.bytes[s.start..s.start + s.len])
 }
 
-// Flat CoW store reuses pooled slot and byte buffers on detach so warmed
-// removal/despawn of authored components performs zero heap allocations.
+// Reuse the pooled buffers and hash table when a shared store is detached.
 fn detach_baseline(mut p: Pool<AuthoredBaselineStore>, i: u64) -> u64 {
     detach_reusing(mut p, i, AuthoredBaselineStore {}, { mut dst, src =>
+        dst.index.clear()
+        dst.index.reserve(src.index.len())
         dst.slots.clear()
-        dst.slots.append_copy(src.slots)
         dst.bytes.clear()
-        dst.bytes.append_copy(src.bytes)
+        dst.dead = 0
+        for slot in src.slots {
+            if slot.live { dst.set(slot.key.entity, slot.key.id, src.bytes[slot.start..slot.start + slot.len]) }
+        }
     })
 }

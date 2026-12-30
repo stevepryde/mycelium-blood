@@ -239,7 +239,7 @@ priv fn live_sequence(mut sim:mycelium.sim.Simulation,d:mycelium.director.Direct
     -> mycelium.director.SequenceReplay needs { mycelium.loader.Native } fails { mycelium.director.Error } {
     if !loader.is_loaded() { return request.record_live_sequence(mut sim,d,run)? }
     request.record_live_sequence(mut sim,d,{ i,f,ctx,mut v,mut q =>
-        if provide { mycelium.world.WorldSpatial(ctx.spatial) } { loaded_step(mut loader,i,f,mut v,mut q) } is .Some(msg) { outgoing.push(move msg) }
+        if run_loaded_system(mut loader,i,f,ctx,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
     })?
 }
 priv fn dispatch(mut tools: mycelium.director.ToolDispatcher,mut sim: mycelium.sim.Simulation,assets:mycelium.render.AssetSource,mut pool: mycelium.director.ForkPool,
@@ -298,10 +298,8 @@ pub fn DevSession.pump(mut s: DevSession,run: (u64,mycelium.api.SystemFrame,myce
 /// Tick, network and replay drivers all use the current simulation's partition.
 pub fn run_loaded_system(mut loader:mycelium.loader.LogicLoader,i:u64,f:mycelium.api.SystemFrame,
     ctx:mycelium.sim.SystemContext,mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer)
-    needs { mycelium.loader.Native } {
-    provide { mycelium.world.WorldSpatial(ctx.spatial) } {
-        if loader.run_system(i,f,mut v,mut q) != .Ok { v.abort_system() }
-    }
+    -> Option<mycelium.protocol.GameMessage> needs { mycelium.loader.Native } {
+    provide { mycelium.world.WorldSpatial(ctx.spatial) } { loaded_step(mut loader,i,f,mut v,mut q) }
 }
 
 priv fn hot_system(ctx:mycelium.sim.SystemContext,shared:std.sync.Mutex<mycelium.loader.LogicLoader>,faults:std.sync.Mutex<Vec<mycelium.protocol.GameMessage>>,i:u64,f:mycelium.api.SystemFrame,
@@ -314,11 +312,14 @@ priv fn hot_system(ctx:mycelium.sim.SystemContext,shared:std.sync.Mutex<mycelium
 }
 priv fn loaded_step(mut active:mycelium.loader.LogicLoader,i:u64,f:mycelium.api.SystemFrame,
     mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) -> Option<mycelium.protocol.GameMessage> needs { mycelium.loader.Native, mycelium.api.Spatial } {
-    if active.run_system(i,f,mut v,mut q) == .Ok { return .None }
-    v.abort_system()
-    if active.last_fault() is .Some(fault) {
-        return .Some(.SystemPanicked { tick:std.u64.saturating_sub(f.tick,1),system_slug:fault.slug.clone(),message:fault.message.clone(),rolled_back:true })
+    let status = active.run_system(i,f,mut v,mut q)
+    if status == .Ok { return .None }
+    if status == .Trapped && active.last_fault() is .Some(fault) {
+        let message = "trap ${fault.code}: ${fault.message}"
+        v.abort_system(message)
+        return .Some(.SystemPanicked { tick:std.u64.saturating_sub(f.tick,1),system_slug:fault.slug.clone(),message,rolled_back:true })
     }
+    v.abort_system()
     .None
 }
 priv fn hot_probe(shared:std.sync.Mutex<mycelium.loader.LogicLoader>,faults:std.sync.Mutex<Vec<mycelium.protocol.GameMessage>>,mut sim:mycelium.sim.Simulation,index:u64,tick:u64)
