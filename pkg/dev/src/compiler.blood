@@ -70,6 +70,7 @@ pub struct SyncResult {
 struct Inputs {
     root: str,
     package: str,
+    environment: Vec<str>,
     previous: Snapshot,
     published_hashes: std.BTreeMap<str,str>,
 }
@@ -79,15 +80,16 @@ pub struct Compiler {
     priv status: std.sync.Mutex<BuildStatus>,
 }
 
-pub fn Compiler.new(root: str, package: str = "game_logic_hot") -> Compiler needs { std.sys.Fs, std.sys.Process } fails { Error } {
+pub fn Compiler.new(root: str, package: str = "game_logic_hot") -> Compiler needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
     let previous = snapshot(root)?
     // The first sync must compile even if the checkout hasn't changed since startup.
     previous.code.clear()
-    let initial = AssetDaemon.ingest_all(root)?
+    let environment = asset_env()
+    let initial = ingest_tree(root,.All,environment)?
     let published_hashes = std.BTreeMap.new<str,str>()
     for a in initial.assets { published_hashes.insert(a.rel_path.clone(),"${a.source_hash}:${a.artifact_hash}") }
     Compiler {
-        inputs: std.sync.Mutex.new(Inputs { root: root.clone(), package: package.clone(), published_hashes, previous }),
+        inputs: std.sync.Mutex.new(Inputs { root: root.clone(), package: package.clone(), environment, published_hashes, previous }),
         status: std.sync.Mutex.new(BuildStatus { asset_diagnostics:initial.diagnostics.clone() }),
     }
 }
@@ -210,8 +212,8 @@ pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys
             c.status.with { mut s =>
                 for d in s.asset_diagnostics { if d.severity == .Error { dirty.push(d.path.clone()) } }
             }
-            let result = if paths.contains("engine.ron") { AssetDaemon.ingest_all(inputs.root)? }
-                else { AssetDaemon.ingest_paths(inputs.root,dirty)? }
+            let result = if paths.contains("engine.ron") { ingest_tree(inputs.root,.All,inputs.environment)? }
+                else { ingest(inputs.root,dirty,.Changed,inputs.environment)? }
             c.status.with { mut s => s.asset_diagnostics = result.diagnostics.clone() }
             paths.retain({ p => asset_kind(p).is_none() && !raw_dependency(p)
                 && !result.assets.any({ a => a.dependencies.contains(p) })
@@ -280,7 +282,7 @@ fn Host.build_web(h:Host,role:str) needs { std.sys.Fs,std.sys.Process } fails { 
     let _ = generate(root)?
     let locked = locked_packages(root)?
     release_graph(root,.Web,locked)?
-    let content = release_content(root,false)?
+    let content = release_content(root,false,h.environment)?
     let env = h.environment.filter({ entry => !entry.starts_with("BLOOD_RT_GUARD=") && !entry.starts_with("BLOOD_CC=") })
     let archive = content.pack(root,.Some(env.clone()))?
     let dir = "$root/.mycelium/web"

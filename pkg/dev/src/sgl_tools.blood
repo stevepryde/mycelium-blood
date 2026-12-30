@@ -15,38 +15,43 @@ fn sgl_source(path:str) -> str {
     move dir
 }
 
-fn sgl_checkout(root:str,env:[str]) -> str needs { std.sys.Fs,std.sys.Process } fails { Error,std.sys.IoError } {
+fn sgl_checkout(root:str,env:[str]) -> str needs { std.sys.Fs } fails { Error,std.sys.IoError } {
+    let found:Option<str> = .None
     for key in ["BLOOD_CC=","SGL_CC=","SGL_BLOOD_DIR="] {
         for item in env {
             if !item.starts_with(key) || item.len() == key.len() { continue }
             let value = item[key.len()..].clone().replace("\\","/")
-            if key == "SGL_BLOOD_DIR=" { return sgl_source(std.sys.Fs.resolve(value)?) }
+            if key == "SGL_BLOOD_DIR=" {
+                found = .Some(sgl_source(std.sys.Fs.resolve(value)?))
+                break
+            }
             if value.ends_with(SGL_DRIVER) {
-                return sgl_source(std.sys.Fs.resolve(value[..value.len()-SGL_DRIVER.len()].clone())?)
+                found = .Some(sgl_source(std.sys.Fs.resolve(value[..value.len()-SGL_DRIVER.len()].clone())?))
+                break
             }
         }
+        if found.is_some() { break }
     }
-    // An asset worker inherits the process environment, whereas a build may
-    // override it. Only ask Python for the location of its SGL compiler module.
-    let cmd = std.sys.command("python3")
-    cmd.cwd = root.clone()
-    if !env.is_empty() { cmd.env = .Some(std.slice.to_vec(env)) }
-    cmd.args = ["-I","-B","-c",r#"
-import os
-from pathlib import Path
-repo = next((Path(cc).resolve().parents[1] for cc in (os.getenv("BLOOD_CC"), os.getenv("SGL_CC"))
-             if cc and Path(cc).as_posix().endswith("/scripts/sgl-cc")), os.getenv("SGL_BLOOD_DIR"))
-if not repo:
-    root = Path.cwd()
-    repo = next((p / "sgl-blood" for p in (root, *root.parents)
-                 if (p / "sgl-blood/scripts/sgl-cc").is_file()), Path.home() / "projects/sgl-blood")
-print(Path(repo).resolve())
-"#]
-    let result = std.sys.Process.run_status(cmd)?
-    if result.status != .Code(0) { fail problem("Cannot locate the SGL shader tools: ${result.stderr}") }
-    let dir = sgl_source(result.stdout.trim())
+    let dir = match move found {
+        .Some(d) => move d,
+        .None => {
+            let home:Option<str> = .None
+            for item in env {
+                if item.starts_with("HOME=") && item.len() > 5 { home = .Some(item[5..].clone()); break }
+            }
+            if home.is_none() {
+                for item in env {
+                    if item.starts_with("USERPROFILE=") && item.len() > 12 { home = .Some(item[12..].clone()); break }
+                }
+            }
+            let cc = find_sgl_cc(root,home) ?? fail problem("Set SGL_BLOOD_DIR to the sgl-blood checkout")
+            let norm = cc.replace("\\","/")
+            if !norm.ends_with(SGL_DRIVER) { fail problem("Set SGL_BLOOD_DIR to the sgl-blood checkout") }
+            sgl_source(std.sys.Fs.resolve(norm[..norm.len()-SGL_DRIVER.len()].clone())?)
+        },
+    }
     if !compiler_file("$dir/scripts/sgl-cc") { fail problem("Set SGL_BLOOD_DIR to the sgl-blood checkout") }
-    dir.clone()
+    move dir
 }
 
 fn sgl_command(program:str,move args:Vec<str>) needs { std.sys.Process } fails { Error,std.sys.IoError } {
@@ -56,8 +61,7 @@ fn sgl_command(program:str,move args:Vec<str>) needs { std.sys.Process } fails {
     if result.status != .Code(0) { fail problem("Preparing SGL $SGL_REV with $program: ${result.stderr}") }
 }
 
-// Share the immutable export used by SGL's own game launcher. The checkout
-// supplies Git objects and the SDK, never working-tree shaders or host sources.
+// The checkout supplies Git objects and the SDK, never working-tree shaders or host sources.
 fn sgl_tools(dir:str) -> str needs { std.sys.Fs,std.sys.Process } fails { Error,std.sys.IoError } {
     let cache = "$dir/out/game-tools"
     let tools = "$cache/$SGL_REV"
@@ -80,13 +84,54 @@ fn sgl_tools(dir:str) -> str needs { std.sys.Fs,std.sys.Process } fails { Error,
 fn sgl_tool_env(dir:str,env:[str]) -> Vec<str> {
     let vars:Vec<str> = ["SGL_BLOOD_DIR=$dir","SGL_SHADER_EXAMPLES=0"]
     for item in env {
-        if !item.starts_with("SGL_SHADER_EXAMPLES=") && !item.starts_with("SGL_BLOOD_DIR=") { vars.push(item.clone()) }
+        if !item.starts_with("SGL_SHADER_EXAMPLES=") && !item.starts_with("SGL_BLOOD_DIR=") &&
+            item != "SGL_SLANG_ROOT=" && item != "SGL_SPIRV_CROSS_ROOT=" && item != "SGL_SHADER_CACHE=" {
+            vars.push(item.clone())
+        }
     }
     for (key,value) in [("SGL_SLANG_ROOT","$dir/.local/slang"),("SGL_SPIRV_CROSS_ROOT","$dir/.local/spirv-cross"),
         ("SGL_SHADER_CACHE","$dir/out/shaders")] {
-        if !env.any({ v => v.starts_with("$key=") }) { vars.push("$key=$value") }
+        if !vars.any({ v => v.starts_with("$key=") }) { vars.push("$key=$value") }
     }
     move vars
+}
+
+// sgl-cc uses blood run for native packs. Build the same release entry once
+// for standalone calls, without the game's compiler wrapper or Blood store.
+fn sgl_shaders(root:str,env:[str]) -> std.sys.Command
+    needs { std.sys.Fs,std.sys.Process } fails { Error,std.sys.IoError } {
+    let dir = sgl_checkout(root,env)?
+    let tools = sgl_tools(dir)?
+    let name = if std.os.windows() { "sgl-shaders.exe" } else { "sgl-shaders" }
+    let out = "$tools/out"
+    let binary = "$out/$name"
+    if !compiler_file(binary) {
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.Fs.with_lock("$out/sgl-shaders.lock",.Exclusive) {
+            if !compiler_file(binary) {
+                let tmp = std.r#test.TempDir.new_in(out,"build")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let path = "${tmp.path()}/$name"
+                let build = std.sys.command("blood")
+                build.cwd = "$tools/tools/shader_tool"
+                let vars = std.slice.to_vec(env)
+                vars.retain({ v => !v.starts_with("BLOOD_CC=") && !v.starts_with("BLOOD_DB=") &&
+                    !v.starts_with("BLOOD_WASM_LD=") && !v.starts_with("BLOOD_RT_GUARD=") })
+                build.env = .Some(move vars)
+                build.args = ["build","shaders.main","--release","-o",path.clone()]
+                let result = std.sys.Process.run_status(build)?
+                if result.status != .Code(0) { fail problem("Building sgl-shaders: ${result.stderr}${result.stdout}") }
+                std.sys.Fs.rename(path,binary)?
+            }
+        }?
+    }
+    let cmd = std.sys.command(binary)
+    cmd.cwd = tools
+    let vars = sgl_tool_env(dir,env)
+    vars.retain({ v => !v.starts_with("SGL_BUILD_ROOT=") && !v.starts_with("BLOOD_RT_GUARD=") })
+    vars.push("SGL_BUILD_ROOT=${std.sys.Fs.resolve(root)?}")
+    cmd.env = .Some(move vars)
+    move cmd
 }
 
 fn use_sgl_compiler(cc:str,mut env:Vec<str>) needs { std.sys.Fs,std.sys.Process } fails { Error } {

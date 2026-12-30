@@ -115,7 +115,7 @@ fn Entry.valid(e: Entry, root: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-fn compile_asset(root: str, path: str, kind: AssetKind, prior: Option<view Entry>, space: str) -> (Entry,bool)
+fn compile_asset(root: str, path: str, kind: AssetKind, prior: Option<view Entry>, space: str, env: [str]) -> (Entry,bool)
     needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let bytes = asset_bytes(root,path)?
     let hash = asset_hash(bytes)
@@ -128,7 +128,7 @@ fn compile_asset(root: str, path: str, kind: AssetKind, prior: Option<view Entry
     let compiled = Vec.new<u8>()
     let e = Entry { chunk_size:size, texture_space:space.clone(), rel_path:path.clone(), kind:"$kind", input_hash:hash.clone(), source_hash:hash, cache_path:"", byte_len:bytes.len() }
     let metadata = if kind == .Model { compile_model(root,path,bytes,mut e,mut compiled)? }
-        else { compile_media(root,path,kind,bytes,mut e,mut compiled)? }
+        else { compile_media(root,path,kind,bytes,mut e,mut compiled,env)? }
     e.metadata_json = move metadata
     if !e.dependencies.is_empty() {
         e.dependencies.sort_by { a,b => a.path.cmp(b.path) }
@@ -161,7 +161,7 @@ fn AssetDaemon.include(mut d: AssetDaemon, e: Entry) {
     }
     d.assets.push(move a)
 }
-fn AssetDaemon.update(mut d: AssetDaemon, root: str, path: str, mut index: AssetIndex, space: str)
+fn AssetDaemon.update(mut d: AssetDaemon, root: str, path: str, mut index: AssetIndex, space: str, env: [str])
     needs { std.sys.Fs, std.sys.Process } fails { Error } {
     if !(path == "assets" || path == "shaders" || path.starts_with("assets/") || path.starts_with("shaders/")) {
         fail problem("asset outside assets/ or shaders/")
@@ -178,7 +178,7 @@ fn AssetDaemon.update(mut d: AssetDaemon, root: str, path: str, mut index: Asset
         }
         return
     }
-    let (entry,compiled) = compile_asset(root,path,kind,index.assets.get_view(i),space)?
+    let (entry,compiled) = compile_asset(root,path,kind,index.assets.get_view(i),space,env)?
     if compiled {
         d.changed.push(path.clone())
         if i == index.assets.len() { index.assets.push(move entry) } else { index.assets[i] = move entry }
@@ -186,19 +186,19 @@ fn AssetDaemon.update(mut d: AssetDaemon, root: str, path: str, mut index: Asset
 }
 @derive(Copy, Eq)
 enum IngestScope { Changed, All, Server }
-fn ingest(root: str, paths: [str], scope: IngestScope) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
+fn ingest(root: str, paths: [str], scope: IngestScope, env: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let _ = safe_kind(root,CACHE)?
     try { std.sys.Fs.make_dir_all("$root/$CACHE")? } catch { e => fail io(e) }
     let lock = "$CACHE/index.lock"
     let _ = safe_kind(root,lock)?
     try {
-        std.sys.Fs.with_lock("$root/$lock",.Exclusive) { update_index(root,paths,scope)? }?
+        std.sys.Fs.with_lock("$root/$lock",.Exclusive) { update_index(root,paths,scope,env)? }?
     } catch {
         std.sys.IoError {kind,path} => fail problem("$path: $kind"),
         _ => ?,
     }
 }
-fn update_index(root: str, paths: [str], scope: IngestScope) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
+fn update_index(root: str, paths: [str], scope: IngestScope, env: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let index = asset_index(root)?
     let d = AssetDaemon {}
     let work = std.BTreeSet.new<str>()
@@ -214,7 +214,7 @@ fn update_index(root: str, paths: [str], scope: IngestScope) -> AssetDaemon need
     for kits in [true,false] {
         for p in work.to_vec_cloned() {
             if (asset_kind(p) == .Some(.Material)) != kits { continue }
-            if (try d.update(root,p,mut index,spaces.get_cloned(p) ?? "")) is .Err(e) {
+            if (try d.update(root,p,mut index,spaces.get_cloned(p) ?? "",env)) is .Err(e) {
                 d.diagnostics.push(AssetDiagnostic { path:p.clone(),severity:.Error,code:"asset.invalid",message:e.message.clone(),line:e.line,column:e.column })
             }
         }
@@ -254,17 +254,24 @@ fn update_index(root: str, paths: [str], scope: IngestScope) -> AssetDaemon need
     }
     d
 }
-pub fn AssetDaemon.ingest_paths(project_root: str, rel_paths: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
-    ingest(project_root,rel_paths,.Changed)?
+fn asset_env() -> Vec<str> needs { std.sys.Env } {
+    let env = Vec.new<str>()
+    for (key,value) in std.sys.Env.vars() {
+        if key != "BLOOD_RT_GUARD" { env.push("$key=$value") }
+    }
+    move env
 }
-pub fn AssetDaemon.ingest_all(project_root: str) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
-    ingest_tree(project_root,.All)?
+pub fn AssetDaemon.ingest_paths(project_root: str, rel_paths: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    ingest(project_root,rel_paths,.Changed,asset_env())?
 }
-fn ingest_tree(project_root: str, scope: IngestScope) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
+pub fn AssetDaemon.ingest_all(project_root: str) -> AssetDaemon needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    ingest_tree(project_root,.All,asset_env())?
+}
+fn ingest_tree(project_root: str, scope: IngestScope, env: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let files = std.BTreeMap.new<str, Stamp>()
     try {
         scan(project_root,"assets","",mut files,false)?
         if scope != .Server { scan_shaders(project_root,mut files,false)? }
     } catch { e => fail io(e) }
-    ingest(project_root,files.keys_cloned(),scope)?
+    ingest(project_root,files.keys_cloned(),scope,env)?
 }

@@ -48,10 +48,13 @@ as a generated Blood factory. Regenerate it from the engine root with the pinned
 SGL checkout and SDK after changing the callback or compiler.
 
 ```sh
-python3 "$SGL_BLOOD_DIR/scripts/compile-r3d-shader.py" \
-  --slangc "$SGL_SLANG_ROOT/bin/slangc" --kind emission \
-  --namespace mycelium.render.gpu --name emission_patterns \
-  pkg/render/shaders/emission_patterns.slang -o pkg/render/src/emission_patterns.blood
+engine=$PWD
+(cd "$SGL_BLOOD_DIR/tools/shader_tool" &&
+ unset BLOOD_CC BLOOD_DB &&
+ blood run shaders.main --release -- r3d --kind emission \
+   --namespace mycelium.render.gpu --name emission_patterns \
+   "$engine/pkg/render/shaders/emission_patterns.slang" \
+   -o "$engine/pkg/render/src/emission_patterns.blood")
 ```
 
 ## Capture

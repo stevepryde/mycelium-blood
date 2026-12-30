@@ -39,7 +39,7 @@ fn shader_header(source: str) -> (str,Vec<str>) fails { Error } {
             }
             for item in items {
                 resources.push(match item.as_str() ?? "" {
-                    "water_field" => "buffer", "water_shore" => "texture2d", "ocean" => "ocean",
+                    "water_field" => "Buffer", "water_shore" => "Texture2D", "ocean" => "Ocean",
                     _ => fail shader_error(1,at+item.span.col,"expected water_field, water_shore or ocean"),
                 })
             }
@@ -68,35 +68,17 @@ fn shader_header(source: str) -> (str,Vec<str>) fails { Error } {
     (kind.to_owned(),move resources)
 }
 
-// SGL's command-line frontend writes a Blood factory. Use its compiler API
-// directly to serialize the same reflected asset for both runtime targets.
-const SGL_COMPILE_SHADER: str = r#"
-import json, os, sys
-from dataclasses import asdict
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from scripts.r3d_game import INPUTS, ROOT, compile_shader
+const SHADER_LIMIT: u64 = 16777216
 
-sdk = Path(os.environ.get("SGL_SLANG_ROOT") or ROOT.parents[2] / ".local/slang")
-slangc = sdk / ("bin/slangc.exe" if os.name == "nt" else "bin/slangc")
-if not slangc.is_file():
-    raise SystemExit(f"Missing Slang compiler at {slangc}. Set SGL_SLANG_ROOT to the SDK directory or install SGL's Slang SDK under {ROOT.parents[2] / '.local/slang'}.")
-try:
-    source = Path("source.slang").read_text(encoding="utf-8")
-    asset = asdict(compile_shader(sys.argv[2], source, sys.argv[3:], slangc=slangc))
-except (ValueError, OSError) as e:
-    raise SystemExit(str(e))
-asset["kind"] = asset["kind"].capitalize()
-asset.update(asset.pop("flags"))
-for item in asset["inputs"]:
-    item["kind"] = INPUTS[item["kind"]][0]
-layout = asset["layout"]
-layout["fields"] = [dict(name=n, offset=o, size=s) for n, o, s in layout["fields"]]
-json.dump(dict(header=source.partition("\n")[0].strip(), asset=asset), sys.stdout, separators=(",", ":"))
-"#
-
-fn slang_error(path: str, stderr: [u8]) -> Error {
-    let text = std.text.from_utf8_slice(stderr) ?? "Slang compilation failed"
+fn slang_error(path: str, source: str, stderr: [u8]) -> Error {
+    let raw = std.text.from_utf8_slice(stderr) ?? "Slang compilation failed"
+    let prefix = "shaders: $source: "
+    let text = if raw.starts_with(prefix) { raw[prefix.len()..].clone() }
+        else if raw.starts_with("shaders: ") { raw[9..].clone() }
+        else { move raw }
+    if text.starts_with("Could not start ") || text.starts_with("Cannot resolve ") {
+        return problem("${text.trim()}. Set SGL_SLANG_ROOT to the Slang SDK directory.")
+    }
     let message = std.text.replace(text,"authored.slang",path).trim()
     let d = diagnostic(text)
     if d.file == .Some("authored.slang") && d.line is .Some(line) && d.column is .Some(col) {
@@ -110,39 +92,38 @@ fn slang_error(path: str, stderr: [u8]) -> Error {
     problem(message)
 }
 
-fn compile_shader(root: str, rel_path: str, bytes: [u8], mut out: Vec<u8>) -> str
+fn compile_shader(root: str, rel_path: str, bytes: [u8], mut out: Vec<u8>, env: [str]) -> str
     needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let source = std.text.from_utf8_slice(bytes) ?? fail shader_error(1,1,"Slang must be UTF-8")
     let (kind,resources) = shader_header(source)?
     // The compiler sees only the bytes we hashed, even during concurrent saves.
-    let cache = "$root/$CACHE"
-    let (pid,nonce) = std.sys.Fs.temp_seed(cache)
-    let dir = "$cache/shader-$pid-$nonce"
     try {
-        let sgl = sgl_tools(sgl_checkout(root,[])?)?
-        std.sys.Fs.create_dir_mode(dir,0o700)?
-        defer { let _ = try remove_output(dir) }
-        std.sys.Fs.write_atomic("$dir/source.slang",bytes)?
-        let cmd = std.sys.command("python3")
-        cmd.cwd = dir.clone()
+        let cache = "${std.sys.Fs.resolve(root)?}/$CACHE"
+        let tmp = std.r#test.TempDir.new_in(cache,"shader")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let input = "${tmp.path()}/source.slang"
+        let output = "${tmp.path()}/shader.blood"
+        std.sys.Fs.write_atomic(input,bytes)?
+        let cmd = sgl_shaders(root,env)?
         cmd.timeout_ns = 120000000000
-        cmd.args = ["-I","-B","-c",SGL_COMPILE_SHADER.clone(),sgl,kind.clone()]
-        for resource in resources { cmd.args.push(resource.clone()) }
-        let result = try { std.sys.run_bytes(cmd,16777216)? } catch { e => fail problem("cannot run python3 for Slang compilation: ${e.kind}") }
+        cmd.args = ["r3d",input.clone(),"--kind",kind.clone(),"--namespace","sgl.r3d","--name","shader","-o",output.clone()]
+        for resource in resources { cmd.args.push("--input"); cmd.args.push(std.text.ascii_lower_str(resource)) }
+        let result = try { std.sys.run_bytes(cmd,SHADER_LIMIT)? } catch { e => fail problem("cannot run sgl-shaders: ${e.kind}") }
         if result.timed_out { fail problem("Slang compilation timed out") }
-        if result.truncated { fail problem("Slang compiler output exceeds 16 MiB") }
-        if result.status != .Code(0) { fail slang_error(rel_path,result.stderr) }
-        if result.stdout.is_empty() { fail problem("Slang compiler returned no shader") }
-        // RayEmission3d supplies four float4 values, less than SGL permits.
-        if kind == "emission" {
-            let size = try {
-                let text = std.text.from_utf8_slice(result.stdout)?
-                let doc = std.json.Cursor.new(text)
-                doc.field("asset")?.field("layout")?.field("size")?.as_u64()?
-            } catch { _ => fail problem("invalid reflected emission layout") }
-            if size > 64 { fail problem("RayEmissionParams requires $size bytes, RayEmission3d supports up to 64") }
+        let too_large = problem("Slang compiler output exceeds 16 MiB")
+        if result.truncated { fail too_large }
+        if result.status != .Code(0) { fail slang_error(rel_path,input,result.stderr) }
+        let data = try { std.sys.Fs.read_regular_bounded_nofollow(output,SHADER_LIMIT)? } catch {
+            std.sys.IoError {kind:.Invalid,..} => fail too_large, _ => ?,
         }
-        out = move result.stdout
+        let text = std.bytes.Bytes.into_str(move data) ?? fail problem("invalid UTF-8 from sgl-shaders")
+        let asset = shader_program(text,kind,resources)?
+        let size = asset.layout.size
+        if kind == "emission" && size > 64 { fail problem("RayEmissionParams requires $size bytes, RayEmission3d supports up to 64") }
+        let header = source[..source.find("\n") ?? source.len()].trim()
+        let artifact = std.json.encode(ShaderFile {header,asset:move asset})
+        if artifact.len() > SHADER_LIMIT { fail too_large }
+        out = std.bytes.of_str(artifact)
         "{\"kind\":${std.json.encode(kind)}}"
     } catch { std.sys.IoError {kind,path} => fail problem("$path: $kind"), _ => ? }
 }
