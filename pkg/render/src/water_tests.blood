@@ -80,8 +80,8 @@ test "water components bind resources, mask obstacles and retire referenced surf
         let first = b.water.body ?? fail sgl.r3d.SceneError.UnknownWaterBody
         assert b.water.mask[8*16+8] && !b.water.mask[0]
         assert b.scene.sample_water(first,[1.0,1.0])?.height > 0.0
-        assert b.scene.water.caustics is .Some(c) && c.receiver == b.stream.residents[0].ids.materials[0]
-        let .Some(medium) = b.scene.water.medium else { assert false; return }
+        assert b.water.caustics is .Some(c) && c.receiver == b.stream.residents[0].ids.materials[0]
+        let .Some(medium) = b.scene.water_medium() else { assert false; return }
         let material = medium.surface
         let values = b.scene.material(material)?.values
         assert values.receives_screen_space_reflections() && values.ior == 1.333 && values.transmission == 0.92
@@ -92,8 +92,8 @@ test "water components bind resources, mask obstacles and retire referenced surf
         f.medium = .Some(Placed {id,pose,value:mycelium.api.WaterMedium3d {surface_asset:key,surface_shader:shader,
             half_extents_xz:math.Vec2.splat(2.0),use_water_field:true,active:false}})
         b.prepare(f,a,chunks,frame,[])?
-        assert b.scene.water.caustics is .Some(changed) && changed.light == 1
-        assert b.scene.water.medium.is_none() && b.water.body == .Some(first)
+        assert b.water.caustics is .Some(changed) && changed.light == 1
+        assert b.scene.water_medium().is_none() && b.water.body == .Some(first)
         f.medium = .Some(Placed {id,pose,value:mycelium.api.WaterMedium3d {surface_asset:key,surface_shader:shader,
             half_extents_xz:math.Vec2.splat(2.0),use_water_field:true}})
         f.reflectors[0].pose.local.position.y = 1.0
@@ -109,16 +109,16 @@ test "water components bind resources, mask obstacles and retire referenced surf
         b.prepare(f,a,chunks,frame,[])?
         assert (try b.scene.planar_reflector(plane)) is .Err(.UnknownPlanarReflector)
         assert (try b.scene.water_body(first)) is .Err(.UnknownWaterBody)
-        assert b.scene.water.medium.is_some() && b.scene.water.caustics.is_some()
+        assert b.scene.water_medium().is_some() && b.water.caustics.is_some()
         let edited = WATER_HEADER.replace("0.92","0.75")
         a.put(shader,mock_shader("Material",16,edited,WATER_INPUTS))
         b.prepare(f,a,chunks,frame,[])?
-        let .Some(next) = b.scene.water.medium else { assert false; return }
+        let .Some(next) = b.scene.water_medium() else { assert false; return }
         assert b.scene.material(next.surface)?.values.transmission == 0.75
         v.active = false
         f.water = .Some(Placed {id,pose,value:v})
         b.prepare(f,a,[],frame,[])?
-        assert b.scene.water.medium.is_none() && b.scene.water.caustics.is_none() && b.water.body.is_none()
+        assert b.scene.water_medium().is_none() && b.water.caustics.is_none() && b.water.body.is_none()
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -157,9 +157,9 @@ test "water selects the lowest eligible mesh and shader and the lowest active pl
             b.prepare(f,a,[],test_frame(),[])?
         }
         let top = b.instance(f.actors[3].id) ?? fail sgl.r3d.SceneError.UnknownInstance
-        let mat = b.scene.models.get_view(b.scene.instance(top)?.model)?.meshes[0].material
+        let mat = model_material(b, top)?
         let glass = b.instance(f.actors[2].id) ?? fail sgl.r3d.SceneError.UnknownInstance
-        let skipped = b.scene.models.get_view(b.scene.instance(glass)?.model)?.meshes[0].material
+        let skipped = model_material(b, glass)?
         assert b.scene.material(skipped)?.values.planar_reflector.is_none()
         let plane = b.scene.material(mat)?.values.planar_reflector ?? fail sgl.r3d.SceneError.InvalidPlanarReflector
         assert b.scene.planar_reflector(plane)?.origin.y == 2.0 && b.scene.planar_reflector(plane)?.clip_margin.is_none()
@@ -167,7 +167,7 @@ test "water selects the lowest eligible mesh and shader and the lowest active pl
         for value in [mycelium.api.WaterMedium3d {surface_asset:key},mycelium.api.WaterMedium3d {surface_shader:shader}] {
             f.medium = .Some(Placed {id:low,pose,value})
             b.prepare(f,a,[],test_frame(),[])?
-            assert b.scene.water.medium is .Some(m) && m.surface == mat
+            assert b.scene.water_medium() is .Some(m) && m.surface == mat
         }
         let next = b.scene.material(mat)?.values.planar_reflector ?? fail sgl.r3d.SceneError.InvalidPlanarReflector
         assert b.scene.planar_reflector(next)?.clip_margin == .Some(0.2)
@@ -204,20 +204,20 @@ test "ocean patch tracks transmission and waits for a missing water field withou
         let mat = patch.ids.materials[0]
         let instance = patch.instance
         let spectrum = b.water.ocean
-        assert b.scene.material(mat)?.values.planar_reflector.is_none() && b.scene.water.medium.is_none()
+        assert b.scene.material(mat)?.values.planar_reflector.is_none() && b.scene.water_medium().is_none()
         for t in [0.7f32,0.0,0.8] {
             value.transmission = t
             f.ocean = .Some(Placed {id,pose,value})
             b.prepare(f,a,[],test_frame(),[])?
             assert b.status.failed_uploads == 0 && b.scene.material(mat)?.values.transmission == t
             assert b.scene.material(mat)?.values.planar_reflector.is_some() == (t > 0.0)
-            assert b.scene.water.medium.is_some() == (t > 0.0)
+            assert b.scene.water_medium().is_some() == (t > 0.0)
         }
         let missing = medium
         missing.surface_asset = mycelium.schema.AssetId {value:42}
         f.medium = .Some(Placed {id,pose,value:missing})
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.scene.water.medium.is_none()
+        assert b.scene.water_medium().is_none()
         f.medium = .Some(Placed {id,pose,value:medium})
         b.render_frame(f,a,[],test_frame(),[])?
         assert b.finish_frame()
@@ -227,7 +227,7 @@ test "ocean patch tracks transmission and waits for a missing water field withou
             b.render_frame(f,a,[],test_frame(),[])?
             assert b.finish_frame() && b.status.failed_uploads == 0 && b.status.pending == 0
         }
-        assert b.water.patch.is_none() && b.scene.water.medium.is_none() && b.water.ocean == spectrum
+        assert b.water.patch.is_none() && b.scene.water_medium().is_none() && b.water.ocean == spectrum
         assert (try b.scene.instance(instance)) is .Err(.UnknownInstance)
         let heap = std.perf.heap_allocs()
         let gpu = sgl.gpu_mock.Record.resources()
@@ -244,7 +244,7 @@ test "ocean patch tracks transmission and waits for a missing water field withou
         f.water = .Some(Placed {id,pose,value:field})
         b.render_frame(f,a,[],test_frame(),[])?
         assert b.finish_frame() && b.status.failed_uploads == 0 && b.water.ocean == spectrum
-        assert b.scene.water.medium is .Some(m) && b.scene.material(m.surface)?.values.planar_reflector.is_some()
+        assert b.scene.water_medium() is .Some(m) && b.scene.material(m.surface)?.values.planar_reflector.is_some()
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -296,7 +296,7 @@ test "ocean patch renders and retires when quality switches off or the entity di
         }
         assert std.perf.heap_allocs() == heap
         assert sgl.gpu_mock.Record.resources() == gpu
-        assert b.scene.water.medium.is_some()
+        assert b.scene.water_medium().is_some()
         value.transmission = 1.1
         f.ocean = .Some(Placed {id,pose,value})
         b.prepare(f,a,[],test_frame(),[])?
@@ -305,11 +305,11 @@ test "ocean patch renders and retires when quality switches off or the entity di
         value.height = 2.0
         f.ocean = .Some(Placed {id,pose,value})
         b.prepare(f,a,[],test_frame(),[])?
-        let .Some(m) = b.scene.water.medium else { assert false; return }
+        let .Some(m) = b.scene.water_medium() else { assert false; return }
         assert b.scene.material(m.surface)?.values.shader is .Some(surface) && surface.displacement_bound >= 4.0
         b.register_displacement_bound(shader,5.0)
         b.prepare(f,a,[],test_frame(),[])?
-        let .Some(overridden) = b.scene.water.medium else { assert false; return }
+        let .Some(overridden) = b.scene.water_medium() else { assert false; return }
         assert b.scene.material(overridden.surface)?.values.shader is .Some(surface) && surface.displacement_bound == 5.0
         // A procedural surface may ignore the spectrum. Its reflected
         // signature has no bindings, including when used for an ocean patch.

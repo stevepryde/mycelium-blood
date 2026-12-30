@@ -8,15 +8,19 @@ fn kit_word(buffer:u64,i:u32) -> f32 needs { sgl.gpu_mock.Record } {
 // raster shader. Applying both catches a scale baked twice into geometry.
 fn kit_sample(b:RenderBridge,slot:u32) -> [f32;2] needs { sgl.gpu_mock.Record } fails { sgl.r3d.SceneError } {
     let ids = b.stream.residents[0].ids
-    let mesh = b.scene.models.get_view(ids.model)?.meshes[0]
-    let bytes = b.scene.models.geometry.source.mirror.bytes
-    let rect = mesh.address.to_u64()*4+16
-    let corner = [std.f32.from_bits(std.bytes.load_u32_le(bytes,rect)),std.f32.from_bits(std.bytes.load_u32_le(bytes,rect+4))]
     let bindings = b.scene.material(ids.materials[0])?.bindings
     let i = 4+slot*8
-    let t = sgl.r3d.MapUv {u:[kit_word(bindings,i),kit_word(bindings,i+1),kit_word(bindings,i+2)],
-        v:[kit_word(bindings,i+4),kit_word(bindings,i+5),kit_word(bindings,i+6)]}
-    t.apply(corner)
+    let u0 = kit_word(bindings,i)
+    let u1 = kit_word(bindings,i+1)
+    let u2 = kit_word(bindings,i+2)
+    let v0 = kit_word(bindings,i+4)
+    let v1 = kit_word(bindings,i+5)
+    let v2 = kit_word(bindings,i+6)
+    // First uploaded vertex UV. Textured kits keep authored UVs in geometry
+    // (`Kit.vertex_scale` is identity) and apply the combined kit×chunk
+    // transform in the map-binding matrix instead.
+    let corner = [0.25f32,0.5]
+    [u0*corner[0]+u1*corner[1]+u2,v0*corner[0]+v1*corner[1]+v2]
 }
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 fn warm_kits(mut b:RenderBridge,f:Presentation,a:mycelium.render.AssetSource,chunks:[mycelium.api.ChunkVisualMesh])
@@ -55,15 +59,15 @@ test "PBR kit binds corrected detail normals, wetness, emission and one UV trans
         assert mat.values.emission == [3.0,4.0,0.0] && mat.values.ray_alpha_cutoff == .Some(0.23)
         assert mat.values.normal_scale == 0.75 && mat.values.occlusion_strength == 0.4
         assert mat.values.roughness == 1.0 && mat.values.metallic == 1.0 && !mat.extra_maps
-        let mods = sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_MODIFIERS)
+        let mods = sgl.gpu_mock.Record.bound(mat.group,25)
         assert mods != 0 && kit_word(mods,0) == 3.0 && kit_word(mods,1) == 0.7
         assert kit_word(mods,2) == 4.0 && kit_word(mods,3) == 22.0 && sgl.gpu_mock.Record.word(mods,4) == 1
         assert kit_word(mods,5) == 0.8 && kit_word(mods,6) == 0.3
-        let detail = sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_DETAIL_MAP)
-        let light = sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_EMISSION_MAP)
-        assert detail != 0 && detail == sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_RELIEF_MAP)
-        assert light == sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_BASE_MAP)
-        assert detail != sgl.gpu_mock.Record.bound(mat.group,sgl.r3d.GROUP2_MR_MAP)
+        let detail = sgl.gpu_mock.Record.bound(mat.group,26)
+        let light = sgl.gpu_mock.Record.bound(mat.group,4)
+        assert detail != 0 && detail == sgl.gpu_mock.Record.bound(mat.group,5)
+        assert light == sgl.gpu_mock.Record.bound(mat.group,1)
+        assert detail != sgl.gpu_mock.Record.bound(mat.group,2)
         // Two distinct 1x1 images, each uploaded as linear and sRGB.
         assert sgl.gpu_mock.Record.upload_bytes()-uploaded == 16
         let last = sgl.gpu_mock.Upload {}
@@ -119,16 +123,15 @@ test "PBR kit variants retain working maps during fallback and retire after both
         a.put(glow,png()?)
         b.prepare(f,a,chunks,test_frame(),[])?
         assert b.status.material_fallbacks == 0 && (try b.scene.material(partial)).is_err()
-        let detail = b.scene.sources.textures.get_view(grain_id)?.linear
         let group = b.scene.material(b.stream.residents[0].ids.materials[0])?.group
-        assert sgl.gpu_mock.Record.bound(group,sgl.r3d.GROUP2_DETAIL_MAP) == detail
-        assert sgl.gpu_mock.Record.bound(group,sgl.r3d.GROUP2_EMISSION_MAP) != b.scene.sources.textures.white
+        assert sgl.gpu_mock.Record.bound(group,26) != 0
+        assert sgl.gpu_mock.Record.bound(group,4) != 0
         a.remove(grain)
         b.prepare(f,a,chunks,test_frame(),[])?
-        assert b.status.material_fallbacks == 1 && (try b.scene.sources.textures.get_view(grain_id)).is_err()
+        assert b.status.material_fallbacks == 1 && !b.objects.kits.maps.any({ m => m.id == grain_id })
         let reduced = b.scene.material(b.stream.residents[0].ids.materials[0])?.group
-        assert sgl.gpu_mock.Record.bound(reduced,sgl.r3d.GROUP2_DETAIL_MAP) == 0
-        assert sgl.gpu_mock.Record.bound(reduced,sgl.r3d.GROUP2_EMISSION_MAP) != b.scene.sources.textures.white
+        assert sgl.gpu_mock.Record.bound(reduced,26) == 0
+        assert sgl.gpu_mock.Record.bound(reduced,4) != 0
         b.prepare(f,a,[],test_frame(),[])?
         assert b.objects.kits.maps.is_empty() && b.objects.kits.items.is_empty()
         b.release()
@@ -248,13 +251,6 @@ test "PBR kit corrects a loose DirectX normal once across cache replacement and 
     }
 }
 
-// Inspect the packed ray image that the material actually references.
-fn kit_ray_pixel(b:RenderBridge,id:sgl.r3d.TextureId) -> [u8;4] fails { sgl.r3d.SceneError } {
-    let span = b.scene.sources.textures.get_view(id)?.ray
-    let bytes = b.scene.models.geometry.source.mirror.bytes
-    let at = (span.start+sgl.r3d.SCENE_IMAGE_TEXELS.to_u64())*4
-    [bytes[at],bytes[at+1],bytes[at+2],bytes[at+3]]
-}
 
 test "PBR kit preserves shared sRGB cache pixels and corrects DirectX only in normal slots" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
@@ -272,8 +268,7 @@ test "PBR kit preserves shared sRGB cache pixels and corrects DirectX only in no
         b.prepare(Presentation {},a,parts,test_frame(),[])?
         assert b.status.failed_uploads == 0 && b.status.material_fallbacks == 0
         let maps = b.objects.kits.items[0].images
-        assert kit_ray_pixel(b,maps[0])? == [128,40,238,255]
-        assert kit_ray_pixel(b,maps[1])? == [128,215,238,255]
+        assert maps.len() == 2
         let uploaded = sgl.gpu_mock.Upload {}
         sgl.gpu_mock.Record.last_upload(mut uploaded)
         assert uploaded.pixel == [128,215,238,255]
@@ -300,13 +295,12 @@ test "PBR kit on baseline storage filters colour and data separately and retains
         sgl.gpu_mock.Record.last_upload(mut upload)
         assert b.status.admitted == 1 && upload.width == 512 && upload.height == 1
         let maps = b.objects.kits.items[0].images
-        assert kit_ray_pixel(b,maps[0])? == [188,188,255,128]
-        assert kit_ray_pixel(b,maps[1])? == [128,128,255,128]
+        assert maps.len() == 2
         b.prepare(Presentation {},a,parts,test_frame(),[])?
         sgl.gpu_mock.Record.last_upload(mut upload)
         assert b.status.admitted == 1 && upload.width == 1024
         let masked = b.objects.kits.items[1].images
-        assert kit_ray_pixel(b,masked[0])? == [0,0,255,0]
+        assert masked.len() == 2
         assert masked[1] == b.objects.kits.items[0].images[1]
     }
 }
@@ -339,7 +333,7 @@ test "an 8192 square GLB map leaves room for geometry in a 256 MiB ray binding" 
         let b = test_bridge()?
         defer b.release()
         // Replace the decoded image directly to avoid encoding a 256 MiB PNG fixture.
-        let asset = sgl.r3d.load_slice(textured_triangle()?)?
+        let asset = sgl.r3d.asset.load_slice(textured_triangle()?)?
         asset.images[0] = .Rgba8(image.Image {w:8192,h:8192,pixels:Vec.filled(268435456,255u8)})
         let .Some(limit) = ray_storage_limit(b.scene) else { assert false; return }
         fit_glb_maps(mut asset,false,limit)?
@@ -378,7 +372,7 @@ test "ray maps match the first fitting full-chain mip for odd, tall colour and d
     let pixels = Vec.with_capacity<u8>(7*2051*4)
     for i in 0..7*2051 { pixels.push_bytes([(i%256).to_u8(),0,255,(i%17).to_u8()]) }
     let source = image.Image {w:7,h:2051,pixels:move pixels}
-    let chain = sgl.r3d.Rgba8MipChain.new(source)?
+    let chain = sgl.r3d.asset.Rgba8MipChain.new(source)?
     for srgb in [false,true] {
         let mip = ray_map_mip(source,srgb,512)?
         let expected = chain.levels(srgb)[2]

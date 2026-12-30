@@ -70,7 +70,7 @@ fn Inputs.resolve(r:Inputs,m:Metadata) -> Vec<sgl.r3d.ShaderResourceId> fails { 
 struct Kit {
     key:mycelium.schema.AssetId, revision:KitRevision, id:sgl.r3d.MaterialId,
     overrides:Overrides, shared:bool, users:u64 = 1, uv:math.Vec2,
-    authored:sgl.r3d.AssetMaterial, images:Vec<sgl.r3d.TextureId>,
+    authored:sgl.r3d.asset.Material, images:Vec<sgl.r3d.TextureId>,
 }
 fn Kit.vertex_scale(item:Kit) -> math.Vec2 {
     // Textured materials already transform UVs in SGL's map bindings.
@@ -82,6 +82,7 @@ struct Kits {
     rejected:Map<mycelium.schema.AssetId,KitRevision> = Map.new<mycelium.schema.AssetId,KitRevision>(),
     staged:StagedMaps = StagedMaps {},
     items:Vec<Kit> = [], maps:Vec<MapImage> = [],
+    caustics_receiver:Option<sgl.r3d.MaterialId> = .None,
 }
 fn Kits.current(k:Kits,id:sgl.r3d.MaterialId,a:mycelium.render.AssetSource) -> bool {
     for item in k.items {
@@ -115,22 +116,25 @@ fn Kits.release_images(mut k:Kits,mut scene:sgl.r3d.Scene,images:[sgl.r3d.Textur
         }
     }
 }
-fn detach_surface(mut s:sgl.r3d.Scene,id:sgl.r3d.MaterialId) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
-    if s.water.medium is .Some(m) && m.surface == id { s.set_water_medium(.None)? }
-    if s.water.caustics is .Some(c) && c.receiver == id { s.set_water_caustics(.None)? }
+fn detach_surface(mut k:Kits,mut s:sgl.r3d.Scene,id:sgl.r3d.MaterialId) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if s.water_medium() is .Some(m) && m.surface == id { s.set_water_medium(.None)? }
+    if k.caustics_receiver == .Some(id) {
+        s.set_water_caustics(.None)?
+        k.caustics_receiver = .None
+    }
 }
 fn Kits.release_material(mut k:Kits,mut s:sgl.r3d.Scene,id:sgl.r3d.MaterialId)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     for i in 0..k.items.len() {
         if k.items[i].id != id { continue }
         if k.items[i].users > 1 { k.items[i].users -= 1; return }
-        detach_surface(mut s,id)?
+        detach_surface(mut k,mut s,id)?
         s.remove_material(id)?
         let .Ok(item) = try k.items.swap_remove(i) else { fail .InvalidFrame }
         k.release_images(mut s,item.images)?
         return
     }
-    detach_surface(mut s,id)?
+    detach_surface(mut k,mut s,id)?
     s.remove_material(id)?
 }
 fn Kits.retain_shared(mut k:Kits,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId,overrides:Overrides)
@@ -162,7 +166,7 @@ fn Kits.acquire(mut k:Kits,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,m:m
     errdefer { let _ = try k.release_images(mut s,images) }
     for i in 0..p.maps.len() {
         let .Some(map) = p.maps[i] else { continue }
-        let texture = sgl.r3d.MaterialTexture.new(images.len())
+        let texture = sgl.r3d.asset.MaterialTexture.new(images.len())
         texture.transform = p.transform
         images.push(k.image(mut s,map)?)
         match i {

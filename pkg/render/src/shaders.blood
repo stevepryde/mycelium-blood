@@ -164,18 +164,63 @@ pub fn RenderBridge.remove_ray_emission(mut b:RenderBridge,id:sgl.r3d.RayEmissio
     }
     b.scene.remove_ray_emission_shader(id)?
 }
+fn mesh_deforms(d:sgl.r3d.asset.MeshDeformation) -> bool {
+    !d.influences.is_empty() || !d.morph_targets.is_empty()
+}
+fn asset_deforms(asset:sgl.r3d.asset.Asset) -> bool {
+    if !asset.rig.joints.is_empty() || !asset.rig.morph_weights.is_empty() { return true }
+    for mesh in asset.meshes { if mesh_deforms(mesh.deformation) { return true } }
+    false
+}
+fn asset_bounds(asset:sgl.r3d.asset.Asset) -> [math.Vec3;2] {
+    let bounds = [math.Vec3.ZERO;2]
+    let any = false
+    for mesh in asset.meshes {
+        for v in mesh.vertices {
+            let p = math.Vec3.new(v.position[0],v.position[1],v.position[2])
+            if !any { bounds = [p;2]; any = true }
+            else { bounds = [bounds[0].min(p),bounds[1].max(p)] }
+        }
+    }
+    bounds
+}
+fn parts_bounds(parts:[mycelium.api.ChunkVisualMesh]) -> [math.Vec3;2] {
+    let bounds = [math.Vec3.ZERO;2]
+    let any = false
+    for m in parts {
+        for p in m.positions {
+            if !any { bounds = [p;2]; any = true }
+            else { bounds = [bounds[0].min(p),bounds[1].max(p)] }
+        }
+    }
+    bounds
+}
+fn Objects.cached(o:Objects,id:sgl.r3d.ModelId) -> Option<u64> {
+    for i in 0..o.models.len() { if o.models[i].ids.model == id { return .Some(i) } }
+    .None
+}
+fn model_material(b:RenderBridge,instance:sgl.r3d.InstanceId) -> sgl.r3d.MaterialId fails { sgl.r3d.SceneError } {
+    let model = b.scene.instance(instance)?.model
+    let .Some(i) = b.objects.cached(model) else { fail .UnknownModel }
+    if b.objects.models[i].ids.materials.is_empty() { fail .MissingMaterial }
+    b.objects.models[i].ids.materials[0]
+}
 // Prepared indices are packed u32 bytes. Raster bounds still apply to
 // skinned, morphed and transparent surfaces that cannot produce ray geometry.
-fn ray_eligible(s:sgl.r3d.Scene,p:sgl.r3d.PreparedModel,meta:Metadata) -> bool fails { sgl.r3d.SceneError } {
-    if meta.displacement <= 0.0 || meta.count != 0 || p.joints != 0 || p.weights != 0 { return false }
+fn ray_eligible(s:sgl.r3d.Scene,meshes:[sgl.r3d.ModelMesh],meta:Metadata) -> bool fails { sgl.r3d.SceneError } {
+    if meta.displacement <= 0.0 || meta.count != 0 { return false }
     let bytes = 0u64
-    for mesh in p.meshes {
+    for mesh in meshes {
+        if mesh_deforms(mesh.deformation) { return false }
         if s.material(mesh.material)?.values.blended() { return false }
-        bytes += mesh.indices.len()
+        // ModelMesh.indices is a u32 element list. Packed geometry stores those
+        // same indices as little-endian bytes, which is what ray displacement
+        // admission counts (`PreparedGeometry.with_ray_displacement`).
+        bytes += mesh.indices.len()*4
     }
     bytes >= 12 && bytes%12 == 0
 }
-fn Objects.shaded_model(o:Objects,mut s:sgl.r3d.Scene,asset:sgl.r3d.Asset,key:mycelium.schema.AssetId,shader:mycelium.schema.AssetId,
+fn Objects.shaded_model(o:Objects,mut s:sgl.r3d.Scene,asset:sgl.r3d.asset.Asset,key:mycelium.schema.AssetId,shader:mycelium.schema.AssetId,
     meta:Metadata) -> Model needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let program:Option<sgl.r3d.ShaderId> = if shader.is_none() { .None } else {
         .Some(o.add_shader(mut s,shader,meta)?)
@@ -198,8 +243,11 @@ fn Objects.shaded_model(o:Objects,mut s:sgl.r3d.Scene,asset:sgl.r3d.Asset,key:my
         if m.material >= materials.len() { fail .MissingMaterial }
         meshes.push(sgl.r3d.ModelMesh {vertices:m.vertices.clone(),indices:m.indices.clone(),material:materials[m.material],deformation:m.deformation.clone()})
     }
+    let eligible = ray_eligible(s,meshes,meta)?
     let prepared = sgl.r3d.PreparedModel.new(move meshes)?
-    let model = if ray_eligible(s,prepared,meta)? { s.add_model(sgl.r3d.PreparedModel.with_ray_displacement(move prepared)?)? }
+    let model = if eligible { s.add_model(sgl.r3d.PreparedModel.with_ray_displacement(move prepared)?)? }
         else { s.add_model(move prepared)? }
-    Model {key,shader,meta,authored:asset.materials.clone(),program,textures:move textures,ids:sgl.r3d.AssetIds {materials:move materials,model,instanced:[]}}
+    Model {key,shader,meta,authored:asset.materials.clone(),program,textures:move textures,
+        deforms:asset_deforms(asset),ray_displacement:eligible,bounds:asset_bounds(asset),
+        ids:sgl.r3d.AssetIds {materials:move materials,model,instanced:[]}}
 }

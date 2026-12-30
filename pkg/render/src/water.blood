@@ -1,12 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
+@derive(Copy)
+struct CachedCaustics {
+    field:sgl.r3d.WaterBodyId, receiver:sgl.r3d.MaterialId, origin:math.Vec3, extent:f32, depths:[f32;2],
+    light:u32, ior:f32, attenuation_color:[f32;3], attenuation_distance:f32,
+}
 struct WaterState {
     body:Option<sgl.r3d.WaterBodyId> = .None, entity:Option<mycelium.schema.EntityId> = .None,
     reset:u32 = 0, serial:Option<u32> = .None, mask:Vec<bool> = [], scratch:Vec<bool> = [],
     elapsed:f64 = 0.0, pending_steps:u64 = 0,
     impulses:Vec<sgl.r3d.WaterImpulse> = [], ocean:Option<sgl.r3d.OceanId> = .None,
     patch:Option<Patch> = .None, planes:Vec<Plane> = [],
+    caustics:Option<CachedCaustics> = .None,
+}
+fn RenderBridge.clear_caustics(mut b:RenderBridge) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.water.caustics.is_some() {
+        b.scene.set_water_caustics(.None)?
+        b.water.caustics = .None
+        b.objects.kits.caustics_receiver = .None
+    }
 }
 fn Metadata.uses(m:Metadata,ocean:bool) -> bool {
     for i in 0..m.count { if (m.inputs[i] == .Ocean) == ocean { return true } }
@@ -58,7 +71,7 @@ priv fn water_box(origin:math.Vec3,extent:f32,depths:[f32;2]) -> bool {
 fn RenderBridge.retire_water(mut b:RenderBridge) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let .Some(id) = b.water.body else { return }
     b.scene.set_water_medium(.None)?
-    b.scene.set_water_caustics(.None)?
+    b.clear_caustics()?
     b.drop_users(false)?
     b.scene.remove_water_body(id)?
     b.water.body = .None
@@ -72,9 +85,9 @@ fn RenderBridge.retire_distant_water(mut b:RenderBridge,by:math.Vec3) needs { sg
         if !water_box(v.origin.sub(by),v.extent,[0.0,v.depth]) { b.retire_water()?; return }
     }
     // The medium is rebuilt from its world bounds in sync_optics every frame.
-    if b.scene.water.medium.is_some() { b.scene.set_water_medium(.None)? }
-    if b.scene.water.caustics is .Some(c) && !water_box(c.origin.sub(by),c.extent,c.depths) {
-        b.scene.set_water_caustics(.None)?
+    if b.scene.water_medium().is_some() { b.scene.set_water_medium(.None)? }
+    if b.water.caustics is .Some(c) && !water_box(c.origin.sub(by),c.extent,c.depths) {
+        b.clear_caustics()?
     }
 }
 fn RenderBridge.sync_water(mut b:RenderBridge,f:Presentation,dt:f32) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -101,7 +114,7 @@ fn RenderBridge.sync_water(mut b:RenderBridge,f:Presentation,dt:f32) needs { sgl
         b.objects.inputs.shore = b.scene.water_shore_input(next)?
         if previous is .Some(id) {
             b.scene.set_water_medium(.None)?
-            b.scene.set_water_caustics(.None)?
+            b.clear_caustics()?
             for m in b.objects.models {
                 if m.meta.uses(false) && m.program is .Some(program) {
                     b.scene.set_shader_resources(program,b.objects.inputs.resolve(m.meta)?)?
@@ -194,7 +207,7 @@ fn RenderBridge.sync_planes(mut b:RenderBridge,f:Presentation) needs { sgl.gpu.D
                 let found = for kit in b.objects.kits.items {
                     if kit.id == id { b.scene.set_material(id,kit.authored,surface,kit.images)?; break true }
                 } else { false }
-                if !found { b.scene.set_material(id,sgl.r3d.AssetMaterial.default(),surface,[])? }
+                if !found { b.scene.set_material(id,sgl.r3d.asset.Material.default(),surface,[])? }
             }
         }
     }
@@ -204,7 +217,7 @@ fn RenderBridge.sync_planes(mut b:RenderBridge,f:Presentation) needs { sgl.gpu.D
         let plane:Option<sgl.r3d.PlanarReflectorId> = if eligible_plane(v) { b.water.target(f,mycelium.schema.AssetId.NONE,p.shader,true) } else { .None }
         if v.planar_reflector != plane {
             v.planar_reflector = plane
-            b.scene.set_material(id,sgl.r3d.AssetMaterial.default(),v,[])?
+            b.scene.set_material(id,sgl.r3d.asset.Material.default(),v,[])?
         }
     }
     let i = b.water.planes.len()
@@ -255,18 +268,22 @@ fn RenderBridge.sync_optics(mut b:RenderBridge,f:Presentation) needs { sgl.gpu.D
         let min_depth = std.num.max(v.min_depth,b.scene.water_body(field)?.basin.displacement_bound+0.0001)
         let depths = [min_depth,v.max_depth]
         if !water_box(origin,v.extent,depths) {
-            if b.scene.water.caustics.is_some() { b.scene.set_water_caustics(.None)? }
-        } else if !(b.scene.water.caustics is .Some(old) && old.receiver == receiver && old.field == field &&
+            b.clear_caustics()?
+        } else if !(b.water.caustics is .Some(old) && old.receiver == receiver && old.field == field &&
             old.extent == v.extent && old.origin == origin && old.depths == depths && old.ior == v.ior && old.light == v.light_slot &&
             old.attenuation_color == rgb(v.attenuation_color) && old.attenuation_distance == v.attenuation_distance) {
             match try b.scene.set_water_caustics(.Some(sgl.r3d.WaterCaustics {field,receiver,origin,extent:v.extent,
                 depths,ior:v.ior,light:v.light_slot,attenuation_color:rgb(v.attenuation_color),attenuation_distance:v.attenuation_distance})) {
-                .Ok(_) => {}
-                .Err(.InvalidWaterMedium) => { b.scene.set_water_caustics(.None)? }
+                .Ok(_) => {
+                    b.water.caustics = .Some(CachedCaustics {field,receiver,origin,extent:v.extent,depths,light:v.light_slot,
+                        ior:v.ior,attenuation_color:rgb(v.attenuation_color),attenuation_distance:v.attenuation_distance})
+                    b.objects.kits.caustics_receiver = .Some(receiver)
+                }
+                .Err(.InvalidWaterMedium) => { b.clear_caustics()? }
                 .Err(e) => fail move e
             }
         }
-    } else if b.scene.water.caustics.is_some() { b.scene.set_water_caustics(.None)? }
+    } else { b.clear_caustics()? }
     let medium = b.medium(f)?
     match try b.scene.set_water_medium(medium) {
         .Ok(_) => {}
