@@ -28,17 +28,32 @@ fn RenderBridge.shift(mut b:RenderBridge,camera:mycelium.schema.ChunkCoord,size:
     if distant(camera.x,origin.x) || distant(camera.y,origin.y) || distant(camera.z,origin.z) {
         let metres = size.to_f64()
         let next = [camera.x.to_f64()*metres,camera.y.to_f64()*metres,camera.z.to_f64()*metres]
-        // SGL translates retained fields with a single rounded delta. Remove
-        // boxes that would collapse before it validates the previous frame.
-        let by = render_offset(next,b.scene.render_origin())
-        if !by.is_finite() { fail .InvalidOrigin }
-        b.fx.fog.before_shift(mut b.scene,by)?
-        b.fx.retire_distant_pools(mut b.scene,by)?
-        b.retire_distant_lights(next,size)?
-        b.retire_distant_water(by)?
-        b.scene.set_render_origin(next)?
-        b.render_origin_chunk = camera
+        // Two individually representable origins can be more than f32.MAX
+        // apart. SGL requires each relative translation to be finite.
+        if !render_offset(next,b.scene.render_origin()).is_finite() {
+            if !render_offset(next,[0.0;3]).is_finite() { fail .InvalidOrigin }
+            b.shift_to(mycelium.schema.ChunkCoord.ZERO,[0.0;3],size)?
+        }
+        b.shift_to(camera,next,size)?
     }
+}
+priv fn RenderBridge.shift_to(mut b:RenderBridge,camera:mycelium.schema.ChunkCoord,next:[f64;3],size:f32)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    // SGL translates retained fields with a single rounded delta. Remove
+    // boxes that would collapse before it validates the previous frame.
+    let by = render_offset(next,b.scene.render_origin())
+    if !by.is_finite() { fail .InvalidOrigin }
+    // Glow geometry is regenerated from the presentation after the shift.
+    if !b.fx.glows.is_empty() { b.scene.update_effects([])? }
+    for card in b.fx.cards { b.scene.set_sprites(card.batch,[])? }
+    b.fx.retire_distant_decals(mut b.scene,by)?
+    b.retire_distant_planes(by)?
+    b.fx.fog.before_shift(mut b.scene,by)?
+    b.fx.retire_distant_pools(mut b.scene,by)?
+    b.retire_distant_lights(next,size)?
+    b.retire_distant_water(by)?
+    b.scene.set_render_origin(next)?
+    b.render_origin_chunk = camera
 }
 struct History {
     entity: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE, tick: u64 = 0,

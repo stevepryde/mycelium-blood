@@ -22,6 +22,8 @@ fn BurstSlot.record(mut s:BurstSlot,event:Fired) {
 @derive(Copy)
 struct Cohort { count:u32, expires:f32 }
 struct Pool {
+    // SGL retains the initial simulation extent across every origin shift.
+    extent:math.Vec3,
     config:Option<PoolConfig> = .None,
     live:u32 = 0, staged:u32 = 0, age:f32 = 0.0, cohorts:Vec<Cohort> = [],
     events:Vec<Fired> = [],
@@ -59,15 +61,47 @@ fn Effects.retain_image(mut e:Effects,id:sgl.r3d.DecalImageId,channels:u32) {
         if img.id == id { img.used = true; img.charged |= channels; return }
     }
 }
+// Match SGL's decal_from_world columns, including the scaled translation.
+priv fn decal_fits(position:math.Vec3,rotation:math.Quat,size:math.Vec3) -> bool {
+    if !position.is_finite() { return false }
+    let axes = rotation.normalize_or_identity().to_mat3()
+    let rows = [axes.x_axis,axes.y_axis,axes.z_axis]
+    let scale = [1.0f32/size.x,2.0/size.y,1.0/size.z]
+    let bias = [0.5f32,0.0,0.5]
+    for i in 0..3 {
+        if !rows[i].scale(scale[i]).is_finite() || !(bias[i]-rows[i].dot(position)*scale[i]).is_finite() { return false }
+    }
+    true
+}
+fn Effects.retire_distant_decals(mut e:Effects,mut s:sgl.r3d.Scene,by:math.Vec3)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    for cell in mut e.stamps {
+        let .Some(stamp) = cell else { continue }
+        let d = s.decal(stamp.id)?
+        if decal_fits(d.position.sub(by),d.rotation,d.size) { continue }
+        s.remove_decal(stamp.id)?
+        cell = .None
+    }
+    // Invisible atlas anchors are retained decals too. Preloading recreates them.
+    for image in mut e.images {
+        let .Some(id) = image.anchor else { continue }
+        let d = s.decal(id)?
+        if decal_fits(d.position.sub(by),d.rotation,d.size) { continue }
+        s.remove_decal(id)?
+        image.anchor = .None
+    }
+}
 fn Effects.stamp(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,row:Placed<mycelium.api.Decal3d>,
     origin:mycelium.schema.ChunkCoord,size:f32,budget:UploadBudget,mut status:RenderStatus)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let i = slot(row.id)
     let v = row.value
     if !v.visible || v.base_color_map.is_none() { return }
+    let position = relative(row.pose,origin,size)
     if !v.size.is_finite() || v.size.x <= 0.0 || v.size.y <= 0.0 || v.size.z <= 0.0 ||
-        !relative(row.pose,origin,size).is_finite() || !row.pose.local.rotation.is_finite() ||
+        !row.pose.local.position.is_finite() || !row.pose.local.rotation.is_finite() ||
         !(row.pose.local.rotation.length_sq() > 0.0) { fail .InvalidDecal }
+    if !decal_fits(position,row.pose.local.rotation,v.size) { return }
     if i >= e.stamps.len() {
         e.stamps.reserve(i+1-e.stamps.len())
         while i >= e.stamps.len() { e.stamps.push(.None) }
@@ -91,11 +125,13 @@ fn Effects.stamp(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource
         return
     }
     let base = ids[0] ?? fail .InvalidDecal
-    let decal = sgl.r3d.Decal {position:relative(row.pose,origin,size),rotation:row.pose.local.rotation,
+    let decal = sgl.r3d.Decal {position,rotation:row.pose.local.rotation,
         size:v.size,base_color:base,normal:ids[1],metallic_roughness:ids[2],color:rgba(v.color),
         base_color_mix:v.base_color_mix,upper_fade:v.upper_fade,lower_fade:v.lower_fade,normal_fade:v.normal_fade}
     let id = if e.stamps[i] is .Some(old) {
-        if old.pose != row.pose || old.value != v || old.images != ids { s.set_decal(old.id,decal)? }
+        if s.decal(old.id)?.position != decal.position || old.pose != row.pose || old.value != v || old.images != ids {
+            s.set_decal(old.id,decal)?
+        }
         old.id
     } else { s.add_decal(decal)? }
     e.stamps[i] = .Some(Stamp {entity:row.id,id,pose:row.pose,value:v,images:ids})
@@ -202,17 +238,27 @@ fn Effects.glow_batches(mut e:Effects,mut s:sgl.r3d.Scene,f:Presentation,origin:
         let v = row.value
         if !v.visible { continue }
         let p = relative(row.pose,origin,f.size)
+        let extent = v.extent_or_tail
+        let authored_finite = row.pose.local.position.is_finite() && extent.is_finite()
+        if authored_finite && !p.is_finite() { continue }
         let axis = row.pose.local.rotation.mul_vec3(math.Vec3.Z).neg()
         if multi && v.shape != mycelium.api.GlowShape3d.Line.tag() {
+            if authored_finite {
+                let plume = v.shape == mycelium.api.GlowShape3d.TaperedPlume.tag()
+                let reach = std.f32.hypot(0.5*extent.x,(if plume { 1.0f32 } else { 0.5f32 })*extent.y)
+                if !reach.is_finite() || !p.abs().add(math.Vec3.splat(reach)).is_finite() { continue }
+            }
             e.card(mut s,cards,v,p,axis)?
             cards += 1
             continue
         }
-        let extent = v.extent_or_tail
         let billboard = camera.pose.local.rotation
         let right = billboard.mul_vec3(math.Vec3.X)
         let side = axis.cross(relative(camera.pose,origin,f.size).sub(p)).try_normalize() ?? right
-        for corner in [0u32,1,2,2,1,3] {
+        // Build the four shared corners first. An overflowing endpoint must
+        // discard the entire quad, including the opposite endpoint of a line.
+        let quad = [sgl.r3d.Glow {position:rgb(p),uv:[0.0;2],kind:.Uniform,color:rgba(v.color),soft_distance:v.soft_distance};4]
+        let fits = for corner in 0..4 {
             let u = (corner & 1).to_f32()
             let t = (corner >> 1).to_f32()
             let kind = sgl.r3d.GlowKind.Uniform
@@ -228,14 +274,41 @@ fn Effects.glow_batches(mut e:Effects,mut s:sgl.r3d.Scene,f:Presentation,origin:
             } else {
                 pos = p.add(billboard.mul_vec3(math.Vec3.new((u-0.5)*extent.x,(t-0.5)*extent.y,0.0)))
             }
-            e.glows[0].vertices.push(sgl.r3d.Glow {position:rgb(pos),uv:[u,t],kind,color:rgba(v.color),soft_distance:v.soft_distance})
-        }
+            if authored_finite && !pos.is_finite() { break false }
+            quad[corner].position = rgb(pos)
+            quad[corner].uv = [u,t]
+            quad[corner].kind = kind
+        } else { true }
+        if fits { for i in [0u64,1,2,2,1,3] { e.glows[0].vertices.push(quad[i]) } }
     }
     e.trim_cards(mut s,cards)?
     if e.glows[0].vertices.is_empty() { s.update_effects([])? } else { s.update_effects(e.glows)? }
 }
-fn Effects.pool(mut e:Effects,mut s:sgl.r3d.Scene,event:QueuedBurst,pos:math.Vec3)
+priv fn inside_pool_extent(pos:math.Vec3,low:math.Vec3,extent:math.Vec3) -> bool {
+    let local = pos.sub(low)
+    local.is_finite() && local.x >= 0.0 && local.y >= 0.0 && local.z >= 0.0 &&
+        extent.x-local.x >= 0.0 && extent.y-local.y >= 0.0 && extent.z-local.z >= 0.0
+}
+priv fn next_down(x:f32) -> f32 {
+    if x == 0.0 { return std.f32.from_bits(0x80000001u32) }
+    std.f32.from_bits(if x > 0.0 { x.to_bits()-1 } else { x.to_bits()+1 })
+}
+priv fn clamp_axis_to_pool(x:f32,low:f32,extent:f32) -> f32 {
+    let high = low+extent
+    let clamped = std.num.clamp(x,low,high)
+    // SGL validates the subtraction. Even (low + extent) - low can round up.
+    if clamped-low > extent && clamped > low { next_down(clamped) } else { clamped }
+}
+priv fn clamp_to_pool(pos:math.Vec3,low:math.Vec3,extent:math.Vec3) -> math.Vec3 {
+    math.Vec3.new(
+        clamp_axis_to_pool(pos.x,low.x,extent.x),
+        clamp_axis_to_pool(pos.y,low.y,extent.y),
+        clamp_axis_to_pool(pos.z,low.z,extent.z),
+    )
+}
+fn Effects.pool(mut e:Effects,mut s:sgl.r3d.Scene,event:QueuedBurst,mut pos:math.Vec3)
     -> Option<u64> needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if !pos.is_finite() { return .None }
     let v = event.row.value
     let pending = false
     for i in 0..e.pools.len() {
@@ -243,15 +316,15 @@ fn Effects.pool(mut e:Effects,mut s:sgl.r3d.Scene,event:QueuedBurst,pos:math.Vec
         if pool.config is .Some(c) {
             if event.owner != .Some(c.owner) { continue }
         } else if event.owner.is_some() { continue }
-        let desc = s.particle_pool(pool.id)?.desc
-        if !inside_pool(pos,desc.bounds) {
-            if pool.config.is_some() { fail .InvalidParticle }
-            continue
+        let state = s.particle_pool(pool.id)?
+        let desc = state.desc
+        if pool.config.is_none() && (!inside_pool_extent(pos,desc.bounds[0],pool.extent) ||
+            desc.color != rgba(v.color) || desc.gravity != v.gravity || desc.size != v.size || desc.lifetime != v.lifetime) { continue }
+        if state.pending { pending = true; continue }
+        if desc.capacity-pool.live-pool.staged >= v.count {
+            if pool.config.is_some() { pos = clamp_to_pool(pos,desc.bounds[0],pool.extent) }
+            return .Some(i)
         }
-        if pool.config.is_none() && (desc.color != rgba(v.color) || desc.gravity != v.gravity ||
-            desc.size != v.size || desc.lifetime != v.lifetime) { continue }
-        if s.particle_pool(pool.id)?.pending { pending = true; continue }
-        if desc.capacity-pool.live-pool.staged >= v.count { return .Some(i) }
     }
     if pending || event.owner.is_some() { return .None }
     let radius = math.Vec3.splat(1024.0)
@@ -262,7 +335,7 @@ fn Effects.pool(mut e:Effects,mut s:sgl.r3d.Scene,event:QueuedBurst,pos:math.Vec
     desc.color = rgba(v.color)
     desc.lifetime = v.lifetime
     desc.size = v.size
-    e.pools.push(Pool {id:s.add_particle_pool(desc)?})
+    e.pools.push(Pool {id:s.add_particle_pool(desc)?,extent:desc.bounds[1].sub(desc.bounds[0])})
     .Some(e.pools.len()-1)
 }
 fn Pool.age_particles(mut p:Pool,dt:f32) fails { sgl.r3d.SceneError } {
@@ -291,7 +364,7 @@ fn Effects.particles(mut e:Effects,mut s:sgl.r3d.Scene,f:Presentation,origin:myc
         if !relative(row.pose,origin,f.size).is_finite() || !v.velocity.is_finite() ||
             !v.spread.is_finite() || v.spread < 0.0 { status.failed_uploads += 1; continue }
         if e.waiting.any({ w => w.row.id == row.id && w.row.value.serial == v.serial }) { continue }
-        let .Some(event) = e.route(f,row,origin) else { continue }
+        let .Some(event) = e.route(f,row) else { continue }
         if e.waiting.len() >= 4096 { status.failed_uploads += 1; continue }
         e.waiting.push(event)
     }
@@ -302,7 +375,8 @@ fn Effects.particles(mut e:Effects,mut s:sgl.r3d.Scene,f:Presentation,origin:myc
         let row = event.row
         let v = row.value
         if event.owner is .Some(owner) && !e.wanted.any({ c => c.owner == owner &&
-            c.value.pool_tag == v.pool_tag && c.value.reset_revision == event.reset && c.value.capacity >= v.count }) {
+            c.value.pool_tag == v.pool_tag && c.value.reset_revision == event.reset && c.value.capacity >= v.count &&
+            c.contains(row.pose,f.size) }) {
             e.fired[slot(row.id)].record(Fired {entity:row.id,serial:v.serial})
             continue
         }
@@ -315,7 +389,7 @@ fn Effects.particles(mut e:Effects,mut s:sgl.r3d.Scene,f:Presentation,origin:myc
             continue
         }
         let position = relative(row.pose,origin,f.size)
-        let .Ok(target) = try e.pool(mut s,event,position) else { status.failed_uploads += 1; continue }
+        let .Ok(target) = try e.pool(mut s,event,mut position) else { status.failed_uploads += 1; continue }
         let .Some(index) = target else { e.waiting[kept] = event; kept += 1; continue }
         e.pools[index].bursts.push(sgl.r3d.ParticleBurst {count:v.count,position,velocity:v.velocity,spread:v.spread})
         e.pools[index].events.push(Fired {entity:row.id,serial:v.serial})

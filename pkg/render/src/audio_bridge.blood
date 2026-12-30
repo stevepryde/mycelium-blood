@@ -112,7 +112,17 @@ pub fn AudioBridge.sync(mut b: AudioBridge, assets: AssetSource, listener: Liste
     let origin = pose.chunk
     if b.origin is .Some(old) && old != origin {
         let delta = mycelium.api.WorldPos3d {chunk:origin}.relative_to(old,size)
+        // SGL rejects the whole move if even one spatial voice would overflow.
+        let before = b.engine.listener().position
+        let expected = before.sub(delta)
         b.engine.move_origin(delta)
+        // At half an ULP of f32.MAX a voice can overflow even when rounding
+        // hides the listener's movement, so rejection is indistinguishable.
+        let limit = std.f32.from_bits(0x73000000u32)
+        let ambiguous = expected == before && (delta.x.abs() >= limit || delta.y.abs() >= limit || delta.z.abs() >= limit)
+        if !delta.is_finite() || !expected.is_finite() || b.engine.listener().position != expected || ambiguous {
+            b.engine.stop_all_oneshots()
+        }
     }
     b.origin = .Some(origin)
     let rot = pose.local.rotation
@@ -123,16 +133,24 @@ pub fn AudioBridge.sync(mut b: AudioBridge, assets: AssetSource, listener: Liste
     for e in emitters {
         if !e.sound.playing { continue }
         let .Some(clip) = b.clip(e.sound.clip,assets) else { b.engine.remove_emitter(e.id.raw()); continue }
-        b.engine.sync_emitter(e.id.raw(),sgl.audio.EmitterState { clip, position:.Some(e.position.relative_to(origin,size)),
-            range:e.sound.range, volume:e.sound.volume, playing:true, looping:e.sound.looping,
+        let rel = e.position.relative_to(origin,size)
+        let placed = e.sound.range.is_finite() && e.sound.range > 0.0
+        // Keep the playback cursor running without a non-finite voice position.
+        let silent = e.sound.range.is_nan() || (placed && !rel.is_finite())
+        b.engine.sync_emitter(e.id.raw(),sgl.audio.EmitterState {clip,
+            position:if silent || !rel.is_finite() { .None } else { .Some(rel) },
+            range:e.sound.range,volume:if silent { 0.0 } else { e.sound.volume },playing:true,looping:e.sound.looping,
             bus:audio_bus(e.sound.bus), reverb:1.0 })
     }
     for sound in events {
         if b.clip(sound.clip,assets) is .Some(clip) {
             let options = sgl.audio.Oneshot {volume:sound.volume,bus:audio_bus(sound.bus),reverb:1.0}
             if sound.spatial {
+                if sound.range.is_nan() { continue }
                 let p = mycelium.api.WorldPos3d {chunk:sound.chunk,local:sound.local_position}
-                options.spatial = .Some((p.relative_to(origin,size),sound.range))
+                let rel = p.relative_to(origin,size)
+                if rel.is_finite() { options.spatial = .Some((rel,sound.range)) }
+                else if sound.range.is_finite() && sound.range > 0.0 { continue }
             }
             let _ = b.engine.play_oneshot_with(clip,options)
         }

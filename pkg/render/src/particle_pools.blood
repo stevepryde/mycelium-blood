@@ -23,11 +23,11 @@ fn Effects.retire_distant_pools(mut e:Effects,mut s:sgl.r3d.Scene,by:math.Vec3)
     let i = e.pools.len()
     while i > 0 {
         i -= 1
-        // SGL shifts both corners by the same delta and keeps the simulated extent.
+        // SGL translates the lower corner and reconstructs the upper one.
         let pool = s.particle_pool(e.pools[i].id)?
         let low = pool.desc.bounds[0].sub(by)
-        let high = pool.desc.bounds[1].sub(by)
-        if valid_box(low,high) { continue }
+        let high = low.add(e.pools[i].extent)
+        if low.is_finite() && valid_box(low,high) { continue }
         s.remove_particle_pool(e.pools[i].id)?
         if (try e.pools.swap_remove(i)).is_err() { fail .InvalidFrame }
     }
@@ -100,7 +100,20 @@ fn Effects.admit_pool(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetS
             desc.image = .Some(id)
         }
     }
-    e.pools.push(Pool {id:s.add_particle_pool(desc)?,config:.Some(c)})
+    e.pools.push(Pool {id:s.add_particle_pool(desc)?,config:.Some(c),extent:desc.bounds[1].sub(desc.bounds[0])})
+}
+// A corner near zero can still have rounding error at the scale of the
+// center or half-extent. Only replace the simulation for larger drift.
+priv fn pool_bounds_match(c:PoolConfig,actual:[math.Vec3;2],origin:mycelium.schema.ChunkCoord,size:f32) -> bool {
+    let center = c.center.relative_to(origin,size)
+    let half = c.value.half_extents
+    let expected = [center.sub(half),center.add(half)]
+    let tol = center.abs().add(half.abs()).max(math.Vec3.ONE).scale(1.0e-4f32)
+    for corner in 0..2 {
+        let drift = actual[corner].sub(expected[corner]).abs()
+        if !(drift.x <= tol.x && drift.y <= tol.y && drift.z <= tol.z) { return false }
+    }
+    true
 }
 fn Effects.sync_fields(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetSource,f:Presentation,
     origin:mycelium.schema.ChunkCoord,budget:UploadBudget,mut status:RenderStatus)
@@ -109,7 +122,7 @@ fn Effects.sync_fields(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.Asset
         e.wanted.clear()
         for row in f.particle_pools {
             if !row.value.active { continue }
-            let center = mycelium.api.WorldPos3d {chunk:row.pose.chunk,local:row.pose.local.position}
+            let center = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(row.pose.chunk,row.pose.local.position,f.size)
             let half = row.value.half_extents
             let pos = center.relative_to(origin,f.size)
             if !centered_box(pos,half) {
@@ -124,7 +137,8 @@ fn Effects.sync_fields(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.Asset
         while i > 0 {
             i -= 1
             let .Some(c) = e.pools[i].config else { continue }
-            if e.wanted.any({ next => next == c }) { continue }
+            if e.wanted.any({ next => next == c }) &&
+                pool_bounds_match(c,s.particle_pool(e.pools[i].id)?.desc.bounds,origin,f.size) { continue }
             s.remove_particle_pool(e.pools[i].id)?
             if (try e.pools.swap_remove(i)).is_err() { fail .InvalidFrame }
         }
@@ -157,16 +171,19 @@ fn Effects.sync_fields(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.Asset
     }
     e.fog.sync(mut s,f,origin,budget,mut status)?
 }
-priv fn inside_pool(pos:math.Vec3,bounds:[math.Vec3;2]) -> bool {
-    let local = pos.sub(bounds[0])
-    local.is_finite() && local.max(math.Vec3.ZERO) == local && local.min(bounds[1].sub(bounds[0])) == local
+// Eligibility belongs to the authored world, independent of the camera.
+fn PoolConfig.contains(c:PoolConfig,pose:mycelium.api.WorldTransform3d,size:f32) -> bool {
+    let p = mycelium.api.WorldPos3d {chunk:pose.chunk,local:pose.local.position}
+    let d = c.center.delta_to(p,size).abs()
+    let h = c.value.half_extents
+    d.is_finite() && d.x <= h.x && d.y <= h.y && d.z <= h.z
 }
-fn Effects.route(e:Effects,f:Presentation,row:Placed<mycelium.api.ParticleBurst3d>,origin:mycelium.schema.ChunkCoord)
+fn Effects.route(e:Effects,f:Presentation,row:Placed<mycelium.api.ParticleBurst3d>)
     -> Option<QueuedBurst> {
     let tag = row.value.pool_tag
     for c in e.wanted {
         if c.value.pool_tag != tag { continue }
-        if row.value.count > c.value.capacity || !inside_pool(relative(row.pose,origin,f.size),c.bounds(origin,f.size)) { return .None }
+        if row.value.count > c.value.capacity || !c.contains(row.pose,f.size) { return .None }
         return .Some(QueuedBurst {row,owner:.Some(c.owner),reset:c.value.reset_revision})
     }
     // The original standalone burst controls apply only to unauthored tag zero.
