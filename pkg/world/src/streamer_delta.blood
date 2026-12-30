@@ -42,7 +42,33 @@ pub fn ChunkDeltaStore.take_chunk_deltas(mut s: ChunkDeltaStore, chunk: mycelium
 /// ECS exposes component lookup by slug. Supply game descriptors from the
 /// current module manifest in addition to the built-in spatial components.
 pub fn ChunkDeltaStore.set_game_components(mut s: ChunkDeltaStore,descriptors: [mycelium.schema.Descriptor]) {
+    if !s.saved.is_empty() || !s.clean.is_empty() {
+        let builtins = mycelium.api.builtin_component_descriptors()
+        let plans = Map.new<str,mycelium.schema.MigrationPlan>()
+        for prev in s.extra {
+            if descriptor(builtins,prev.slug).is_some() { continue }
+            if descriptor(descriptors,prev.slug) is .Some(next) {
+                plans.insert(prev.slug.clone(),mycelium.schema.MigrationPlan.compute(prev,next))
+            }
+        }
+        s.saved.for_each_mut({ _,mut batch =>
+            for d in mut batch { migrate_delta(mut d,builtins,plans) }
+        })
+        s.clean.for_each_mut({ _,mut pair => migrate_delta(mut pair.1,builtins,plans) })
+    }
     s.extra = descriptors.to_vec()
+}
+fn migrate_delta(mut d:PersistedEntityDelta,builtins:[mycelium.schema.Descriptor],
+    plans:Map<str,mycelium.schema.MigrationPlan>) {
+    d.components.retain({ row => plans.contains(row.0) || descriptor(builtins,row.0).is_some() })
+    for row in mut d.components {
+        let .Some(plan) = plans.get_view(row.0) else { continue }
+        let out = Vec.zeroed_u8(plan.new_size)
+        // Both schemas passed registration and the original row came from ECS.
+        let migrated = try plan.migrate_row(row.1,.None,.None,mut out.view_of_mut())
+        assert migrated.is_ok()
+        row.1 = move out
+    }
 }
 fn capture_entity(id: mycelium.schema.EntityId,h: mycelium.ecs.Header,mut w: mycelium.ecs.World,
     builtins: [mycelium.schema.Descriptor],extra: [mycelium.schema.Descriptor]) -> PersistedEntityDelta {
@@ -68,22 +94,18 @@ pub fn ChunkDeltaStore.mark_clean(mut s: ChunkDeltaStore,id: mycelium.schema.Ent
     let d = capture_entity(id,h,mut w,mycelium.api.builtin_component_descriptors(),s.extra)
     s.clean.insert(id,(h.parent,move d))
 }
-fn chunk_members(chunk: mycelium.schema.ChunkCoord,mut w: mycelium.ecs.World) -> Vec<mycelium.schema.EntityId> {
-    let ids = Vec.new<mycelium.schema.EntityId>()
-    let absolute = Map.new<mycelium.schema.EntityId,bool>()
-    w.visit({ mut v,_ =>
-        let .Some(cid) = v.component_id("world_transform3d") else { return }
-        let size = mycelium.api.WorldTransform3d.ROW_SIZE
-        v.read_pages(cid,{ entities,rows =>
-            for i in 0..entities.len() {
-                let member = mycelium.api.WorldTransform3d.read_bytes(rows[i*size..(i+1)*size]).chunk == chunk
-                absolute.insert(entities[i],member)
-                if member { ids.push(entities[i]) }
-            }
-        })
-    })
-    // Relative children inherit the chunk. Absolute children in other chunks
-    // must be detached before the ECS recursively removes their parent.
+fn absolute_row(pose:CachedWorldPose) -> Vec<u8> {
+    let transform = mycelium.api.WorldTransform3d { chunk: pose.chunk,
+        local: mycelium.api.Transform3d { position: pose.position.local,rotation: pose.rotation,scale: pose.scale } }
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    transform.write_bytes(mut row.view_of_mut())
+    move row
+}
+// Seeds are always retired, even if a host edited their flags. Detach
+// survivors before World.despawn can recursively remove their subtrees.
+fn walk_retiring_children(cache:HierarchyTransformCache,mut w:mycelium.ecs.World,
+    scatter:std.Set<mycelium.schema.EntityId>,mut ids:Vec<mycelium.schema.EntityId>,mut seen:std.Set<mycelium.schema.EntityId>,
+    retire:(mycelium.schema.EntityId,mycelium.schema.EntityId,mycelium.ecs.Header) -> bool) {
     let cursor: u64 = 0
     while cursor < ids.len() {
         let id = ids[cursor]
@@ -93,13 +115,46 @@ fn chunk_members(chunk: mycelium.schema.ChunkCoord,mut w: mycelium.ecs.World) ->
         while child is .Some(c) {
             let .Some(ch) = w.header(c) else { break }
             child = ch.next_sibling.get()
-            match absolute.lookup(c) {
-                .None => ids.push(c),
-                .Some(false) => { let _ = w.set_parent(c,.None) },
-                .Some(true) => {},
+            if seen.contains(c) { continue }
+            if !ch.flags.contains(mycelium.schema.EntityFlags.PERSISTENT) && !scatter.contains(c) && retire(id,c,ch) {
+                let _ = seen.insert(c)
+                ids.push(c)
+                continue
+            }
+            if cache.pose_parent(c) == .Some(id) && cache.pose(c) is .Some(pose) &&
+                w.resolve_id("world_transform3d") is .Some(cid) {
+                let row = absolute_row(pose)
+                if w.insert_raw(c,cid,row) && w.resolve_id("transform3d") is .Some(local) {
+                    let _ = w.remove(c,local)
+                }
+            }
+            let _ = w.set_parent(c,.None)
+        }
+    }
+}
+fn chunk_members(chunk: mycelium.schema.ChunkCoord,cache: HierarchyTransformCache,
+    mut w: mycelium.ecs.World,scatter:std.Set<mycelium.schema.EntityId>,owned:[mycelium.schema.EntityId]) -> Vec<mycelium.schema.EntityId> {
+    let ids = Vec.new<mycelium.schema.EntityId>()
+    let seen = std.Set.new<mycelium.schema.EntityId>()
+    // Generating chunks own their scatter roots, regardless of where the
+    // roots moved. They share the same child-detachment walk as ECS roots.
+    for id in owned {
+        if w.header(id).is_some() && seen.insert(id) { ids.push(id) }
+    }
+    for bank in [cache.authority.view_of(),cache.local.view_of()] {
+        for slot in bank {
+            let .Some(id) = slot.id.get() else { continue }
+            if cache.pose_parent(id).is_none() && cache.pose(id) is .Some(p) && p.chunk == chunk &&
+                !scatter.contains(id) && w.header(id) is .Some(h) && !h.flags.contains(mycelium.schema.EntityFlags.PERSISTENT) && seen.insert(id) {
+                ids.push(id)
             }
         }
     }
+    // Absolute roots in this chunk are already seeded. Relative children
+    // and non-spatial children inherit their parent's eviction.
+    walk_retiring_children(cache,mut w,scatter,mut ids,mut seen,{ id,c,_ =>
+        cache.pose_parent(c) == .Some(id) || cache.pose(c).is_none()
+    })
     ids.sort()
     ids
 }
@@ -108,32 +163,55 @@ pub fn evict_chunk_entities(chunk: mycelium.schema.ChunkCoord,mut world: myceliu
     let cache = HierarchyTransformCache.new()
     let size = world.chunk_size()
     cache.update(mut world,size)
-    let ids = chunk_members(chunk,mut world)
+    evict_resolved_chunk(chunk,cache,mut world,lineage,mut delta_store,std.Set.new<mycelium.schema.EntityId>(),[])
+}
+pub fn evict_resolved_chunk(chunk: mycelium.schema.ChunkCoord,cache: HierarchyTransformCache,
+    mut world: mycelium.ecs.World,lineage: LineageTable,mut delta_store: ChunkDeltaStore,
+    scatter:std.Set<mycelium.schema.EntityId>,owned:[mycelium.schema.EntityId]) {
+    let ids = chunk_members(chunk,cache,mut world,scatter,owned)
     if ids.is_empty() { return }
     let builtins = mycelium.api.builtin_component_descriptors()
     let batch = Vec.new<PersistedEntityDelta>()
     let indices = Map.new<mycelium.schema.EntityId,u64>()
     let parents = Vec.new<mycelium.schema.PodEntityId>()
+    let dirty = Vec.new<mycelium.schema.EntityId>()
     for id in ids {
         let clean = delta_store.clean.remove(id)
         let .Some(h) = world.header(id) else { continue }
         if h.flags.contains(mycelium.schema.EntityFlags.STATIC) || !(lineage.origin(h.lineage) is .Some(.Dynamic)) { continue }
         let d = capture_entity(id,h,mut world,builtins,delta_store.extra)
-        if clean is .Some(base) && base.0 == h.parent && base.1 == d { continue }
+        if clean is .Some(base) && base.0 == h.parent && base.1 == d { d.dirty = false }
+        else { dirty.push(id) }
         indices.insert(id,batch.len())
         parents.push(h.parent)
         batch.push(move d)
     }
+    // Restoring a dirty parent does not regenerate its children. Walk links
+    // after capture so slot reuse and parent/child ID ordering do not matter.
+    while dirty.try_pop() is .Some(id) {
+        let .Some(h) = world.header(id) else { continue }
+        let child = h.first_child.get()
+        while child is .Some(c) {
+            let .Some(ch) = world.header(c) else { break }
+            child = ch.next_sibling.get()
+            if indices.lookup(c) is .Some(j) {
+                if batch[j].dirty { continue }
+                batch[j].dirty = true
+            }
+            // A regenerable node can itself have dynamic descendants.
+            dirty.push(c)
+        }
+    }
     for i in 0..batch.len() {
+        if !batch[i].dirty { continue }
         let .Some(parent) = parents[i].get() else { continue }
-        batch[i].parent_index = indices.lookup(parent)
-        if batch[i].parent_index.is_some() { continue }
+        if indices.lookup(parent) is .Some(j) && batch[j].dirty {
+            batch[i].parent_index = .Some(j)
+            continue
+        }
         let .Some(id) = batch[i].source.get() else { continue }
         let .Some(pose) = cache.pose(id) else { continue }
-        let transform = mycelium.api.WorldTransform3d { chunk: pose.chunk,
-            local: mycelium.api.Transform3d { position: pose.position.local,rotation: pose.rotation,scale: pose.scale } }
-        let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
-        transform.write_bytes(mut row.view_of_mut())
+        let row = absolute_row(pose)
         batch[i].components.retain({ pair => pair.0 != "transform3d" && pair.0 != "world_transform3d" })
         batch[i].components.push(("world_transform3d",move row))
     }

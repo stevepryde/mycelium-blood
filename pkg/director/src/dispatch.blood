@@ -77,7 +77,7 @@ priv fn ToolDispatcher.route(mut t: ToolDispatcher,mut live: mycelium.sim.Simula
         }
         if live.recording.is_none() { record_history(mut live) }
         let .Some(ring) = live.recording else { fail invalid("history disabled") }
-        let id = pool.fork_world(live,ring,q.inspected ?? live.world.tick(),source,q.now_seconds,run)?
+        let id = pool.fork_world_with(live,ring,q.inspected ?? live.world.tick(),source,q.now_seconds,run,generate)?
         return result(obj([("fork_id",.Str(id))]))
     }
     if d.mode == .HistoryPreview {
@@ -86,7 +86,7 @@ priv fn ToolDispatcher.route(mut t: ToolDispatcher,mut live: mycelium.sim.Simula
             _ if q.inspection() => {
                 if q.preview_bound { return t.execute(mut live,mut d,mut drawer,assets,q,run,probe,generate,capture)? }
                 let .Some(ring) = live.recording else { fail invalid("history disabled") }
-                let HistoryPreview { snapshot } = reconstruct(live,ring,q.inspected ?? live.world.tick(),run)?
+                let HistoryPreview { snapshot } = reconstruct_with(live,ring,q.inspected ?? live.world.tick(),run,generate)?
                 defer mycelium.sim.Simulation.release(move snapshot)
                 return t.execute(mut snapshot,mut d,mut drawer,assets,q,run,probe,generate,capture)?
             },
@@ -142,7 +142,7 @@ priv fn ToolDispatcher.execute(mut t: ToolDispatcher,mut s: mycelium.sim.Simulat
         "step_sim" => {
             let ticks = count(a,"ticks",1,1,100000)?
             let checks = watches(s.world,a)?
-            let r = s.step_until(ticks,checks,run) ?? fail invalid("invalid step")
+            let r = s.step_until_with(ticks,checks,run,generate) ?? fail invalid("invalid step")
             result(obj([("ticks_run",uint(r.ticks_run)),("final_tick",uint(r.final_tick)),("digest",.Str(r.digest.to_hex())),
                 ("faulted",.Bool(r.faulted)),("matched_watchpoint",optional(r.matched_watchpoint))]))
         },
@@ -152,18 +152,18 @@ priv fn ToolDispatcher.execute(mut t: ToolDispatcher,mut s: mycelium.sim.Simulat
                 return replay.response(.Some(move media))
             }
             if field(a,"capture_clip").as_bool() != .Some(true) {
-                return sequence_response(sequence(mut s,d,a,run)?,.None)
+                return sequence_response(sequence(mut s,d,a,run,generate)?,.None)
             }
             let before = s.fork()
             defer mycelium.sim.Simulation.release(move before)
-            let replay = record_sequence(mut s,d,a,run)?
+            let replay = record_sequence(mut s,d,a,run,generate)?
             if replay.report.ticks_run == 0 { return replay.response(.None) }
             let media = clip(before,replay.inputs,d,replay.options(),t.root,assets,run,probe,generate,capture)?
             replay.response(.Some(move media))
         },
-        "run_probe" | "sim_batch" => result(probe_report(s,a,tool == "sim_batch",run,probe)?),
-        "save_tape" => result(save_tape(s,t.root,location(t.root,a)?,t.actions,d,q,run)?),
-        "replay_tape" => result(replay(s,t.root,location(t.root,a)?,field(a,"verify_digests").as_bool() ?? true,run)?),
+        "run_probe" | "sim_batch" => result(probe_report(s,a,tool == "sim_batch",run,generate,probe)?),
+        "save_tape" => result(save_tape(s,t.root,location(t.root,a)?,t.actions,d,q,run,generate)?),
+        "replay_tape" => result(replay(s,t.root,location(t.root,a)?,field(a,"verify_digests").as_bool() ?? true,run,generate)?),
         _ => fail invalid("unknown game tool $tool"),
     }
 }
@@ -186,17 +186,19 @@ pub struct SequenceReplay {
     inputs:Vec<mycelium.ecs.PlayerInputState>,
 }
 pub fn Request.record_live_sequence(q:Request,mut s:mycelium.sim.Simulation,d:Director,
-    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> SequenceReplay fails { Error } {
     q.validate()?
     if s.recording.is_none() { record_history(mut s) }
-    record_sequence(mut s,d,q.args,run)?
+    record_sequence(mut s,d,q.args,run,generate)?
 }
 priv fn record_sequence(mut s:mycelium.sim.Simulation,d:Director,a:std.json.Value,
-    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> SequenceReplay fails { Error } {
     let start = s.world.tick()
-    let report = sequence(mut s,d,a,run)?
+    let report = sequence(mut s,d,a,run,generate)?
     if report.ticks_run > MAX_CLIP_TICKS { fail invalid("invalid duration_ticks") }
     let inputs = replay_inputs(s,start,report.ticks_run)?
     SequenceReplay {report,inputs}

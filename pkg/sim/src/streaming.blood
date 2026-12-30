@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+struct Residents {
+    geometry: std.Set<mycelium.schema.ChunkCoord> = std.Set.new<mycelium.schema.ChunkCoord>(),
+    scatter: Map<mycelium.schema.ChunkCoord,Vec<mycelium.schema.EntityId>> = Map.new<mycelium.schema.ChunkCoord,Vec<mycelium.schema.EntityId>>(),
+    checkpoint: bool = false,
+    failure:Option<mycelium.schema.ChunkCoord> = .None,
+    restored: std.Set<mycelium.schema.ChunkCoord> = std.Set.new<mycelium.schema.ChunkCoord>(),
+}
+
+/// A failed admission can stop a tick before the host reaches presentation.
+pub fn Simulation.admission_failure(s:Simulation) -> Option<mycelium.schema.ChunkCoord> { s.residents.failure }
+
+fn Simulation.prime_stamps(mut s:Simulation) -> bool {
+    if s.world.role() == .Client { return true }
+    if !s.update_window() { return false }
+    (try s.regions.admit_initial_stamps(s.streamer,mut s.prefabs,mut s.world,mut s.lineage)).is_ok()
+}
+
+fn collect_anchors(mut world:mycelium.ecs.World,cache:mycelium.world.HierarchyTransformCache,
+    mut anchors:Vec<mycelium.schema.ChunkCoord>) {
+    let standalone = world.role() == .Standalone
+    world.visit({ v,_ =>
+        for player in v.players() {
+            if v.player_avatar(player) is .Some(id) && cache.pose(id) is .Some(p) { anchors.push(p.chunk) }
+        }
+        // Standalone controls need not bind an avatar. Only a gameplay
+        // camera can supply this fallback, never a Director or capture view.
+        if !standalone || !anchors.is_empty() { return }
+        let .Some(cid) = v.component_id("camera3d") else { return }
+        let priority = std.i32.MIN
+        v.read_pages(cid,{ ids,rows =>
+            let n = mycelium.api.Camera3d.ROW_SIZE
+            for i in 0..ids.len() {
+                let lens = mycelium.api.Camera3d.read_bytes(rows[i*n..(i+1)*n])
+                if !lens.active || (!anchors.is_empty() && lens.priority <= priority) { continue }
+                if v.entity_flags(ids[i]) is .Some(flags) && flags.contains(mycelium.schema.EntityFlags.ENABLED) &&
+                    cache.pose(ids[i]) is .Some(p) {
+                    priority = lens.priority
+                    anchors.clear()
+                    anchors.push(p.chunk)
+                }
+            }
+        })
+    })
+    if anchors.is_empty() { anchors.push(mycelium.schema.ChunkCoord.ZERO) }
+    if anchors.len() > 1 { anchors.sort_unstable(); anchors.dedup() }
+}
+
+fn Simulation.update_window(mut s:Simulation) -> bool {
+    s.hierarchy.update(mut s.world,s.physics.chunk_size)
+    s.scratch.anchors.clear()
+    s.scratch.anchors.append_copy(s.streaming_anchors)
+    collect_anchors(mut s.world,s.hierarchy,mut s.scratch.anchors)
+    s.streamer.update_sim_anchors(s.scratch.anchors)
+}
+
+fn Simulation.stream_chunks(mut s:Simulation,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> bool {
+    s.residents.failure = .None
+    if !s.update_window() { return false }
+    if s.streamer.evictions().is_empty() && s.streamer.queued_count() == 0 { return true }
+    let edited = s.world.edited
+    defer { s.world.edited = edited }
+    // Replicas and their parent links are owned by reliable AOI delivery.
+    // Prediction independently reconstructs only the procedural colliders.
+    let authority = s.world.role() != .Client
+    // Index existing scatter once for both eviction and replacement. A normalized pose can lie
+    // outside its generator, including for scatter produced by region stamps.
+    let scatter = std.Set.new<mycelium.schema.EntityId>()
+    if authority {
+        s.residents.scatter.for_each({ _,roots =>
+            for id in roots { let _ = scatter.insert(id) }
+        })
+    }
+    while !s.streamer.evictions().is_empty() {
+        let c = s.streamer.evictions()[s.streamer.evictions().len()-1]
+        if authority {
+            let owned = s.residents.scatter.remove(c) ?? []
+            mycelium.world.evict_resolved_chunk(c,s.hierarchy,mut s.world,s.lineage,mut s.streamer.deltas,scatter,owned)
+            s.regions.forget_chunk(c)
+            let _ = s.residents.restored.remove(c)
+        }
+        if s.residents.geometry.remove(c) { s.physics.evict_chunk(c) }
+        if !s.streamer.finish_eviction(c) { return false }
+    }
+    while s.streamer.pop_next_queued() is .Some(job) {
+        if !s.admit(job,authority,scatter,generate) {
+            s.residents.failure = .Some(job.chunk)
+            s.streamer.invalidate_chunks([job.chunk])
+            return false
+        }
+    }
+    if authority { s.prefabs.prune_instances(s.world) }
+    s.residents.checkpoint = false
+    true
+}
+
+fn Simulation.admit(mut s:Simulation,job:mycelium.world.ChunkJob,authority:bool,scatter:std.Set<mycelium.schema.EntityId>,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> bool {
+    let chunk = job.chunk
+    if !s.streamer.mark_generating(job) { return false }
+    let result = mycelium.world.evaluate_chunk_with(s.seed,chunk,s.physics.chunk_size,job.generation,
+        s.stages,s.regions,mut s.lineage,generate) ?? return false
+    if !s.streamer.mark_meshing(job) { return false }
+    let data = mycelium.world.ChunkPhysicsData.new(chunk)
+    data.static_mesh = move result.static_mesh
+    data.terrain_field = move result.terrain_field
+    // HeightField and TriangleSet use the generator lineage as the SGL
+    // face ID. Queries resolve IDs through the same owner map as primitives.
+    if data.terrain_field.is_some() {
+        data.metadata.insert(result.terrain_lineage.value.to_u64(),mycelium.world.ColliderOwner {lineage:result.terrain_lineage})
+    }
+    if data.static_mesh.is_some() {
+        for mesh in result.visual_meshes {
+            data.metadata.insert(mesh.lineage.value.to_u64(),mycelium.world.ColliderOwner {lineage:mesh.lineage})
+        }
+    }
+    for pair in result.static_colliders {
+        if data.metadata.contains(pair.0.id) || data.static_primitives.insert(pair.0) { return false }
+        data.metadata.insert(pair.0.id,mycelium.world.ColliderOwner {lineage:pair.1})
+    }
+    if !s.streamer.mark_admitting(job) { return false }
+    if authority {
+        let populated = s.residents.checkpoint || s.residents.restored.contains(chunk)
+        let spawn = !populated && !result.prefab_spawns.is_empty()
+        if (try s.regions.enter_chunk(chunk,spawn,mut s.prefabs,mut s.world,mut s.lineage)).is_err() { return false }
+        if !populated && !s.replace_scatter(chunk,result.scatter,scatter) { return false }
+        if (try mycelium.world.restore_chunk_deltas(chunk,mut s.world,mut s.streamer.deltas)).is_err() { return false }
+    }
+    if data.terrain_field.is_some() || data.static_mesh.is_some() || !data.static_primitives.is_empty() {
+        s.physics.admit_chunk(chunk,move data)
+        let _ = s.residents.geometry.insert(chunk)
+    } else if s.residents.geometry.remove(chunk) { s.physics.evict_chunk(chunk) }
+    let _ = s.residents.restored.remove(chunk)
+    s.streamer.admit_chunk(job)
+}
+
+fn Simulation.replace_scatter(mut s:Simulation,chunk:mycelium.schema.ChunkCoord,items:[mycelium.world.EvaluatedScatter],
+    scatter:std.Set<mycelium.schema.EntityId>) -> bool {
+    if items.is_empty() && !s.residents.scatter.contains(chunk) { return true }
+    let before = s.world.snapshot()
+    defer before.release()
+    let roots = Vec.new<mycelium.schema.EntityId>()
+    for item in items {
+        let id = s.prefabs.spawn_scatter(chunk,item,mut s.world,mut s.lineage) ?? {
+            s.world.restore(before)
+            s.prefabs.prune_instances(s.world)
+            return false
+        }
+        roots.push(id)
+    }
+    if s.residents.scatter.remove(chunk) is .Some(old) {
+        s.hierarchy.update(mut s.world,s.physics.chunk_size)
+        s.prefabs.retire_scatter_roots(s.hierarchy,mut s.world,s.lineage,scatter,old)
+    }
+    if !roots.is_empty() { s.residents.scatter.insert(chunk,move roots) }
+    true
+}

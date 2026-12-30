@@ -80,7 +80,8 @@ priv fn DevSession.install_preview(mut s:DevSession,move preview:mycelium.direct
     let old = std.mem.replace(mut s.preview,.Some(move preview))
     if move old is .Some(prev) { prev.release() }
 }
-fn DevSession.seek(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
+fn DevSession.seek(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
     // Retire the old sample before either player advances, but reuse its
     // full-resolution storage on the next native readback.
     if s.picking.take() is .Some(previous) { s.pick_scratch = .Some(move previous.frame) }
@@ -90,6 +91,14 @@ fn DevSession.seek(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,m
     defer { s.outgoing = move outgoing }
     let loader = std.mem.replace(mut s.loader,mycelium.loader.LogicLoader.new(s.header))
     defer mycelium.loader.LogicLoader.release(std.mem.replace(mut s.loader,move loader))
+    let result = with_tick_callbacks(mut loader,mut outgoing,run,generate,{ step,gen =>
+        try s.seek_with(tick,step,gen)
+    })
+    match result { .Ok(_) => {}, .Err(e) => fail e }
+}
+priv fn DevSession.seek_with(mut s:DevSession,tick:u64,
+    step:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    gen:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) needs { std.sys.Fs } fails { mycelium.director.Error } {
     if s.review.take() is .Some(player) {
         defer { s.review = .Some(move player) }
         if tick < s.tick() {
@@ -98,11 +107,7 @@ fn DevSession.seek(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,m
         }
         let .Some(p) = s.preview.take() else { fail error("Missing review world") }
         defer { s.install_preview(move p) }
-        player.advance(mut p.snapshot,tick,{ i,f,ids,mut v,mut q =>
-            if loader.is_loaded() {
-                if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
-            } else { run(i,f,ids,mut v,mut q) }
-        })?
+        player.advance_with(mut p.snapshot,tick,step,gen)?
         s.focus_dirty = !s.playing_back || tick == s.play_until
         s.playing_back = false
         s.invalidate_observation()
@@ -110,11 +115,7 @@ fn DevSession.seek(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,m
     }
     if s.playing_back && s.session.sim.recording is .Some(ring) && s.preview.take() is .Some(p) {
         while p.snapshot.world.tick() < tick && ring.apply_next_input(mut p.snapshot.world) {
-            p.snapshot.step_tick({ i,f,ids,mut v,mut q =>
-                if loader.is_loaded() {
-                    if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
-                } else { run(i,f,ids,mut v,mut q) }
-            })
+            p.snapshot.step_tick_with(step,gen)
             if p.snapshot.faulted { break }
         }
         let reached = p.snapshot.world.tick() == tick
@@ -125,32 +126,31 @@ fn DevSession.seek(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,m
             return
         }
     }
-    s.scrub_history(tick,{ i,f,ids,mut v,mut q =>
-        if loader.is_loaded() {
-            if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
-        } else { run(i,f,ids,mut v,mut q) }
-    })?
+    s.scrub_history_with(tick,step,gen)?
 }
-fn DevSession.timeline(mut s:DevSession,x:f32,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+fn DevSession.timeline(mut s:DevSession,x:f32,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
     if !x.is_finite() || s.session.size[0] <= 24 { return }
     let h = s.history()
     let frac = std.num.clamp((x-12.0)/(s.session.size[0].to_f32()-24.0),0.0,1.0)
     let tick = h.first+((h.latest-h.first).to_f32()*frac).round().to_u64()
     if !s.scrubbing && s.mark.is_some() { s.mark = .Some(tick) }
-    s.seek_paused(tick,run)?
+    s.seek_paused(tick,run,generate)?
 }
-fn DevSession.seek_paused(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+fn DevSession.seek_paused(mut s:DevSession,tick:u64,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
     s.playing_back = false
     s.play_time = 0.0
     s.play_until = 0
     if s.session.sim.world.role() == .Standalone { s.director.paused = true }
     if s.review.is_none() && tick == s.session.sim.world.tick() { s.leave_preview() }
-    else if tick != s.tick() { s.seek(tick,run)? }
+    else if tick != s.tick() { s.seek(tick,run,generate)? }
     s.focus_dirty = true
 }
-fn DevSession.play_history(mut s:DevSession,dt:f64,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
+fn DevSession.play_history(mut s:DevSession,dt:f64,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
     if !dt.is_finite() || dt <= 0.0 { return }
     s.play_time += dt*s.session.sim.world.tick_hz().to_f64()*s.director.playback_rate
     let steps = s.play_time.floor().to_u64()
@@ -163,22 +163,22 @@ fn DevSession.play_history(mut s:DevSession,dt:f64,run:(u64,mycelium.api.SystemF
         if s.session.sim.world.role() == .Standalone { s.director.paused = true }
         return
     }
-    s.seek(next,run)?
+    s.seek(next,run,generate)?
     s.playing_back = next < end
     s.play_until = end
 }
 
-priv fn DevSession.archive_clip(mut s:DevSession,id:str,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+priv fn DevSession.archive_clip(mut s:DevSession,id:str,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> str needs { std.sys.Fs,mycelium.loader.Native } fails { mycelium.director.Error } {
     let outgoing = std.mem.take(mut s.outgoing)
     defer { s.outgoing = move outgoing }
     let loader = std.mem.replace(mut s.loader,mycelium.loader.LogicLoader.new(s.header))
     defer mycelium.loader.LogicLoader.release(std.mem.replace(mut s.loader,move loader))
-    mycelium.director.save_clip(s.session.sim,s.tools.root,id,s.tools.actions,s.director,{ i,f,ids,mut v,mut q =>
-        if loader.is_loaded() {
-            if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
-        } else { run(i,f,ids,mut v,mut q) }
-    })?
+    let result = with_tick_callbacks(mut loader,mut outgoing,run,generate,{ step,gen =>
+        try mycelium.director.save_clip_with(s.session.sim,s.tools.root,id,s.tools.actions,s.director,step,gen)
+    })
+    match result { .Ok(path) => path, .Err(e) => fail e }
 }
 priv fn DevSession.persist(mut s:DevSession,action:mycelium.director.Action,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
@@ -194,7 +194,7 @@ priv fn DevSession.persist(mut s:DevSession,action:mycelium.director.Action,run:
         if s.director.editor.panel == .Compose {
             id = "director-${std.sys.Clock.now()}-$tick"
             if s.director.attach_clip {
-                match try s.archive_clip(id,run) {
+                match try s.archive_clip(id,run,generate) {
                     .Ok(file) => tape = .Some(file.clone()),
                     .Err(e) => warning.push("Clip unavailable. ${e.message} "),
                 }
@@ -289,7 +289,7 @@ fn DevSession.perform(mut s:DevSession,action:mycelium.director.Action,run:(u64,
             let step = if s.director.flight.boost { s.session.sim.world.tick_hz().to_u64() } else { 1u64 }
             let tick = if forward { std.num.min(h.latest,std.u64.saturating_add(h.tick,step)) }
                 else { std.num.max(h.first,std.u64.saturating_sub(h.tick,step)) }
-            s.seek_paused(tick,run)?
+            s.seek_paused(tick,run,generate)?
         },
         .SelectClip => {
             if s.review.is_some() { fail error("Return to Latest to mark a new clip") }
@@ -333,7 +333,7 @@ fn DevSession.perform(mut s:DevSession,action:mycelium.director.Action,run:(u64,
                     fail error("Clip is outside recorded history")
                 }
                 s.review = .None
-                s.seek(start,run)?
+                s.seek(start,run,generate)?
             }
             if s.director.opened() is .Some(saved) && (saved.camera_forward != math.Vec3.ZERO || !saved.pins.is_empty()) { s.director.jump()? }
             s.director.editor.close()

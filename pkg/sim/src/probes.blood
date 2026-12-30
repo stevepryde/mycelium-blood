@@ -11,12 +11,13 @@ pub struct BatchReport {
 /// A probe observes each completed tick and can set inputs for the next.
 /// None continues the run. The host counts committed ticks independently.
 fn probe_ticks(mut s: Simulation, max_ticks: u64, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     probe_step: (mut Simulation, u64) -> Option<mycelium.api.ProbeOutcome>) -> ProbeResult {
     let start = s.world.tick()
     let message = "probe timed out"
     let passed = false
     for _ in 0..max_ticks {
-        s.step_tick(run_game_system)
+        s.step_tick_with(run_game_system,generate)
         if s.faulted { message = "system fault"; break }
         let step = s.world.tick() - start
         if probe_step(mut s, step) is .Some(outcome) {
@@ -29,19 +30,30 @@ fn probe_ticks(mut s: Simulation, max_ticks: u64, run_game_system: (u64, myceliu
 }
 pub fn run_probe(mut s: Simulation, max_ticks: u64, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
     probe_step: (mut Simulation, u64) -> Option<mycelium.api.ProbeOutcome>) -> ProbeResult {
+    run_probe_with(mut s,max_ticks,run_game_system,no_generator,probe_step)
+}
+pub fn run_probe_with(mut s: Simulation, max_ticks: u64, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    probe_step: (mut Simulation, u64) -> Option<mycelium.api.ProbeOutcome>) -> ProbeResult {
     let detached = s.fork()
     defer Simulation.release(move detached)
-    probe_ticks(mut detached, max_ticks, run_game_system, probe_step)
+    probe_ticks(mut detached, max_ticks, run_game_system, generate, probe_step)
 }
 pub fn run_probe_batch(seeds: [u64], tick_hz: u32, chunk_size: f32, max_ticks: u64,
     setup_world: (mut Simulation) -> (), run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    probe_step: (mut Simulation, u64) -> Option<mycelium.api.ProbeOutcome>) -> BatchReport {
+    run_probe_batch_with(seeds,tick_hz,chunk_size,max_ticks,setup_world,run_game_system,no_generator,probe_step)
+}
+pub fn run_probe_batch_with(seeds: [u64], tick_hz: u32, chunk_size: f32, max_ticks: u64,
+    setup_world: (mut Simulation) -> (), run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     probe_step: (mut Simulation, u64) -> Option<mycelium.api.ProbeOutcome>) -> BatchReport {
     let report = BatchReport { results: Vec.with_capacity<ProbeResult>(seeds.len()) }
     for seed in seeds {
         let s = Simulation.new(seed, tick_hz, .Standalone, chunk_size)
         defer Simulation.release(move s)
         setup_world(mut s)
-        let result = probe_ticks(mut s, max_ticks, run_game_system, probe_step)
+        let result = probe_ticks(mut s, max_ticks, run_game_system, generate, probe_step)
         if result.passed { report.passed += 1 } else { report.failed += 1 }
         report.results.push(move result)
     }

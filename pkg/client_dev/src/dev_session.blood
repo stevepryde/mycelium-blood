@@ -74,9 +74,13 @@ pub fn DevSession.leave_preview(mut s: DevSession) {
     if s.director.mode == .HistoryPreview { s.director.mode = .Director; s.invalidate_observation(); s.picking = .None; s.focus_dirty = true }
 }
 pub fn DevSession.scrub_history(mut s: DevSession,tick: u64,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) fails { mycelium.director.Error } {
+    s.scrub_history_with(tick,run,mycelium.sim.no_generator)?
+}
+pub fn DevSession.scrub_history_with(mut s: DevSession,tick: u64,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) fails { mycelium.director.Error } {
     if s.director.mode == .Playing { fail error("enter Director first") }
     let .Some(ring) = s.session.sim.recording else { fail error("no recording") }
-    let p = mycelium.director.reconstruct(s.session.sim,ring,tick,run)?
+    let p = mycelium.director.reconstruct_with(s.session.sim,ring,tick,run,generate)?
     s.review = .None
     let old = std.mem.replace(mut s.preview,.Some(move p))
     if move old is .Some(previous) { mycelium.director.HistoryPreview.release(move previous) }
@@ -174,7 +178,8 @@ priv fn DevSession.key_action(mut s:DevSession,k:mycelium.schema.KeyToken,down:b
     }
     .Ignore
 }
-priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> mycelium.director.Action needs { std.sys.Fs,sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.director.Error } {
     if e is .Focus {focused} {
         if !focused { s.discard_game_input() }
@@ -226,7 +231,7 @@ priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycel
         .Key {token,down,repeat} => return s.key_action(token,down,repeat),
         .PointerMove {x,y,dx,dy} => {
             s.director.pointer(math.Vec2.new(x,y))
-            if s.scrubbing { s.timeline(x,run)? }
+            if s.scrubbing { s.timeline(x,run,generate)? }
             else if s.director.flight.look { s.director.look(dx,dy) }
             else if s.pointer_held { return s.widgets(mycelium.director.gpu.Gesture {held:true}) }
             else { s.update_hover(x,y) }
@@ -242,7 +247,7 @@ priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycel
                 s.director.flight.look = down
             }
             if button != 0 { return .Ignore }
-            if !down && s.scrubbing { defer { s.scrubbing = false }; s.timeline(x,run)?; return .Ignore }
+            if !down && s.scrubbing { defer { s.scrubbing = false }; s.timeline(x,run,generate)?; return .Ignore }
             if !s.director.hidden || s.pointer_held {
                 let action = s.widgets(mycelium.director.gpu.Gesture {pressed:down,held:down,released:!down})
                 if s.pointer_held || s.hud.over || action != .Ignore {
@@ -252,7 +257,7 @@ priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycel
                     return action
                 }
                 if down && (y-mycelium.director.gpu.track_y(math.Vec2.new(s.session.size[0].to_f32(),s.session.size[1].to_f32()))).abs() <= 7.0 {
-                    s.timeline(x,run)?
+                    s.timeline(x,run,generate)?
                     s.scrubbing = true
                     return .Ignore
                 }
@@ -301,7 +306,7 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
     let old_pose = s.director.camera.pose
     let old_fov = s.director.camera.lens.fov_y_degrees
     let refresh_hover = s.picking.is_some() || s.playing_back
-    if s.playing_back && (try s.play_history(frame.dt_seconds,run)) is .Err(e) {
+    if s.playing_back && (try s.play_history(frame.dt_seconds,run,generate)) is .Err(e) {
         s.playing_back = false
         s.director.editor.error = e.message.clone()
     }
@@ -310,7 +315,7 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
         s.update_hover(s.director.cursor.x,s.director.cursor.y)
     }
     for e in events {
-        let outcome = try { s.perform(s.event(e,run)?,run,generate,capture)? }
+        let outcome = try { s.perform(s.event(e,run,generate)?,run,generate,capture)? }
         if outcome is .Err(err) { s.director.editor.error = err.message.clone() }
         if s.shutdown { break }
     }
@@ -343,7 +348,7 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
     let outcome = encode(mut s.session,mut s.loader,mut s.outgoing,mut s.director,mut s.preview,mut s.history_frame,
         s.events,pad,chunks,f,frame.dt_seconds,network,mut s.interactive,run,generate)?
     if outcome == .LoadingGate || outcome == .Rendered {
-        s.report_visuals()
+        s.report_chunks()
         s.report_shaders()
         s.report_loading()
     }
@@ -364,6 +369,7 @@ pub fn DevSession.report_rollback(mut s:DevSession,start:u64) {
     if !s.session.sim.faulted { return }
     s.session.sim.faulted = false
     if s.director.mode != .Playing { s.focus_dirty = true }
+    if s.session.sim.admission_failure().is_some() { s.report_chunks(); return }
     for msg in s.outgoing[start..] {
         if msg is .SystemPanicked { message,.. } { s.director.error = message.clone(); return }
     }
@@ -401,16 +407,34 @@ priv fn present_game(mut session:mycelium.client.Session,loader:mycelium.loader.
         .None,.None,mycelium.client.PresentOptions {recover_visuals:true})?
 }
 
+/// Both callbacks borrow the same generation for the duration of one host
+/// call. The loader remains linear and no handle is stored on a simulation.
+pub fn with_tick_callbacks<R:std.Storable>(mut loader:mycelium.loader.LogicLoader,mut outgoing:Vec<mycelium.protocol.GameMessage>,
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    visit:((u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+        (u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> R) -> R needs { mycelium.loader.Native } {
+    if !loader.is_loaded() { return visit(run,generate) }
+    let faults = std.sync.Mutex.new(Vec.new<mycelium.protocol.GameMessage>())
+    defer { for msg in std.sync.Mutex.into_inner(move faults) { outgoing.push(msg.clone()) } }
+    let shared = std.sync.Mutex.new(loader.take())
+    defer mycelium.loader.LogicLoader.release(std.mem.replace(mut loader,std.sync.Mutex.into_inner(move shared)))
+    visit({ i,f,ids,mut v,mut q =>
+        hot_system(ids,shared,faults,i,f,mut v,mut q)
+    },{ i,ctx,seed,mut out =>
+        shared.with({ active => generate_meshes(active,generate,i,ctx,seed,mut out) })
+    })
+}
+
 // Every tick, including a zero-dt setup tick, must run the current generation.
 // Leave a rollback for step_with_capture to report before returning to the host.
 priv fn advance_dev(mut session:mycelium.client.Session,mut loader:mycelium.loader.LogicLoader,
     mut outgoing:Vec<mycelium.protocol.GameMessage>,mut d:mycelium.director.Director,dt:f64,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     failure:str) -> bool needs { mycelium.loader.Native } fails { mycelium.director.Error } {
-    let result = try session.advance_frame(dt,{ i,f,ids,mut v,mut q =>
-        if loader.is_loaded() {
-            if run_loaded_system(mut loader,i,f,ids,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
-        } else { run(i,f,ids,mut v,mut q) }
+    let result = with_tick_callbacks(mut loader,mut outgoing,run,generate,{ step,gen =>
+        try session.advance_frame_with(dt,step,gen)
     })
     if session.sim.faulted {
         if d.mode == .Director { d.paused = true }
@@ -433,7 +457,7 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
     } else {
         d.fly(dt.to_f32(),session.sim.world.chunk_size())
         if !d.paused && !network && d.mode != .HistoryPreview {
-            if !advance_dev(mut session,mut loader,mut outgoing,mut d,frame.dt_seconds,run,"director tick failed")? { return .SkippedOccluded }
+            if !advance_dev(mut session,mut loader,mut outgoing,mut d,frame.dt_seconds,run,generate,"director tick failed")? { return .SkippedOccluded }
         }
     }
     // A load requested during a Director tick joins the same setup and
@@ -442,7 +466,7 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
         if !network {
             let step_dt = if session.is_loading() { 0.0 } else { frame.dt_seconds }
             let failure = if interactive { "director load tick failed" } else { "client tick failed" }
-            if !advance_dev(mut session,mut loader,mut outgoing,mut d,step_dt,run,failure)? { return .SkippedOccluded }
+            if !advance_dev(mut session,mut loader,mut outgoing,mut d,step_dt,run,generate,failure)? { return .SkippedOccluded }
         }
         let outcome = try present_game(mut session,loader,chunks,frame,generate)
         if !interactive { d.camera = session.presentation.primary.clone() }

@@ -137,6 +137,7 @@ fn NetClient.digest(mut c: NetClient, i: u64, authoritative: bool) -> sgl.core.D
     hash.finish()
 }
 fn NetClient.predict(mut c: NetClient, tick: u64, replay: bool,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
     let w = c.welcome ?? return
     let i = c.avatar_index() ?? return
@@ -144,12 +145,13 @@ fn NetClient.predict(mut c: NetClient, tick: u64, replay: bool,
     c.history[tick%128].input.apply(mut c.sim.world,w.player_id,avatar)
     c.sim.world.configure(w.chunk_size,replay)
     c.sim.world.reset_prediction_tick(tick-1)
-    c.sim.step_predicted(avatar,run)
+    c.sim.step_predicted(avatar,run,generate)
     c.sim.world.configure(w.chunk_size,false)
     let digest = c.digest(i,false)
     c.history[tick%128].digest = .Some(digest)
 }
 fn NetClient.reconcile(mut c: NetClient, tick: u64,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
     let i = c.avatar_index() ?? return
     if tick <= c.confirmed { return }
@@ -171,7 +173,7 @@ fn NetClient.reconcile(mut c: NetClient, tick: u64,
     c.sim.world.reset_prediction_tick(tick)
     if tick > c.local_tick || c.local_tick-tick >= 128 { c.local_tick = tick }
     for t in tick+1..c.local_tick+1 {
-        if c.history[t%128].input.tick == t { c.predict(t,true,run); c.replayed += 1 }
+        if c.history[t%128].input.tick == t { c.predict(t,true,generate,run); c.replayed += 1 }
     }
     c.sim.hierarchy.update(mut c.sim.world,c.sim.physics.chunk_size)
     // The lens can precede its matching avatar datagram by a poll.
@@ -185,6 +187,7 @@ fn NetClient.reconcile(mut c: NetClient, tick: u64,
 }
 fn adjacent(a: u64, b: u64) -> bool { std.num.max(a,b)-std.num.min(a,b) == 1 }
 fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
     if b.is_empty() || b.len() > MAX_RELIABLE_PACKET { return }
     let tag = b[0]
@@ -288,7 +291,7 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
     if !delta { c.replicas.sequence = seq }
     if own || (delta && b[25] & 1 != 0) {
         c.replicas.rebind(mut c.sim,w.avatar_entity)
-        c.reconcile(tick,run)
+        c.reconcile(tick,generate,run)
     }
     if delta {
         c.replicas.latest = tick
@@ -315,6 +318,11 @@ fn NetClient.prepare_input(mut c: NetClient, input: PlayerInputFrame) {
 }
 pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now_ms: u64, input: PlayerInputFrame,
     run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
+    c.poll_and_step_with(mut io,now_ms,input,run,mycelium.sim.no_generator)
+}
+pub fn NetClient.poll_and_step_with<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient, mut io: I, now_ms: u64, input: PlayerInputFrame,
+    run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) {
     c.last_now_ms = now_ms
     let previous = c.replicas.newest_tick
     c.previous_avatar = c.avatar_pose()
@@ -332,10 +340,10 @@ pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient,
                 c.send_hello = true
             },
             .Message { delivery,payload } => {
-                c.receive(delivery,payload,run)
+                c.receive(delivery,payload,generate,run)
                 while c.deferred.count > 0 && std.bytes.load_u64_le(c.deferred.packets[0],9) <= c.replicas.sequence {
                     let packet = std.mem.take(mut c.deferred.packets[0])
-                    c.receive(fast_lane(),packet,run)
+                    c.receive(fast_lane(),packet,generate,run)
                     c.deferred.packets[0] = move packet
                     for i in 1..c.deferred.count { c.deferred.packets.swap(i-1,i) }
                     c.deferred.count -= 1
@@ -377,7 +385,7 @@ pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient,
         c.prepare_input(input)
         let sent = try io.send(fast_lane(),c.packet,now_ms)
         if sent is .Err(.Disconnected) { c.disconnected = true; c.leave() }
-        else { c.predict(c.local_tick,false,run) }
+        else { c.predict(c.local_tick,false,generate,run) }
     }
     if c.avatar() is .Some(id) {
         if c.sim.hierarchy.world_pos(id).is_none() { c.reset_avatar_display() }

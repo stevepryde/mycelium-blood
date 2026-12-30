@@ -123,15 +123,15 @@ test "network authoritative membership removes speculative rows and replays iden
     mycelium.api.Transform2d {}.write_bytes(mut row)
     c.prepare_input(PlayerInputFrame {})
     let baseline = c.local_tick
-    c.predict(baseline,false,{ _,_,_,_,mut q => q.insert(id,cid,row) })
+    c.predict(baseline,false,mycelium.sim.no_generator,{ _,_,_,_,mut q => q.insert(id,cid,row) })
     assert c.sim.world.read_raw(id,cid,mut row)
     let draws = [0u64;4]
     for i in 0..4 {
         c.prepare_input(PlayerInputFrame {})
-        c.predict(c.local_tick,false,{ _,_,_,mut v,_ => draws[i] = v.random_u64() })
+        c.predict(c.local_tick,false,mycelium.sim.no_generator,{ _,_,_,mut v,_ => draws[i] = v.random_u64() })
     }
     let replayed = 0u64
-    c.reconcile(baseline,{ _,frame,_,mut v,_ =>
+    c.reconcile(baseline,mycelium.sim.no_generator,{ _,frame,_,mut v,_ =>
         assert frame.is_prediction_step && frame.tick == baseline+1+replayed
         assert v.random_u64() == draws[replayed]
         replayed += 1
@@ -166,11 +166,11 @@ fn cycle_replica(mut c: NetClient, id: mycelium.schema.EntityId, mut leave: Vec<
     let tick = c.replicas.sequence+1
     packet_start(mut leave,DESPAWN,tick,c.replicas.sequence+1,0)
     leave.push_u64_le(id.raw())
-    c.receive(sgl.net.RELIABLE_ORDERED,leave,{ _,_,_,_,_ => })
+    c.receive(sgl.net.RELIABLE_ORDERED,leave,mycelium.sim.no_generator,{ _,_,_,_,_ => })
     assert c.local_entity(id).is_none()
     enter.put_u64_le(1,tick+1)
     enter.put_u64_le(9,c.replicas.sequence+1)
-    c.receive(sgl.net.RELIABLE_ORDERED,enter,{ _,_,_,_,_ => })
+    c.receive(sgl.net.RELIABLE_ORDERED,enter,mycelium.sim.no_generator,{ _,_,_,_,_ => })
     assert c.local_entity(id) is .Some(local) && pose_of(c.sim.world,local).local.position.x == 2.0
 }
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -229,7 +229,7 @@ fn mixed_page_writes(mut v: mycelium.ecs.SystemView, mut q: mycelium.ecs.Command
 }
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 fn replay_mixed(mut c: NetClient, tick: u64, avatar: mycelium.schema.EntityId, peer: mycelium.schema.EntityId) {
-    c.reconcile(tick,{ _,frame,_,mut v,mut q =>
+    c.reconcile(tick,mycelium.sim.no_generator,{ _,frame,_,mut v,mut q =>
         assert frame.is_prediction_step
         mixed_page_writes(mut v,mut q,avatar,peer)
     })
@@ -255,7 +255,7 @@ test "prediction filters mixed and remote pages before writes and leaves remote 
     let before = c.sim.world.changes()
     for _ in 0..5 {
         c.prepare_input(PlayerInputFrame {})
-        c.predict(c.local_tick,false,{ _,_,_,mut v,mut q => mixed_page_writes(mut v,mut q,avatar,remote) })
+        c.predict(c.local_tick,false,mycelium.sim.no_generator,{ _,_,_,mut v,mut q => mixed_page_writes(mut v,mut q,avatar,remote) })
         assert !c.sim.world.edited && pose_of(c.sim.world,remote).local.position.x == 2.0
     }
     let replayed = c.replayed
@@ -369,4 +369,136 @@ test "network boundary clamps negative interest radius to the center chunk" {
     defer c.release()
     for t in 0..4 { memory_tick(mut s,mut c,mut server,mut client,t) }
     assert c.avatar().is_some()
+}
+
+test "headless streaming and client prediction share ground collision and navigation before presentation" {
+    let (a,x) = sgl.net.memory_duplex()
+    defer a.release()
+    defer x.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = test_client(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let files = std.BTreeMap.new<str,str>()
+    files.insert("world/regions/hill.region.ron",r#"(slug:"hill",stamps:[
+        (key:"hill",shape:Box3d(center:(8,2,8),half_extents:(8,1,8)),op:Flatten(target_y:2))])"#)
+    assert mycelium.sim.mount_world(mut s.sim,files,mycelium.api.ModuleManifest {})
+    assert mycelium.sim.mount_world(mut c.sim,files,mycelium.api.ModuleManifest {},false)
+    for t in 0..8 {
+        c.poll_and_step(mut a,t,PlayerInputFrame {},{ _,_,_,_,_ => })
+        s.poll_and_step(mut x,t,{ _,_,_,_,_ => })
+    }
+    assert c.local_tick > 0 && s.players() == 1
+    let start = mycelium.api.WorldPos3d {local:math.Vec3.new(4.0,2.0,4.0)}
+    let end = mycelium.api.WorldPos3d {local:math.Vec3.new(12.0,2.0,12.0)}
+    let ray = start.add_offset(math.Vec3.Y.scale(5.0),16.0)
+    let server = mycelium.world.NavSearchScratch.new(s.sim.nav)
+    let client = mycelium.world.NavSearchScratch.new(c.sim.nav)
+    assert s.sim.physics.pick_ray(ray,math.Vec3.NEG_Y,7.0,mycelium.world.LAYER_ALL)?.get()?.t == 5.0
+    assert c.sim.physics.pick_ray(ray,math.Vec3.NEG_Y,7.0,mycelium.world.LAYER_ALL)?.get()?.t == 5.0
+    assert s.sim.nav.is_reachable(start,end,mut server) && c.sim.nav.is_reachable(start,end,mut client)
+}
+
+// Nav tiles have one floor per column. Put each kind of floor in its
+// own cell so a height field cannot hide missing triangle or box geometry.
+priv fn streaming_landscape(_i:u64,ctx:mycelium.api.ChunkGenCtx,seed:u64,mut out:mycelium.api.ChunkGenOutput) -> bool {
+    if ctx.chunk.z != 0 { return true }
+    if ctx.chunk.x == 1 {
+        let deck = mycelium.api.ChunkVisualMesh {
+            positions:[math.Vec3.new(8.0,3.0,1.0),math.Vec3.new(8.0,3.0,7.0),
+                math.Vec3.new(14.0,3.0,1.0),math.Vec3.new(14.0,3.0,7.0)],
+            indices:[0,1,2,2,1,3],
+        }
+        out.meshes.push(mycelium.api.ProcMeshData {tag:"deck",mesh:deck,walkable_collider:true})
+    } else if ctx.chunk.x == -1 {
+        out.static_colliders.push(sgl.physics.Collider.new(63,sgl.physics.Shape.Box(math.Vec3.ONE),
+            math.Vec3.new(12.0,4.0,12.0)).with_layers(mycelium.world.LAYER_WORLD_SOLID))
+    } else if ctx.chunk.x % 3 == 0 {
+        out.height_grid_resolution = 3
+        out.height_samples = Vec.filled<mycelium.api.TerrainSample>(9,mycelium.api.TerrainSample {height:1.0,material_id:0})
+        out.scatter.push(mycelium.api.ScatterPlacement {tag:"grove",prefab_or_asset:"tree",instance_seed:seed,
+            local_position:math.Vec3.new(2.0,1.0,3.0),scale:math.Vec3.splat(2.0)})
+    }
+    true
+}
+
+priv fn terrain_ready(s:mycelium.sim.Simulation) -> bool {
+    let start = mycelium.api.WorldPos3d {local:math.Vec3.new(2.0,1.0,2.0)}
+    let end = mycelium.api.WorldPos3d {local:math.Vec3.new(4.0,1.0,11.0)}
+    let scratch = mycelium.world.NavSearchScratch.new(s.nav)
+    if !s.nav.is_reachable(start,end,mut scratch) { return false }
+    for point in [math.Vec3.new(4.0,1.0,4.0),math.Vec3.new(10.0,3.0,3.0),math.Vec3.new(12.0,5.0,12.0)] {
+        let chunk = mycelium.schema.ChunkCoord.new(if point.y == 1.0 { 0 } else if point.y == 3.0 { 1 } else { -1 },0,0)
+        let nearest = s.nav.closest_point(mycelium.api.WorldPos3d {chunk,local:point})
+        if !(nearest is .Some(p) && p.chunk == chunk && (p.local.y-point.y).abs() < 0.001) { return false }
+        let ray = mycelium.api.WorldPos3d {chunk,local:math.Vec3.new(point.x,8.0,point.z)}
+        let hit = s.physics.pick_ray(ray,math.Vec3.NEG_Y,8.0,mycelium.world.LAYER_ALL) ?? return false
+        if !(hit is .Some(h) && h.t == 8.0-point.y && s.lineage.origin(h.lineage) is .Some(.ProcGen {..})) { return false }
+    }
+    true
+}
+
+test "standalone server and predicted client stream generated surfaces without a render frame" {
+    let (a,x) = sgl.net.memory_duplex()
+    defer a.release()
+    defer x.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = test_client(1,60,16.0,ClientHello {})
+    let solo = mycelium.sim.Simulation.new(1,60,.Standalone,16.0)
+    defer s.release()
+    defer c.release()
+    defer solo.release()
+    let game = mycelium.api.ModuleManifest {procgen_stages:[mycelium.api.ProcGenDescriptor {slug:"land"}]}
+    let files = std.BTreeMap.new<str,str>()
+    files.insert("world/prefabs/tree.prefab.ron",r#"(slug:"tree")"#)
+    solo.configure_visuals(1,2)
+    s.sim.configure_visuals(1,2)
+    c.sim.configure_visuals(1,2)
+    assert mycelium.sim.mount_world(mut solo,files,game)
+    assert mycelium.sim.mount_world(mut s.sim,files,game)
+    assert mycelium.sim.mount_world(mut c.sim,files,game,false)
+    for t in 0..8 {
+        solo.step_tick_with({ _,_,_,_,_ => },streaming_landscape)
+        c.poll_and_step_with(mut a,t,PlayerInputFrame {},{ _,_,_,_,_ => },streaming_landscape)
+        s.poll_and_step_with(mut x,t,{ _,_,_,_,_ => },streaming_landscape)
+    }
+    assert c.local_tick > 0 && s.players() == 1
+    assert terrain_ready(solo)
+    assert terrain_ready(s.sim)
+    assert terrain_ready(c.sim)
+    assert solo.world.entities().len() == 1 && s.sim.world.entities().len() == 2 && c.sim.world.entities().len() == 2
+    let tree = solo.world.entities()[0]
+    let pose = solo.hierarchy.pose(tree).get()?
+    assert pose.position.local == math.Vec3.new(2.0,1.0,3.0) && pose.scale == math.Vec3.splat(2.0)
+    let branch = solo.fork()
+    defer branch.release()
+    let far = mycelium.schema.ChunkCoord.new(9,0,0)
+    let player = s.avatar(1).get()?
+    let runtime = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let moved = mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d {position:math.Vec3.splat(6.0)}}
+    set_pose(mut s.sim.world,runtime,moved)
+    set_pose(mut s.sim.world,player,mycelium.api.WorldTransform3d {chunk:far})
+    for t in 8..16 {
+        c.poll_and_step_with(mut a,t,PlayerInputFrame {},{ _,_,_,_,_ => },streaming_landscape)
+        s.poll_and_step_with(mut x,t,{ _,_,_,_,_ => },streaming_landscape)
+    }
+    let home = mycelium.schema.ChunkCoord.ZERO
+    assert s.sim.streamer.simulates(far) && c.sim.streamer.simulates(far)
+    assert s.sim.streamer.deltas.has_chunk(home) && s.sim.world.header(runtime).is_none()
+    assert !s.sim.physics.has_chunk(home) && !c.sim.physics.has_chunk(home)
+    set_pose(mut s.sim.world,player,mycelium.api.WorldTransform3d {})
+    for t in 16..24 {
+        c.poll_and_step_with(mut a,t,PlayerInputFrame {},{ _,_,_,_,_ => },streaming_landscape)
+        s.poll_and_step_with(mut x,t,{ _,_,_,_,_ => },streaming_landscape)
+    }
+    assert terrain_ready(s.sim) && terrain_ready(c.sim) && !s.sim.streamer.deltas.has_chunk(home)
+    assert s.sim.world.entities().any({ e => pose_of(s.sim.world,e) == moved })
+    assert c.sim.world.entities().any({ e => pose_of(c.sim.world,e) == moved })
+    solo.streaming_anchors.push(far)
+    solo.step_tick_with({ _,_,_,_,_ => },streaming_landscape)
+    assert !terrain_ready(solo) && terrain_ready(branch) && solo.world.header(tree).is_none()
+    assert solo.world.entities().len() == 1 && solo.prefabs.instance_count() == 1
+    solo.streaming_anchors.clear()
+    solo.step_tick_with({ _,_,_,_,_ => },streaming_landscape)
+    assert terrain_ready(solo) && solo.world.entities().len() == 1 && solo.streamer.deltas.len() == 0
 }

@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+@derive(std.Json)
+struct ScatterRoots { chunk:mycelium.schema.ChunkCoord, ids:Vec<u64> = [] }
+@derive(Copy, std.Json)
+struct Avatar { player:u32, id:u64 }
+@derive(std.Json)
+struct SimulationCheckpoint {
+    world:str, streaming:mycelium.world.StreamCheckpoint,
+    anchors:Vec<mycelium.schema.ChunkCoord>, scatter:Vec<ScatterRoots> = [], avatars:Vec<Avatar> = [],
+}
+
+pub fn Simulation.checkpoint_json(s:Simulation) -> str {
+    let base = SimulationCheckpoint {world:s.world.checkpoint_json(),streaming:s.streamer.checkpoint(s.regions),
+        anchors:s.streaming_anchors.clone()}
+    let chunks = s.residents.scatter.keys()
+    chunks.sort()
+    for c in chunks {
+        let .Some(ids) = s.residents.scatter.get_view(c) else { continue }
+        let roots = ScatterRoots {chunk:c}
+        for id in ids.view_of() { if s.world.header(id).is_some() { roots.ids.push(id.raw()) } }
+        base.scatter.push(move roots)
+    }
+    s.world.input().visit({ player,frame =>
+        if frame.avatar is .Some(id) && s.world.header(id).is_some() {
+            base.avatars.push(Avatar {player,id:id.raw()})
+        }
+    })
+    std.json.encode(base)
+}
+
+fn Simulation.restore_checkpoint(mut s:Simulation,text:str,tick:u64) -> bool {
+    let .Ok(base) = try std.json.decode<SimulationCheckpoint>(text) else {
+        // Original world-only tapes have no ownership list. Their initial
+        // admission must still avoid duplicating entities in the snapshot.
+        s.residents.checkpoint = true
+        return s.world.restore_checkpoint(text,tick)
+    }
+    if !s.world.restore_checkpoint(base.world,tick) || !s.streamer.restore_checkpoint(mut s.regions,base.streaming) { return false }
+    for c in base.streaming.resident { let _ = s.residents.restored.insert(c) }
+    for roots in base.scatter {
+        let ids = Vec.new<mycelium.schema.EntityId>()
+        for raw in roots.ids {
+            let id = mycelium.schema.EntityId.from_raw(raw) ?? return false
+            if s.world.header(id).is_none() { return false }
+            ids.push(id)
+        }
+        s.residents.scatter.insert(roots.chunk,move ids)
+    }
+    for a in base.avatars {
+        let id = mycelium.schema.EntityId.from_raw(a.id) ?? return false
+        if s.world.header(id).is_none() { return false }
+        s.world.set_network_input(a.player,id,mycelium.api.PlayerAim {},[])
+    }
+    s.streaming_anchors = move base.anchors
+    true
+}

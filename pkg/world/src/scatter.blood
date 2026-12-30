@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+/// Scatter names resolve against the mounted prefab catalog first. Direct
+/// mesh assets use the same static ECS representation as authored scenery.
+pub fn PrefabRegistry.spawn_scatter(mut r:PrefabRegistry,chunk:mycelium.schema.ChunkCoord,item:EvaluatedScatter,
+    mut w:mycelium.ecs.World,mut lineage:LineageTable) -> Option<mycelium.schema.EntityId> {
+    let p = item.placement
+    let slug = p.prefab_or_asset
+    let id = if r.read({ cat => find_def(cat.defs,slug).is_some() }) {
+        let instance = r.instantiate(slug,mut w,mut lineage,.None,.None,true) ?? return .None
+        instance.root
+    } else {
+        let entity = w.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+        let mesh = mycelium.api.Mesh3d {asset:mycelium.schema.AssetId.from_path(slug)}
+        let row = Vec.zeroed_u8(mycelium.api.Mesh3d.ROW_SIZE)
+        mesh.write_bytes(mut row.view_of_mut())
+        if !w.insert_raw(entity,w.resolve_id("mesh3d")?,row) { return .None }
+        entity
+    }
+    let t = mycelium.api.WorldTransform3d {chunk,local:mycelium.api.Transform3d {
+        position:p.local_position,rotation:p.rotation,scale:p.scale }}
+    let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+    t.normalize(w.chunk_size())
+    t.write_bytes(mut row.view_of_mut())
+    if !w.insert_raw(id,w.resolve_id("world_transform3d")?,row) || !w.set_lineage(id,item.lineage) { return .None }
+    .Some(id)
+}
+
+/// Replacement keeps the chunk resident. Only the previous roots and their
+/// authored prefab nodes retire. Runtime children have no delta to restore.
+pub fn PrefabRegistry.retire_scatter_roots(r:PrefabRegistry,cache:HierarchyTransformCache,mut w:mycelium.ecs.World,
+    lineage:LineageTable,scatter:std.Set<mycelium.schema.EntityId>,old:[mycelium.schema.EntityId]) {
+    let ids = Vec.new<mycelium.schema.EntityId>()
+    let seen = std.Set.new<mycelium.schema.EntityId>()
+    for id in old {
+        if w.header(id).is_some() && seen.insert(id) { ids.push(id) }
+    }
+    let owned_nodes = std.Set.new<mycelium.schema.EntityId>()
+    r.with_instances({ live =>
+        for inst in live {
+            if !inst.scatter || !seen.contains(inst.root) { continue }
+            for node in inst.nodes {
+                if node.entity != inst.root { let _ = owned_nodes.insert(node.entity) }
+            }
+        }
+    })
+    walk_retiring_children(cache,mut w,scatter,mut ids,mut seen,{ _,c,ch =>
+        owned_nodes.contains(c) && lineage.origin(ch.lineage) is .Some(.Prefab { .. })
+    })
+    for id in ids { let _ = w.despawn(id) }
+}
+
+pub fn PrefabRegistry.prune_instances(mut r:PrefabRegistry,w:mycelium.ecs.World) {
+    if !r.with_instances({ live => live.any({ inst => w.header(inst.root).is_none() }) }) { return }
+    let live = take_catalog(mut r.live,{ => [] },{ rows => rows.clone() })
+    live.retain({ inst => w.header(inst.root).is_some() })
+    store_catalog(mut r.live,move live)
+}

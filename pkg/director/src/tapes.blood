@@ -2,10 +2,7 @@
 namespace mycelium.director
 
 pub fn record_history(mut s: mycelium.sim.Simulation) {
-    let ring = mycelium.ecs.RewindRing.new(s.world.tick_hz())
-    ring.record_keyframe(s.world)
-    let old = std.mem.replace(mut s.recording,.Some(move ring))
-    if move old is .Some(r) { mycelium.ecs.RewindRing.release(move r) }
+    s.record_history()
 }
 priv fn location(root: str,a: std.json.Value) -> str needs { std.sys.Fs } fails { Error } {
     let path = string(a,"path")
@@ -14,7 +11,8 @@ priv fn location(root: str,a: std.json.Value) -> str needs { std.sys.Fs } fails 
     }
     project_path(root,path,true)?
 }
-fn save_tape(s: mycelium.sim.Simulation,root:str,path: str,actions: [str],d:Director,q:Request,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+fn save_tape(s: mycelium.sim.Simulation,root:str,path: str,actions: [str],d:Director,q:Request,run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> std.json.Value needs { std.sys.Fs } fails { Error } {
     if q.archive is .Some(player) {
         if !q.preview_bound || q.inspected != .Some(s.world.tick()) { fail invalid("No archived preview at this tick") }
         return player.export_cursor(s,root,path,string(q.args,"path"))?
@@ -41,19 +39,19 @@ fn save_tape(s: mycelium.sim.Simulation,root:str,path: str,actions: [str],d:Dire
         if s.last_edit_tick is .Some(tick) && tick > start && tick <= end { start = tick }
         if s.world.edited && end == s.world.tick() { start = end }
         if end != s.world.tick() {
-            let last = reconstruct(s,ring,end,run)?
+            let last = reconstruct_with(s,ring,end,run,generate)?
             defer HistoryPreview.release(move last)
             tape.checkpoints[0].tick = end
             tape.checkpoints[0].blake3_hex = last.world().state_digest().to_hex()
         }
         tape.total_ticks = end-start
-        let base = recording_base(s,ring,start,run)?
-        defer mycelium.ecs.World.release(move base)
+        let HistoryPreview {snapshot:base} = reconstruct_with(s,ring,start,run,generate)?
+        defer base.release()
         let initial = fresh(s,s.seed)?
         defer mycelium.sim.Simulation.release(move initial)
-        if start != 0 || base.state_digest() != initial.world.state_digest() {
+        if start != 0 || base.world.state_digest() != initial.world.state_digest() {
             let file = string(q.args,"path")
-            let key = "$file.${base.state_digest().to_hex()}.json"
+            let key = "$file.${base.world.state_digest().to_hex()}.json"
             tape.start_tick = start
             write(project_path(root,key,true)?,base.checkpoint_json())?
             tape.base_snapshot = .Some(key)
@@ -94,11 +92,11 @@ priv fn TapePlayer.export_cursor(p:TapePlayer,s:mycelium.sim.Simulation,root:str
     for x in p.tape.inputs[..p.cursor.inputs] { tape.inputs.push(x.clone()) }
     for x in p.tape.aims[..p.cursor.aims] { tape.aims.push(x) }
     for x in p.tape.presentation[..p.cursor.presentation] { tape.presentation.push(x) }
-    if p.tape.base_snapshot.is_some() {
+    if p.tape.base_snapshot is .Some(source) {
         let base = tape_base(s,root,p.tape)?
         defer mycelium.sim.Simulation.release(move base)
         let key = "$file.${base.world.state_digest().to_hex()}.json"
-        write(project_path(root,key,true)?,base.world.checkpoint_json())?
+        write(project_path(root,key,true)?,read(project_path(root,source)?)?)?
         tape.base_snapshot = .Some(key)
     }
     write_tape(path,tape)?
@@ -125,37 +123,36 @@ pub fn TapePlayer.restart(mut p:TapePlayer,live:mycelium.sim.Simulation,root:str
 }
 pub fn TapePlayer.advance(mut p:TapePlayer,mut sim:mycelium.sim.Simulation,target:u64,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) fails { Error } {
-    try { p.cursor.advance(p.tape,mut sim,target,run)? } catch { e => fail invalid("$e") }
+    p.advance_with(mut sim,target,run,mycelium.sim.no_generator)?
+}
+pub fn TapePlayer.advance_with(mut p:TapePlayer,mut sim:mycelium.sim.Simulation,target:u64,
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) fails { Error } {
+    try { p.cursor.advance_with(p.tape,mut sim,target,run,generate)? } catch { e => fail invalid("$e") }
 }
 
-fn replay(s: mycelium.sim.Simulation,root:str,path: str,verify: bool,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+fn replay(s: mycelium.sim.Simulation,root:str,path: str,verify: bool,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> std.json.Value needs { std.sys.Fs } fails { Error } {
     let (player,preview) = open_tape(s,root,path)?
     defer HistoryPreview.release(move preview)
-    let report = try { mycelium.sim.replay_simulation_tape(mut preview.snapshot,player.tape,verify,run)? }
+    let report = try { mycelium.sim.replay_simulation_tape_with(mut preview.snapshot,player.tape,verify,run,generate)? }
         catch { e => fail invalid("$e") }
     obj([("verified_checkpoints",uint(report.verified_checkpoints)),("final_tick",uint(report.final_tick)),("digest",.Str(report.final_digest.to_hex()))])
 }
 
 pub fn save_clip(s:mycelium.sim.Simulation,root:str,id:str,actions:[str],d:Director,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> str needs { std.sys.Fs } fails { Error } {
+    save_clip_with(s,root,id,actions,d,run,mycelium.sim.no_generator)?
+}
+pub fn save_clip_with(s:mycelium.sim.Simulation,root:str,id:str,actions:[str],d:Director,
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> str needs { std.sys.Fs } fails { Error } {
     if d.clips.is_empty() { fail invalid("Missing clip") }
     let clip = d.clips[d.clips.len()-1]
     let path = ".mycelium/annotations/$id/clip.tape.ron"
     let q = Request {tool:"save_tape",now_seconds:0,args:obj([("from",.Str(clip.name.clone())),("path",.Str(path.clone()))])}
     let dest = project_path(root,path,true)?
     if std.sys.Fs.exists(dest) ?? true { fail invalid("Clip already saved") }
-    let _ = save_tape(s,root,dest,actions,d,q,run)?
+    let _ = save_tape(s,root,dest,actions,d,q,run,generate)?
     path
-}
-
-priv fn recording_base(s:mycelium.sim.Simulation,ring:mycelium.ecs.RewindRing,tick:u64,
-    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> mycelium.ecs.World fails { Error } {
-    if tick == s.world.tick() { return s.world.fork_isolated() }
-    if ring.oldest_tick() == .Some(tick) {
-        let .Some(w) = ring.reconstruct_tick(tick,{ _ => }) else { fail invalid("snapshot expired") }
-        return move w
-    }
-    let preview = reconstruct(s,ring,tick,run)?
-    defer HistoryPreview.release(move preview)
-    preview.world().fork_isolated()
 }

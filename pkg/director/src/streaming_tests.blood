@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.director
+
+priv fn travel(_i:u64,f:mycelium.api.SystemFrame,_ctx:mycelium.sim.SystemContext,
+    mut v:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+    let x:i32 = match f.tick { 60 | 62 => 4, 61 => 5, 63 => 0, _ => return }
+    let .Some(id) = v.player_avatar(1) else { assert false; return }
+    mycelium.api.WorldTransform3d.ROWS.insert(v,mut q,id,mycelium.api.WorldTransform3d {chunk:mycelium.schema.ChunkCoord.new(x,0,0)})
+}
+priv fn roadside(_i:u64,ctx:mycelium.api.ChunkGenCtx,_seed:u64,mut out:mycelium.api.ChunkGenOutput) -> bool {
+    out.height_grid_resolution = 2
+    out.height_samples = Vec.filled<mycelium.api.TerrainSample>(4,mycelium.api.TerrainSample {height:2.0,material_id:0})
+    out.scatter.push(mycelium.api.ScatterPlacement {tag:"road",prefab_or_asset:"sign",
+        local_position:math.Vec3.new(3.0,2.0,1.0),instance_seed:42})
+    true
+}
+
+test "rewind and archived tapes preserve streamed residents and dirty actors across a periodic keyframe" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.create_dir("/game")?
+        let s = mycelium.sim.Simulation.new(4,60,.Standalone,32.0)
+        defer s.release()
+        s.configure_visuals(0,0)
+        let files = std.BTreeMap.new<str,str>()
+        files.insert("world/prefabs/tree.prefab.ron",r#"(slug:"tree")"#)
+        files.insert("world/regions/forest.region.ron",r#"(slug:"forest",stamps:[
+            (key:"home",shape:Sphere(center:(4,2,4),radius:1),op:SpawnPrefab(prefab:"tree")),
+            (key:"away",shape:Sphere(center:(132,2,4),radius:1),op:SpawnPrefab(prefab:"tree"))])"#)
+        assert mycelium.sim.mount_world(mut s,files,mycelium.api.ModuleManifest {
+            systems:[mycelium.api.SystemDescriptor {slug:"travel"}],
+            procgen_stages:[mycelium.api.ProcGenDescriptor {slug:"roadside"}]})
+        let avatar = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let actor = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let cid = s.world.resolve_id("world_transform3d").get()?
+        let row = Vec.zeroed_u8(mycelium.api.WorldTransform3d.ROW_SIZE)
+        mycelium.api.WorldTransform3d {}.write_bytes(mut row.view_of_mut())
+        for id in [actor,avatar] { assert s.world.insert_raw(id,cid,row) }
+        s.world.set_network_input(1,avatar,mycelium.api.PlayerAim {},[])
+        s.streamer.deltas.mark_clean(actor,mut s.world)
+        mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d {position:math.Vec3.ONE}}.write_bytes(mut row.view_of_mut())
+        assert s.world.insert_raw(actor,cid,row)
+        record_history(mut s)
+        let digests = Vec.new<sgl.core.Digest>()
+        for tick in 1u64..=64 {
+            s.step_tick_with(travel,roadside)
+            assert !s.faulted
+            digests.push(s.world.state_digest())
+            if tick == 62 {
+                assert s.streamer.deltas.has_chunk(mycelium.schema.ChunkCoord.ZERO)
+                let .Some(ring) = s.recording else { assert false; return }
+                for at in [1u64,60] {
+                    let p = reconstruct_with(s,ring,at,travel,roadside)?
+                    defer p.release()
+                    assert p.world().state_digest() == digests[at-1] && p.world().entities().len() == 4
+                    let ray = mycelium.api.WorldPos3d {local:math.Vec3.new(8.0,5.0,8.0)}
+                    assert p.snapshot.physics.pick_ray(ray,math.Vec3.NEG_Y,6.0,mycelium.world.LAYER_ALL)?.get()?.t == 3.0
+                    assert p.snapshot.nav.closest_point(ray).is_some()
+                }
+            }
+        }
+        assert s.world.entities().len() == 4
+        for start in [0u64,62] {
+            let d = Director {}
+            d.bookmark_clip(start,64)?
+            let path = save_clip_with(s,"/game","trip-$start",[],d,travel,roadside)?
+            let file = project_path("/game",path)?
+            let result = replay(s,"/game",file,true,travel,roadside)?
+            assert string(result,"digest") == digests[63].to_hex()
+            let (player,p) = open_tape(s,"/game",file)?
+            defer p.release()
+            player.advance_with(mut p.snapshot,63,travel,roadside)?
+            assert p.world().state_digest() == digests[62] && p.world().entities().len() == 4
+            player.advance_with(mut p.snapshot,64,travel,roadside)?
+            assert p.world().state_digest() == digests[63] && p.world().entities().len() == 4
+        }
+    }
+}

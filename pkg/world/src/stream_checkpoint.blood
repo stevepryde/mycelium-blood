@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.world
+
+// Store logical rows only, as in World.checkpoint_json. The simulation
+// re-evaluates resident geometry with its own module on first use.
+@derive(std.Json)
+struct DeltaRow { slug:str, bytes:str }
+@derive(std.Json)
+struct DeltaRecord {
+    source:u64, flags:u16, name:Option<str>, parent:Option<u64>, rows:Vec<DeltaRow> = [],
+}
+@derive(std.Json)
+struct SavedBatch { chunk:mycelium.schema.ChunkCoord, records:Vec<DeltaRecord> = [] }
+@derive(std.Json)
+pub struct StreamCheckpoint {
+    pub resident:Vec<mycelium.schema.ChunkCoord> = [],
+    priv queued:Vec<mycelium.schema.ChunkCoord> = [],
+    priv admitted:Vec<mycelium.schema.ChunkCoord> = [],
+    priv saved:Vec<SavedBatch> = [], priv clean:Vec<DeltaRecord> = [],
+}
+
+fn delta_record(d:PersistedEntityDelta,parent:Option<u64>) -> DeltaRecord {
+    let record = DeltaRecord {source:d.source.value,flags:d.flags.value,name:d.name.clone(),parent}
+    for pair in d.components { record.rows.push(DeltaRow {slug:pair.0.clone(),bytes:std.enc.base64_str(pair.1,.Standard)}) }
+    move record
+}
+pub fn ChunkStreamer.checkpoint(s:ChunkStreamer,r:RegionRegistry) -> StreamCheckpoint {
+    let snapshot = StreamCheckpoint {}
+    for c in s.entries.keys_view() {
+        if s.state(c) == .Resident { snapshot.resident.push(c) }
+        else { snapshot.queued.push(c) }
+        if r.admitted.contains(c) { snapshot.admitted.push(c) }
+    }
+    snapshot.resident.sort()
+    snapshot.queued.sort()
+    snapshot.admitted.sort()
+    let chunks = s.deltas.saved.keys()
+    chunks.sort()
+    for c in chunks {
+        let .Some(rows) = s.deltas.saved.get_view(c) else { continue }
+        let batch = SavedBatch {chunk:c}
+        for d in rows.view_of() { batch.records.push(delta_record(d,d.parent_index)) }
+        snapshot.saved.push(move batch)
+    }
+    let ids = s.deltas.clean.keys()
+    ids.sort()
+    for id in ids {
+        let .Some(pair) = s.deltas.clean.get_view(id) else { continue }
+        snapshot.clean.push(delta_record(pair.1,.Some(pair.0.value)))
+    }
+    move snapshot
+}
+fn decode_delta(record:DeltaRecord,builtins:[mycelium.schema.Descriptor],extra:[mycelium.schema.Descriptor]) -> Option<PersistedEntityDelta> {
+    let d = PersistedEntityDelta {source:mycelium.schema.PodEntityId {value:record.source},dirty:true,origin:.Dynamic,
+        flags:mycelium.schema.EntityFlags {value:record.flags},name:record.name.clone(),parent_index:record.parent}
+    for row in record.rows {
+        let desc = descriptor(builtins,row.slug) ?? descriptor(extra,row.slug)?
+        let bytes = std.enc.base64_decode_vec(row.bytes,.Standard) ?? return .None
+        if bytes.len() != desc.size { return .None }
+        d.components.push((row.slug.clone(),move bytes))
+    }
+    .Some(move d)
+}
+pub fn ChunkStreamer.restore_checkpoint(mut s:ChunkStreamer,mut r:RegionRegistry,snapshot:StreamCheckpoint) -> bool {
+    let builtins = mycelium.api.builtin_component_descriptors()
+    for batch in snapshot.saved {
+        let rows = Vec.new<PersistedEntityDelta>()
+        for record in batch.records {
+            let d = decode_delta(record,builtins,s.deltas.extra) ?? return false
+            rows.push(move d)
+        }
+        s.deltas.save_chunk_deltas(batch.chunk,move rows)
+    }
+    for record in snapshot.clean {
+        let d = decode_delta(record,builtins,s.deltas.extra) ?? return false
+        let id = d.source.get() ?? return false
+        let parent = mycelium.schema.PodEntityId {value:d.parent_index.take() ?? return false}
+        s.deltas.clean.insert(id,(parent,move d))
+    }
+    for c in snapshot.admitted { let _ = r.admitted.insert(c) }
+    for chunks in [snapshot.resident.view_of(),snapshot.queued.view_of()] {
+        for c in chunks {
+            s.entries.insert(c,Entry {state:.Queued,generation:s.next_generation})
+            s.next_generation += 1
+        }
+    }
+    s.changed = true
+    true
+}

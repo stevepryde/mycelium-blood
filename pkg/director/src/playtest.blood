@@ -49,7 +49,8 @@ priv fn destination(s: mycelium.sim.Simulation,d: Director,v: std.json.Value) ->
         _ => d.position(v)?,
     }
 }
-fn sequence(mut s: mycelium.sim.Simulation,d: Director,a: std.json.Value,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> mycelium.sim.SequenceReport fails { Error } {
+fn sequence(mut s: mycelium.sim.Simulation,d: Director,a: std.json.Value,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> mycelium.sim.SequenceReport fails { Error } {
     s.hierarchy.update(mut s.world,s.world.chunk_size())
     let steps = Vec.new<mycelium.sim.TacticalStep>()
     let items = field(a,"steps")
@@ -75,7 +76,7 @@ fn sequence(mut s: mycelium.sim.Simulation,d: Director,a: std.json.Value,run: (u
         steps.push(move step)
     }
     let checks = watches(s.world,a)?
-    mycelium.sim.run_sequence(mut s,steps,checks,run)
+    mycelium.sim.run_sequence_with(mut s,steps,checks,run,generate)
 }
 fn probe_index(s:mycelium.sim.Simulation,slug:str) -> u64 fails { Error } {
     let m = s.world.manifest()
@@ -85,6 +86,7 @@ fn probe_index(s:mycelium.sim.Simulation,slug:str) -> u64 fails { Error } {
     index
 }
 fn probe_report(s: mycelium.sim.Simulation,a: std.json.Value,batch: bool,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>) -> std.json.Value fails { Error } {
     let slug = string(a,"probe")
     let index = probe_index(s,slug)?
@@ -95,9 +97,9 @@ fn probe_report(s: mycelium.sim.Simulation,a: std.json.Value,batch: bool,run: (u
         for v in values(raw)? { seeds.push(v.as_u64() ?? fail invalid("bad seed")) }
         if seeds.is_empty() { fail invalid("empty seeds") }
     } else { seeds.push(s.seed) }
-    if !batch { return run_seed(s,s.seed,false,index,limit,run,probe)? }
+    if !batch { return run_seed(s,s.seed,false,index,limit,run,generate,probe)? }
     let results = Vec.new<Result<std.json.Value,Error>>()
-    for seed in seeds { results.push(try run_seed(s,seed,true,index,limit,run,probe)) }
+    for seed in seeds { results.push(try run_seed(s,seed,true,index,limit,run,generate,probe)) }
     let rows = std.buf.new<std.json.Value>()
     let passes = 0u64
     for result in results {
@@ -108,11 +110,12 @@ fn probe_report(s: mycelium.sim.Simulation,a: std.json.Value,batch: bool,run: (u
     obj([("results",.List(rows)),("passed",uint(passes)),("failed",uint(seeds.len()-passes))])
 }
 priv fn run_seed(s:mycelium.sim.Simulation,seed:u64,batch:bool,index:u64,limit:u64,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     probe: (mut mycelium.sim.Simulation,u64,u64) -> Option<mycelium.api.ProbeOutcome>) -> std.json.Value fails { Error } {
         let sim = if batch { fresh(s,seed)? } else { s.fork() }
         defer mycelium.sim.Simulation.release(move sim)
         let metrics = std.json.Value.Null
-        let r = mycelium.sim.run_probe(mut sim,limit,run,{ mut world,t =>
+        let r = mycelium.sim.run_probe_with(mut sim,limit,run,generate,{ mut world,t =>
             let outcome = probe(mut world,index,t)
             if outcome is .Some(o) { metrics = o.metrics.clone() }
             move outcome

@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+test "simulation residency gates stamps and restores moved runtime entities across camera travel" {
+    let s = Simulation.new(42,60,.Standalone,32.0)
+    defer s.release()
+    s.configure_visuals(0,1)
+    let c = mycelium.schema.ChunkCoord.ZERO
+    let far = mycelium.schema.ChunkCoord.new(4,0,0)
+    let files = std.BTreeMap.new<str,str>()
+    files.insert("world/prefabs/tree.prefab.ron",r#"(slug:"tree")"#)
+    files.insert("world/regions/forest.region.ron",r#"(slug:"forest",stamps:[
+        (key:"home",shape:Sphere(center:(4,2,4),radius:1),op:SpawnPrefab(prefab:"tree")),
+        (key:"away",shape:Sphere(center:(132,2,4),radius:1),op:SpawnPrefab(prefab:"tree")),
+        (key:"hill",shape:Box3d(center:(16,2,16),half_extents:(16,1,16)),op:Flatten(target_y:2))])"#)
+    assert mount_world(mut s,files,mycelium.api.ModuleManifest {})
+    assert s.world.entities().len() == 1
+    let avatar = place(mut s.world,math.Vec3.ONE)
+    s.world.set_network_input(1,avatar,mycelium.api.PlayerAim {},[])
+    let id = place(mut s.world,math.Vec3.X)
+    s.streamer.deltas.mark_clean(id,mut s.world)
+    let moved = mycelium.api.WorldTransform3d {local:mycelium.api.Transform3d {position:math.Vec3.splat(6.0)}}
+    set_pose(mut s.world,id,moved)
+    idle(mut s)
+    let ray = mycelium.api.WorldPos3d {local:math.Vec3.new(8.0,6.0,8.0)}
+    assert s.physics.pick_ray(ray,math.Vec3.NEG_Y,6.0,mycelium.world.LAYER_ALL)?.get()?.t == 4.0
+    assert s.stream_visuals(far,{ _,_,_,_ => false })
+    assert s.streamer.simulates(c) && s.streamer.state(far) == .Unloaded && s.world.header(id).is_some()
+    let branch = s.fork()
+    defer branch.release()
+    set_pose(mut s.world,avatar,mycelium.api.WorldTransform3d {chunk:far})
+    idle(mut s)
+    assert s.streamer.simulates(far) && s.streamer.deltas.has_chunk(c) && s.world.header(id).is_none()
+    assert s.physics.pick_ray(ray,math.Vec3.NEG_Y,6.0,mycelium.world.LAYER_ALL)?.is_none()
+    assert s.world.entities().len() == 2 && s.prefabs.instance_count() == 1
+    set_pose(mut s.world,avatar,mycelium.api.WorldTransform3d {})
+    idle(mut s)
+    assert !s.streamer.deltas.has_chunk(c) && s.world.entities().len() == 3
+    assert s.world.entities().any({ e => pose_of(s.world,e) == moved })
+    // A simulation fork makes the same round trip without camera travel.
+    set_pose(mut branch.world,avatar,mycelium.api.WorldTransform3d {chunk:far})
+    idle(mut branch)
+    set_pose(mut branch.world,avatar,mycelium.api.WorldTransform3d {})
+    idle(mut branch)
+    assert branch.world.state_digest() == s.world.state_digest()
+    assert s.physics.pick_ray(ray,math.Vec3.NEG_Y,6.0,mycelium.world.LAYER_ALL)?.get()?.t == 4.0
+}
+
+test "failed generation stops the tick and a retry replaces collision and navigation together" {
+    let s = visual_scene()
+    defer s.release()
+    let c = mycelium.schema.ChunkCoord.ZERO
+    let ray = mycelium.api.WorldPos3d {local:math.Vec3.new(8.0,6.0,8.0)}
+    s.step_tick_with({ _,_,_,_,_ => },{ _,_,_,mut out =>
+        out.height_grid_resolution = 2
+        out.height_samples = Vec.filled<mycelium.api.TerrainSample>(4,mycelium.api.TerrainSample {height:2.0,material_id:0})
+        true
+    })
+    assert s.world.tick() == 1 && s.nav.closest_point(ray).is_some()
+    s.streamer.invalidate_chunks([c])
+    s.step_tick_with({ _,_,_,_,_ => },{ _,_,_,_ => false })
+    assert s.faulted && s.world.tick() == 1
+    assert s.physics.pick_ray(ray,math.Vec3.NEG_Y,6.0,mycelium.world.LAYER_ALL)?.get()?.t == 4.0
+    s.step_tick_with({ _,_,_,_,_ => },rock)
+    assert !s.faulted && s.world.tick() == 2 && s.nav.closest_point(ray).is_none()
+    assert s.physics.pick_ray(ray,math.Vec3.NEG_Y,6.0,mycelium.world.LAYER_ALL)?.is_none()
+}
+
+priv fn step_seam(mut s:Simulation,anchor:mycelium.schema.ChunkCoord) {
+    s.streaming_anchors = [anchor]
+    s.step_tick_with({ _,_,_,_,_ => },{ _,ctx,_,mut out =>
+        if ctx.chunk == mycelium.schema.ChunkCoord.ZERO {
+            out.scatter.push(mycelium.api.ScatterPlacement {tag:"seam",prefab_or_asset:"rock",
+                local_position:math.Vec3.new(32.0,0.0,0.0),instance_seed:9})
+        }
+        true
+    })
+    assert !s.faulted
+}
+
+test "scatter on an upper seam is normalized and leaves with its generating chunk" {
+    let s = visual_scene()
+    defer s.release()
+    let home = mycelium.schema.ChunkCoord.ZERO
+    let adjacent = mycelium.schema.ChunkCoord.new(1,0,0)
+    let west = mycelium.schema.ChunkCoord.new(-1,0,0)
+    let direct = visual_scene()
+    defer direct.release()
+    for _ in 0..4 { step_seam(mut direct,home) }
+    let root:Option<mycelium.schema.EntityId> = .None
+    for c in [home,adjacent,west,home,adjacent,mycelium.schema.ChunkCoord.new(2,0,0),home] {
+        step_seam(mut s,c)
+        if s.world.tick() == 4 { assert s.world.state_digest() == direct.world.state_digest() }
+        let ids = s.world.entities()
+        if c.x == 2 { assert ids.is_empty(); root = .None; continue }
+        assert ids.len() == 1
+        if root is .Some(id) { assert ids[0] == id }
+        root = .Some(ids[0])
+        let pose = pose_of(s.world,ids[0])
+        assert pose.chunk == adjacent && pose.local.position == math.Vec3.ZERO
+    }
+}
+
+test "scatter on an upper seam detaches persistent and absolute children before owner eviction" {
+    let s = visual_scene()
+    defer s.release()
+    step_seam(mut s,mycelium.schema.ChunkCoord.ZERO)
+    let root = s.world.entities()[0]
+    let child = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR.with(mycelium.schema.EntityFlags.PERSISTENT,true))
+    let local = s.world.resolve_id("transform3d").get()?
+    let row = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    mycelium.api.Transform3d {position:math.Vec3.Y}.write_bytes(mut row.view_of_mut())
+    assert s.world.insert_raw(child,local,row) && s.world.set_parent(child,.Some(root))
+    let adjacent = mycelium.schema.ChunkCoord.new(1,0,0)
+    let absolute = s.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    set_pose(mut s.world,absolute,mycelium.api.WorldTransform3d {chunk:adjacent})
+    assert s.world.set_parent(absolute,.Some(root))
+    step_seam(mut s,adjacent)
+    step_seam(mut s,mycelium.schema.ChunkCoord.new(2,0,0))
+    assert s.world.header(root).is_none()
+    for id in [child,absolute] { assert s.world.header(id) is .Some(h) && h.parent.is_none() }
+    let pose = pose_of(s.world,child)
+    assert pose.chunk == adjacent && pose.local.position == math.Vec3.Y
+    assert !s.world.read_raw(child,local,mut row.view_of_mut())
+}
+
+test "a failed later admission leaves earlier terrain queryable by both physics and navigation" {
+    let s = visual_scene()
+    defer s.release()
+    s.configure_visuals(1,1)
+    s.step_tick_with({ _,_,_,_,_ => },{ _,ctx,_,mut out =>
+        if ctx.chunk != mycelium.schema.ChunkCoord.ZERO { return false }
+        out.height_grid_resolution = 2
+        out.height_samples = Vec.filled<mycelium.api.TerrainSample>(4,mycelium.api.TerrainSample {height:2.0,material_id:0})
+        true
+    })
+    assert s.faulted && s.world.tick() == 0
+    let ray = mycelium.api.WorldPos3d {local:math.Vec3.new(8.0,6.0,8.0)}
+    assert s.physics.pick_ray(ray,math.Vec3.NEG_Y,6.0,mycelium.world.LAYER_ALL)?.get()?.t == 4.0
+    assert s.nav.closest_point(ray).is_some()
+}
+
+test "scatter replacement preserves persistent and runtime children at their resolved poses" {
+    let s = visual_scene()
+    defer s.release()
+    let home = mycelium.schema.ChunkCoord.ZERO
+    let files = std.BTreeMap.new<str,str>()
+    files.insert("world/prefabs/rock.prefab.ron",r#"(slug:"rock",children:[(key:"base")])"#)
+    let manifest = s.world.manifest()
+    assert mount_world(mut s,files,manifest)
+    step_seam(mut s,home)
+    let root = s.prefabs.with_instances({ instances => instances[0].root })
+    let base = s.world.header(root).get()?.first_child.get().get()?
+    let flags = mycelium.schema.EntityFlags.DEFAULT_ACTOR
+    let global = s.world.spawn(flags.with(mycelium.schema.EntityFlags.PERSISTENT,true))
+    let actor = s.world.spawn(flags)
+    let local = s.world.resolve_id("transform3d").get()?
+    let row = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    mycelium.api.Transform3d {position:math.Vec3.Y}.write_bytes(mut row.view_of_mut())
+    for child in [global,actor] {
+        assert s.world.insert_raw(child,local,row) && s.world.set_parent(child,.Some(root))
+    }
+    let nested = s.world.spawn(flags)
+    assert s.world.set_parent(nested,.Some(base))
+    let guest = s.prefabs.instantiate("rock",mut s.world,mut s.lineage,.Some(root),.None)?.root
+    assert s.world.insert_raw(guest,local,row)
+    let guest_child = s.world.header(guest).get()?.first_child.get().get()?
+    s.streamer.invalidate_chunks([home])
+    step_seam(mut s,home)
+    assert s.world.header(root).is_none() && s.world.header(base).is_none()
+    assert s.world.header(nested) is .Some(h) && h.parent.is_none()
+    for child in [global,actor,guest] {
+        assert s.world.header(child) is .Some(h) && h.parent.is_none()
+        let pose = pose_of(s.world,child)
+        assert pose.chunk == mycelium.schema.ChunkCoord.new(1,0,0) && pose.local.position == math.Vec3.Y
+        assert !s.world.read_raw(child,local,mut row.view_of_mut())
+    }
+    assert s.world.header(guest_child) is .Some(h) && h.parent.get() == .Some(guest)
+    assert s.prefabs.instance_count() == 2 && s.world.entities().len() == 7
+    assert s.prefabs.with_instances({ instances => instances.any({ inst => inst.root == guest }) })
+    let replacement = s.prefabs.with_instances({ instances =>
+        if instances[0].root == guest { instances[1].root } else { instances[0].root }
+    })
+    assert s.world.header(replacement).get()?.first_child.get().is_some()
+}
+
+priv fn step_shrine(mut s:Simulation,anchor:mycelium.schema.ChunkCoord) {
+    s.streaming_anchors = [anchor]
+    s.step_tick_with({ _,_,_,_,_ => },{ _,ctx,_,mut out =>
+        if ctx.chunk == mycelium.schema.ChunkCoord.ZERO {
+            out.scatter.push(mycelium.api.ScatterPlacement {tag:"temple",prefab_or_asset:"shrine",
+                local_position:math.Vec3.ZERO,instance_seed:8})
+        }
+        true
+    })
+    assert !s.faulted
+}
+
+test "scatter prefab roots stay chunk owned across reload while persistent children survive eviction" {
+    let s = visual_scene()
+    defer s.release()
+    let file = "world/prefabs/shrine.prefab.ron"
+    let shrine = r#"(slug:"shrine",flags:(persistent:true),children:[
+        (key:"orb",flags:(persistent:true),components:{"transform3d":(position:(0,1,0))})])"#
+    let files = std.BTreeMap.new<str,str>()
+    files.insert(file.clone(),shrine.clone())
+    let manifest = s.world.manifest()
+    assert mount_world(mut s,files,manifest)
+    let home = mycelium.schema.ChunkCoord.ZERO
+    step_shrine(mut s,home)
+    let root = s.prefabs.with_instances({ instances => instances[0].root })
+    let orb = s.world.header(root).get()?.first_child.get().get()?
+    let persistent = mycelium.schema.EntityFlags.PERSISTENT
+    assert !s.world.header(root).get()?.flags.contains(persistent)
+    assert s.world.header(orb).get()?.flags.contains(persistent)
+    let symbols = s.world.symbols()
+    let local_root = shrine.replace("persistent:true),children","persistent:false),children")
+    for text in [local_root,shrine] {
+        let report = s.prefabs.reload_prefab_ron(file,text,mut s.world,mut s.lineage,mut symbols)?
+        assert report.patched == 2
+        assert !s.world.header(root).get()?.flags.contains(persistent)
+        assert s.world.header(orb).get()?.flags.contains(persistent)
+    }
+    step_shrine(mut s,mycelium.schema.ChunkCoord.new(2,0,0))
+    assert s.world.header(root).is_none() && s.world.header(orb).get()?.parent.is_none()
+    let pose = pose_of(s.world,orb)
+    assert pose.chunk == home && pose.local.position == math.Vec3.Y
+    let row = Vec.zeroed_u8(mycelium.api.Transform3d.ROW_SIZE)
+    assert !s.world.read_raw(orb,s.world.resolve_id("transform3d").get()?,mut row.view_of_mut())
+    step_shrine(mut s,home)
+    assert s.prefabs.instance_count() == 1 && s.world.entities().len() == 3
+    let replacement = s.prefabs.with_instances({ instances => instances[0].root })
+    assert !s.world.header(replacement).get()?.flags.contains(persistent)
+}

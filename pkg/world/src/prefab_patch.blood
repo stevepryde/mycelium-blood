@@ -7,6 +7,7 @@ pub struct PrefabLiveNode {
     pub authored_components: Vec<ComponentRow>,
 }
 pub struct PrefabInstance {
+    scatter: bool = false,
     priv placement: Option<StampPlacement> = .None,
     pub root: mycelium.schema.EntityId, pub slug: str, pub nodes: Vec<PrefabLiveNode>,
 }
@@ -18,8 +19,9 @@ pub fn PrefabInstance.node(instance: PrefabInstance, path: str) -> Option<view P
 pub struct PrefabPatchReport { pub patched: u64 = 0, pub spawned: u64 = 0, pub despawned: u64 = 0 }
 
 fn spawn_node(b: Blueprint, n: ResolvedNode, mut w: mycelium.ecs.World, mut table: LineageTable,
-    parent: Option<mycelium.schema.EntityId>, pos: Option<mycelium.api.WorldPos3d>) -> PrefabLiveNode fails { Error } {
-    let id = w.spawn(n.flags)
+    parent: Option<mycelium.schema.EntityId>, pos: Option<mycelium.api.WorldPos3d>, scatter:bool = false) -> PrefabLiveNode fails { Error } {
+    let flags = if scatter && n.parent.is_none() { n.flags.with(mycelium.schema.EntityFlags.PERSISTENT,false) } else { n.flags }
+    let id = w.spawn(flags)
     if !w.set_parent(id,parent) { fail problem(b.def.span,"invalid parent") }
     let origin = OriginKind.Prefab { file: b.def.file.clone(), prefab_slug: b.def.slug.clone(), key_path: n.path.clone() }
     let lineage = try { table.register(move origin)? } catch { _ => fail problem(b.def.span,"lineage overflow") }
@@ -63,7 +65,7 @@ fn sync_lineage_remaps(table: LineageTable, since: u64, mut world: mycelium.ecs.
     }
 }
 fn PrefabCatalog.instantiate(r:PrefabCatalog, mut live:Vec<PrefabInstance>, slug: str, mut world: mycelium.ecs.World, mut lineage: LineageTable,
-    parent_override: Option<mycelium.schema.EntityId>, pos_override: Option<mycelium.api.WorldPos3d>) -> PrefabInstance fails { Error } {
+    parent_override: Option<mycelium.schema.EntityId>, pos_override: Option<mycelium.api.WorldPos3d>, scatter:bool = false) -> PrefabInstance fails { Error } {
     let .Some(b) = find_def(r.defs,slug) else { fail Error { path: slug.clone(), line: 1, col: 1, message: "unknown prefab" } }
     let before = world.snapshot()
     defer mycelium.ecs.WorldSnapshot.release(move before)
@@ -76,12 +78,12 @@ fn PrefabCatalog.instantiate(r:PrefabCatalog, mut live:Vec<PrefabInstance>, slug
         let pos = pos_override
         if n.parent is .Some(i) { parent = .Some(nodes[i].entity); pos = .None }
         let step_mark = lineage.remaps().len()
-        let spawned = spawn_node(b,n,mut world,mut lineage,parent,pos)?
+        let spawned = spawn_node(b,n,mut world,mut lineage,parent,pos,scatter)?
         sync_lineage_remaps(lineage,step_mark,mut world,mut live,mut nodes)
         nodes.push(move spawned)
     }
     let _ = remap_mark
-    let instance = PrefabInstance { root: nodes[0].entity, slug: slug.clone(), nodes }
+    let instance = PrefabInstance { scatter, root: nodes[0].entity, slug: slug.clone(), nodes }
     live.push(instance.clone())
     instance
 }
@@ -160,6 +162,7 @@ fn patch_instance(mut instance: PrefabInstance, b: Blueprint, ds: [mycelium.sche
             // Each bit still equal to the baseline follows the new authoring.
             let changed = h.flags.value ^ old.authored_flags.value
             let flags = mycelium.schema.EntityFlags { value: n.flags.value ^ ((n.flags.value ^ h.flags.value) & changed) }
+            if instance.scatter && n.parent.is_none() { flags = flags.with(mycelium.schema.EntityFlags.PERSISTENT,false) }
             if !w.set_flags(old.entity,flags) { fail problem(b.def.span,"cannot change entity domain") }
             let prior = mycelium.schema.SymbolId.EMPTY
             if old.authored_name.clone() is .Some(text) { prior = w.intern_symbol(text) }
@@ -223,10 +226,10 @@ fn PrefabCatalog.reload_prefab_ron(mut r:PrefabCatalog,mut instances:Vec<PrefabI
 }
 
 pub fn PrefabRegistry.instantiate(mut r:PrefabRegistry,slug:str,mut world:mycelium.ecs.World,mut lineage:LineageTable,
-    parent_override:Option<mycelium.schema.EntityId>,pos_override:Option<mycelium.api.WorldPos3d>) -> PrefabInstance fails { Error } {
+    parent_override:Option<mycelium.schema.EntityId>,pos_override:Option<mycelium.api.WorldPos3d>,scatter:bool = false) -> PrefabInstance fails { Error } {
     let live = take_catalog(mut r.live,{ => [] },{ value => value.clone() })
     defer store_catalog(mut r.live,move live)
-    match r.read({ c => try c.instantiate(mut live,slug,mut world,mut lineage,parent_override,pos_override) }) {
+    match r.read({ c => try c.instantiate(mut live,slug,mut world,mut lineage,parent_override,pos_override,scatter) }) {
         .Ok(value) => move value, .Err(e) => fail e,
     }
 }

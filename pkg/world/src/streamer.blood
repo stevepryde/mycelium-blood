@@ -68,20 +68,27 @@ fn ChunkStreamer.order_queue(mut s: ChunkStreamer) {
     }
 }
 pub fn ChunkStreamer.update_anchors(mut s: ChunkStreamer, anchors: [mycelium.schema.ChunkCoord]) {
-    s.update_matching(anchors,{ _ => true })
+    s.update_matching(anchors,s.config.render_radius,{ _ => true })
+}
+// Bound the side first so even u32.MAX radii cannot overflow the volume.
+fn valid_window(radius:u32,vertical:u32) -> bool {
+    if radius > mycelium.schema.MAX_RENDER_RADIUS.to_u32() { return false }
+    let side = 2*radius.to_u64()+1
+    side*side*(2*vertical.to_u64()+1) <= 65536
+}
+pub fn ChunkStreamer.update_sim_anchors(mut s:ChunkStreamer,anchors:[mycelium.schema.ChunkCoord]) -> bool {
+    if !valid_window(s.config.sim_radius,s.config.y_radius) { return false }
+    s.update_matching(anchors,s.config.sim_radius,{ _ => true })
+    true
 }
 pub fn ChunkStreamer.update_visual_anchor(mut s:ChunkStreamer,anchor:mycelium.schema.ChunkCoord,
     regions:RegionRegistry,procedural:bool,subject:Option<mycelium.schema.ChunkCoord> = .None) -> bool {
-    // Hosts can construct StreamConfig directly, including vertical layers.
-    // Bound the side first so even u32.MAX radii cannot overflow the volume.
-    if s.config.render_radius > mycelium.schema.MAX_RENDER_RADIUS.to_u32() { return false }
-    let side = 2 * s.config.render_radius.to_u64() + 1
-    if side * side * (2 * s.config.y_radius.to_u64() + 1) > 65536 { return false }
+    if !valid_window(s.config.render_radius,s.config.y_radius) { return false }
     let anchors = [anchor,subject ?? anchor]
     let count = if anchors[0] == anchors[1] { 1u64 } else { 2u64 }
     if procedural { s.update_anchors(anchors[..count]) }
     else if regions.read({ c => c.index.is_empty() }) { s.update_anchors([]) }
-    else { s.update_matching(anchors[..count],{ c => regions.has_visual_terrain(c) }) }
+    else { s.update_matching(anchors[..count],s.config.render_radius,{ c => regions.has_visual_terrain(c) }) }
     // Visual chunks carry no gameplay deltas. Retire a whole camera jump in
     // one pass instead of filtering the remaining list for each eviction.
     for c in s.to_evict {
@@ -91,7 +98,7 @@ pub fn ChunkStreamer.update_visual_anchor(mut s:ChunkStreamer,anchor:mycelium.sc
     s.to_evict.clear()
     true
 }
-fn ChunkStreamer.update_matching(mut s:ChunkStreamer,anchors:[mycelium.schema.ChunkCoord],
+fn ChunkStreamer.update_matching(mut s:ChunkStreamer,anchors:[mycelium.schema.ChunkCoord],radius:u32,
     include:mycelium.schema.ChunkCoord -> bool) {
     if !s.changed && s.anchors.view_of() == anchors { return }
     s.changed = false
@@ -100,7 +107,7 @@ fn ChunkStreamer.update_matching(mut s:ChunkStreamer,anchors:[mycelium.schema.Ch
     s.desired.clear()
     s.current.clear()
     for c in s.entries.keys_view() { s.current.push(c) }
-    let r = s.config.render_radius.to_i64()
+    let r = radius.to_i64()
     let h = s.config.hysteresis.to_i64()
     let v = s.config.y_radius.to_i64()
     for a in anchors {
@@ -117,6 +124,7 @@ fn ChunkStreamer.update_matching(mut s:ChunkStreamer,anchors:[mycelium.schema.Ch
         }
     }
     s.desired.sort()
+    s.desired.dedup()
     for c in s.desired {
         if !s.entries.contains(c) {
             s.entries.insert(c, Entry { state: .Queued, generation: s.next_generation })
@@ -161,7 +169,8 @@ pub fn ChunkStreamer.finish_eviction(mut s: ChunkStreamer, chunk: mycelium.schem
     if s.state(chunk) != .Evicting { return false }
     let _ = s.entries.remove(chunk)
     let _ = s.subscriptions.remove(chunk)
-    s.to_evict.retain({ c => c != chunk })
+    if !s.to_evict.is_empty() && s.to_evict[s.to_evict.len()-1] == chunk { let _ = s.to_evict.try_pop() }
+    else { s.to_evict.retain({ c => c != chunk }) }
     s.changed = true
     true
 }

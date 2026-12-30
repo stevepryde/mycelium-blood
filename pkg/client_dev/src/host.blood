@@ -65,8 +65,11 @@ priv fn DevSession.diagnostic(mut s: DevSession,message: str,file: Option<str>) 
 }
 // Keep a failed generation visible to tooling without adding a duplicate
 // diagnostic on every frame. SwapLogic and region edits invalidate the stream.
-fn DevSession.report_visuals(mut s:DevSession) {
-    let failed = if s.preview is .Some(p) { p.snapshot.visual_failure() } else { s.session.sim.visual_failure() }
+fn DevSession.report_chunks(mut s:DevSession) {
+    let failed = s.session.sim.admission_failure()
+    if failed.is_none() {
+        failed = if s.preview is .Some(p) { p.snapshot.visual_failure() } else { s.session.sim.visual_failure() }
+    }
     let .Some(c) = failed else { s.reported_chunk = .None; return }
     let generation = s.loader.generation()
     if s.reported_chunk == .Some((generation,c)) { return }
@@ -135,7 +138,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
                 inspected:.Some(s.tick()),status:s.session.bridge.render_status().to_owned() }
             if tool == "run_sequence" && !forked && !target.is_empty() && s.director.mode != .HistoryPreview &&
                 args.get_view("capture_clip") is .Some(.Bool(true)) {
-                s.sequence_clip(id,target,request,run)
+                s.sequence_clip(id,target,request,run,generate)
                 return
             }
             if !forked && s.review is .Some(player) { request.bind_archive(player) }
@@ -148,7 +151,10 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
             } else {
                 dispatch(mut s.tools,mut s.session.sim,s.session.assets,mut s.pool,mut s.director,mut s.drawer,mut s.loader,mut s.outgoing,request,run,probe,generate,capture)
             }
-            if s.session.sim.faulted { s.session.sim.faulted = false }
+            if s.session.sim.faulted {
+                if s.session.sim.admission_failure().is_some() { s.report_chunks() }
+                s.session.sim.faulted = false
+            }
             if outcome is .Ok(_) && (tool == "patch_world" || tool == "commit_tuners") {
                 if s.drawer.open { s.drawer.sync_values(s.session.sim.world) }
                 s.publish_focus()
@@ -218,12 +224,13 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
 // Closing its input without a replay cancels the reservation on error or a
 // zero-tick stop. Only the host runs the tactical controller.
 priv fn DevSession.sequence_clip(mut s:DevSession,id:u64,target:str,request:mycelium.director.Request,
-    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     needs { mycelium.loader.Native } {
     s.pool.expire(request.now_seconds)
     let .Some(sender) = s.reserve_sequence(id,target) else { return }
     defer { sender.close(); std.sync.Sink.release(move sender) }
-    let result = try live_sequence(mut s.session.sim,s.director,mut s.loader,mut s.outgoing,request,run)
+    let result = live_sequence(mut s.session.sim,s.director,mut s.loader,mut s.outgoing,request,run,generate)
     s.session.sim.faulted = false
     match move result {
         .Err(e) => s.complete(id,0,.Error(e.message.clone())),
@@ -235,12 +242,12 @@ priv fn DevSession.sequence_clip(mut s:DevSession,id:u64,target:str,request:myce
 }
 priv fn live_sequence(mut sim:mycelium.sim.Simulation,d:mycelium.director.Director,mut loader:mycelium.loader.LogicLoader,
     mut outgoing:Vec<mycelium.protocol.GameMessage>,request:mycelium.director.Request,
-    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
-    -> mycelium.director.SequenceReplay needs { mycelium.loader.Native } fails { mycelium.director.Error } {
-    if !loader.is_loaded() { return request.record_live_sequence(mut sim,d,run)? }
-    request.record_live_sequence(mut sim,d,{ i,f,ctx,mut v,mut q =>
-        if run_loaded_system(mut loader,i,f,ctx,mut v,mut q) is .Some(msg) { outgoing.push(move msg) }
-    })?
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
+    -> Result<mycelium.director.SequenceReplay,mycelium.director.Error> needs { mycelium.loader.Native } {
+    with_tick_callbacks(mut loader,mut outgoing,run,generate,{ step,gen =>
+        try request.record_live_sequence(mut sim,d,step,gen)
+    })
 }
 priv fn dispatch(mut tools: mycelium.director.ToolDispatcher,mut sim: mycelium.sim.Simulation,assets:mycelium.render.AssetSource,mut pool: mycelium.director.ForkPool,
     mut d: mycelium.director.Director,mut drawer: mycelium.director.TunerDrawer,mut loader: mycelium.loader.LogicLoader,

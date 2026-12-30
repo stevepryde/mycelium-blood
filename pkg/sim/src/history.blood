@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.sim
+
+// A rewind point describes the committed tick. The next input may change
+// residency, so a WorldSnapshot alone cannot recover the same simulation.
+linear struct SimKeyframe {
+    tick:u64, streamer:mycelium.world.ChunkStreamer, residents:Residents,
+    anchors:Vec<mycelium.schema.ChunkCoord>, lineage:mycelium.world.LineageTable,
+    regions:mycelium.world.RegionRegistry, prefabs:mycelium.world.PrefabRegistry,
+    physics:mycelium.world.PhysicsPartition, nav:mycelium.world.NavMeshWorld,
+}
+fn SimKeyframe.release(move frame:SimKeyframe) {
+    let SimKeyframe { regions,prefabs,physics,nav,.. } = move frame
+    regions.release()
+    prefabs.release()
+    physics.release()
+    nav.release()
+}
+pub fn Simulation.record_history(mut s:Simulation) {
+    let ring = mycelium.ecs.RewindRing.new(s.world.tick_hz())
+    ring.record_keyframe(s.world)
+    Vec.drain_with(std.mem.replace(mut s.history,Vec.new_linear<SimKeyframe>())) { move f => f.release() }
+    s.record_streaming(ring)
+    let old = std.mem.replace(mut s.recording,.Some(move ring))
+    if move old is .Some(r) { r.release() }
+}
+fn Simulation.record_streaming(mut s:Simulation,ring:mycelium.ecs.RewindRing) {
+    let tick = s.world.tick()
+    let .Some(first) = ring.oldest_tick() else { return }
+    let expired = 0u64
+    while expired < s.history.len() && s.history[expired].tick < first { expired += 1 }
+    if expired > 0 {
+        // Compact the retained frames once, even after a large trim.
+        for i in expired..s.history.len() { s.history.swap(i-expired,i) }
+        for _ in 0..expired { if s.history.try_pop() is .Some(f) { f.release() } }
+    }
+    let .Some(window) = ring.replay_window(tick) else { return }
+    if window.1 != tick { return }
+    while !s.history.is_empty() && s.history[s.history.len()-1].tick >= tick {
+        if s.history.try_pop() is .Some(f) { f.release() }
+    }
+    s.history.push_linear(SimKeyframe {
+        tick,streamer:s.streamer.clone(),residents:s.residents.clone(),anchors:s.streaming_anchors.clone(),
+        regions:s.regions.fork(),prefabs:s.prefabs.fork(),lineage:s.lineage.clone(),
+        physics:s.physics.fork(),nav:s.nav.fork(),
+    })
+}
+pub fn Simulation.restore_streaming(mut s:Simulation,live:Simulation,tick:u64) -> bool {
+    for frame in live.history {
+        if frame.tick != tick { continue }
+        s.streamer = frame.streamer.clone()
+        s.residents = frame.residents.clone()
+        s.streaming_anchors = frame.anchors.clone()
+        s.lineage = frame.lineage.clone()
+        mycelium.world.RegionRegistry.release(std.mem.replace(mut s.regions,frame.regions.fork()))
+        mycelium.world.PrefabRegistry.release(std.mem.replace(mut s.prefabs,frame.prefabs.fork()))
+        mycelium.world.PhysicsPartition.release(std.mem.replace(mut s.physics,frame.physics.fork()))
+        mycelium.world.NavMeshWorld.release(std.mem.replace(mut s.nav,frame.nav.fork()))
+        s.invalidate_visuals()
+        return true
+    }
+    false
+}

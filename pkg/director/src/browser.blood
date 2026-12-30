@@ -139,10 +139,11 @@ fn Browser.visible_camera(b:Browser,camera:Option<mycelium.render.gpu.Camera3d>)
 }
 
 fn Browser.seek(mut b:Browser,s:mycelium.sim.Simulation,tick:u64,
-    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     fails { Error } {
     let .Some(ring) = s.recording else { fail invalid("No local history") }
-    let p = reconstruct(s,ring,tick,run)?
+    let p = reconstruct_with(s,ring,tick,run,generate)?
     p.snapshot.world.trace.enabled = false
     if b.preview.try_pop() is .Some(old) { old.release() }
     b.preview.push_linear(move p)
@@ -161,7 +162,8 @@ priv fn gameplay_paused_on_entry(w:mycelium.ecs.World) -> bool {
 
 priv fn Browser.command(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.render.AssetSource,
     camera:Option<mycelium.render.gpu.Camera3d>,bridge:Option<view mycelium.render.gpu.RenderBridge>,loading:bool,a:std.json.Value,
-    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ())
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> std.json.Value fails { Error } {
     let action = string(a,"action")
     if action == "network" || s.world.role() == .Client { b.join() }
@@ -249,7 +251,7 @@ priv fn Browser.command(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.
             let start = count(a,"start_tick",std.u64.MAX,oldest(s),tick)?
             let end = count(a,"end_tick",std.u64.MAX,start,tick)?
             let (held,rate) = playback(a,false)?
-            b.seek(s,start,run)?
+            b.seek(s,start,run,generate)?
             b.preview[0].extract(mut b.scene,s.world.tick())
             b.end = end
             b.held = held || start == end
@@ -273,8 +275,14 @@ priv fn Browser.command(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.
 pub fn Browser.request(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.render.AssetSource,
     camera:Option<mycelium.render.gpu.Camera3d>,bridge:Option<view mycelium.render.gpu.RenderBridge>,loading:bool,input:[u8],mut out:[u8],
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) -> i32 {
+    b.request_with(s,assets,camera,bridge,loading,input,mut out,run,mycelium.sim.no_generator)
+}
+pub fn Browser.request_with(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.render.AssetSource,
+    camera:Option<mycelium.render.gpu.Camera3d>,bridge:Option<view mycelium.render.gpu.RenderBridge>,loading:bool,input:[u8],mut out:[u8],
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> i32 {
     let request = std.bytes.to_str(input) ?? return -1
-    let result = try { b.command(s,assets,camera,bridge,loading,json(request)?,run)? }
+    let result = try { b.command(s,assets,camera,bridge,loading,json(request)?,run,generate)? }
         catch { e => obj([("error",.Str(e.message.clone()))]) }
     let text = result.encode()
     if text.len() > out.len { return -1 }
@@ -286,6 +294,11 @@ pub fn Browser.request(mut b:Browser,s:mycelium.sim.Simulation,assets:mycelium.r
 /// while previewing. Network sessions never install a recording.
 pub fn Browser.advance(mut b:Browser,s:mycelium.sim.Simulation,dt_ms:f32,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> ()) {
+    b.advance_with(s,dt_ms,run,mycelium.sim.no_generator)
+}
+pub fn Browser.advance_with(mut b:Browser,s:mycelium.sim.Simulation,dt_ms:f32,
+    run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) {
     b.ready = false
     if s.world.role() == .Client { b.join() }
     if b.pilot.mode == .Director && dt_ms.is_finite() && dt_ms > 0.0 {
@@ -307,10 +320,10 @@ pub fn Browser.advance(mut b:Browser,s:mycelium.sim.Simulation,dt_ms:f32,
         while b.preview[0].world().tick() < target {
             if !ring.apply_next_input(mut b.preview[0].snapshot.world) {
                 // An edit lives in its checkpoint, outside the recorded inputs.
-                if (try b.seek(s,target,run)).is_err() { b.live(); return }
+                if (try b.seek(s,target,run,generate)).is_err() { b.live(); return }
                 break
             }
-            b.preview[0].snapshot.step_tick(run)
+            b.preview[0].snapshot.step_tick_with(run,generate)
             if b.preview[0].snapshot.faulted { b.live(); return }
         }
         b.debt -= steps.to_f64()*1000.0

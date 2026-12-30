@@ -31,7 +31,7 @@ For profile-guided optimization, build the matching `client.main` or `server.mai
 
 ## Add a system, probe and terrain stage
 
-Append this block to the generated `pkg/game_logic/src/game.blood`, inside its existing `namespace game_logic`. The starter’s predicted `tick_actor` calls `move_player`. Keep `visit_actors` for the shells’ fallback view. The system creates one charge reserve on tick 1. Run `reserve_exists` on a fresh standalone seed to check the spawn after the phase barrier.
+Append this block to the generated `pkg/game_logic/src/game.blood`, inside its existing `namespace game_logic`. The starter’s predicted `tick_actor` calls `move_player`. Keep `visit_actors` for the shells’ fallback view. The system creates one charge reserve on tick 1. The terrain stage adds a plateau in the starting chunk, keeping the terrain bake local for each property trial. Run `reserve_exists` on a fresh standalone seed to check the spawn after the phase barrier.
 
 ```blood
 @repr(C)
@@ -86,7 +86,7 @@ pub fn reserve_exists<W: mycelium.api.WorldView, Q: mycelium.api.CommandQueue>(
 
 // @procgen(priority=10)
 pub fn plateau(ctx: mycelium.api.ChunkGenCtx, mut out: mycelium.api.ChunkGenOutput) {
-    if ctx.chunk.y != 0 { return }
+    if ctx.chunk != mycelium.schema.ChunkCoord.ZERO { return }
     out.height_grid_resolution = 2
     for _ in 0..4 {
         out.height_samples.push(mycelium.api.TerrainSample { height: 1.0, material_id: 0 })
@@ -253,14 +253,17 @@ Save this as `pkg/game_logic/src/dash_tests.blood` and run `blood test game_logi
 ```blood
 namespace game_logic
 
+// Each trial starts a new simulation and bakes the plateau for navigation.
+@timeout(ms: 120000)
 test "dash limit" {
     let config = mycelium.sim.PropertyConfig { seed: 7, actions: ["dash"], max_ticks: 4, max_steps: 4 }
     let game = manifest()
     verify.property(seed: 89, trials: 100) { mut t =>
-        let report = mycelium.sim.run_property_tape(mut t, config, game,
+        let report = mycelium.sim.run_property_tape_with(mut t, config, game,
             { i, f, _ctx, mut v, mut q =>
                 provide { mycelium.api.EmptySpatial } { run_system(i, f, mut v, mut q) }
             },
+            { i,ctx,_,mut out => generate_chunk(i,ctx,mut out); true },
             { _, sim =>
                 let copy = sim.world.fork()
                 defer copy.release()

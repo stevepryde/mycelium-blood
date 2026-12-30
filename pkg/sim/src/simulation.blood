@@ -18,11 +18,16 @@ pub linear struct Simulation {
     pub streamer: mycelium.world.ChunkStreamer,
     priv visual_meshes: Option<std.sync.Shared<Vec<mycelium.api.ChunkVisualMesh>>> = .None,
     pub visual_revision: u64 = 0,
-    priv visuals: VisualChunks = VisualChunks {},
+    priv visuals: VisualChunks,
+    priv stages: Vec<mycelium.api.ProcGenDescriptor> = [],
+    /// Extra gameplay windows, independent of any presentation camera.
+    pub streaming_anchors: Vec<mycelium.schema.ChunkCoord> = [],
+    priv residents: Residents = Residents {},
     pub lineage: mycelium.world.LineageTable = mycelium.world.LineageTable.new(),
     pub prefabs: mycelium.world.PrefabRegistry = mycelium.world.PrefabRegistry.new(),
     pub regions: mycelium.world.RegionRegistry = mycelium.world.RegionRegistry.new(),
     pub teleport_clamp_distance: f32 = 16.0,
+    priv history:Vec<SimKeyframe> = Vec.new_linear<SimKeyframe>(),
     pub recording: Option<mycelium.ecs.RewindRing> = .None,
     pub last_edit_tick: Option<u64> = .None,
     pub faulted: bool = false,
@@ -32,6 +37,7 @@ pub linear struct Simulation {
     priv scratch: Scratch = Scratch {},
 }
 struct Scratch {
+    anchors: Vec<mycelium.schema.ChunkCoord> = [],
     // Remote movers remain collision targets but only the owner integrates.
     predicted_avatar: Option<mycelium.schema.EntityId> = .None,
     validated: mycelium.ecs.ChangeCursor = mycelium.ecs.ChangeCursor.start(),
@@ -56,7 +62,7 @@ pub fn Simulation.with_header(seed:u64,tick_hz:u32,role:mycelium.api.SimRole,chu
         clock: sgl.core.FixedClock.with_catch_up(tick_hz.to_f32(), sgl.core.CatchUp { max_steps_per_frame: 8, max_debt_steps: 0 }),
         physics: mycelium.world.PhysicsPartition.new(chunk_size),
         nav: mycelium.world.NavMeshWorld.new(chunk_size, mycelium.world.NavAgentProfile {}),
-        streamer,
+        visuals: VisualChunks {streamer:mycelium.world.ChunkStreamer.new(streamer.settings())},streamer,
     }
     let registration = try s.apply_module_manifest(mycelium.api.ModuleManifest {header})
     assert registration.is_ok()
@@ -71,7 +77,9 @@ pub fn Simulation.apply_module_manifest(mut s: Simulation, manifest: mycelium.ap
 /// Native loaders install their exact ABI manifest directly on the world.
 pub fn Simulation.refresh_bindings(mut s: Simulation) {
     let m = s.world.manifest()
-    s.visuals.stages = m.procgen_stages.clone()
+    s.residents.failure = .None
+    s.streamer.invalidate_all()
+    s.stages = m.procgen_stages.clone()
     s.invalidate_visuals()
     s.streamer.deltas.set_game_components(m.components)
     let rows = mycelium.api.builtin_component_descriptors()
@@ -82,7 +90,7 @@ pub fn Simulation.refresh_bindings(mut s: Simulation) {
     std.sync.Shared.release(std.mem.replace(mut s.descriptors, std.sync.Shared.new(move rows)))
 }
 pub fn Simulation.release(move s: Simulation) {
-    let Simulation { world, recording, spatial_scratch, nav, physics, prefabs, regions, descriptors, visual_meshes, .. } = move s
+    let Simulation { world, recording, history, spatial_scratch, nav, physics, prefabs, regions, descriptors, visual_meshes, .. } = move s
     std.sync.Shared.release(move descriptors)
     if move visual_meshes is .Some(m) { std.sync.Shared.release(move m) }
     prefabs.release()
@@ -90,6 +98,7 @@ pub fn Simulation.release(move s: Simulation) {
     physics.release()
     nav.release()
     std.sync.Shared.release_mutex(move spatial_scratch)
+    Vec.drain_with(move history) { move f => f.release() }
     if move recording is .Some(ring) { mycelium.ecs.RewindRing.release(move ring) }
     mycelium.ecs.World.release(move world)
 }
@@ -102,6 +111,8 @@ pub fn Simulation.fork(s: Simulation) -> Simulation {
         physics: s.physics.fork(), nav: s.nav.fork(),
         visual_meshes: if s.visual_meshes is .Some(m) { .Some(m.share()) } else { .None },
         visual_revision:s.visual_revision, visuals:s.visuals.clone(),
+        stages:s.stages.clone(),streaming_anchors:s.streaming_anchors.clone(),
+        residents:s.residents.clone(),
         streamer:s.streamer.clone(), lineage:s.lineage.clone(),
         prefabs: s.prefabs.fork(),
         regions: s.regions.fork(), replication: s.replication.clone(), schema_digest: s.schema_digest, descriptors: s.descriptors.share(),
@@ -163,23 +174,31 @@ fn Simulation.mark_synced(mut s: Simulation) {
     s.hierarchy.spatial_sync = .Some(stamp)
     s.physics.spatial_sync = .Some(stamp)
 }
-pub fn Simulation.step_predicted(mut s: Simulation, avatar: mycelium.schema.EntityId, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) {
+pub fn Simulation.step_predicted(mut s: Simulation, avatar: mycelium.schema.EntityId, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) {
     s.scratch.predicted_avatar = .Some(avatar)
     s.world.predict_for(.Some(avatar))
     defer { s.scratch.predicted_avatar = .None; s.world.predict_for(.None) }
-    s.step_tick(run_game_system)
+    s.step_tick_with(run_game_system,generate)
 }
 pub fn Simulation.step_tick(mut s: Simulation, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) {
-    if s.world.edited || !s.hierarchy.synced(s.world, s.physics) { s.sync_spatial() }
+    s.step_tick_with(run_game_system,no_generator)
+}
+pub fn Simulation.step_tick_with(mut s: Simulation, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) {
     if s.recording.take() is .Some(ring) {
         if s.world.edited {
             s.last_edit_tick = .Some(s.world.tick())
             ring.record_keyframe(s.world)
         }
         ring.record(s.world)
+        s.record_streaming(ring)
         let old = std.mem.replace(mut s.recording, .Some(move ring))
         if move old is .Some(r) { mycelium.ecs.RewindRing.release(move r) }
     }
+    let streamed = s.stream_chunks(generate)
+    if s.world.edited || !s.hierarchy.synced(s.world, s.physics) { s.sync_spatial() }
+    if !streamed { s.faulted = true; return }
     snapshot_colliders(mut s.world, s.hierarchy, mut s.scratch)
     let tick = s.world.tick()
     let dt = 1.0 / s.world.tick_hz().to_f32()
@@ -196,6 +215,10 @@ pub fn Simulation.step_tick(mut s: Simulation, run_game_system: (u64, mycelium.a
     s.world.edited = false
 }
 pub fn Simulation.advance(mut s: Simulation, dt_s: f64, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) -> u64 {
+    s.advance_with(dt_s,run_game_system,no_generator)
+}
+pub fn Simulation.advance_with(mut s: Simulation, dt_s: f64, run_game_system: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext, mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> u64 {
     if !dt_s.is_finite() || dt_s <= 0.0 { return 0 }
     // Count in rounded clock periods, carrying fractional nanoseconds as
     // Runtime does. Two half-frames must consume exactly one tick.
@@ -205,7 +228,7 @@ pub fn Simulation.advance(mut s: Simulation, dt_s: f64, run_game_system: (u64, m
     s.clock.begin_frame(std.time.nanos(rounded))
     let start = s.world.tick()
     while s.clock.step() {
-        s.step_tick(run_game_system)
+        s.step_tick_with(run_game_system,generate)
         if s.faulted { break }
     }
     s.clock.finish()
@@ -307,8 +330,12 @@ pub fn Simulation.checkpoint(mut s:Simulation) {
     if s.world.edited { s.last_edit_tick = .Some(s.world.tick()) }
     if s.recording.take() is .Some(ring) {
         ring.record_keyframe(s.world)
+        s.record_streaming(ring)
         let old = std.mem.replace(mut s.recording,.Some(move ring))
         if move old is .Some(r) { mycelium.ecs.RewindRing.release(move r) }
     }
     s.world.edited = false
 }
+
+/// Hosts without procedural stages must fail closed if a stage requests dispatch.
+pub fn no_generator(_i:u64,_ctx:mycelium.api.ChunkGenCtx,_seed:u64,mut _out:mycelium.api.ChunkGenOutput) -> bool { false }
