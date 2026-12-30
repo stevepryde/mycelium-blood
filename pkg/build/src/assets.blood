@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+@derive(Copy, Eq, Show)
+pub enum AssetKind { Model, Texture, Environment, Audio, Font, Shader, Material }
+pub struct AssetDiagnostic {
+    pub line: Option<u32> = .None, pub column: Option<u32> = .None,
+    pub path: str, pub severity: mycelium.protocol.Severity, pub code: str, pub message: str,
+}
+pub struct CompiledAsset {
+    pub rel_path: str, pub kind: AssetKind, pub source_hash: str, pub cache_path: str,
+    pub dependencies: Vec<str> = [], pub artifact_hash: str,
+    pub runtime_path: str = "", pub runtime_hash: str = "",
+    pub byte_len: u64, pub metadata_json: str, pub warnings: Vec<AssetDiagnostic> = [],
+}
+@derive(std.Json)
+struct Dependency { path: str, hash: str, texture_space: str = "" }
+@derive(std.Json)
+struct Warning { code: str, message: str }
+@derive(std.Json)
+struct Entry {
+    rel_path: str, kind: str, source_hash: str, cache_path: str, byte_len: u64,
+    metadata_json: str = "", warnings: Vec<Warning> = [], dependencies: Vec<Dependency> = [],
+    artifact_hash: str = "", input_hash: str = "", chunk_size: u32 = 0, texture_space: str = "",
+    runtime_path: str = "", runtime_hash: str = "",
+}
+@derive(std.Json)
+struct AssetIndex { assets: Vec<Entry> = [] }
+
+pub struct AssetDaemon {
+    pub assets: Vec<CompiledAsset> = [],
+    pub diagnostics: Vec<AssetDiagnostic> = [],
+    pub changed: Vec<str> = [],
+}
+const CACHE: str = ".mycelium/cache/assets"
+const SOURCE_LIMIT: u64 = 1073741824
+
+pub fn asset_kind(path: str) -> Option<AssetKind> {
+    let p = std.text.ascii_lower_str(path)
+    if p.starts_with("shaders/") && (p.ends_with(".slang") || p.ends_with(".wgsl")) { return .Some(.Shader) }
+    if !p.starts_with("assets/") { return .None }
+    if p.ends_with(".glb") || p.ends_with(".gltf") { return .Some(.Model) }
+    if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".ktx2") { return .Some(.Texture) }
+    if p.ends_with(".hdr") { return .Some(.Environment) }
+    if p.ends_with(".wav") || p.ends_with(".mp3") || p.ends_with(".ogg") { return .Some(.Audio) }
+    if p.ends_with(".ttf") || p.ends_with(".otf") { return .Some(.Font) }
+    if p.ends_with(".mat.ron") { return .Some(.Material) }
+    .None
+}
+pub fn safe_kind(root: str, path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { Error } {
+    let full = root.clone()
+    let kind = std.sys.FileKind.Dir
+    let parts = path.split("/")
+    for part in parts {
+        if part == ".." || part == "." || part.is_empty() || part.contains("\\") || part.contains("\0") {
+            fail problem("unsafe asset path $path")
+        }
+    }
+    for part in parts {
+        full.push("/$part")
+        let stat = try { std.sys.Fs.lstat(full)? } catch { e =>
+            if e.kind == .NotFound { return .None } else { fail io(e) }
+        }
+        if stat.kind == .Symlink { fail problem("symlink in asset path $path") }
+        kind = stat.kind
+    }
+    .Some(kind)
+}
+fn asset_bytes(root: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if safe_kind(root,path)? != .Some(.File) { fail problem("missing file $path") }
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow("$root/$path",SOURCE_LIMIT)? } catch { e => fail io(e) }
+    std.bytes.Bytes.into_vec(move data)
+}
+fn asset_hash(bytes: [u8]) -> str { std.enc.hex_str(std.hash.blake3(bytes)) }
+
+fn cache_path(path: str, source_hash: str, artifact_hash: str) -> str {
+    let hash = if source_hash == artifact_hash { source_hash.clone() } else { asset_hash("$source_hash$artifact_hash") }
+    let parts = path.split(".")
+    let ext = match std.text.ascii_lower_str(parts[parts.len()-1]) {
+        "glb" | "gltf" => "mmodel", "png" | "jpg" | "jpeg" => "ktx2", "hdr" => "mpmrem",
+        "mp3" | "ogg" => "wav",
+        other => other.clone(),
+    }
+    "$CACHE/$hash.$ext"
+}
+fn asset_index(root: str) -> AssetIndex needs { std.sys.Fs } fails { Error } {
+    let file = "$CACHE/index.json"
+    if safe_kind(root,file)?.is_none() { return AssetIndex {} }
+    let text = std.text.from_utf8(asset_bytes(root,file)?) ?? ""
+    std.json.decode<AssetIndex>(text) ?? AssetIndex {}
+}
+fn intact(root: str, path: str, hash: str) -> bool needs { std.sys.Fs } {
+    let .Ok(bytes) = try asset_bytes(root,path) else { return false }
+    asset_hash(bytes) == hash
+}
+fn Entry.valid(e: Entry, root: str) -> bool needs { std.sys.Fs } {
+    if e.artifact_hash.len() != 64 || e.cache_path != cache_path(e.rel_path,e.source_hash,e.artifact_hash)
+        || !intact(root,e.cache_path,e.artifact_hash) { return false }
+    if asset_kind(e.rel_path) == .Some(.Model) {
+        // Models from before normal-map conversion may carry green-down pixels.
+        let info = std.json.Cursor.new(e.metadata_json)
+        if (try info.field("flipped_green_channel")).is_err() { return false }
+        if !valid_model_path(e.rel_path,e.runtime_path,e.runtime_hash) || !intact(root,e.runtime_path,e.runtime_hash) { return false }
+    }
+    // Older kits were cached without their map bindings.
+    if asset_kind(e.rel_path) == .Some(.Material) && e.metadata_json == "{}" { return false }
+    for dep in e.dependencies {
+        if !dep.path.starts_with("assets/") { return false }
+        if dep.hash.is_empty() && !dep.texture_space.is_empty() {
+            if (try safe_kind(root,dep.path)) is .Ok(.None) { continue }
+            return false
+        }
+        if !intact(root,dep.path,dep.hash) { return false }
+    }
+    true
+}
+
+fn compile_asset(root: str, path: str, kind: AssetKind, prior: Option<view Entry>, space: str, env: [str]) -> (Entry,bool)
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let bytes = asset_bytes(root,path)?
+    let hash = asset_hash(bytes)
+    // A new SGL revision changes callback contracts and generated runtime code.
+    if kind == .Shader { hash = asset_hash("$SGL_REV$hash") }
+    let size = if kind == .Model { load_engine_config(root)?.chunk_size } else { 0u32 }
+    if prior is .Some(old) && old.chunk_size == size && old.texture_space == space && old.input_hash == hash && old.valid(root) {
+        return (old.to_owned(),false)
+    }
+    let compiled = Vec.new<u8>()
+    let e = Entry { chunk_size:size, texture_space:space.clone(), rel_path:path.clone(), kind:"$kind", input_hash:hash.clone(), source_hash:hash, cache_path:"", byte_len:bytes.len() }
+    let metadata = if kind == .Model { compile_model(root,path,bytes,mut e,mut compiled)? }
+        else { compile_media(root,path,kind,bytes,mut e,mut compiled,env)? }
+    e.metadata_json = move metadata
+    if !e.dependencies.is_empty() {
+        e.dependencies.sort_by { a,b => a.path.cmp(b.path) }
+        // Fixed-width BLAKE3 leaves bind the source and each resolved resource.
+        let leaves = e.input_hash.clone()
+        for dep in e.dependencies {
+            if dep.hash.is_empty() { leaves.push(asset_hash("")) } else { leaves.push(dep.hash) }
+        }
+        e.source_hash = asset_hash(leaves)
+    }
+    if compiled.len() > SOURCE_LIMIT { fail problem("compiled asset exceeds cache limit") }
+    if compiled.is_empty() { compiled = move bytes }
+    e.artifact_hash = asset_hash(compiled)
+    e.cache_path = cache_path(path,e.source_hash,e.artifact_hash)
+    e.byte_len = compiled.len()
+    try { std.sys.Fs.write_atomic("$root/${e.cache_path}",compiled)? } catch { err => fail io(err) }
+    (move e,true)
+}
+
+fn AssetDaemon.include(mut d: AssetDaemon, e: Entry) {
+    let .Some(kind) = asset_kind(e.rel_path) else { return }
+    let a = CompiledAsset { rel_path:e.rel_path.clone(),kind,source_hash:e.source_hash.clone(),cache_path:e.cache_path.clone(),
+        runtime_path:e.runtime_path.clone(),runtime_hash:e.runtime_hash.clone(),
+        artifact_hash:e.artifact_hash.clone(),byte_len:e.byte_len,metadata_json:e.metadata_json.clone() }
+    for dep in e.dependencies { a.dependencies.push(dep.path.clone()) }
+    for w in e.warnings {
+        let diag = AssetDiagnostic { path:e.rel_path.clone(),severity:.Warning,code:w.code.clone(),message:w.message.clone() }
+        a.warnings.push(diag.clone())
+        d.diagnostics.push(move diag)
+    }
+    d.assets.push(move a)
+}
+fn AssetDaemon.update(mut d: AssetDaemon, root: str, path: str, mut index: AssetIndex, space: str, env: [str])
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if !(path == "assets" || path == "shaders" || path.starts_with("assets/") || path.starts_with("shaders/")) {
+        fail problem("asset outside assets/ or shaders/")
+    }
+    let exists = safe_kind(root,path)?
+    let .Some(kind) = asset_kind(path) else { return }
+    let i = for j in 0..index.assets.len() { if index.assets[j].rel_path == path { break j } } else { index.assets.len() }
+    // A previous daemon may have indexed raw WGSL, which is no longer a runtime asset.
+    let legacy = kind == .Shader && std.text.ascii_lower_str(path).ends_with(".wgsl")
+    if exists.is_none() || legacy {
+        if i < index.assets.len() { let _ = index.assets.try_remove(i); d.changed.push(path.clone()) }
+        if exists.is_some() {
+            fail problem("WGSL game shaders are no longer supported. Port this callback to a .slang file with a // mycelium: (kind: ...) header")
+        }
+        return
+    }
+    let (entry,compiled) = compile_asset(root,path,kind,index.assets.get_view(i),space,env)?
+    if compiled {
+        d.changed.push(path.clone())
+        if i == index.assets.len() { index.assets.push(move entry) } else { index.assets[i] = move entry }
+    }
+}
+@derive(Copy, Eq)
+pub enum IngestScope { Changed, All, Server }
+pub fn ingest_with_env(root: str, paths: [str], scope: IngestScope, env: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let _ = safe_kind(root,CACHE)?
+    try { std.sys.Fs.make_dir_all("$root/$CACHE")? } catch { e => fail io(e) }
+    let lock = "$CACHE/index.lock"
+    let _ = safe_kind(root,lock)?
+    try {
+        std.sys.Fs.with_lock("$root/$lock",.Exclusive) { update_index(root,paths,scope,env)? }?
+    } catch {
+        std.sys.IoError {kind,path} => fail problem("$path: $kind"),
+        _ => ?,
+    }
+}
+fn update_index(root: str, paths: [str], scope: IngestScope, env: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let index = asset_index(root)?
+    let d = AssetDaemon {}
+    let work = std.BTreeSet.new<str>()
+    for p in paths { let _ = work.insert(p.clone()) }
+    for e in index.assets {
+        // A server export leaves the client's compiled shaders in the cache.
+        if scope == .Server && e.rel_path.starts_with("shaders/") { continue }
+        if scope != .Changed || e.dependencies.any({ dep => work.contains(dep.path) }) { let _ = work.insert(e.rel_path.clone()) }
+    }
+    // Bind kits first. A kit-only edit may change the transfer function of
+    // an unchanged map, including one no longer referenced by the kit.
+    let spaces = std.BTreeMap.new<str,str>()
+    for kits in [true,false] {
+        for p in work.to_vec_cloned() {
+            if (asset_kind(p) == .Some(.Material)) != kits { continue }
+            if (try d.update(root,p,mut index,spaces.get_cloned(p) ?? "",env)) is .Err(e) {
+                d.diagnostics.push(AssetDiagnostic { path:p.clone(),severity:.Error,code:"asset.invalid",message:e.message.clone(),line:e.line,column:e.column })
+            }
+        }
+        if !kits { continue }
+        for e in index.assets {
+            for dep in e.dependencies {
+                if dep.texture_space.is_empty() { continue }
+                if dep.texture_space == "sRGB" || !spaces.contains(dep.path) {
+                    spaces.insert(dep.path.clone(),dep.texture_space.clone())
+                }
+                if work.contains(e.rel_path) { let _ = work.insert(dep.path.clone()) }
+            }
+        }
+        if !d.changed.is_empty() {
+            for e in index.assets {
+                if !e.texture_space.is_empty() && (spaces.get_cloned(e.rel_path) ?? "") != e.texture_space {
+                    let _ = work.insert(e.rel_path.clone())
+                }
+            }
+        }
+    }
+    index.assets.sort_by { a,b => a.rel_path.cmp(b.rel_path) }
+    for e in index.assets { d.include(e) }
+    if !d.changed.is_empty() || safe_kind(root,"$CACHE/index.json")?.is_none() {
+        try { std.sys.Fs.write_atomic("$root/$CACHE/index.json",std.json.encode(index))? } catch { e => fail io(e) }
+        let keep = std.BTreeSet.new<str>()
+        for entry in index.assets {
+            let _ = keep.insert(entry.cache_path.clone())
+            if !entry.runtime_path.is_empty() { let _ = keep.insert(entry.runtime_path.clone()) }
+        }
+        try {
+            for file in std.sys.Fs.list("$root/$CACHE")? {
+                if file.kind != .File || file.name == "index.json" || file.name == "index.lock" { continue }
+                if !keep.contains("$CACHE/${file.name}") { std.sys.Fs.remove("$root/$CACHE/${file.name}")? }
+            }
+        } catch { err => fail io(err) }
+    }
+    d
+}
+pub fn asset_env() -> Vec<str> needs { std.sys.Env } {
+    let env = Vec.new<str>()
+    for (key,value) in std.sys.Env.vars() {
+        if key != "BLOOD_RT_GUARD" { env.push("$key=$value") }
+    }
+    move env
+}
+pub fn AssetDaemon.ingest_paths(project_root: str, rel_paths: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    ingest_with_env(project_root,rel_paths,.Changed,asset_env())?
+}
+pub fn AssetDaemon.ingest_all(project_root: str) -> AssetDaemon needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
+    ingest_tree_with_env(project_root,.All,asset_env())?
+}
+pub fn ingest_tree_with_env(project_root: str, scope: IngestScope, env: [str]) -> AssetDaemon needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let files = std.BTreeMap.new<str, Stamp>()
+    try {
+        scan_tree(project_root,"assets","",mut files,false)?
+        if scope != .Server { scan_shaders(project_root,mut files,false)? }
+    } catch { e => fail io(e) }
+    ingest_with_env(project_root,files.keys_cloned(),scope,env)?
+}
+
+pub fn raw_asset_dependency(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    p.starts_with("assets/") && p.ends_with(".bin")
+}
+
+pub fn content_payloads(root: str, paths: [str], present: std.BTreeSet<str>) -> Vec<mycelium.protocol.ContentFile> needs { std.sys.Fs } fails { Error } {
+    let files = Vec.new<mycelium.protocol.ContentFile>()
+    let index = asset_index(root)?
+    for path in paths {
+        if raw_asset_dependency(path) || asset_kind(path).is_none() && index.assets.any({ e => e.dependencies.any({ dep => dep.path == path }) }) { continue }
+        let file = mycelium.protocol.ContentFile { path: path.clone() }
+        if present.contains(path) {
+            let (source,expected) = if asset_kind(path) is .Some(kind) {
+                let found: Option<(str,str)> = for e in index.assets {
+                    if e.rel_path == path && e.cache_path == cache_path(path,e.source_hash,e.artifact_hash) && std.enc.is_lower_hex(e.artifact_hash) {
+                        if kind == .Model {
+                            break .Some(model_payload(path,e.runtime_path,e.runtime_hash)?)
+                        }
+                        break .Some((e.cache_path.clone(),e.artifact_hash.clone()))
+                    }
+                } else { .None }
+                let .Some(cache) = found else { continue }
+                cache
+            } else { (path.clone(),"") }
+            if (try safe_kind(root,source)) is .Err(_) { continue }
+            let bytes = asset_bytes(root,source)?
+            if !expected.is_empty() && asset_hash(bytes) != expected { fail problem("damaged cache for $path") }
+            file.bytes_base64 = .Some(std.enc.base64_str(bytes, .Standard))
+        }
+        files.push(move file)
+    }
+    files
+}

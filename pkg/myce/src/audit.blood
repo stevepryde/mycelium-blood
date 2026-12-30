@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace myce
 
-struct AuditReport { compiled: Vec<mycelium.dev.CompiledAsset> = [], text: str = "", errors: u64 = 0 }
+struct AuditReport { compiled: Vec<mycelium.build.CompiledAsset> = [], text: str = "", errors: u64 = 0 }
 fn AuditReport.assets(mut report: AuditReport, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error } {
-    let assets = try { mycelium.dev.AssetDaemon.ingest_all(root)? } catch { e => fail problem(e.message) }
+    let assets = try { mycelium.build.AssetDaemon.ingest_all(root)? } catch { e => fail problem(e.message) }
     report.compiled = move assets.assets
     for d in assets.diagnostics {
         let severity = if d.severity == .Error { report.errors += 1; "error" } else { "warning" }
@@ -41,7 +41,7 @@ fn load_prefabs(root: str, game: mycelium.api.ModuleManifest) -> mycelium.world.
     world_files(root,"world/prefabs",".prefab.ron",mut files)?
     let sources = std.BTreeMap.new<str,str>()
     for file in files { sources.insert(file.clone(),read("$root/$file")?) }
-    try { mycelium.dev.parse_prefabs(sources,game)? } catch { e => fail problem(e.message) }
+    try { mycelium.build.parse_prefabs(sources,game)? } catch { e => fail problem(e.message) }
 }
 
 fn load_regions(root: str, slug: str, size: f32, mut registry: mycelium.world.RegionRegistry)
@@ -110,23 +110,14 @@ fn admit_audit_stamps(c: mycelium.schema.ChunkCoord, mut regions: mycelium.world
     }
 }
 fn AuditReport.finding(mut report: AuditReport, f: mycelium.world.AuditFinding, regions: mycelium.world.RegionRegistry) {
-    let measure = match f.kind {
-        .FloatingProp => "FloatingProp gap=${f.metric} m",
-        .SolidPenetration => "SolidPenetration depth=${f.metric} m",
-        .ZFighting => "ZFighting separation=${f.metric} m",
-        .NavIsland => "NavIsland cells=${f.metric}",
-        .ChokePoint => "ChokePoint width=${f.metric} m",
-    }
+    let measure = f.measure_label()
     let c = f.chunk
     let p = f.position.local
-    let source = match f.lineage {
-        .RegionStamp {file,stamp_key,..} => "$file#$stamp_key",
-        .Prefab {file,key_path,..} => "$file#$key_path",
-        _ => {
-            let paths = std.BTreeSet.new<str>()
-            for s in regions.stamps_for_chunk(c) { let _ = paths.insert(s.file.clone()) }
-            std.text.join(paths.to_vec_cloned(),",")
-        },
+    let source = f.lineage.source_label(true)
+    if source.is_empty() {
+        let paths = std.BTreeSet.new<str>()
+        for s in regions.stamps_for_chunk(c) { let _ = paths.insert(s.file.clone()) }
+        source = std.text.join(paths.to_vec_cloned(),",")
     }
     let entity = ""
     if f.entity is .Some(id) { entity.push(" EntityId=${id.raw()}") }
@@ -190,20 +181,7 @@ fn audit_game(root: str, o: Options) -> str needs { std.sys.Fs, std.sys.Process,
         max:mycelium.schema.ChunkCoord.new(std.i32.MAX,std.i32.MAX,std.i32.MAX),
     }
     let findings = mycelium.world.audit_region_cpu(world,hierarchy,physics,nav,lineage,range,selected) ?? fail problem("audit exceeded physics query budget")
-    for f in mut findings {
-        if !selected.contains(f.chunk) { continue }
-        // Nav findings identify a walkable cell. Resolve the surface under that
-        // cell so the report can identify its stamped platform or terrain.
-        if f.kind == .NavIsland || f.kind == .ChokePoint {
-            let above = f.position
-            above.local.y += 0.01
-            if (try physics.ground_under_3d(above,0.02,mycelium.world.LAYER_ALL,.None)) is .Ok(.Some(hit)) {
-                f.entity = hit.entity
-                if lineage.origin(hit.lineage) is .Some(origin) { f.lineage = origin.to_owned() }
-            }
-        }
-        report.finding(f,regions)
-    }
+    for f in findings { report.finding(f,regions) }
     report.render_health(root,world,hierarchy,selected,game)
     let count = if selected.len() == 1 { "1 chunk" } else { "${selected.len()} chunks" }
     let errors = if report.errors == 1 { "1 error" } else { "${report.errors} errors" }

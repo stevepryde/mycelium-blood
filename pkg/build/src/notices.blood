@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+pub fn locked_packages(root: str) -> std.BTreeMap<str,mycelium.ron.Node> needs { std.sys.Fs } fails { Error } {
+    let _ = safe_kind(root,"package.lock")?
+    let lock = read_manifest("$root/package.lock")?
+    let bad = problem("invalid package.lock")
+    if !(lock.name() is .Some(tag) && tag == "Lock") { fail bad }
+    let deps = lock.field("deps") ?? fail bad
+    let records = deps.as_list() ?? fail bad
+    let packages = std.BTreeMap.new<str,mycelium.ron.Node>()
+    for dep in records {
+        let name = dependency_name(dep)?
+        if packages.contains(name) || !(dep.name() is .Some(t) && t == "LockedDep") { fail bad }
+        packages.insert(move name,dep.clone())
+    }
+    packages
+}
+
+fn asset_credits(root: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = "assets/LICENSES.ron"
+    if safe_kind(root,path)?.is_none() { return "" }
+    let source = read_text("$root/$path")?
+    let doc = try { mycelium.ron.parse(source)? } catch { e => fail problem("$path: ${e.message}") }
+    let records = doc.root.as_list() ?? fail problem("$path: expected a list of asset attributions")
+    let allowed: Vec<str> = ["asset","license","author","source","notice"]
+    let credits = Vec.new<str>()
+    for record in records {
+        let fields = record.as_struct_fields() ?? fail problem("$path: expected an attribution record")
+        for f in fields {
+            if !allowed.contains(f.name) || f.value.as_str().is_none() {
+                fail problem("$path: invalid attribution field ${f.name}")
+            }
+        }
+        let asset = record_string(record,"asset")
+        let license = record_string(record,"license")
+        if asset.trim().is_empty() || license.trim().is_empty() { fail problem("$path: asset and license are required") }
+        let text = "$asset ($license)\n"
+        for key in ["author","source","notice"] {
+            let value = record_string(record,key)
+            if !value.is_empty() { text.push("  $key: $value\n") }
+        }
+        credits.push(move text)
+    }
+    credits.sort()
+    "\nAsset attributions ($path)\n${std.text.join(credits,"\n")}"
+}
+
+fn license_id(value: str) -> Option<str> {
+    match value.trim() {
+        "MIT" | "Apache-2.0" | "MIT OR Apache-2.0" | "Apache-2.0 OR MIT" | "BSD-2-Clause" |
+        "BSD-3-Clause" | "ISC" | "Zlib" | "MPL-2.0" | "Unlicense" | "CC0-1.0" | "BSL-1.0" |
+        "GPL-3.0-only" | "GPL-3.0-or-later" | "LGPL-3.0-only" => .Some(value.trim()),
+        _ => .None,
+    }
+}
+
+// Blood 0.0.28 owns a shared cache outside the checkout. Use the same
+// environment as the build, including any BLOOD_PKG_CACHE override.
+fn installed_package(root: str, name: str, dep: mycelium.ron.Node, env: Option<Vec<str>>)
+    -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let info = json(release_command(root,env,["pkg","info",name.clone(),"--json","--frozen"])?)?
+    let dir = string(info,"cache_path")
+    if dir.is_empty() || member_kind(dir)? != .Some(.Dir) { fail problem("missing installed package $name") }
+    let hash = record_string(dep,"hash")
+    if hash.is_empty() || string(field(info,"source"),"hash") != hash { fail problem("changed package.lock entry for $name") }
+    dir
+}
+
+fn package_license(root: str, name: str, url: str, dep: mycelium.ron.Node, env: Option<Vec<str>>)
+    -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if license_id(record_string(dep,"license")) is .Some(id) { return id }
+    match url {
+        "https://github.com/stevepryde/sgl-blood.git" | "https://github.com/stevepryde/mycelium-blood.git" => return "MIT OR Apache-2.0",
+        "https://github.com/anomalyco/blood.git" => return "MIT",
+        _ => (),
+    }
+    installed_license(installed_package(root,name,dep,env)?,name)?
+}
+
+fn installed_license(dir: str, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    let unknown = problem("unresolved license for locked package $name")
+    if safe_kind(dir,"package.blood")? == .Some(.File) {
+        let package = read_manifest("$dir/package.blood")?
+        if dependency_name(package)? != name { fail unknown }
+        if license_id(record_string(package,"license")) is .Some(id) { return id }
+    }
+    let files = try { std.sys.Fs.list(dir)? } catch { e => fail io(e) }
+    let found = std.BTreeSet.new<str>()
+    for file in files {
+        if file.kind != .File || !file.name.starts_with("LICENSE") { continue }
+        let text = read_text("$dir/${file.name}")?
+        for line in text.lines() {
+            if line.starts_with("SPDX-License-Identifier:") && license_id(line[24..].clone()) is .Some(id) { let _ = found.insert(id) }
+        }
+        if text.contains("Permission is hereby granted, free of charge") && text.contains("THE SOFTWARE IS PROVIDED") {
+            let _ = found.insert("MIT")
+        }
+        if text.contains("Apache License") && text.contains("Version 2.0, January 2004") { let _ = found.insert("Apache-2.0") }
+    }
+    if found.len() != 1 { fail unknown }
+    found.pop_first() ?? fail unknown
+}
+
+fn third_party_notices(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, env: Option<Vec<str>>, sgl_env: [str])
+    -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let out = "Mycelium Engine for Blood (MIT OR Apache-2.0)\nhttps://github.com/stevepryde/mycelium-blood\n\n"
+    out.push(ENGINE_LICENSE)
+    out.push("\nSGL for Blood (MIT OR Apache-2.0)\nhttps://github.com/stevepryde/sgl-blood\n\n")
+    out.push(sgl_notice_text(root,sgl_env,"THIRD_PARTY_NOTICES.txt")?)
+    out.push(IBM_PLEX_SANS_NOTICE)
+    out.push("\nLocked packages (package.lock)\n")
+    for name in locked.keys_cloned() {
+        let .Some(dep) = locked.get_view(name) else { continue }
+        let url = record_string(dep,"url")
+        let version = record_string(dep,"version")
+        let commit = record_string(dep,"commit")
+        if url.is_empty() || version.is_empty() || commit.is_empty() { fail problem("incomplete package.lock record for $name") }
+        let license = package_license(root,name,url,dep,env)?
+        out.push("$name $version $commit $url ($license)\n")
+    }
+    out.push(asset_credits(root)?)
+    out
+}
+
+const ENGINE_LICENSE: str = r#"MIT License
+
+Copyright (c) 2026 Stephen Pryde
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"#
+
+const IBM_PLEX_SANS_NOTICE: str = r#"
+IBM Plex Sans Regular (IBMPlexSans-Regular.ttf, OFL-1.1)
+Copyright 2018 IBM Corp. All rights reserved.
+Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+
+This license is copied below, and is also available with a FAQ at: http://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+"#

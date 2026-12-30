@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+fn shader_error(line: u32, col: u32, msg: str) -> Error {
+    Error { message:"$line:$col: $msg",line:.Some(line),column:.Some(col) }
+}
+
+fn shader_header(source: str) -> (str,Vec<str>) fails { Error } {
+    let lines = source.lines()
+    let first = lines.get(0) ?? ""
+    let header = first.trim()
+    let prefix = "// mycelium:"
+    if !header.starts_with(prefix) {
+        fail shader_error(1,1,"expected // mycelium: (kind: \"material\") or another shader kind on the first line")
+    }
+    for i in 1..lines.len() {
+        if lines[i].trim().starts_with(prefix) { fail shader_error(i.to_u32()+1,1,"duplicate shader header") }
+    }
+    let at = (first.find(prefix) ?? 0).to_u32()+prefix.len().to_u32()
+    let record = header[prefix.len()..].clone()
+    let doc = try { mycelium.ron.parse(record)? } catch { e =>
+        fail shader_error(1,at+e.span.col,"invalid shader header: ${e.message}") }
+    if !record.trim().starts_with("(") { fail shader_error(1,at+1,"expected a shader header record") }
+    let k = doc.root.field("kind") ?? fail shader_error(1,at+1,"missing shader kind")
+    let bad_kind = shader_error(1,at+k.span.col,"expected kind \"material\", \"glow\", \"sky\", \"hdr\" or \"emission\"")
+    let kind = k.as_str() ?? fail bad_kind
+    match kind {
+        "material" | "glow" | "sky" | "hdr" | "emission" => (),
+        _ => fail bad_kind,
+    }
+    let resources = Vec.new<str>()
+    for f in doc.root.as_struct_fields() ?? fail bad_kind {
+        if f.name == "kind" { continue }
+        let col = at+f.value.span.col
+        if f.name == "resources" {
+            let items = f.value.as_list() ?? fail shader_error(1,col,"expected a resource list")
+            if items.len() > 3 || kind != "material" && !items.is_empty() {
+                fail shader_error(1,col,"only materials accept resources, up to three inputs")
+            }
+            for item in items {
+                resources.push(match item.as_str() ?? "" {
+                    "water_field" => "Buffer", "water_shore" => "Texture2D", "ocean" => "Ocean",
+                    _ => fail shader_error(1,at+item.span.col,"expected water_field, water_shore or ocean"),
+                })
+            }
+            continue
+        }
+        if kind == "material" {
+            match f.name {
+                "displacement_bound" | "transmission" | "ior" => {
+                    let bad = shader_error(1,col,"expected a finite number for ${f.name}")
+                    let v = f.value.as_finite_f64() ?? fail bad
+                    if !v.to_f32().is_finite() { fail bad }
+                    if f.name == "displacement_bound" && v < 0.0 { fail shader_error(1,col,"displacement_bound must be nonnegative") }
+                    if f.name == "transmission" && (v < 0.0 || v > 1.0) { fail shader_error(1,col,"transmission must be between 0 and 1") }
+                    if f.name == "ior" && v < 1.0 { fail shader_error(1,col,"ior must be at least 1") }
+                    continue
+                },
+                "reflective_blend" => {
+                    if f.value.as_bool().is_some() { continue }
+                    fail shader_error(1,col,"expected a boolean for reflective_blend")
+                },
+                _ => (),
+            }
+        }
+        fail shader_error(1,at+f.span.col,"unknown $kind property ${f.name}")
+    }
+    (kind.to_owned(),move resources)
+}
+
+const SHADER_LIMIT: u64 = 16777216
+
+fn slang_error(path: str, source: str, stderr: [u8]) -> Error {
+    let raw = std.text.from_utf8_slice(stderr) ?? "Slang compilation failed"
+    let prefix = "shaders: $source: "
+    let text = if raw.starts_with(prefix) { raw[prefix.len()..].clone() }
+        else if raw.starts_with("shaders: ") { raw[9..].clone() }
+        else { move raw }
+    if text.starts_with("Could not start ") || text.starts_with("Cannot resolve ") {
+        return problem("${text.trim()}. Set SGL_SLANG_ROOT to the Slang SDK directory.")
+    }
+    let message = std.text.replace(text,"authored.slang",path).trim()
+    let d = diagnostic(text)
+    if d.file == .Some("authored.slang") && d.line is .Some(line) && d.column is .Some(col) {
+        return shader_error(line,col,message)
+    }
+    // SGL's contract checks give a line without slangc's column.
+    if text.starts_with("authored.slang:") {
+        let row = std.num.parse_u64(text.split(":")[1]) ?? 0
+        if row > 0 && row <= 4294967295 { return Error { message,line:.Some(row.to_u32()) } }
+    }
+    problem(message)
+}
+
+fn compile_shader(root: str, rel_path: str, bytes: [u8], mut out: Vec<u8>, env: [str]) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let source = std.text.from_utf8_slice(bytes) ?? fail shader_error(1,1,"Slang must be UTF-8")
+    let (kind,resources) = shader_header(source)?
+    // The compiler sees only the bytes we hashed, even during concurrent saves.
+    try {
+        let cache = "${std.sys.Fs.resolve(root)?}/$CACHE"
+        let tmp = std.r#test.TempDir.new_in(cache,"shader")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let input = "${tmp.path()}/source.slang"
+        let output = "${tmp.path()}/shader.blood"
+        std.sys.Fs.write_atomic(input,bytes)?
+        let cmd = sgl_shaders(root,env)?
+        cmd.timeout_ns = 120000000000
+        cmd.args = ["r3d",input.clone(),"--kind",kind.clone(),"--namespace","sgl.r3d","--name","shader","-o",output.clone()]
+        for resource in resources { cmd.args.push("--input"); cmd.args.push(std.text.ascii_lower_str(resource)) }
+        let result = try { std.sys.run_bytes(cmd,SHADER_LIMIT)? } catch { e => fail problem("cannot run sgl-shaders: ${e.kind}") }
+        if result.timed_out { fail problem("Slang compilation timed out") }
+        let too_large = problem("Slang compiler output exceeds 16 MiB")
+        if result.truncated { fail too_large }
+        if result.status != .Code(0) { fail slang_error(rel_path,input,result.stderr) }
+        let data = try { std.sys.Fs.read_regular_bounded_nofollow(output,SHADER_LIMIT)? } catch {
+            std.sys.IoError {kind:.Invalid,..} => fail too_large, _ => ?,
+        }
+        let text = std.bytes.Bytes.into_str(move data) ?? fail problem("invalid UTF-8 from sgl-shaders")
+        let asset = shader_program(text,kind,resources)?
+        let size = asset.layout.size
+        if kind == "emission" && size > 64 { fail problem("RayEmissionParams requires $size bytes, RayEmission3d supports up to 64") }
+        let header = source[..source.find("\n") ?? source.len()].trim()
+        let artifact = std.json.encode(ShaderFile {header,asset:move asset})
+        if artifact.len() > SHADER_LIMIT { fail too_large }
+        out = std.bytes.of_str(artifact)
+        "{\"kind\":${std.json.encode(kind)}}"
+    } catch { std.sys.IoError {kind,path} => fail problem("$path: $kind"), _ => ? }
+}

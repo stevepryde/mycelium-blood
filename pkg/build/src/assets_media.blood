@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+fn compile_media(root: str, path: str, kind: AssetKind, b: [u8], mut e: Entry, mut out: Vec<u8>, env: [str]) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    match kind {
+        .Audio => {
+            let lower = std.text.ascii_lower_str(path)
+            if lower.ends_with(".wav") { return wav_metadata(b)? }
+            out = decode_audio(root,b,lower.ends_with(".ogg"))?
+            wav_metadata(out)?
+        },
+        .Environment => hdr_metadata(b,mut out)?,
+        .Texture => texture_metadata(std.text.ascii_lower_str(path),b,mut e,mut out)?,
+        .Shader => compile_shader(root,path,b,mut out,env)?,
+        .Material => {
+            let text = std.text.from_utf8_slice(b) ?? fail problem("material RON must be UTF-8")
+            let doc = try { mycelium.ron.parse(text)? } catch { err => fail problem("invalid material RON: ${err.message}") }
+            if doc.root.as_struct_fields().is_none() { fail problem("material RON must be a record") }
+            material_maps(root,doc.root,mut e)?
+        },
+        .Font => {
+            let face = try { font.Font.from_bytes(b,font.Settings.default())? } catch { err => {
+                if err is .UnsupportedFormat {
+                    let feature = unsupported_font(b)?
+                    e.warnings.push(Warning { code:"font.unsupported",message:"unsupported font feature: $feature" })
+                    return "{\"supported\":false}"
+                }
+                fail problem("invalid font face")
+            } }
+            let glyphs = face.glyph_count()
+            let units = face.units_per_em()
+            let m = face.horizontal_line_metrics(16.0) ?? fail problem("missing font metrics")
+            if glyphs == 0 || units <= 0.0 || !units.is_finite() || !m.new_line_size.is_finite()
+                || m.new_line_size <= 0.0 || m.ascent <= m.descent { fail problem("invalid font metrics") }
+            "{\"glyphs\":$glyphs,\"units_per_em\":$units}"
+        },
+        .Model => fail problem("expected media"),
+    }
+}
+
+fn material_maps(root: str, material: mycelium.ron.Node, mut e: Entry) -> str needs { std.sys.Fs } fails { Error } {
+    // Color takes precedence when one map serves both roles. The renderer
+    // builds both sampling variants from the original full-resolution texels.
+    for slot in ["albedo_texture","emissive_texture","normal_texture","detail_normal_texture","orm_texture"] {
+        let .Some(node) = material.field(slot) else { continue }
+        let .Some(map) = node.as_option() ?? fail problem("expected optional texture in $slot") else { continue }
+        let path = map.as_str() ?? fail problem("expected texture path in $slot")
+        if asset_kind(path) != .Some(.Texture) || e.dependencies.any({ dep => dep.path == path }) { continue }
+        let color = slot == "albedo_texture" || slot == "emissive_texture"
+        // A missing map is optional. Track it so later creation updates the kit.
+        let hash = if safe_kind(root,path)?.is_none() { "" } else { asset_hash(asset_bytes(root,path)?) }
+        e.dependencies.push(Dependency {path:path.to_owned(),hash,texture_space:if color { "sRGB" } else { "linear" }})
+    }
+    "{\"textures\":${e.dependencies.len()}}"
+}
+
+fn unsupported_font(b: [u8]) -> str fails { Error } {
+    if b.len < 12 { fail problem("truncated font header") }
+    let tables = std.bytes.load_u16_be(b,4).to_u64()
+    if tables == 0 || 12+16*tables > b.len { fail problem("invalid font directory") }
+    let cff = false
+    for i in 0..tables {
+        let p = 12+i*16
+        let tag = std.bytes.load_u32_be(b,p)
+        let at = std.bytes.load_u32_be(b,p+8).to_u64()
+        let size = std.bytes.load_u32_be(b,p+12).to_u64()
+        if at+size > b.len { fail problem("truncated font table") }
+        if tag == 0x43464620 || tag == 0x43464632 {
+            if size < 4 || b[at] < 1 || b[at] > 2 || b[at+2] < 4 || b[at+2].to_u64() > size { fail problem("invalid CFF header") }
+            cff = true
+        }
+    }
+    if cff { return "OpenType CFF outlines" }
+    if std.bytes.load_u32_be(b,0) == 0x4f54544f { fail problem("missing OpenType CFF table") }
+    "character mapping"
+}
+
+fn wav_metadata(b: [u8]) -> str fails { Error } {
+    if b.len < 12 || std.bytes.load_u32_le(b,0) != 0x46464952 || std.bytes.load_u32_le(b,8) != 0x45564157 || std.bytes.load_u32_le(b,4).to_u64()+8 != b.len {
+        fail problem("invalid RIFF/WAVE size or header")
+    }
+    let at = 12u64
+    let rate = 0u32
+    let channels = 0u16
+    let bits = 0u16
+    let floating = false
+    let frame = 0u16
+    let samples = 0u64
+    while at < b.len {
+        if b.len-at < 8 { fail problem("truncated WAV chunk") }
+        let tag = std.bytes.load_u32_le(b,at)
+        let n = std.bytes.load_u32_le(b,at+4).to_u64()
+        at += 8
+        if n+n%2 > b.len-at { fail problem("truncated WAV payload") }
+        if tag == 0x20746d66 {
+            if n < 16 || rate != 0 { fail problem("invalid WAV format chunk") }
+            let format = std.bytes.load_u16_le(b,at)
+            floating = format == 3
+            channels = std.bytes.load_u16_le(b,at+2)
+            rate = std.bytes.load_u32_le(b,at+4)
+            frame = std.bytes.load_u16_le(b,at+12)
+            bits = std.bytes.load_u16_le(b,at+14)
+            if !(format == 1 || format == 3 && bits == 32) || channels < 1 || channels > 2
+                || rate < 8000 || rate > 192000 || !(bits == 8 || bits == 16 || bits == 24 || bits == 32)
+                || frame != channels*(bits/8) || std.bytes.load_u32_le(b,at+8) != rate*frame.to_u32() {
+                fail problem("unsupported or inconsistent WAV format")
+            }
+        } else if tag == 0x61746164 {
+            if frame == 0 || samples != 0 || n == 0 || n%frame.to_u64() != 0 { fail problem("invalid WAV data chunk") }
+            samples = n/frame.to_u64()
+            if floating {
+                // SGL rejects non-finite or out-of-range PCM on admission.
+                // Reject this edit before it can replace a playable artifact.
+                for i in 0..n/4 {
+                    let sample = std.f32.from_bits(std.bytes.load_u32_le(b,at+4*i))
+                    if !sample.is_finite() || sample.abs() > 1.0 { fail problem("invalid float WAV sample at index $i") }
+                }
+            }
+        }
+        at += n+n%2
+    }
+    if samples == 0 { fail problem("missing WAV samples") }
+    "{\"channels\":$channels,\"sample_rate\":$rate,\"bits\":$bits,\"duration_seconds\":${samples.to_f64()/rate.to_f64()}}"
+}
+fn hdr_line(b: [u8], mut at: u64) -> str fails { Error } {
+    let start = at
+    while at < b.len && b[at] != 10 && at < 65536 { at += 1 }
+    if at == b.len || at >= 65536 { fail problem("invalid RGBE header") }
+    let line = std.text.from_utf8_slice(b[start..at]) ?? fail problem("invalid RGBE header")
+    at += 1
+    line.trim()
+}
+fn hdr_metadata(b: [u8], mut out: Vec<u8>) -> str fails { Error } {
+    let at = 0u64
+    let magic = hdr_line(b,mut at)?
+    if magic != "#?RADIANCE" && magic != "#?RGBE" { fail problem("invalid Radiance signature") }
+    loop {
+        let header = hdr_line(b,mut at)?
+        if header.is_empty() { break }
+        if header.starts_with("FORMAT=") && header != "FORMAT=32-bit_rle_rgbe" { fail problem("unsupported RGBE format") }
+    }
+    let res = hdr_line(b,mut at)?.split(" ")
+    if res.len() != 4 || res[0] != "-Y" || res[2] != "+X" { fail problem("expected -Y height +X width") }
+    let h = std.num.parse_u64(res[1]) ?? 0
+    let w = std.num.parse_u64(res[3]) ?? 0
+    if w == 0 || h == 0 || w > 32767 || h > 32767 { fail problem("invalid RGBE dimensions") }
+    if w*h > 67108864 { fail problem("oversized RGBE image") }
+    let pixels = Vec.zeroed_u8(w*h*4)
+    for y in 0..h {
+        if b.len-at < 4 { fail problem("truncated RGBE row") }
+        if w < 8 || b[at] != 2 || b[at+1] != 2 || b[at+2] >= 128 {
+            if b.len-at < w*4 { fail problem("truncated RGBE pixels") }
+            pixels.copy_from_slice(y*w*4,b,at,w*4)
+            at += w*4
+            continue
+        }
+        if b[at+2].to_u64()*256+b[at+3].to_u64() != w { fail problem("RGBE scanline width mismatch") }
+        at += 4
+        for channel in 0..4 {
+            let left = w
+            while left > 0 {
+                if at == b.len { fail problem("truncated RGBE run") }
+                let tag = b[at].to_u64()
+                at += 1
+                let count = if tag > 128 { tag-128 } else { tag }
+                let n = if tag > 128 { 1u64 } else { tag }
+                if count == 0 || count > left || n > b.len-at { fail problem("invalid RGBE run") }
+                for i in 0..count {
+                    pixels[4*(y*w+w-left+i)+channel] = b[at+(if tag > 128 { 0u64 } else { i })]
+                }
+                at += n
+                left -= count
+            }
+        }
+    }
+    if at != b.len { fail problem("extra RGBE pixels") }
+    let edge = 16u64
+    let levels = 1u64
+    let size = edge
+    while size > 1 { size /= 2; levels += 1 }
+    prefilter(pixels,w,h,edge,levels,mut out)
+    "{\"width\":$w,\"height\":$h,\"pmrem\":{\"faces\":6,\"edge\":$edge,\"mips\":$levels}}"
+}

@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.dev
+
+fn triangle_json() -> str {
+    r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":156}],
+    "bufferViews":[{"buffer":0,"byteLength":156}],
+    "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+    {"bufferView":0,"byteOffset":36,"componentType":5126,"count":3,"type":"VEC3"},
+    {"bufferView":0,"byteOffset":72,"componentType":5126,"count":3,"type":"VEC2"},
+    {"bufferView":0,"byteOffset":96,"componentType":5126,"count":3,"type":"VEC4"},
+    {"bufferView":0,"byteOffset":144,"componentType":5121,"count":3,"type":"VEC4"}],
+    "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"WEIGHTS_0":3,"JOINTS_0":4}}]}]}"#
+}
+fn triangle_data() -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    for v in [0.0f32,0.0,0.0, 2.0,0.0,0.0, 0.0,3.0,0.0, 0.0,0.0,1.0, 0.0,0.0,1.0, 0.0,0.0,1.0, 0.0,0.0, 1.0,0.0, 0.0,1.0] { bin.push_u32_le(v.to_bits()) }
+    for _ in 0..3 { for v in [1.0f32,0.0,0.0,0.0] { bin.push_u32_le(v.to_bits()) } }
+    bin.resize_u8(156,0)
+    bin
+}
+fn test_glb(data: [u8], document: str = triangle_json()) -> Vec<u8> {
+    let b: Vec<u8> = b"glTF"
+    for v in [2u32,0,0] { b.push_u32_le(v) }
+    b.push_str("JSON")
+    b.push_str(document)
+    while b.len()%4 != 0 { b.push(32) }
+    b.put_u32_le(12,(b.len()-20).to_u32())
+    b.push_u32_le(data.len.to_u32())
+    b.push_u32_le(0x004e4942)
+    b.push_bytes(data)
+    b.put_u32_le(8,b.len().to_u32())
+    b
+}
+
+test "asset watcher publishes compiled models and preserves valid bytes across failed edits" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        let h = Host.new(root,mycelium.schema.EngineConfig {},"","")?
+        defer Host.release(move h)
+        std.sys.Fs.make_dir_all("$root/assets")?
+        let path = "assets/crate.glb"
+        let bytes = test_glb(triangle_data())
+        std.sys.Fs.write_atomic("$root/$path",bytes)?
+        h.sync_from_watcher()
+        let status = h.compiler.build_status()
+        assert status.last_content_reload_paths.contains(path) && status.diagnostics.is_empty()
+        let index = mycelium.build.AssetDaemon.ingest_paths(root,[])?
+        assert index.assets.len() == 1
+        let a = index.assets[0]
+        let sent = payloads(root,[path.clone()],snapshot(root)?)?
+        assert std.enc.base64_decode_vec(sent[0].bytes_base64 ?? fail problem("missing GLB"),.Standard)? == bytes
+        let compiled = std.sys.Fs.read("$root/${a.cache_path}")?
+        assert compiled != bytes && std.f32.from_bits(std.bytes.load_u32_le(compiled,124)) == 1.0
+        let metadata = json(a.metadata_json)?
+        let .List(lods) = field(metadata,"lods") else { assert false; return }
+        assert lods.len() == 3 && field(lods[0],"triangles").as_u64() == .Some(1)
+        let .List(bounds) = field(metadata,"collision") else { assert false; return }
+        let upper = position(field(bounds[0],"aabb").at(1) ?? std.json.Value.Null)?
+        assert upper == [2.0f64,3.0,0.0]
+        assert a.source_hash == std.enc.hex_32(std.hash.blake3(bytes))
+        let cached = "$root/${a.cache_path}"
+        let unchanged = mycelium.build.AssetDaemon.ingest_all(root)?
+        assert unchanged.changed.is_empty() && unchanged.diagnostics.is_empty()
+        std.sys.Fs.write_atomic(cached,"damaged")?
+        let _ = mycelium.build.AssetDaemon.ingest_all(root)?
+        assert std.sys.Fs.read(cached)? == compiled
+        let nan = triangle_data()
+        nan.put_u32_le(0,0x7fc00000)
+        let bad_skin = triangle_data()
+        bad_skin.put_u32_le(96,0)
+        for bad in [test_glb(nan),test_glb(bad_skin),bytes.slice(0,20)] {
+            std.sys.Fs.write_atomic("$root/$path",bad)?
+            h.sync_from_watcher()
+            let failed = h.compiler.build_status()
+            assert !failed.last_build_ok && failed.diagnostics[0].file == .Some(path.clone())
+            assert failed.diagnostics[0].severity == .Error
+            assert mycelium.build.AssetDaemon.ingest_paths(root,[])?.assets[0].cache_path == a.cache_path && std.sys.Fs.read(cached)? == compiled
+            let retained = payloads(root,[path.clone()],snapshot(root)?)?
+            assert std.enc.base64_decode_vec(retained[0].bytes_base64 ?? fail problem("lost GLB"),.Standard)? == bytes
+        }
+        let _ = h.register_external_process("demo","standalone")?
+        let session = h.attach(game_hello(),false,"")?
+        let larger = triangle_data()
+        larger.put_u32_le(12,36.0f32.to_bits())
+        std.sys.Fs.write_atomic("$root/$path",test_glb(larger))?
+        let _ = mycelium.build.AssetDaemon.ingest_all(root)?
+        assert !std.sys.Fs.exists(cached)?
+        h.sync_from_watcher()
+        assert h.compiler.build_status().last_build_ok
+        let messages = h.take_outgoing("demo",session.1)?
+        assert messages.any({ msg => msg is .FilesChanged(paths) && paths.contains(path) })
+        let updated = json(mycelium.build.AssetDaemon.ingest_paths(root,[])?.assets[0].metadata_json)?
+        let .List(chunks) = field(updated,"collision") else { assert false; return }
+        assert chunks.len() == 2 && field(chunks[1],"chunk") == json("[1,0,0]")?
+        std.sys.Fs.remove("$root/$path")?
+        h.sync_from_watcher()
+        assert mycelium.build.AssetDaemon.ingest_paths(root,[])?.assets.is_empty() && h.compiler.build_status().diagnostics.is_empty()
+        for item in std.sys.Fs.list("$root/.mycelium/cache/assets")? { assert item.name == "index.json" || item.name == "index.lock" }
+    }
+}
+
+test "asset model dependency edits invalidate cached geometry and only publish valid models" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/assets")?
+        let file = "$root/assets/prop.gltf"
+        let src = triangle_json().replace("\"buffers\":[{","\"buffers\":[{\"uri\":\"mesh.bin\",")
+        std.sys.Fs.write_atomic(file,src)?
+        std.sys.Fs.write_atomic("$root/assets/mesh.bin",triangle_data())?
+        let first = mycelium.build.AssetDaemon.ingest_all(root)?
+        let h = Host.new(root,mycelium.schema.EngineConfig {},"","")?
+        defer Host.release(move h)
+        let _ = h.register_external_process("demo","standalone")?
+        let session = h.attach(game_hello(),false,"")?
+        let larger = triangle_data()
+        larger.put_u32_le(12,4.0f32.to_bits())
+        std.sys.Fs.write_atomic("$root/assets/mesh.bin",larger)?
+        h.sync_from_watcher()
+        let next = mycelium.build.AssetDaemon.ingest_paths(root,[])?.assets[0].clone()
+        assert next.source_hash != first.assets[0].source_hash && next.cache_path != first.assets[0].cache_path
+        let sent = payloads(root,["assets/prop.gltf"],snapshot(root)?)?
+        let bytes = std.enc.base64_decode_vec(sent[0].bytes_base64 ?? fail problem("missing glTF"),.Standard)?
+        let model = gltf.parse(bytes)?
+        let uri = model.document.buffers[0].uri ?? fail problem("missing buffer")
+        let .Some(bin) = gltf.decode_data_uri(uri,bytes.len())? else { fail problem("external buffer") }
+        assert gltf.read_vec3_f32(model.document,0,[bin])?[1] == [4.0,0.0,0.0]
+        std.sys.Fs.write_atomic("$root/${next.runtime_path}","damaged")?
+        assert (try payloads(root,["assets/prop.gltf"],snapshot(root)?)).is_err()
+        let _ = mycelium.build.AssetDaemon.ingest_all(root)?
+        assert std.sys.Fs.read("$root/${next.runtime_path}")? == bytes
+        let changes = h.take_outgoing("demo",session.1)?
+        assert changes.any({ m => m is .FilesChanged(paths) && paths.contains("assets/prop.gltf") && !paths.contains("assets/mesh.bin") })
+        std.sys.Fs.write_atomic("$root/assets/mesh.bin","bad")?
+        h.sync_from_watcher()
+        assert h.compiler.build_status().asset_diagnostics[0].path == "assets/prop.gltf"
+        assert !h.take_outgoing("demo",session.1)?.any({ m => m is .FilesChanged(_) })
+        assert mycelium.build.AssetDaemon.ingest_paths(root,[])?.assets[0].cache_path == next.cache_path
+        assert std.sys.Fs.exists("$root/${next.cache_path}")?
+        assert payloads(root,["assets/mesh.bin"],snapshot(root)?)?.is_empty()
+    }
+}
+
+test "asset JPEGs hot reload both standalone maps and external glTF images and release under source IDs" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir("$root/assets")?
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        let path = "assets/stone_normal.JPEG"
+        let image1 = image.jpeg_encode(image.Image {w:2,h:1,pixels:[255,0,0,255, 255,0,0,255]},96)?
+        let image2 = image.jpeg_encode(image.Image {w:2,h:1,pixels:[0,0,255,255, 0,0,255,255]},96)?
+        std.sys.Fs.write_atomic("$root/$path",image1)?
+        std.sys.Fs.write_atomic("$root/assets/stone.jpg",image2)?
+        let model = triangle_json().replace("\"buffers\":[{",r#""images":[{"uri":"stone_normal.JPEG"}],"buffers":[{"uri":"mesh.bin","#)
+        std.sys.Fs.write_atomic("$root/assets/mesh.bin",triangle_data())?
+        std.sys.Fs.write_atomic("$root/assets/prop.gltf",model)?
+        let compiler = Compiler.new(root)?
+        defer Compiler.release(move compiler)
+        assert compiler.build_status().diagnostics.is_empty()
+        std.sys.Fs.write_atomic("$root/$path",image2)?
+        let update = compiler.sync_changes_detailed()?
+        assert update.content.files.len() == 2 && update.content.paths.contains("assets/prop.gltf")
+        let release = mycelium.build.release_content(root,false,[])?.pack(root)?
+        let bundle = mycelium.schema.BundleReader.from_bytes(release)?
+        let normal = bundle.get(path) ?? fail problem("missing normal")
+        let base = bundle.get("assets/stone.jpg") ?? fail problem("missing color")
+        let reader = ktx2.Reader.new(normal)?
+        assert reader.header().format.vk_code() == 37 && ktx2.Reader.new(base)?.header().format.vk_code() == 43
+        let pixels = reader.level_data(0,8)?
+        assert pixels[2] > 245 && pixels[0] < 10
+        assert update.content.files.any({ f => f.path == path && f.bytes_base64 == .Some(std.enc.base64_str(normal,.Standard)) })
+        std.sys.Fs.write_atomic("$root/$path",image2[..image2.len()/2])?
+        assert compiler.sync_changes_detailed()?.content.files.is_empty()
+        assert compiler.build_status().asset_diagnostics.any({ d => d.path == path && d.severity == .Error })
+    }
+}
+
+test "asset compressed tones become playable WAV once and bad edits keep the previous recording" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/assets")?
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        let compiler = Compiler.new(root)?
+        defer Compiler.release(move compiler)
+        let mp3 = "assets/-tone 1.MP3"
+        let ogg = "assets/tone 2.ogg"
+        for (path,codec,channels) in [(mp3.clone(),"libmp3lame","1"),(ogg,"vorbis","2")] {
+            let cmd = std.sys.command("ffmpeg")
+            cmd.cwd = root.clone()
+            cmd.args = ["-nostdin","-v","error","-f","lavfi","-i","sine=frequency=400:sample_rate=44100:duration=2",
+                "-ac",channels.clone(),"-c:a",codec.clone(),"-strict","experimental",path.clone()]
+            let _ = std.sys.Process.run(cmd)?
+        }
+        let update = compiler.sync_changes_detailed()?
+        assert update.content.files.len() == 2 && compiler.build_status().asset_diagnostics.is_empty()
+        // No native subprocesses are available after the first import.
+        let cached = provide { std.sys.Process.Test } { mycelium.build.AssetDaemon.ingest_all(root)? }
+        assert cached.diagnostics.is_empty() && cached.changed.is_empty()
+        let release = mycelium.build.release_content(root,false,[])?.pack(root)?
+        let bundle = mycelium.schema.BundleReader.from_bytes(release)?
+        for a in cached.assets {
+            let wave = bundle.get(a.rel_path) ?? fail problem("missing recording")
+            let channels = if a.rel_path == mp3 { 1u16 } else { 2u16 }
+            assert std.bytes.eq(wave[..4],"RIFF") && std.bytes.load_u32_le(wave,4).to_u64()+8 == wave.len
+            assert std.bytes.load_u16_le(wave,20) == 1 && std.bytes.load_u16_le(wave,22) == channels
+            assert std.bytes.load_u32_le(wave,24) == 44100 && std.bytes.load_u16_le(wave,34) == 16
+            let frames = (wave.len-44)/(2*channels.to_u64())
+            assert frames > 86000 && frames < 90500
+            let crossings = 0u64
+            let negative = false
+            for i in 0..frames {
+                let sample = std.bytes.load_u16_le(wave,44+2*i*channels.to_u64()).to_i16()
+                if sample < -1024 { negative = true }
+                if negative && sample > 1024 { negative = false; crossings += 1 }
+            }
+            assert crossings > 780 && crossings < 820
+            assert update.content.files.any({ f => f.path == a.rel_path && f.bytes_base64 == .Some(std.enc.base64_str(wave,.Standard)) })
+            let src = std.sys.Fs.read("$root/${a.rel_path}")?
+            std.sys.Fs.write_atomic("$root/${a.rel_path}",src[..src.len()-7])?
+        }
+        assert compiler.sync_changes_detailed()?.content.files.is_empty()
+        assert compiler.build_status().asset_diagnostics.len() == 2
+        for a in cached.assets {
+            let wave = bundle.get(a.rel_path) ?? fail problem("missing recording")
+            assert std.bytes.eq(std.sys.Fs.read("$root/${a.cache_path}")?,wave)
+        }
+        assert (try mycelium.build.release_content(root,false,[])).is_err()
+    }
+}
+
+test "asset material slot edits rebuild mip colors and missing maps recover without touching the kit" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir("$root/assets")?
+        let map = "assets/a.png"
+        let kit = "assets/z.mat.ron"
+        std.sys.Fs.write_atomic("$root/$kit",r#"(detail_normal_texture:Some("assets/a.png"))"#)?
+        let compiler = Compiler.new(root)?
+        defer Compiler.release(move compiler)
+        assert compiler.build_status().asset_diagnostics.is_empty()
+        let png = image.png_encode(image.Image {w:2,h:1,pixels:[0,0,0,255, 255,255,255,255]})?
+        std.sys.Fs.write_atomic("$root/$map",png)?
+        let first = compiler.sync_changes_detailed()?
+        assert first.content.paths.contains(map) && first.content.paths.contains(kit)
+        let original = mycelium.build.AssetDaemon.ingest_paths(root,[])?.assets[0].cache_path.clone()
+        let linear = ktx2.Reader.new(std.sys.Fs.read("$root/${original}")?)?
+        assert linear.level_data(1,4)?[0] == 128
+        std.sys.Fs.write_atomic("$root/$kit",r#"(emissive_texture:Some("assets/a.png"))"#)?
+        let edited = compiler.sync_changes_detailed()?
+        assert edited.content.paths.contains(map) && edited.content.paths.contains(kit)
+        let next = mycelium.build.AssetDaemon.ingest_paths(root,[])?.assets[0].cache_path.clone()
+        let color = ktx2.Reader.new(std.sys.Fs.read("$root/${next}")?)?
+        assert color.level_data(1,4)?[0] == 188 && !std.sys.Fs.exists("$root/$original")?
+        std.sys.Fs.remove("$root/$map")?
+        let missing = compiler.sync_changes_detailed()?
+        assert missing.content.files.any({ f => f.path == map && f.bytes_base64.is_none() })
+        assert compiler.build_status().asset_diagnostics.is_empty()
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "shader reload reports the authored position, retains both compiled targets and publishes a repair" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        let path = "shaders/sky.slang"
+        let sky = r#"// mycelium: (kind: "sky")
+struct SkyLayerParams { float4 tint; };
+float3 sky_layer(float3 base, SkyLayerContext ctx, SkyLayerParams p) {
+    return base + p.tint.rgb * (ctx.sun_dir.y + ctx.phase);
+}"#
+        std.sys.Fs.write_atomic("$root/$path",sky)?
+        let compiler = Compiler.new(root)?
+        defer Compiler.release(move compiler)
+        assert compiler.build_status().asset_diagnostics.is_empty()
+        let initial = payloads(root,[path.clone()],snapshot(root)?)?
+        assert initial.len() == 1 && initial[0].bytes_base64.is_some()
+        std.sys.Fs.write_atomic("$root/$path",std.text.replace(sky,"ctx.sun_dir","ctx.missing"))?
+        assert compiler.sync_changes_detailed()?.content.files.is_empty()
+        let status = compiler.build_status()
+        assert status.diagnostics.any({ d => d.file == .Some(path.clone()) && d.line == .Some(4) && d.column == .Some(37) })
+        std.sys.Fs.write_atomic("$root/$path",std.text.replace(sky,"return base","discard; return base"))?
+        assert compiler.sync_changes_detailed()?.content.files.is_empty()
+        assert compiler.build_status().asset_diagnostics.any({ d =>
+            d.path == path && d.line == .Some(4) && d.column.is_none() && d.message.contains("shaders/sky.slang:4:")
+        })
+        assert payloads(root,[path.clone()],snapshot(root)?)?[0].bytes_base64 == initial[0].bytes_base64
+        std.sys.Fs.write_atomic("$root/$path",std.text.replace(sky,"ctx.phase","ctx.time"))?
+        let files = compiler.sync_changes_detailed()?.content.files
+        assert compiler.build_status().asset_diagnostics.is_empty()
+        assert files.len() == 1 && files[0].path == path && files[0].bytes_base64.is_some()
+        assert files[0].bytes_base64 != initial[0].bytes_base64
+    }
+}

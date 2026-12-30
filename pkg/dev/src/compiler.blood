@@ -14,7 +14,7 @@ pub struct BuildStatus {
     pub last_dylib_path: Option<str> = .None,
     pub last_compile_ms: u64 = 0,
     pub last_build_ok: bool = true,
-    pub asset_diagnostics: Vec<AssetDiagnostic> = [],
+    pub asset_diagnostics: Vec<mycelium.build.AssetDiagnostic> = [],
     pub diagnostics: Vec<mycelium.protocol.WireDiagnostic> = [],
     pub last_content_reload_paths: Vec<str> = [],
     pub runtime_traps: Vec<RuntimeTrapRecord> = [],
@@ -49,8 +49,8 @@ pub fn BuildStatus.value(s: BuildStatus) -> std.json.Value {
         ("last_dylib_path", match s.last_dylib_path { .Some(p) => std.json.Value.Str(p.clone()), _ => .Null }),
         ("last_compile_ms", num(s.last_compile_ms)), ("last_build_ok", .Bool(s.last_build_ok)),
         ("last_content_reload_paths", strings(s.last_content_reload_paths)),
-        ("diagnostics", diagnostics_json(s.diagnostics)), ("runtime_traps", .List(traps)),
-        ("runtime_diagnostics", diagnostics_json(s.runtime_diagnostics)),
+        ("diagnostics", mycelium.build.diagnostics_json(s.diagnostics)), ("runtime_traps", .List(traps)),
+        ("runtime_diagnostics", mycelium.build.diagnostics_json(s.runtime_diagnostics)),
     ])
 }
 
@@ -84,8 +84,8 @@ pub fn Compiler.new(root: str, package: str = "game_logic_hot") -> Compiler need
     let previous = snapshot(root)?
     // The first sync must compile even if the checkout hasn't changed since startup.
     previous.code.clear()
-    let environment = asset_env()
-    let initial = ingest_tree(root,.All,environment)?
+    let environment = mycelium.build.asset_env()
+    let initial = try { mycelium.build.ingest_tree_with_env(root,.All,environment)? } catch { e => fail problem(e.message) }
     let published_hashes = std.BTreeMap.new<str,str>()
     for a in initial.assets { published_hashes.insert(a.rel_path.clone(),"${a.source_hash}:${a.artifact_hash}") }
     Compiler {
@@ -181,7 +181,7 @@ fn Compiler.compile(c: Compiler, inputs: Inputs) -> CodeSyncResult needs { std.s
             .Err(e) => s.diagnostics = [mycelium.protocol.WireDiagnostic { severity: .Error, message: io(e).message }],
             .Ok(out) => {
                 let output = "${out.2.stdout}\n${out.2.stderr}"
-                s.diagnostics = parse_diagnostics(output)
+                s.diagnostics = mycelium.build.parse_diagnostics(output)
                 if out.2.status == .Code(0) && (std.sys.Fs.exists(out.1) ?? false) {
                     s.generation = out.0
                     s.last_dylib_path = .Some(out.1.clone())
@@ -199,7 +199,7 @@ pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys
     c.inputs.with { mut inputs =>
         let fresh = snapshot(inputs.root)?
         if inputs.package == "game_logic_hot" {
-            try { scan(inputs.root, "pkg/game_logic_hot/hot_shim.c", ".c", mut fresh.code)? } catch { e => fail io(e) }
+            try { mycelium.build.scan_tree(inputs.root, "pkg/game_logic_hot/hot_shim.c", ".c", mut fresh.code)? } catch { e => fail io(e) }
         }
         let paths = changes(inputs.previous.content, fresh.content)
         let published: Option<std.BTreeMap<str,str>> = .None
@@ -212,10 +212,12 @@ pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys
             c.status.with { mut s =>
                 for d in s.asset_diagnostics { if d.severity == .Error { dirty.push(d.path.clone()) } }
             }
-            let result = if paths.contains("engine.ron") { ingest_tree(inputs.root,.All,inputs.environment)? }
-                else { ingest(inputs.root,dirty,.Changed,inputs.environment)? }
+            let result = try {
+                if paths.contains("engine.ron") { mycelium.build.ingest_tree_with_env(inputs.root,.All,inputs.environment)? }
+                else { mycelium.build.ingest_with_env(inputs.root,dirty,.Changed,inputs.environment)? }
+            } catch { e => fail problem(e.message) }
             c.status.with { mut s => s.asset_diagnostics = result.diagnostics.clone() }
-            paths.retain({ p => asset_kind(p).is_none() && !raw_dependency(p)
+            paths.retain({ p => mycelium.build.asset_kind(p).is_none() && !mycelium.build.raw_asset_dependency(p)
                 && !result.assets.any({ a => a.dependencies.contains(p) })
                 && !result.diagnostics.any({ d => d.path == p && d.severity == .Error }) })
             let next = std.BTreeMap.new<str,str>()
@@ -240,7 +242,7 @@ pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys
         let changed = !changes(inputs.previous.code, fresh.code).is_empty()
         let code = CodeSyncResult.Unchanged
         if changed {
-            match try generate(inputs.root) {
+            match try mycelium.codegen.generate(inputs.root) {
                 .Err(e) => {
                     c.status.with { mut s =>
                         s.last_build_ok = false
@@ -257,8 +259,8 @@ pub fn Compiler.sync_changes_detailed(c: Compiler) -> SyncResult needs { std.sys
                 },
                 .Ok(updated) => {
                     if updated {
-                        for (path,suffix) in [(GENERATED,".blood"),("pkg/game_logic_hot/package.blood",".blood"),("pkg/game_logic_hot/src/hot.blood",".blood"),("pkg/game_logic_hot/hot_shim.c",".c")] {
-                            try { scan(inputs.root,path,suffix,mut fresh.code)? } catch { e => fail io(e) }
+                        for (path,suffix) in [(mycelium.codegen.GENERATED_MANIFEST,".blood"),("pkg/game_logic_hot/package.blood",".blood"),("pkg/game_logic_hot/src/hot.blood",".blood"),("pkg/game_logic_hot/hot_shim.c",".c")] {
+                            try { mycelium.build.scan_tree(inputs.root,path,suffix,mut fresh.code)? } catch { e => fail io(e) }
                         }
                     }
                     code = c.compile(inputs)
@@ -280,30 +282,36 @@ fn Host.build_web(h:Host,role:str) needs { std.sys.Fs,std.sys.Process } fails { 
     let root = h.root
     check_id(role)?
     // Only generation writes the same sources as the native synchronizer.
-    let _ = h.sync_lock.with { mut guard => let _ = guard; generate(root)? }
-    let locked = locked_packages(root)?
-    release_graph(root,.Web,locked)?
-    let content = release_content(root,false,h.environment)?
-    let env = h.environment.filter({ entry => !entry.starts_with("BLOOD_RT_GUARD=") && !entry.starts_with("BLOOD_CC=") })
-    let archive = content.pack(root,.Some(env.clone()))?
-    let dir = "$root/.mycelium/web"
-    let _ = safe_kind(root,".mycelium/web/.releases")?
-    let (pid,nonce) = std.sys.Fs.temp_seed(dir)
-    let version = "$role-$pid-$nonce"
-    let stage = "$dir/.releases/$version"
-    let wasm = "${game_slug(content.title)}.wasm"
     try {
+        let _ = h.sync_lock.with { mut guard => let _ = guard; mycelium.codegen.generate(root)? }
+        let locked = mycelium.build.locked_packages(root)?
+        mycelium.build.release_graph(root,.Web,locked)?
+        let content = mycelium.build.release_content(root,false,h.environment)?
+        let env = h.environment.filter({ entry => !entry.starts_with("BLOOD_RT_GUARD=") && !entry.starts_with("BLOOD_CC=") })
+        let archive = content.pack(root,.Some(env.clone()))?
+        let dir = "$root/.mycelium/web"
+        let _ = mycelium.build.safe_kind(root,".mycelium/web/.releases")?
+        let (pid,nonce) = std.sys.Fs.temp_seed(dir)
+        let version = "$role-$pid-$nonce"
+        let stage = "$dir/.releases/$version"
+        let wasm = "${mycelium.build.game_slug(content.title)}.wasm"
         std.sys.Fs.make_dir_all("$dir/.releases")?
         std.sys.Fs.create_dir(stage)?
-        errdefer { let _ = try remove_output(stage) }
-        let _ = release_command(root,.Some(env.clone()),["build","client_web_dev","--dev","--target","wasm32-unknown-unknown",
+        errdefer { let _ = try mycelium.build.remove_output(stage) }
+        let _ = mycelium.build.release_command(root,.Some(env.clone()),["build","client_web_dev","--dev","--target","wasm32-unknown-unknown",
             "--emit","cdylib","-o","$stage/$wasm"])?
-        require_browser_abi(std.sys.Fs.read("$stage/$wasm")?,true)?
-        let packs = stage_web_shaders(root,stage,h.environment)?
+        mycelium.build.require_browser_abi(std.sys.Fs.read("$stage/$wasm")?,true)?
+        let packs = mycelium.build.stage_web_shaders(root,stage,h.environment)?
         std.sys.Fs.write_atomic("$stage/game.bundle",archive)?
-        std.sys.Fs.write_atomic("$stage/index.html",web_page(content.title, true))?
-        std.sys.Fs.write_atomic("$stage/mycelium-web.mjs",web_module(root,locked,wasm,packs,.Some(env),role,version)?)?
-        publish(dir,role,version)?
+        let overlay = director_overlay(role,version)?
+        std.sys.Fs.write_atomic("$stage/index.html",mycelium.build.web_page(content.title,overlay))?
+        std.sys.Fs.write_atomic("$stage/mycelium-web.mjs",mycelium.build.web_module(root,locked,wasm,packs,.Some(env),overlay)?)?
+        mycelium.build.publish_release(dir,role,version)?
         h.web_published(role,version)
-    } catch { std.sys.IoError {kind,path} => fail problem("$path: $kind"), _ => ? }
+    } catch {
+        std.sys.IoError {kind,path} => fail problem("$path: $kind"),
+        mycelium.codegen.Error {message,line} => fail Error {message,line},
+        mycelium.build.Error {message,line,column,asset_path} => fail Error {message,line,column,asset_path},
+        _ => ?,
+    }
 }

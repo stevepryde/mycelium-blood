@@ -728,3 +728,31 @@ test "disposing a checked out fork retires it even after the worker returns" {
     let next = pool.fork_world(live,ring,0,"live",11,{ _,_,_,_,_ => })?
     assert pool.dispose_fork(next)
 }
+
+test "live audit identifies elevated island by its stamped floor" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host } {
+        let g = Game.new(".")?
+        defer Game.release(move g)
+        let base = g.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+        let ledge = g.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+        let source = g.sim.lineage.register(.RegionStamp { file:"world/regions/arena.region.ron",
+            region_slug:"arena",stamp_key:"ledge",target:"platform" })?
+        assert g.sim.world.set_lineage(ledge,source)
+        g.sim.world.visit({ mut v,mut q =>
+            for id in [base,ledge] {
+                let pose = if id == base { mycelium.api.Transform3d.from_xyz(2.0,0.0,4.0) }
+                    else { mycelium.api.Transform3d.from_xyz(6.25,2.0,4.0) }
+                let half = if id == base { math.Vec3.new(2.0,0.5,4.0) } else { math.Vec3.new(0.25,0.5,2.0) }
+                mycelium.api.WorldTransform3d.ROWS.insert(v,mut q,id,mycelium.api.WorldTransform3d { local:pose })
+                mycelium.api.Collider3d.ROWS.insert(v,mut q,id,mycelium.api.Collider3d { half_extents:half })
+            }
+        })
+        g.sim.sync_spatial()
+        let result = g.call("audit_region",obj([]))?
+        let findings = values(field(result,"findings"))?
+        for kind in ["NavIsland","ChokePoint"] {
+            assert findings.any({ f => string(f,"kind") == kind && field(f,"entity").as_u64() == .Some(ledge.raw())
+                && string(f,"source") == "world/regions/arena.region.ron" })
+        }
+    }
+}

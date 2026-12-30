@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+pub fn parse_prefabs(sources: std.BTreeMap<str,str>, game: mycelium.api.ModuleManifest) -> mycelium.world.PrefabRegistry fails { Error } {
+    let registry = mycelium.world.PrefabRegistry.new()
+    errdefer registry.release()
+    let ds = mycelium.api.builtin_component_descriptors()
+    for d in game.components {
+        if !ds.any({ known => known.slug == d.slug }) { ds.push(d.clone()) }
+    }
+    let symbols = mycelium.schema.SymbolTable.new()
+    let files = sources.keys_cloned()
+    // A base or child may be declared later in filename order.
+    while !files.is_empty() {
+        let pending = Vec.new<str>()
+        let reason = ""
+        for file in files {
+            let .Some(text) = sources.get_cloned(file) else { continue }
+            if (try registry.load_prefab_ron(file,text,ds,mut symbols)) is .Err(e) {
+                if !e.message.starts_with("unknown prefab ") { fail problem("$file:${e.line}:${e.col}: ${e.message}") }
+                reason = "$file:${e.line}:${e.col}: ${e.message}"
+                pending.push(file.clone())
+            }
+        }
+        if files.len() == pending.len() { fail problem(reason) }
+        files = move pending
+    }
+    registry
+}
+
+pub fn validate_tuners(tuning: mycelium.sim.BundleTuners, game: mycelium.api.ModuleManifest) fails { Error } {
+    if tuning.is_empty() { return }
+    let w = mycelium.ecs.World.with_header(1,60,.Server,game.header)
+    defer w.release()
+    try { let _ = w.apply_module_manifest(game)? } catch { e => fail problem("game_logic manifest: $e") }
+    try { tuning.apply(mut w)? } catch { e => fail problem("world/tuning: $e") }
+}
+
+struct RuntimeFile { path: str, bytes: Vec<u8> }
+pub struct ReleaseContent {
+    pub title: str,
+    files: Vec<RuntimeFile> = [],
+    prefabs: std.BTreeMap<str,str> = std.BTreeMap.new<str,str>(),
+    tuning: mycelium.sim.BundleTuners = mycelium.sim.BundleTuners {},
+}
+
+// Only the collision spans in a compiled mesh belong on a server. Rebase
+// offsets into the compact triangle stream, preserving chunk-local bounds.
+fn ReleaseContent.collision(mut c: ReleaseContent, path: str, metadata: str, bytes: [u8]) fails { Error } {
+    let info = json(metadata)?
+    let bad = problem("$path: invalid compiled collision data")
+    let .List(parts) = field(info,"collision") else { fail bad }
+    if parts.len() == 0 { return }
+    let geometry = Vec.new<u8>()
+    let records = std.buf.new<std.json.Value>()
+    for part in parts.view_of() {
+        let offset = field(part,"offset").as_u64() ?? fail bad
+        let count = field(part,"triangles").as_u64() ?? fail bad
+        if offset > bytes.len || count > (bytes.len-offset)/36 { fail bad }
+        records.push(obj([("mesh",field(part,"mesh")),("chunk",field(part,"chunk")),("part",field(part,"part")),
+            ("offset",num(geometry.len())),("triangles",num(count)),("aabb",field(part,"aabb"))]))
+        geometry.push_bytes(bytes[offset..offset+count*36])
+    }
+    let index = obj([("chunk_size",field(info,"chunk_size")),("collision",.List(records))]).encode()
+    c.files.push(RuntimeFile {path:"$path.collision.bin",bytes:move geometry})
+    c.files.push(RuntimeFile {path:"$path.collision.json",bytes:std.bytes.of_str(index)})
+}
+
+pub fn release_content(root: str, server: bool, env: [str]) -> ReleaseContent needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let _ = safe_kind(root,"engine.ron")?
+    let daemon = ingest_tree_with_env(root,if server { .Server } else { .All },env)?
+    for d in daemon.diagnostics {
+        if d.severity == .Error {
+            fail Error { message:"${d.path}: ${d.message}",asset_path:.Some(d.path.clone()),line:d.line,column:d.column }
+        }
+    }
+    let engine = asset_bytes(root,"engine.ron")?
+    let text = std.bytes.to_str(engine) ?? fail problem("engine.ron: invalid UTF-8")
+    let cfg = try { mycelium.schema.EngineConfig.from_ron_str(text)? } catch { e => fail problem("engine.ron: ${e.message}") }
+    let c = ReleaseContent { title:cfg.title.clone() }
+    c.files.push(RuntimeFile {path:"engine.ron",bytes:move engine})
+    let world = std.BTreeMap.new<str,Stamp>()
+    try { scan_tree(root,"world",".ron",mut world,false)? } catch { e => fail io(e) }
+    let regions = mycelium.world.RegionRegistry.new()
+    defer regions.release()
+    for path in world.keys_cloned() {
+        let data = asset_bytes(root,path)?
+        let input = std.bytes.to_str(data) ?? fail problem("$path: invalid UTF-8")
+        let doc = try { mycelium.ron.parse(input)? } catch { e => fail problem("$path: ${e.message}") }
+        if doc.root.as_struct_fields().is_none() { fail problem("$path: expected a RON record") }
+        c.tuning.add_record(path,move doc.root)
+        if path.starts_with("world/regions/") && path.ends_with(".region.ron") {
+            try { let _ = regions.load_region_ron(path,input,cfg.chunk_size.to_f32())? }
+            catch { e => fail problem("$path: ${e.message}") }
+        }
+        if path.starts_with("world/prefabs/") && path.ends_with(".prefab.ron") { c.prefabs.insert(path.clone(),input.clone()) }
+        c.files.push(RuntimeFile {path:path.clone(),bytes:move data})
+    }
+    for asset in daemon.assets {
+        if mycelium.schema.excluded_from_release(asset.rel_path) || (server && asset.kind != .Model) { continue }
+        let (source,expected) = if !server && asset.kind == .Model {
+            model_payload(asset.rel_path,asset.runtime_path,asset.runtime_hash)?
+        } else { (asset.cache_path.clone(),asset.artifact_hash.clone()) }
+        let bytes = asset_bytes(root,source)?
+        if asset_hash(bytes) != expected { fail problem("changed artifact for ${asset.rel_path}") }
+        if server { c.collision(asset.rel_path,asset.metadata_json,bytes)? }
+        else {
+            if asset.kind == .Model {
+                let geometry = asset_bytes(root,asset.cache_path)?
+                if asset_hash(geometry) != asset.artifact_hash { fail problem("changed collision data for ${asset.rel_path}") }
+                c.collision(asset.rel_path,asset.metadata_json,geometry)?
+            }
+            c.files.push(RuntimeFile {path:asset.rel_path.clone(),bytes:move bytes})
+        }
+    }
+    c.files.sort_by { a,b => a.path.cmp(b.path) }
+    move c
+}
+
+pub fn ReleaseContent.pack(c: ReleaseContent, root: str, env: Option<Vec<str>> = .None) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+    if !c.prefabs.is_empty() || !c.tuning.is_empty() {
+        let out = release_command(root,env,["run","server.main","--","--module-manifest"])?
+        let game = mycelium.api.ModuleManifest.from_json(json(out)?) ?? fail problem("invalid game_logic manifest")
+        mycelium.world.PrefabRegistry.release(parse_prefabs(c.prefabs,game)?)
+        validate_tuners(c.tuning,game)?
+    }
+    c.archive()?
+}
+
+/// The linked game validates and mounts these files in the replay process.
+pub fn replay_bundle(root:str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    release_content(root,true,[])?.archive()?
+}
+
+fn ReleaseContent.archive(c:ReleaseContent) -> Vec<u8> fails { Error } {
+    let files = std.buf.new<mycelium.schema.BundleFile>()
+    for i in 0..c.files.len() { files.push(mycelium.schema.BundleFile {path:c.files[i].path.clone(),bytes:c.files[i].bytes.view_of()}) }
+    try {
+        let archive = mycelium.schema.pack_bundle(files.view_of())?
+        let reader = mycelium.schema.BundleReader.from_bytes(archive)?
+        reader.verify_hashes()?
+        move archive
+    } catch { e => fail problem("game.bundle: $e") }
+}

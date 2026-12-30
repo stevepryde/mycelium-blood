@@ -33,7 +33,7 @@ test "loopback MCP, offline annotations and checkout shutdown" {
         std.sys.Fs.write_atomic("$root/engine.ron", "(mcp_port: 0)")?
         std.sys.Fs.make_dir_all("$root/world/sub")?
         {
-            let server = start_host(find_project_root("$root/world/sub")?, load_engine_config(root)?)?
+            let server = start_host(mycelium.build.find_project_root("$root/world/sub")?, mycelium.build.load_engine_config(root)?)?
             defer RunningHost.close(move server)?
             scope {
                 let task = fork { server.run() }
@@ -177,5 +177,58 @@ test "HTTP admission waits for capacity and resumes after a client leaves" {
             let rx = std.bytes.Bytes.new()
             assert std.sys.Net.recv(next,mut rx)? > 0 && rx.to_str()?.starts_with("HTTP/1.1 200")
         }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "MCP export_game builds and reports a runnable headless release" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        fixture(root,"42")?
+        std.sys.Fs.write_atomic("$root/workspace.blood",r#"Workspace { members: ["pkg/*", "shells/*"] }"#)?
+        std.sys.Fs.write_atomic("$root/package.lock","Lock { deps: [] }")?
+        std.sys.Fs.write_atomic("$root/engine.ron",r#"(title: "Moon Base")"#)?
+        std.sys.Fs.make_dir_all("$root/pkg/game_logic/src")?
+        std.sys.Fs.write_atomic("$root/pkg/game_logic/package.blood",r#"Package { name: "game_logic", caps: [] }"#)?
+        std.sys.Fs.write_atomic("$root/pkg/game_logic/src/game.blood","namespace game_logic\npub fn answer() -> u32 { 42 }\n")?
+        std.sys.Fs.make_dir_all("$root/shells/server/src")?
+        std.sys.Fs.write_atomic("$root/shells/server/package.blood",r#"Package {
+            name: "server", entry: "server.main", deps: [Dep { name: "game_logic" }]
+        }"#)?
+        std.sys.Fs.write_atomic("$root/shells/server/src/main.blood","namespace server\npub fn main() { assert game_logic.answer() == 42 }\n")?
+        let host = Host.new(root,mycelium.build.load_engine_config(root)?,"","")?
+        defer Host.release(move host)
+        let reply = json(host.rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"export_game","arguments":{"target":"server"}}}"#))?
+        let result = field(reply,"result")
+        let report = field(result,"structuredContent")
+        assert field(result,"isError") == .Bool(false)
+        assert string(report,"target") == "server"
+        let dir = "${std.sys.Fs.resolve(root)?}/export/server"
+        assert string(report,"output_dir") == dir
+        let binary = string(report,"binary_path")
+        assert binary == "$dir/moon-base-server"
+        assert std.sys.Process.run_status(std.sys.command(binary))?.status == .Code(0)
+        let bytes = std.sys.Fs.read(string(report,"bundle_path"))?
+        let reader = mycelium.schema.BundleReader.from_bytes(bytes)?
+        assert field(report,"bundle_bytes") == num(bytes.len())
+        assert field(report,"bundle_entries") == num(reader.entries().len)
+        assert reader.get("engine.ron").is_some()
+        let notices = read_text(string(report,"notices_path"))?
+        assert notices.contains("IBM Plex Sans Regular") && notices.contains("Copyright 2018 IBM Corp.")
+        assert notices.contains("SIL OPEN FONT LICENSE Version 1.1") && notices.contains("OTHER DEALINGS IN THE FONT SOFTWARE.")
+        let .List(files) = field(report,"files") else { assert false; return }
+        assert files.len() == std.sys.Fs.list(dir)?.len()
+        for f in files.view_of() { assert std.sys.Fs.stat("$dir/${f.as_str() ?? ""}")?.kind == .File }
+    }
+}
+
+test "the supervisor no longer vendors SGL notices" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.exists("pkg/dev/package.blood")?
+        assert !std.sys.Fs.exists("pkg/dev/src/notices_renderer.blood")?
+        assert !std.sys.Fs.exists("pkg/dev/src/notices_assets.blood")?
     }
 }

@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+test "legacy WGSL and malformed Slang headers produce asset diagnostics without publishing source" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        std.sys.Fs.write_atomic("$root/shaders/legacy.wgsl","fn main() {}")?
+        let legacy = AssetDaemon.ingest_all(root)?
+        assert legacy.assets.is_empty() && legacy.diagnostics.any({ d => d.path == "shaders/legacy.wgsl" && d.message.contains(".slang") })
+        std.sys.Fs.remove("$root/shaders/legacy.wgsl")?
+        for header in ["// mycelium: (broken","// mycelium: (kind: Sky)","// mycelium: (resources: [])",
+            r#"// mycelium: (kind: "material", resources: ["bad"])"#,r#"// mycelium: (kind: "material", ior: false)"#] {
+            std.sys.Fs.write_atomic("$root/shaders/water.slang",header)?
+            let d = AssetDaemon.ingest_all(root)?
+            assert d.assets.is_empty() && d.diagnostics.len() == 1 && d.diagnostics[0].line == .Some(1)
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "out-of-range material settings leave the active shader in place" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        let file = "$root/shaders/glass.slang"
+        let glass = r#"// mycelium: (kind: "material", displacement_bound: 0, transmission: 1, ior: 1)
+struct ShaderParams { float4 tint; };
+MaterialVertex material_vertex(MaterialVertex v, VertexContext ctx, ShaderParams p) { return v; }
+MaterialSurface material_surface(MaterialSurface s, SurfaceContext ctx, ShaderParams p) {
+    s.base_color = p.tint;
+    return s;
+}"#
+        std.sys.Fs.write_atomic(file,glass)?
+        let initial = AssetDaemon.ingest_all(root)?
+        assert initial.assets.len() == 1 && initial.diagnostics.is_empty()
+        let good = asset_bytes(root,initial.assets[0].cache_path)?
+        for (setting,invalid) in [("displacement_bound: 0","displacement_bound: -1"),("ior: 1","ior: 0.8"),
+            ("transmission: 1","transmission: -0.1"),("transmission: 1","transmission: 1.1")] {
+            std.sys.Fs.write_atomic(file,std.text.replace(glass,setting,invalid))?
+            let result = AssetDaemon.ingest_all(root)?
+            assert result.diagnostics.any({ d => d.line == .Some(1) && d.severity == .Error })
+            assert result.changed.is_empty() && asset_bytes(root,result.assets[0].cache_path)? == good
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "wrong callback signatures and oversized emission layouts preserve the compiled artifact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        let file = "$root/shaders/rays.slang"
+        let rays = r#"// mycelium: (kind: "emission")
+struct RayEmissionParams { float4 gain; float4 a; float4 b; float4 c; };
+float3 ray_emission(float2 uv, RayEmissionContext ctx, RayEmissionParams p) {
+    return p.gain.rgb * (ctx.time + ctx.phase);
+}"#
+        std.sys.Fs.write_atomic(file,rays)?
+        let initial = AssetDaemon.ingest_all(root)?
+        assert initial.assets.len() == 1 && initial.diagnostics.is_empty()
+        let good = asset_bytes(root,initial.assets[0].cache_path)?
+        std.sys.Fs.write_atomic(file,std.text.replace(rays,"float4 c;","float4 c; float4 extra;"))?
+        let oversized = AssetDaemon.ingest_all(root)?
+        assert oversized.diagnostics.any({ d => d.severity == .Error && d.message.contains("80 bytes") })
+        assert oversized.changed.is_empty() && asset_bytes(root,oversized.assets[0].cache_path)? == good
+        for bad in [std.text.replace(rays,"float2 uv","float3 uv"),std.text.replace(rays,"(kind:","(broken:")] {
+            std.sys.Fs.write_atomic(file,bad)?
+            let result = AssetDaemon.ingest_all(root)?
+            assert result.diagnostics.len() == 1 && result.diagnostics[0].severity == .Error && result.changed.is_empty()
+            assert asset_bytes(root,result.assets[0].cache_path)? == good
+        }
+    }
+}
+
+test "Slang reports the missing compiler in an empty SDK and how to select another" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        let shader = "$root/shaders/tint.slang"
+        std.sys.Fs.make_dir_all("$root/shaders")?
+        std.sys.Fs.write_atomic(shader,"// mycelium: (kind: \"hdr\")\nstruct HdrEffectParams { float4 tint; };\nfloat3 hdr_effect(float3 color, HdrContext c, HdrEffectParams p) { return color; }\n")?
+        let vars: Vec<str> = ["SGL_SLANG_ROOT=$root"]
+        for (key,value) in std.sys.Env.vars() { if key != "SGL_SLANG_ROOT" { vars.push("$key=$value") } }
+        let daemon = ingest_tree_with_env(root,.All,vars)?
+        let flavor = std.path.host_flavor()
+        let compiler = if std.os.windows() { "slangc.exe" } else { "slangc" }
+        let expected = std.path.join_in(flavor,std.sys.Fs.resolve(root)?,std.path.join_in(flavor,"bin",compiler))
+        assert daemon.diagnostics.len() == 1 && daemon.diagnostics[0].severity == .Error
+        assert daemon.diagnostics[0].message.contains(expected) && daemon.diagnostics[0].message.contains("SGL_SLANG_ROOT")
+    }
+}
+
+test "invalid SGL_BLOOD_DIR fails without creating directories under the bogus path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        let bogus = "$root/does-not-exist-sgl"
+        let vars: Vec<str> = ["SGL_BLOOD_DIR=$bogus"]
+        let failed = try { let _ = sgl_shaders(root,vars)?; "" } catch {
+            Error {message,..} => message,
+            std.sys.IoError {path,..} => "io: $path",
+        }
+        assert failed.contains("Set SGL_BLOOD_DIR to the sgl-blood checkout")
+        assert (try std.sys.Fs.stat(bogus)).is_err()
+        assert (try std.sys.Fs.stat("$bogus/out/game-tools")).is_err()
+    }
+}
+
+test "shader factory parser keeps raw code opaque and rejects incomplete or ambiguous reflection" {
+    let slash = "\\"
+    let factory = """
+    namespace sgl.r3d
+    pub fn shader() -> ShaderAsset {
+        ShaderAsset {
+            kind: .Sky,
+            slang: r#"// "quoted" ${slash}path
+    // }, web: "decoy"
+    float3 sky_layer() {}"#,
+            web: r#"fn sky_layer() {
+        // "}, reads_time: true,"
+    }"#,
+            layout: ShaderParamsLayout {
+                size: 16, alignment: 16,
+                fields: [ShaderParamField { name: "tint", offset: 0, size: 16 },]
+            },
+            reads_sun: true,
+        }
+    }
+    """
+    let program = shader_program(factory,"sky",[])?
+    assert program.slang.contains("\"quoted\" \\path\n// }, web: \"decoy\"")
+    assert program.web.contains("reads_time: true") && !program.reads_time && program.reads_sun
+    for bad in [factory.replace("alignment: 16,",""),factory.replace("alignment: 16","alignment: 0"),
+        factory.replace("offset: 0","offset: 4294967296"),
+        factory.replace("reads_sun: true,","reads_sun: true, reads_sun: true,"),
+        factory.replace("}\"#,","},"),factory.replace("web: r#","code: r#")] {
+        assert (try shader_program(bad,"sky",[])).is_err()
+    }
+}

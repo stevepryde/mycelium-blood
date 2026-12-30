@@ -9,6 +9,32 @@ pub struct AuditFinding {
     pub kind: AuditFindingKind, pub entity: Option<mycelium.schema.EntityId> = .None, pub other_entity: Option<mycelium.schema.EntityId> = .None,
     pub chunk: mycelium.schema.ChunkCoord, pub position: mycelium.api.WorldPos3d, pub metric: f32, pub lineage: OriginKind = .Dynamic, pub message: str,
 }
+
+pub fn AuditFindingKind.tag(k: AuditFindingKind) -> str {
+    match k {
+        .FloatingProp => "FloatingProp", .SolidPenetration => "SolidPenetration", .ZFighting => "ZFighting",
+        .NavIsland => "NavIsland", .ChokePoint => "ChokePoint",
+    }
+}
+
+pub fn AuditFinding.measure_label(f: AuditFinding) -> str {
+    let measure = match f.kind {
+        .FloatingProp => "gap=${f.metric} m", .SolidPenetration => "depth=${f.metric} m",
+        .ZFighting => "separation=${f.metric} m", .NavIsland => "cells=${f.metric}",
+        .ChokePoint => "width=${f.metric} m",
+    }
+    "${f.kind.tag()} $measure"
+}
+
+pub fn OriginKind.source_label(o: OriginKind, include_key: bool = false) -> str {
+    match o {
+        .RegionStamp {file,stamp_key,..} => if include_key { "$file#$stamp_key" } else { file.clone() },
+        .Prefab {file,key_path,..} => if include_key { "$file#$key_path" } else { file.clone() },
+        .ProcGen {stage_slug,..} => stage_slug.clone(),
+        .Dynamic => "",
+    }
+}
+
 fn audit_order(a: AuditFinding, b: AuditFinding) -> std.Ordering {
     if a.chunk != b.chunk { return a.chunk.cmp(b.chunk) }
     if a.kind != b.kind { return a.kind.cmp(b.kind) }
@@ -244,16 +270,29 @@ fn audit_terrain(scope: AuditScope, b: DynamicBody, physics: PhysicsPartition,
         }
     }
 }
-fn audit_navigation(nav: NavMeshWorld, range: ChunkRange, mut out: Vec<AuditFinding>) {
-    let islands = nav.connected_islands(range)
+
+fn nav_finding(scope: AuditScope, physics: PhysicsPartition, move f: AuditFinding, mut out: Vec<AuditFinding>) {
+    if !scope.contains(f.position.chunk) { return }
+    // A walkable cell lies on the supporting surface. Straddle it by one centimetre.
+    let above = f.position
+    above.local.y += 0.01
+    if (try physics.ground_under_3d(above,0.02,LAYER_ALL,.None)) is .Ok(.Some(hit)) {
+        f.entity = hit.entity
+        if scope.lineage.origin(hit.lineage) is .Some(origin) { f.lineage = origin.to_owned() }
+    }
+    out.push(move f)
+}
+
+fn audit_navigation(scope: AuditScope, physics: PhysicsPartition, nav: NavMeshWorld, mut out: Vec<AuditFinding>) {
+    let islands = nav.connected_islands(scope.range)
     for i in 1..islands.len() {
         let position = islands[i].position
-        out.push(AuditFinding { kind: .NavIsland, chunk: position.chunk, position,
-            metric: islands[i].cell_count.to_f32(), message: "Disconnected walkable island" })
+        nav_finding(scope, physics, AuditFinding { kind: .NavIsland, chunk: position.chunk, position,
+            metric: islands[i].cell_count.to_f32(), message: "Disconnected walkable island" }, mut out)
     }
     for node in 0..nav.tiles.len() * nav.area() {
         let pitch = nav.with_tile(node/nav.area(),{ t => t.pitch() })
-        if !range.contains(nav.coord(node)) || nav.cell(node).region_id == 0 { continue }
+        if !scope.range.contains(nav.coord(node)) || nav.cell(node).region_id == 0 { continue }
         for side in [0u64, 2u64] {
             if nav.step(node, side).is_some() { continue }
             let along = 2 - side
@@ -267,13 +306,13 @@ fn audit_navigation(nav: NavMeshWorld, range: ChunkRange, mut out: Vec<AuditFind
             }
             if width < 2.0 * nav.profile.radius {
                 let position = nav.position(node)
-                out.push(AuditFinding { kind: .ChokePoint, chunk: position.chunk, position,
-                    metric: width, message: "Passage narrower than agent diameter" })
+                nav_finding(scope, physics, AuditFinding { kind: .ChokePoint, chunk: position.chunk, position,
+                    metric: width, message: "Passage narrower than agent diameter" }, mut out)
             }
         }
     }
 }
-/// A nonempty selection restricts placement and pair subjects to specific
+/// A nonempty selection restricts all findings to specific
 /// chunks within the range. Nearby solids remain available to floor probes.
 pub fn audit_region_cpu(world: mycelium.ecs.World, hierarchy: HierarchyTransformCache, physics: PhysicsPartition,
     nav: NavMeshWorld, lineage: LineageTable, range: ChunkRange, selected: [mycelium.schema.ChunkCoord] = []) -> Vec<AuditFinding> fails { sgl.physics.Unanswered } {
@@ -287,7 +326,7 @@ pub fn audit_region_cpu(world: mycelium.ecs.World, hierarchy: HierarchyTransform
         if scope.contains(scope.position(b).chunk) { audit_terrain(scope, b, physics, mut pairs, mut out)? }
     }
     audit_placements(items, bodies, physics, pairs, scope, mut out)?
-    audit_navigation(nav, range, mut out)
+    audit_navigation(scope, physics, nav, mut out)
     out.sort_by { a, b => audit_order(a, b) }
     out
 }

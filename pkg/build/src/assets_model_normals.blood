@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+@derive(Copy)
+struct NormalSlot { material: u64, texture: u64, image: u64 }
+struct NormalMaps {
+    slots: Vec<NormalSlot> = [],
+    corrected: std.BTreeMap<u64,str> = std.BTreeMap.new<u64,str>(),
+    labels: Vec<str> = [],
+}
+
+fn dx_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.contains("directx") || lower.contains("dx_normal") || lower.contains("_dx")
+}
+fn dx_extras(extras: Option<std.json.Value>) -> bool {
+    let .Some(v) = extras else { return false }
+    field(v,"invertNormalY") == .Bool(true) || std.text.eq_ignore_ascii_case(string(v,"normalMapConvention"),"directx") ||
+        std.text.eq_ignore_ascii_case(string(v,"normal_convention"),"directx")
+}
+fn normal_maps(doc: gltf.Document) -> NormalMaps {
+    let maps = NormalMaps {}
+    let global = dx_extras(doc.extras)
+    for i in 0..doc.materials.len() {
+        let mat = doc.materials[i]
+        let .Some(normal) = mat.normal_texture else { continue }
+        let texture = normal.info.index
+        let tex = doc.textures[texture]
+        let .Some(source) = tex.source else { continue }
+        let img = doc.images[source]
+        let uri = if img.uri is .Some(u) && !(u.len() >= 5 && u.byte(4) == 58 && std.text.eq_ignore_ascii_case(u[..5],"data:")) { u.clone() } else { "" }
+        if !global && !dx_name(uri) && !dx_name(img.name ?? "") && !dx_name(tex.name ?? "") && !dx_name(mat.name ?? "") &&
+            !dx_extras(mat.extras) && !dx_extras(tex.extras) && !dx_extras(img.extras) { continue }
+        maps.slots.push(NormalSlot { material:i,texture,image:source })
+        if !maps.corrected.contains(source) {
+            maps.corrected.insert(source,"")
+            maps.labels.push(if !uri.is_empty() { move uri } else { (img.name ?? tex.name ?? mat.name ?? "texture_$texture").clone() })
+        }
+    }
+    move maps
+}
+
+fn NormalMaps.convert(mut maps: NormalMaps, index: u64, mut decoded: image.Image) fails { Error } {
+    if !maps.corrected.contains(index) { return }
+    for p in 0..decoded.pixels.len()/4 { decoded.pixels[4*p+1] = 255-decoded.pixels[4*p+1] }
+    let png = image.png_encode(decoded) ?? fail problem("failed to encode corrected normal map")
+    let uri = "data:image/png;base64,"
+    std.enc.push_base64(mut uri,png,png.len(),.Standard)
+    maps.corrected.insert(index,move uri)
+}
+
+fn set_model_field(move record: std.json.Value, name: str, move replacement: std.json.Value) -> std.json.Value fails { Error } {
+    let .Object {keys,values} = move record else { fail problem("invalid model object") }
+    for i in 0..keys.len() {
+        if keys.get(i) == name {
+            values.set(i,move replacement)
+            return .Object {keys:move keys,values:move values}
+        }
+    }
+    fail problem("missing model field $name")
+}
+
+// A normal can share a texture (including its sampler) with color, ORM or
+// another material's OpenGL normal. Redirect only the flagged slots.
+fn NormalMaps.apply(maps: NormalMaps, src: [u8]) -> str fails { Error } {
+    let root = std.json.Value.parse_bytes(src) ?? fail problem("invalid glTF JSON")
+    let .List(images) = field(root,"images") else { fail problem("missing glTF images") }
+    let .List(textures) = field(root,"textures") else { fail problem("missing glTF textures") }
+    let .List(materials) = field(root,"materials") else { fail problem("missing glTF materials") }
+    let image_ids = std.BTreeMap.new<u64,u64>()
+    let texture_ids = std.BTreeMap.new<u64,u64>()
+    for slot in maps.slots {
+        if !image_ids.contains(slot.image) {
+            let uri = maps.corrected.get_view(slot.image) ?? fail problem("missing corrected normal image")
+            image_ids.insert(slot.image,images.len())
+            images.push(obj([("uri",.Str(uri.to_owned()))]))
+        }
+        if !texture_ids.contains(slot.texture) {
+            let source = image_ids.get_cloned(slot.image) ?? fail problem("missing normal image")
+            texture_ids.insert(slot.texture,textures.len())
+            let tex = set_model_field(textures.get(slot.texture).clone(),"source",num(source))?
+            textures.push(move tex)
+        }
+        let index = texture_ids.get_cloned(slot.texture) ?? fail problem("missing normal texture")
+        let mat = materials.get(slot.material).clone()
+        let normal = set_model_field(field(mat,"normalTexture"),"index",num(index))?
+        materials.set(slot.material,set_model_field(move mat,"normalTexture",move normal)?)
+    }
+    root = set_model_field(move root,"images",.List(move images))?
+    root = set_model_field(move root,"textures",.List(move textures))?
+    root = set_model_field(move root,"materials",.List(move materials))?
+    root.encode()
+}

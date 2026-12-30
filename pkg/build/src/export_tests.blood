@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+test "server bundles extract mesh collision triangles without including the render model" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        std.sys.Fs.create_dir("$root/assets")?
+        let triangles = triangle_data()
+        std.sys.Fs.write_atomic("$root/assets/mesh.glb",test_glb(triangles))?
+        std.sys.Fs.write_atomic("$root/assets/blue.png",image.png_encode(image.Image {w:1,h:1,pixels:[0,0,255,255]})?)?
+        let data = release_content(root,true,[])?.pack(root)?
+        let reader = mycelium.schema.BundleReader.from_bytes(data)?
+        assert reader.get("assets/mesh.glb").is_none() && reader.get("assets/blue.png").is_none()
+        let index = json(std.bytes.to_str(reader.get("assets/mesh.glb.collision.json") ?? fail problem("missing metadata"))?)?
+        let part = field(index,"collision").at(0) ?? fail problem("missing part")
+        let offset = field(part,"offset").as_u64() ?? fail problem("missing offset")
+        let binary = reader.get("assets/mesh.glb.collision.bin") ?? fail problem("missing triangles")
+        assert std.bytes.eq(binary[offset..offset+36],triangles[..36])
+    }
+}
+
+test "missing stage preserves the previous release" {
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir("$root/native")?
+        std.sys.Fs.write_atomic("$root/native/game","working")?
+        let result: Option<()> = try publish_release(root,"native","missing")
+        assert result.is_none()
+        assert read_text("$root/native/game")? == "working"
+        assert std.sys.Fs.list(root)?.len() == 1
+    }
+}
+
+test "publishing rejects unmanaged directories and keeps managed releases visible to concurrent readers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/native/nested")?
+        std.sys.Fs.write_atomic("$root/native/nested/old","previous")?
+        std.sys.Fs.make_dir_all("$root/.releases/native-1-0/nested")?
+        std.sys.Fs.write_atomic("$root/.releases/native-1-0/nested/old","v0")?
+        let unmanaged: Option<()> = try publish_release(root,"native","native-1-0")
+        assert unmanaged.is_none() && read_text("$root/native/nested/old")? == "previous"
+        remove_output("$root/native")?
+        let fd = std.sys.Fs.open("$root/.releases/native-1-0/nested",.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd,0o555)?
+        publish_release(root,"native","native-1-0")?
+        assert std.sys.Fs.list("$root/.releases")?.len() == 1
+        let stop = std.sync.Atomic.new(false)
+        let ready = std.sync.Latch.new(1)
+        scope {
+            let task = fork {
+                let missing = (try std.sys.Fs.stat("$root/native")).is_err()
+                ready.count_down()
+                while !stop.load(.Acquire) {
+                    if (try std.sys.Fs.stat("$root/native")).is_err() { missing = true }
+                }
+                missing
+            }
+            errdefer { stop.store(true,.Release); let _ = std.tasks.Task.join_ok(move task) }
+            ready.wait()
+            for i in 1..65u64 {
+                std.sys.Fs.create_dir("$root/.releases/native-1-$i")?
+                publish_release(root,"native","native-1-$i")?
+            }
+            stop.store(true,.Release)
+            assert !std.tasks.Task.join_ok(move task)
+        }
+        assert std.sys.Fs.list(root)?.len() == 2 && std.sys.Fs.list("$root/.releases")?.len() == 1
+    }
+}
+
+test "an installed package without a known license requires attribution" {
+    provide { std.sys.MemFs } {
+        let dir = "/game"
+        std.sys.Fs.create_dir(dir)?
+        std.sys.Fs.write_atomic("$dir/package.blood",r#"Package { name: "demo" }"#)?
+        assert (try installed_license(dir,"demo")).is_err()
+        std.sys.Fs.write_atomic("$dir/LICENSE","SPDX-License-Identifier: ISC\n")?
+        assert installed_license(dir,"demo")? == "ISC"
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "client bundles deliver compiled water callbacks and reflected bindings while servers omit them" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.create_dir("$root/shaders")?
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        let file = "shaders/water.slang"
+        let water = r#"// mycelium: (kind: "material", resources: ["water_field", "water_shore"], displacement_bound: 0.45)
+struct ShaderParams { float4 tint; };
+MaterialVertex material_vertex(MaterialVertex v, VertexContext ctx, ShaderParams p) {
+    v.position.y += shader_vertex_0(ctx, 0u).x;
+    return v;
+}
+MaterialSurface material_surface(MaterialSurface s, SurfaceContext ctx, ShaderParams p) {
+    s.base_color = p.tint * shader_input_1(uint2(0, 0));
+    return s;
+}"#
+        std.sys.Fs.write_atomic("$root/$file",water)?
+        let client = release_content(root,false,asset_env())?.pack(root)?
+        let reader = mycelium.schema.BundleReader.from_bytes(client)?
+        let bytes = reader.get(file) ?? fail problem("missing shader")
+        let compiled = json(std.bytes.to_str(bytes)?)?
+        let shader = field(compiled,"asset")
+        assert !string(shader,"slang").is_empty() && !string(shader,"web").is_empty()
+        let inputs = field(shader,"inputs")
+        let vertex = inputs.at(0) ?? fail problem("missing vertex input")
+        let surface = inputs.at(1) ?? fail problem("missing surface input")
+        assert string(vertex,"kind") == "Buffer" && field(vertex,"stages") == num(1)
+        assert string(surface,"kind") == "Texture2D" && field(surface,"stages") == num(2)
+        assert field(surface,"binding") == num(6)
+        let present = std.BTreeSet.new<str>()
+        let _ = present.insert(file.clone())
+        let files = content_payloads(root,[file.clone()],present)?
+        assert files[0].bytes_base64 == .Some(std.enc.base64_str(bytes,.Standard))
+        std.sys.Fs.write_atomic("$root/$file",std.text.replace(water,"shader_input_1","shader_input_2"))?
+        assert (try release_content(root,false,asset_env())).is_err()
+        // A broken client edit must neither block headless releases nor
+        // leak the previous compiled shader into the server archive.
+        let server = release_content(root,true,[])?.pack(root)?
+        assert mycelium.schema.BundleReader.from_bytes(server)?.get(file).is_none()
+    }
+}
+
+test "PGO export resolves regular files from the game root and refuses web" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/game/training")?
+        std.sys.Fs.write_atomic("/game/training/run.profdata","profile")?
+        for target in [ExportTarget.Native,.MacosApp,.Server] {
+            let path = export_profile("/game",target,"training/run.profdata")?
+            assert read_text(path)? == "profile"
+            assert (try export_profile("/game",target,"training")).is_err()
+            assert (try export_profile("/game",target,"missing.profdata")).is_err()
+        }
+        assert (try export_profile("/game",.Web,"training/run.profdata")).is_err()
+    }
+}
+
+test "server and web reject indirect capture and presentation imports from gameplay" {
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.make_dir_all("$root/pkg/game_logic")?
+        std.sys.Fs.write_atomic("$root/workspace.blood",r#"Workspace { members: ["pkg/*", "shells/*"] }"#)?
+        let locked = std.BTreeMap.new<str,mycelium.ron.Node>()
+        for (shell,target) in [("server",ExportTarget.Server),("client_web",ExportTarget.Web)] {
+            std.sys.Fs.make_dir_all("$root/shells/$shell")?
+            std.sys.Fs.write_atomic("$root/shells/$shell/package.blood","Package { name: \"$shell\", deps: [Dep { name: \"game_logic\" }] }")?
+            for dep in ["sgl.capture","sgl.r3d","sgl.r3d.asset","sgl.r3d.fs","sgl.r2d","sgl.r2d.fs","sgl.fidelity","sgl.post_fx","sgl.velox"] {
+                std.sys.Fs.write_atomic("$root/pkg/game_logic/package.blood","Package { name: \"game_logic\", deps: [Dep { name: \"$dep\" }] }")?
+                assert (try release_graph(root,target,locked)) is .Err(e) && e.message.contains("depends on $dep")
+            }
+        }
+    }
+}
+
+test "failed client link removes the compiler wrapper inside a spaced app path" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        let dir = "$root/My Game.app/Contents/MacOS"
+        std.sys.Fs.make_dir_all(dir)?
+        let env = asset_env()
+        env.push("BLOOD_CC=cc")
+        let failed = try { link_slang_client(root,env,"$dir/game",.MacosApp,["build","missing_package"])?; false }
+            catch { Error { message,.. } => message.starts_with("blood build failed"), _ => ? }
+        assert failed && !std.sys.Fs.exists("$dir/.myce-link.sh")?
+        for vars in [Vec.new<str>(),["BLOOD_CC="]] {
+            let missing = try { link_slang_client(root,vars,"$dir/game",.MacosApp,["build","missing_package"])?; false }
+                catch { Error { message,.. } => message == "missing native compiler driver", _ => ? }
+            assert missing
+        }
+    }
+}
+
+test "release HTML excludes the Director overlay" {
+    let page = web_page("Demo")
+    assert page.contains("<canvas") && !page.contains("data-mycelium-dev") && !page.contains("WEB_DIRECTOR")
+    assert !page.contains("mycelium-director")
+}
+
+test "all release shells reject indirect generator and build dependencies" {
+    provide { std.sys.MemFs } {
+        let root = "/game"
+        std.sys.Fs.make_dir_all("$root/pkg/game_logic")?
+        std.sys.Fs.write_atomic("$root/workspace.blood",r#"Workspace { members: ["pkg/*","shells/*"] }"#)?
+        let locked = std.BTreeMap.new<str,mycelium.ron.Node>()
+        for (shell,target) in [("server",ExportTarget.Server),("client_web",.Web),("client",.Native),("client",.MacosApp)] {
+            std.sys.Fs.make_dir_all("$root/shells/$shell")?
+            std.sys.Fs.write_atomic("$root/shells/$shell/package.blood","Package { name: \"$shell\", deps: [Dep { name: \"game_logic\" }] }")?
+            for dep in ["mycelium.codegen","mycelium.build"] {
+                std.sys.Fs.write_atomic("$root/pkg/game_logic/package.blood","Package { name: \"game_logic\", deps: [Dep { name: \"$dep\" }] }")?
+                assert (try release_graph(root,target,locked)) is .Err(e) && e.message == "ARCH-7: game_logic depends on $dep"
+            }
+        }
+    }
+}
+
+// Query Blood's production graph. This runs in build because codegen cannot spawn processes.
+test "offline tooling keeps its capability and dependency boundaries" {
+    provide { std.sys.Host } {
+        let codegen = std.BTreeSet.new<str>()
+        for root in ["mycelium.codegen","mycelium.build"] {
+            let generator = root == "mycelium.codegen"
+            let queue: Vec<str> = [root.clone()]
+            let seen = std.BTreeSet.new<str>()
+            while queue.try_pop() is .Some(name) {
+                if !seen.insert(name.clone()) { continue }
+                let cmd = std.sys.command("blood")
+                cmd.args = ["pkg","info",name.clone(),"--json","--frozen"]
+                let info = json(std.sys.Process.run(cmd)?.stdout)?
+                assert info.get("allow_ffi")? == .Bool(false) && info.get_view("ffi_summary").is_none()
+                let caps = info.get("caps")?
+                let deps = info.get("deps")?
+                if name == root {
+                    let package = read_manifest("${string(field(info,"source"),"path")}/package.blood")?
+                    assert package.field("ffi").is_none() && package.field("allow_ffi").is_none()
+                    let edges = package.field("deps").get()?.as_list().get()?
+                    for edge in edges { assert edge.field("allow_ffi").is_none() }
+                    if generator {
+                        assert caps == strings(["Fs"])
+                        assert deps == strings(["math","mycelium.api","mycelium.ron","mycelium.schema"])
+                    } else {
+                        assert caps == strings(["Env","Fs","Process"])
+                        assert deps == strings(["bcdec","font","gltf","image","ktx2","math","mikktspace","mycelium.api",
+                            "mycelium.ecs","mycelium.protocol","mycelium.ron","mycelium.schema","mycelium.sim","mycelium.world"])
+                    }
+                } else {
+                    assert caps == strings([])
+                    match name {
+                        "mycelium.codegen" | "mycelium.build" | "mycelium.dev" | "mycelium.tls_backend" | "http" | "watch" => assert false,
+                        _ => {}
+                    }
+                }
+                for i in 0..deps.len() { queue.push(deps.at(i)?.as_str().get()?) }
+            }
+            if generator { codegen = move seen }
+        }
+        assert codegen.to_vec_cloned() == ["math","mycelium.api","mycelium.codegen","mycelium.ron","mycelium.schema","sgl.core","sgl.physics"]
+    }
+}
+
+test "export uses the full SGL notice at the pinned Git commit even with only BLOOD_CC" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let locked = std.BTreeMap.new<str,mycelium.ron.Node>()
+        let env = asset_env()
+        let dir = sgl_checkout(root,env)?
+        let git = std.sys.command("git")
+        git.args = ["-C",dir.clone(),"show","$SGL_REV:THIRD_PARTY_NOTICES.txt"]
+        let original = std.sys.Process.run(git)?.stdout
+        let notices = third_party_notices(root,locked,.None,env)?
+        assert notices.contains(original)
+        for label in ["SGL FOR BLOOD — THIRD-PARTY NOTICES","Box3D v0.1.0","SMAA 2.8 shaders and lookup textures",
+            "MikkTSpace","Mycelium Engine for Blood","IBM Plex Sans Regular","SIL OPEN FONT LICENSE Version 1.1"] {
+            assert notices.contains(label)
+        }
+        let cc = resolve_sgl_cc(root)?.get()?
+        assert third_party_notices(root,locked,.None,["BLOOD_CC=$cc"])? == notices
+    }
+}
+
+test "missing or corrupt SGL notices fail closed and a cached upstream change reaches export" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let tools = "$dir/out/game-tools/$SGL_REV"
+        for root in [dir.clone(),tools.clone()] {
+            std.sys.Fs.make_dir_all("$root/scripts")?
+            let fd = std.sys.Fs.open("$root/scripts/sgl-cc",.CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd,0o700)?
+        }
+        let env = ["BLOOD_CC=$dir/scripts/sgl-cc"]
+        let locked = std.BTreeMap.new<str,mycelium.ron.Node>()
+        let file = "$tools/THIRD_PARTY_NOTICES.txt"
+        std.sys.Fs.write_atomic("$dir/THIRD_PARTY_NOTICES.txt","SGL FOR BLOOD — THIRD-PARTY NOTICES\nmutable checkout")?
+        assert (try third_party_notices(dir,locked,.None,env)) is .Err(e) && e.message.contains("THIRD_PARTY_NOTICES.txt") && e.message.contains(SGL_REV)
+        for damaged in ["","tampered"] {
+            std.sys.Fs.write_atomic(file,damaged)?
+            assert (try third_party_notices(dir,locked,.None,env)).is_err()
+        }
+        std.sys.Fs.write_atomic(file,"\u{feff}SGL FOR BLOOD — THIRD-PARTY NOTICES\r\n--- Synthetic Upstream Sentinel\r")?
+        let result = third_party_notices(dir,locked,.None,env)?
+        assert result.contains("\nSGL FOR BLOOD — THIRD-PARTY NOTICES\n--- Synthetic Upstream Sentinel\n")
+        assert !result.contains("mutable checkout")
+    }
+}

@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+// Blood 0.0.28 prints source spans inside the diagnostic string, even in JSON.
+fn location(line: str, mut d: mycelium.protocol.WireDiagnostic) -> bool {
+    let parts = line.split(":")
+    for i in 1..parts.len() {
+        if i + 1 >= parts.len() { break }
+        let row = std.num.parse_u64(parts[i]) ?? 0
+        let column = parts[i + 1].split(" ").get(0) ?? ""
+        let col = std.num.parse_u64(column) ?? 0
+        if row == 0 || col == 0 || row > 4294967295 || col > 4294967295 { continue }
+        let before = parts[i - 1].trim()
+        if before.is_empty() { continue }
+        if before.starts_with("--> ") { d.file = .Some(before[4..].trim()) }
+        else { d.file = .Some(before) }
+        d.line = .Some(row.to_u32())
+        d.column = .Some(col.to_u32())
+        if i + 3 < parts.len() && (parts[i + 2].trim() == "warning" || parts[i + 2].trim() == "Warning") {
+            d.severity = .Warning
+        }
+        return true
+    }
+    false
+}
+
+fn warning_prefix(text: str) -> bool {
+    text.starts_with("warning:") || text.starts_with("Warning:")
+}
+
+fn diagnostic(text: str) -> mycelium.protocol.WireDiagnostic {
+    let first = text.lines().get(0) ?? ""
+    let d = mycelium.protocol.WireDiagnostic {
+        severity: if warning_prefix(first.trim()) { .Warning } else { .Error },
+        message: first.clone(),
+    }
+    for line in text.lines() {
+        if line.trim().starts_with("--> ") && location(line, mut d) { return d }
+    }
+    let _ = location(first, mut d)
+    d
+}
+
+fn structured_diagnostic(v: std.json.Value) -> mycelium.protocol.WireDiagnostic {
+    let d = diagnostic(field(v, "message").as_str() ?? string(v, "error"))
+    for key in ["level", "severity", "kind"] {
+        match string(v, key) {
+            "warning" | "Warning" | "warn" => { d.severity = .Warning; break },
+            "error" | "Error" => { d.severity = .Error; break },
+            _ => (),
+        }
+    }
+    d
+}
+
+pub fn parse_diagnostics(output: str) -> Vec<mycelium.protocol.WireDiagnostic> {
+    let result = Vec.new<mycelium.protocol.WireDiagnostic>()
+    for line in output.lines() {
+        if line.trim().is_empty() { continue }
+        if (try std.json.Value.parse(line)) is .Ok(v) {
+            if field(v, "diagnostics") is .List(items) {
+                for entry in items.view_of() {
+                    if entry.as_str() is .Some(s) { result.push(diagnostic(s)) }
+                    else if entry.is_object() { result.push(structured_diagnostic(entry)) }
+                }
+            } else if field(v, "ok").as_bool() is .Some(false) || field(v, "message").is_str() {
+                result.push(structured_diagnostic(v))
+            }
+        } else {
+            let d = diagnostic(line)
+            if d.file.is_some() || line.contains("error") || warning_prefix(line.trim()) { result.push(move d) }
+        }
+    }
+    result
+}
+
+fn diagnostic_json(d: mycelium.protocol.WireDiagnostic) -> std.json.Value {
+    obj([
+        ("severity", .Str(if d.severity == .Error { "error" } else { "warning" })),
+        ("message", .Str(d.message.clone())),
+        ("file", match d.file { .Some(f) => std.json.Value.Str(f.clone()), _ => .Null }),
+        ("line", match d.line { .Some(n) => num(n.to_u64()), _ => .Null }),
+        ("column", match d.column { .Some(n) => num(n.to_u64()), _ => .Null }),
+    ])
+}
+
+pub fn diagnostics_json(items: [mycelium.protocol.WireDiagnostic]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for d in items { b.push(diagnostic_json(d)) }
+    .List(b)
+}

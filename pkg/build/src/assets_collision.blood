@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+@derive(Copy)
+struct CollisionBounds {
+    low: math.Vec3,
+    high: math.Vec3,
+    slot: u64,
+    triangles: u64 = 0,
+}
+struct MeshCollision {
+    chunks: std.BTreeMap<mycelium.schema.ChunkCoord,CollisionBounds> = std.BTreeMap.new<mycelium.schema.ChunkCoord,CollisionBounds>(),
+    geometry: Vec<Vec<u8>> = [],
+    references: u64 = 0,
+}
+fn model_chunk(v: math.Vec3, size: f32) -> mycelium.schema.ChunkCoord fails { Error } {
+    let cell = v.scale(1.0/size).floor()
+    for x in [cell.x,cell.y,cell.z] {
+        if !x.is_finite() || x < -1048576.0 || x > 1048576.0 { fail problem("model outside supported chunk range") }
+    }
+    mycelium.schema.ChunkCoord.new(cell.x.to_i32(),cell.y.to_i32(),cell.z.to_i32())
+}
+// Conservatively index each triangle in every chunk touched by its bounds.
+// Preserve overhang in chunk-local coordinates for seam queries.
+fn MeshCollision.add(mut m: MeshCollision, v: [math.Vec3;3], size: f32) fails { Error } {
+    let low = v[0].min(v[1]).min(v[2])
+    let high = v[0].max(v[1]).max(v[2])
+    let a = model_chunk(low,size)?
+    let b = model_chunk(high,size)?
+    let cells = (b.x-a.x+1).to_f64()*(b.y-a.y+1).to_f64()*(b.z-a.z+1).to_f64()
+    if cells > 4096.0 || m.references+cells.to_u64() > 12000000 { fail problem("collision chunk budget exceeded") }
+    m.references += cells.to_u64()
+    for z in a.z.to_i64()..=b.z.to_i64() {
+        for y in a.y.to_i64()..=b.y.to_i64() {
+            for x in a.x.to_i64()..=b.x.to_i64() {
+                let coord = mycelium.schema.ChunkCoord.new(x.to_i32(),y.to_i32(),z.to_i32())
+                let origin = math.Vec3.new(x.to_f32(),y.to_f32(),z.to_f32()).scale(size)
+                if !m.chunks.contains(coord) { m.geometry.push([]) }
+                let bounds = m.chunks.get_cloned(coord) ?? CollisionBounds {slot:m.geometry.len()-1,low:low.sub(origin),high:high.sub(origin)}
+                bounds.low = bounds.low.min(low.sub(origin))
+                bounds.high = bounds.high.max(high.sub(origin))
+                for point in v {
+                    let local = point.sub(origin)
+                    for value in [local.x,local.y,local.z] { m.geometry[bounds.slot].push_u32_le(value.to_bits()) }
+                }
+                bounds.triangles += 1
+                m.chunks.insert(coord,bounds)
+                if m.chunks.len() > 65536 { fail problem("too many model collision chunks") }
+            }
+        }
+    }
+}
+fn MeshCollision.emit(m: MeshCollision, mesh: u64, mut summary: MeshSummary, mut out: Vec<u8>) {
+    let count = out.len()
+    out.push_u32_le(0)
+    let buckets = 0u32
+    for c in m.chunks.keys_cloned() {
+        let .Some(b) = m.chunks.get_cloned(c) else { continue }
+        for part in 0..(b.triangles+4095)/4096 {
+            let start = part*4096
+            let n = std.num.min(4096u64,b.triangles-start)
+            for x in [c.x,c.y,c.z] { out.push_u32_le(x.to_u32()) }
+            out.push_u32_le(n.to_u32())
+            let offset = out.len()
+            out.push_bytes(m.geometry[b.slot][start*36..(start+n)*36])
+            buckets += 1
+            let lo = b.low
+            let hi = b.high
+            summary.collision.push("{\"mesh\":$mesh,\"chunk\":[${c.x},${c.y},${c.z}],\"part\":$part,\"offset\":$offset,\"triangles\":$n,\"aabb\":[[${lo.x},${lo.y},${lo.z}],[${hi.x},${hi.y},${hi.z}]]}")
+        }
+    }
+    out.put_u32_le(count,buckets)
+}
+
+fn model_column(m: [f32;16], i: u64) -> math.Vec4 { math.Vec4.new(m[i],m[i+1],m[i+2],m[i+3]) }
+fn instances(doc: gltf.Document) -> Vec<Vec<math.Mat4>> fails { Error } {
+    let result = Vec.new<Vec<math.Mat4>>()
+    for _ in doc.meshes { result.push([]) }
+    let child = Vec.filled<bool>(doc.nodes.len(),false)
+    for node in doc.nodes { for id in node.children { child[id] = true } }
+    let stack = Vec.new<(u64,math.Mat4)>()
+    for i in 0..child.len() { if !child[i] { stack.push((i,math.Mat4.IDENTITY)) } }
+    while !stack.is_empty() {
+        let .Some(pair) = stack.try_pop() else { break }
+        let node = doc.nodes[pair.0]
+        let local = match node.transform {
+            .Matrix(m) => math.Mat4.from_cols(model_column(m,0),model_column(m,4),model_column(m,8),model_column(m,12)),
+            .Decomposed {translation,rotation,scale} => math.Mat4.from_scale_rotation_translation(model_vec(scale),
+                math.Quat.from_xyzw(rotation[0],rotation[1],rotation[2],rotation[3]),model_vec(translation)),
+        }
+        let world = pair.1.mul(local)
+        if !world.is_finite() { fail problem("nonfinite node transform") }
+        if node.mesh is .Some(id) { result[id].push(world) }
+        for id in node.children { stack.push((id,world)) }
+    }
+    if doc.nodes.is_empty() { for mesh in mut result { mesh.push(math.Mat4.IDENTITY) } }
+    result
+}

@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+test "asset raster import migrates legacy PNG cache, filters sRGB in linear light and keeps odd edges" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir("$root/assets")?
+        let path = "assets/platform.png"
+        let png = image.png_encode(image.Image {w:3,h:1,pixels:[0,0,0,0, 0,0,0,0, 255,255,255,255]})?
+        std.sys.Fs.write_atomic("$root/$path",png)?
+        std.sys.Fs.make_dir_all("$root/$CACHE")?
+        let hash = asset_hash(png)
+        let legacy: Vec<u8> = b"MTEX"
+        for v in [0u32,2,3,1,0,0,0xffffffff,1,1,0x55555555] { legacy.push_u32_le(v) }
+        let digest = asset_hash(legacy)
+        let old_file = "$CACHE/${asset_hash("$hash$digest")}.mtex"
+        let old = Entry {rel_path:path.clone(),kind:"Texture",source_hash:hash.clone(),input_hash:hash.clone(),
+            cache_path:old_file.clone(),artifact_hash:digest,byte_len:legacy.len()}
+        std.sys.Fs.write_atomic("$root/$old_file",legacy)?
+        std.sys.Fs.write_atomic("$root/$CACHE/index.json",std.json.encode(AssetIndex {assets:[move old]}))?
+        let d = AssetDaemon.ingest_all(root)?
+        assert d.diagnostics.is_empty() && !std.sys.Fs.exists("$root/$old_file")?
+        let reader = ktx2.Reader.new(asset_bytes(root,d.assets[0].cache_path)?)?
+        assert reader.header().format.vk_code() == 43 && reader.level_count() == 2
+        assert reader.dfd_basic() is .Some(dfd) && dfd.is_srgb() && !dfd.is_premultiplied_alpha()
+        let mip = reader.level_data(1,4)?
+        // One white pixel out of three gives about 156 sRGB. Alpha is linear.
+        assert mip[0] == 156 && mip[3] == 85
+    }
+}
+
+test "audio import names the missing ffmpeg dependency and WAV alternative" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let cmd = std.sys.command("${t.path()}/ffmpeg")
+        let .Err(e) = try run_ffmpeg(cmd,"ogg") else { assert false; return }
+        assert e.message.contains(".ogg") && e.message.contains("install ffmpeg on PATH") && e.message.contains(".wav")
+    }
+}
+
+test "float WAV import rejects samples that cannot enter the playback mixer" {
+    let wave = test_wave()
+    wave.put_u16_le(20,3)
+    wave.put_u32_le(28,192000)
+    wave.put_u16_le(32,4)
+    wave.put_u16_le(34,32)
+    for sample in [1.0f32,-1.0,0.0] {
+        wave.put_u32_le(44,sample.to_bits())
+        let _ = wav_metadata(wave)?
+    }
+    for sample in [1.1f32,-1.2,std.f32.NAN,std.f32.INFINITY] {
+        wave.put_u32_le(44,sample.to_bits())
+        assert (try wav_metadata(wave)).is_err()
+    }
+}

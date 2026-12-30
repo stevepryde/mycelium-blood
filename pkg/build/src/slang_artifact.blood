@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+// sgl-shaders r3d emits a factory, omitting empty inputs and false flags.
+// Read only the pinned literal grammar. Never evaluate generated game code.
+@derive(std.Json)
+struct ShaderField { name:str,offset:u32,size:u32 }
+@derive(std.Json)
+struct ShaderLayout { size:u32,alignment:u32,fields:Vec<ShaderField> }
+@derive(std.Json)
+struct ShaderInput { kind:str,binding:u32,stages:u32,shades:bool }
+@derive(std.Json)
+struct ShaderProgram {
+    kind:str,slang:str,web:str,layout:ShaderLayout,inputs:Vec<ShaderInput> = [],
+    may_coat:bool = false,reads_volume_path:bool = false,reads_time:bool = false,
+    vertex_reads_time:bool = false,reads_sun:bool = false,
+}
+@derive(std.Json)
+struct ShaderFile { header:str,asset:ShaderProgram }
+
+struct ArtifactReader { path:str, tokens:Vec<mycelium.api.SourceToken> = [], at:u64 = 0 }
+fn ArtifactReader.peek(r:ArtifactReader) -> view str { r.tokens[r.at].text }
+fn ArtifactReader.location(r:ArtifactReader) -> str { "${r.path}:${r.tokens[r.at].line}" }
+fn ArtifactReader.take(mut r:ArtifactReader) -> str fails { Error } {
+    if r.peek().is_empty() { fail problem("${r.location()}: unexpected end of file") }
+    let s = r.peek().to_owned()
+    r.at += 1
+    s
+}
+fn ArtifactReader.eat(mut r:ArtifactReader,s:str) -> bool {
+    if r.peek() != s { return false }
+    r.at += 1
+    true
+}
+fn ArtifactReader.expect(mut r:ArtifactReader,s:str) fails { Error } {
+    if !r.eat(s) { fail problem("${r.location()}: expected $s, got ${r.peek()}") }
+}
+fn ArtifactReader.quoted(mut r:ArtifactReader) -> str fails { Error } {
+    let bad = problem("${r.location()}: expected quoted string")
+    let v = std.json.Value.parse(r.take()?) ?? fail bad
+    v.as_str() ?? fail bad
+}
+
+fn ArtifactReader.expect_tokens(mut r:ArtifactReader,tokens:[str]) fails { Error } {
+    for token in tokens { r.expect(token)? }
+}
+fn ArtifactReader.shader_text(mut r:ArtifactReader) -> str fails { Error } {
+    let token = r.take()?
+    if token.len() <= 5 || !token.starts_with("r#\"") || !token.ends_with("\"#") {
+        fail problem("${r.location()}: expected nonempty raw shader string")
+    }
+    token[3..token.len()-2].clone()
+}
+fn ArtifactReader.shader_number(mut r:ArtifactReader,name:str) -> u32 fails { Error } {
+    r.expect_tokens([name.clone(),":"])?
+    std.num.parse_u32(r.take()?) ?? fail problem("${r.location()}: invalid $name")
+}
+fn ArtifactReader.shader_layout(mut r:ArtifactReader) -> ShaderLayout fails { Error } {
+    r.expect_tokens([",","layout",":","ShaderParamsLayout","{"])?
+    let size = r.shader_number("size")?
+    r.expect(",")?
+    let alignment = r.shader_number("alignment")?
+    r.expect_tokens([",","fields",":","["])?
+    let fields = Vec.new<ShaderField>()
+    while !r.eat("]") {
+        r.expect_tokens(["ShaderParamField","{","name",":"])?
+        let name = r.quoted()?
+        r.expect(",")?
+        let offset = r.shader_number("offset")?
+        r.expect(",")?
+        let width = r.shader_number("size")?
+        r.expect_tokens(["}",","])?
+        if name.is_empty() || width == 0 || offset > size || width > size-offset {
+            fail problem("${r.location()}: invalid shader field")
+        }
+        fields.push(ShaderField {name,offset,size:width})
+    }
+    r.expect_tokens(["}",","])?
+    if alignment == 0 || fields.is_empty() { fail problem("${r.location()}: invalid shader parameter layout") }
+    ShaderLayout {size,alignment,fields}
+}
+
+fn shader_program(text:str,kind:str,resources:[str]) -> ShaderProgram fails { Error } {
+    let r = ArtifactReader {path:"sgl-shaders",tokens:mycelium.api.source_tokens(text,false)}
+    r.expect_tokens(["namespace","sgl",".","r3d","pub","fn","shader","(",")","-",">","ShaderAsset","{",
+        "ShaderAsset","{","kind",":","."])?
+    let variant = "${std.text.ascii_upper_str(kind[..1].clone())}${kind[1..]}"
+    r.expect(variant)?
+    r.expect_tokens([",","slang",":"])?
+    let slang = r.shader_text()?
+    r.expect_tokens([",","web",":"])?
+    let web = r.shader_text()?
+    let layout = r.shader_layout()?
+    let asset = ShaderProgram {kind:variant,slang,web,layout}
+    if !resources.is_empty() {
+        r.expect_tokens(["inputs",":","["])?
+        for resource in resources {
+            r.expect_tokens(["ShaderInput","{","kind",":","."])?
+            r.expect(resource)?
+            r.expect(",")?
+            let binding = r.shader_number("binding")?
+            r.expect(",")?
+            let stages = r.shader_number("stages")?
+            r.expect_tokens([",","shades",":"])?
+            let shades = r.eat("true")
+            if !shades { r.expect("false")? }
+            r.expect_tokens(["}",","])?
+            asset.inputs.push(ShaderInput {kind:resource.clone(),binding,stages,shades})
+        }
+        r.expect_tokens(["]",","])?
+    }
+    while !r.eat("}") {
+        let flag = r.take()?
+        r.expect_tokens([":","true",","])?
+        match flag {
+            "may_coat" if !asset.may_coat => asset.may_coat = true,
+            "reads_volume_path" if !asset.reads_volume_path => asset.reads_volume_path = true,
+            "reads_time" if !asset.reads_time => asset.reads_time = true,
+            "vertex_reads_time" if !asset.vertex_reads_time => asset.vertex_reads_time = true,
+            "reads_sun" if !asset.reads_sun => asset.reads_sun = true,
+            _ => fail problem("${r.location()}: unknown or duplicate shader flag $flag"),
+        }
+    }
+    r.expect("}")?
+    if !r.peek().is_empty() { fail problem("${r.location()}: unexpected tokens after shader factory") }
+    move asset
+}

@@ -120,7 +120,7 @@ Fill [ChunkGenOutput](../pkg/api/src/procgen.blood) in chunk-local space.
 
 ## Ingest media and shaders
 
-Edit source files under `assets/` and `shaders/`. Use the exact project-relative source path in RON or call `mycelium.schema.AssetId.from_path("assets/beacon.glb")` in gameplay code outside scanned literal defaults. [Native development](../pkg/client_dev/src/live_assets.blood) and [client bundles](../pkg/dev/src/export_bundle.blood) keep those names even when the payload changes format.
+Edit source files under `assets/` and `shaders/`. Use the exact project-relative source path in RON or call `mycelium.schema.AssetId.from_path("assets/beacon.glb")` in gameplay code outside scanned literal defaults. [Native development](../pkg/client_dev/src/live_assets.blood) and [client bundles](../pkg/build/src/export_bundle.blood) keep those names even when the payload changes format.
 
 For example, a beacon prefab can use this `components` map. The imported model uses its own materials. The looping emitter plays the converted recording at the beacon.
 
@@ -132,20 +132,20 @@ For example, a beacon prefab can use this `components` map. The imported model u
 }
 ```
 
-The [asset daemon](../pkg/dev/src/assets.blood) watches dependencies and caches successful imports by hash under `.mycelium/cache/assets/`. Keep files inside the project and avoid symlinks. Run `myce check` or inspect `asset_diagnostics` in MCP `build_status`. A failed import leaves the last good cached version available. Fix the source before export, which stops on import errors. A missing optional kit map can still pass import.
+The [asset daemon](../pkg/build/src/assets.blood) watches dependencies and caches successful imports by hash under `.mycelium/cache/assets/`. Keep files inside the project and avoid symlinks. Run `myce check` or inspect `asset_diagnostics` in MCP `build_status`. A failed import leaves the last good cached version available. Fix the source before export, which stops on import errors. A missing optional kit map can still pass import.
 
 | Source | Guidance |
 | --- | --- |
-| `*.glb`, `*.gltf` | Use triangles and at most four skin influences per vertex. The [importer](../pkg/dev/src/assets_model.blood) checks geometry, skin and material data, generates missing tangents from normals and UV0, and prepares LOD and chunk collision data. |
+| `*.glb`, `*.gltf` | Use triangles and at most four skin influences per vertex. The [importer](../pkg/build/src/assets_model.blood) checks geometry, skin and material data, generates missing tangents from normals and UV0, and prepares LOD and chunk collision data. |
 | `*.png`, `*.jpg`, `*.jpeg`, `*.ktx2` | Standalone 2D textures up to 8192 pixels per axis. See [texture import](#texture-import). |
 | `*.mat.ron` | A [material kit](#material-kits) for a procedural mesh or streamed chunk. |
 | `*.hdr` | Radiance RGBE with `-Y height +X width` orientation. The daemon prepares environment mip levels. |
 | `*.wav` | Mono or stereo, 8000–192000 Hz. Use PCM 8/16/24/32-bit or 32-bit float with finite samples in [−1, 1]. |
-| `*.mp3`, `*.ogg` | Put `ffmpeg` on the import host’s PATH. The [decoder](../pkg/dev/src/assets_audio.blood) converts the first audio stream to 16-bit PCM WAV at its original rate and channel count. The WAV limits apply. Playback uses the cached or bundled WAV. |
+| `*.mp3`, `*.ogg` | Put `ffmpeg` on the import host’s PATH. The [decoder](../pkg/build/src/assets_audio.blood) converts the first audio stream to 16-bit PCM WAV at its original rate and channel count. The WAV limits apply. Playback uses the cached or bundled WAV. |
 | `*.ttf`, `*.otf` | Leave `Text2d.font` unset (`AssetId.NONE`) to render immediately with embedded IBM Plex Sans Regular unless the bridge overrides the default. For custom fonts, use supported outlines and character maps and check font warnings. |
 | `shaders/*.slang` | Use UTF-8 and one shader contract per file. Set `shader` on `Mesh3d`, `HdrEffect3d`, `SkyLayer3d` or `RayEmission3d`. Put the [shader header](gameplay-api.md#water-shaders-and-procedural-models) on line 1. Sky and ray emission shaders take no resource inputs. |
 
-Record actual credits in `assets/LICENSES.ron` as a RON list for the [attribution parser](../pkg/dev/src/notices.blood). Each record requires nonempty string `asset` and `license`. Optional strings are `author`, `source` and `notice`. Export folds these into `THIRD_PARTY_NOTICES.txt`.
+Record actual credits in `assets/LICENSES.ron` as a RON list for the [attribution parser](../pkg/build/src/notices.blood). Each record requires nonempty string `asset` and `license`. Optional strings are `author`, `source` and `notice`. Export folds these into `THIRD_PARTY_NOTICES.txt`.
 
 ### Material kits
 
@@ -191,10 +191,10 @@ Check `RenderStatus.material_fallbacks` for newly rejected revisions. An explici
 
 ### Texture import
 
-- **Standalone files.** The [compiler](../pkg/dev/src/assets_texture.blood) converts PNG and JPEG to RGBA8 KTX2 down to 1×1, filtering sRGB in linear light and averaging alpha linearly. Explicit kit slots take priority over filename hints such as `_albedo`, `_emissive`, `_normal` and `_orm`. Color wins when one file serves both roles. Check `texture.color_space` warnings for conflicting tags.
+- **Standalone files.** The [compiler](../pkg/build/src/assets_texture.blood) converts PNG and JPEG to RGBA8 KTX2 down to 1×1, filtering sRGB in linear light and averaging alpha linearly. Explicit kit slots take priority over filename hints such as `_albedo`, `_emissive`, `_normal` and `_orm`. Color wins when one file serves both roles. Check `texture.color_space` warnings for conflicting tags.
 - **Authored KTX2.** The daemon checks each supplied mip and preserves the file. Use single-layer 2D R8, RG8, RGBA8, BGRA8, R/RG/RGBA 16- or 32-bit float, or BC1–BC7. The [renderer](../pkg/render/src/texture_decode.blood) decodes level zero to RGBA8 and rebuilds sampling mips. On devices with ray data enabled and a storage limit of 128 MiB or less, kit and model uploads use the first mip fitting 512 pixels per axis, preserving masked, blended and reflective base maps.
 - **Standalone normals.** Prefer OpenGL (+Y). For DirectX, use a filename token `dx`, `normaldx` or `directx`. The daemon flips green on linear raster import. The kit loader handles tagged KTX2 and shared color maps, and reconstructs Z for normals with an all-zero blue channel. Reserve `flip_normal_green: true` for unmarked sources to avoid flipping a converted raster twice.
-- **Model textures.** Use PNG or JPEG in GLB buffer views, data URIs or local URIs relative to the model. Keep external images and buffers under `assets/`. The [runtime model](../pkg/dev/src/assets_model_runtime.blood) embeds them, and editing an external dependency rebuilds the model. For DirectX normals set `extras.invertNormalY` to true or `extras.normalMapConvention` or `extras.normal_convention` to `"directx"` on the document, material, texture or image. The [importer](../pkg/dev/src/assets_model_normals.blood) also recognizes `directx`, `dx_normal` or `_dx` in the image URI or image, texture or material name. It redirects flagged normal slots to corrected copies so shared color uses retain the original pixels.
+- **Model textures.** Use PNG or JPEG in GLB buffer views, data URIs or local URIs relative to the model. Keep external images and buffers under `assets/`. The [runtime model](../pkg/build/src/assets_model_runtime.blood) embeds them, and editing an external dependency rebuilds the model. For DirectX normals set `extras.invertNormalY` to true or `extras.normalMapConvention` or `extras.normal_convention` to `"directx"` on the document, material, texture or image. The [importer](../pkg/build/src/assets_model_normals.blood) also recognizes `directx`, `dx_normal` or `_dx` in the image URI or image, texture or material name. It redirects flagged normal slots to corrected copies so shared color uses retain the original pixels.
 
 ## Tuning and regression tapes
 
@@ -207,11 +207,11 @@ Check `RenderStatus.material_fallbacks` for newly rejected revisions. An explici
 
 Use `myce dev --web --no-open` to serve the browser build and print its URL. `myce dev --headless` runs native without a window and still opens a GPU. `myce dev --host-only` starts just the host.
 
-[Export](../pkg/dev/src/export.blood) publishes under `export/<target>/`. Keep `game.bundle` and `THIRD_PARTY_NOTICES.txt` with the build. The [bundle](../pkg/dev/src/export_bundle.blood) includes `engine.ron`, world RON and target-specific runtime data. Agent notes, source workspaces and regression tapes stay out.
+[Export](../pkg/build/src/export.blood) publishes under `export/<target>/`. Keep `game.bundle` and `THIRD_PARTY_NOTICES.txt` with the build. The [bundle](../pkg/build/src/export_bundle.blood) includes `engine.ron`, world RON and target-specific runtime data. Agent notes, source workspaces and regression tapes stay out.
 
 | Command | Output |
 | --- | --- |
 | `myce export native` | Release `client.main` executable named from the title with adjacent bundle, shader runtime libraries and notices. |
 | `myce export macos-app` | App with executable in `Contents/MacOS/` with the Slang library in `Contents/Frameworks/` and resources in `Contents/Resources/`. Uses `assets/icon.icns` if present. Ad hoc signed on macOS. |
-| `myce export web` | `client_web` Wasm, `index.html`, `mycelium-web.mjs`, four `*.shaders.gz` packs and `_headers`. Serve the whole directory. Send shader packs as binary files without `Content-Encoding: gzip`. The [browser adapter](../pkg/dev/src/export_web.blood) tries WebGPU and falls back to Canvas 2D during initialization. |
+| `myce export web` | `client_web` Wasm, `index.html`, `mycelium-web.mjs`, four `*.shaders.gz` packs and `_headers`. Serve the whole directory. Send shader packs as binary files without `Content-Encoding: gzip`. The [browser adapter](../pkg/build/src/export_web.blood) tries WebGPU and falls back to Canvas 2D during initialization. |
 | `myce export server` | `server.main` as `<slug>-server`. Headless simulation with collision data instead of presentation assets. Use `--port 8801` for the default client endpoint. |

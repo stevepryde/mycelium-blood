@@ -38,7 +38,7 @@ test "a broken hot library retains the most recent loadable generation" {
 }
 
 test "stderr diagnostics preserve warning locations and omit unrelated output" {
-    let diagnostics = parse_diagnostics("building game\nlogic.blood:7:12: warning: unused local\nother.blood:9:1: error: unknown name")
+    let diagnostics = mycelium.build.parse_diagnostics("building game\nlogic.blood:7:12: warning: unused local\nother.blood:9:1: error: unknown name")
     assert diagnostics.len() == 2
     assert diagnostics[0].severity == .Warning && diagnostics[0].file == .Some("logic.blood")
     assert diagnostics[0].line == .Some(7) && diagnostics[0].column == .Some(12)
@@ -46,7 +46,7 @@ test "stderr diagnostics preserve warning locations and omit unrelated output" {
 }
 
 test "diagnostic severity ignores paths and identifiers and respects explicit levels" {
-    let errors = parse_diagnostics(r#"{"diagnostics":[{"message":"warning_bad","level":"error"},{"message":"unused","kind":"warning"}]}
+    let errors = mycelium.build.parse_diagnostics(r#"{"diagnostics":[{"message":"warning_bad","level":"error"},{"message":"unused","kind":"warning"}]}
 warning.blood:1:4: error: missing warning_bad
 Warning: unused name"#)
     assert errors.len() == 4
@@ -70,5 +70,27 @@ test "manifest and lockfile changes invalidate an otherwise unchanged hot build"
         assert compiler.sync_changes()? != .Unchanged
         std.sys.Fs.write_atomic("$root/workspace.blood", "invalid manifest")?
         assert compiler.sync_changes()? == .Failed
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "an invalid annotation blocks a valid native build until corrected" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        fixture(root,"42")?
+        let c = Compiler.new(root)?
+        defer Compiler.release(move c)
+        let dir = "$root/pkg/game_logic/src"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/game.blood","// @component\npub struct Broken { name:str }")?
+        assert c.sync_changes()? == .Failed
+        let status = c.build_status()
+        assert !status.last_build_ok && status.last_dylib_path.is_none()
+        assert status.diagnostics[0].file == .Some("pkg/game_logic/src/game.blood") && status.diagnostics[0].line == .Some(2)
+        std.sys.Fs.remove("$dir/game.blood")?
+        assert c.sync_changes()? == .Built
     }
 }

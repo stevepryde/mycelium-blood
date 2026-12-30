@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+fn triangle_json() -> str {
+    r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":156}],
+    "bufferViews":[{"buffer":0,"byteLength":156}],
+    "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+    {"bufferView":0,"byteOffset":36,"componentType":5126,"count":3,"type":"VEC3"},
+    {"bufferView":0,"byteOffset":72,"componentType":5126,"count":3,"type":"VEC2"},
+    {"bufferView":0,"byteOffset":96,"componentType":5126,"count":3,"type":"VEC4"},
+    {"bufferView":0,"byteOffset":144,"componentType":5121,"count":3,"type":"VEC4"}],
+    "scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"WEIGHTS_0":3,"JOINTS_0":4}}]}]}"#
+}
+fn triangle_data() -> Vec<u8> {
+    let bin = Vec.new<u8>()
+    for v in [0.0f32,0.0,0.0, 2.0,0.0,0.0, 0.0,3.0,0.0, 0.0,0.0,1.0, 0.0,0.0,1.0, 0.0,0.0,1.0, 0.0,0.0, 1.0,0.0, 0.0,1.0] { bin.push_u32_le(v.to_bits()) }
+    for _ in 0..3 { for v in [1.0f32,0.0,0.0,0.0] { bin.push_u32_le(v.to_bits()) } }
+    bin.resize_u8(156,0)
+    bin
+}
+fn test_glb(data: [u8], document: str = triangle_json()) -> Vec<u8> {
+    let b: Vec<u8> = b"glTF"
+    for v in [2u32,0,0] { b.push_u32_le(v) }
+    b.push_str("JSON")
+    b.push_str(document)
+    while b.len()%4 != 0 { b.push(32) }
+    b.put_u32_le(12,(b.len()-20).to_u32())
+    b.push_u32_le(data.len.to_u32())
+    b.push_u32_le(0x004e4942)
+    b.push_bytes(data)
+    b.put_u32_le(8,b.len().to_u32())
+    b
+}
+
+test "model dependencies cannot escape via symlinks or encoded traversal" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.make_dir_all("$root/assets")?
+        let file = "$root/assets/prop.gltf"
+        let src = triangle_json().replace("\"buffers\":[{","\"buffers\":[{\"uri\":\"mesh.bin\",")
+        std.sys.Fs.write_atomic(file,src)?
+        std.sys.Fs.write_atomic("$root/assets/mesh.bin",triangle_data())?
+        std.sys.Fs.write_atomic("$root/out.bin",triangle_data())?
+        std.sys.Fs.symlink("../out.bin","$root/assets/escape")?
+        std.sys.Fs.symlink("..","$root/assets/link")?
+        for uri in ["escape","link/out.bin","%2e%2e/out.bin"] {
+            std.sys.Fs.write_atomic(file,src.replace("mesh.bin",uri))?
+            let d = AssetDaemon.ingest_paths(root,["assets/prop.gltf"])?
+            assert d.diagnostics.len() == 1 && d.changed.is_empty()
+        }
+        let denied = AssetDaemon.ingest_all(root)?
+        assert denied.diagnostics.len() == 3
+    }
+}
+
+test "asset model bundles preserve GLB binary chunks and embed external material images" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir("$root/assets")?
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        let file = "assets/crate.glb"
+        let doc = triangle_json().replace("\"buffers\":",r#""images":[{"uri":"base%20color.png"}],"textures":[{"source":0}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],"buffers":"#)
+            .replace("\"attributes\":","\"material\":0,\"attributes\":")
+        std.sys.Fs.write_atomic("$root/$file",test_glb(triangle_data(),doc))?
+        let png = image.png_encode(image.Image {w:1,h:1,pixels:[0,0,255,255]})?
+        std.sys.Fs.write_atomic("$root/assets/base color.png",png)?
+        let archive = release_content(root,false,[])?.pack(root)?
+        let reader = mycelium.schema.BundleReader.from_bytes(archive)?
+        let model = gltf.parse(reader.get(file) ?? fail problem("missing GLB"))?
+        assert model.blob == .Some(triangle_data())
+        let uri = model.document.images[0].uri ?? fail problem("missing image")
+        assert gltf.decode_data_uri(uri,SOURCE_LIMIT)? == .Some(png)
+    }
+}
+
+fn brick_model(png: [u8]) -> Vec<u8> {
+    let data = triangle_data()
+    data.push_bytes(png)
+    while data.len()%4 != 0 { data.push(0) }
+    let doc = triangle_json().replace(r#""buffers":[{"byteLength":156}]"#,"\"buffers\":[{\"byteLength\":${data.len()}}]")
+        .replace("\"bufferViews\":[","\"bufferViews\":[{\"buffer\":0,\"byteOffset\":156,\"byteLength\":${png.len}},")
+        .replace("\"bufferView\":0","\"bufferView\":1")
+        .replace("\"meshes\":",r#""images":[{"name":"brick_directx_normal.png","mimeType":"image/png","bufferView":0}],
+            "textures":[{"source":0}],"materials":[{"normalTexture":{"index":0,"scale":0.5},
+            "pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},{"normalTexture":{"index":0}}],"meshes":"#)
+        .replace("\"attributes\":","\"material\":0,\"attributes\":")
+    test_glb(data,doc)
+}
+
+test "asset model DirectX normal uses a corrected image without recoloring the shared base texture" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir("$root/assets")?
+        std.sys.Fs.write_atomic("$root/engine.ron","(chunk_size:32)")?
+        let file = "assets/brick.glb"
+        let png = image.png_encode(image.Image {w:1,h:1,pixels:[128,40,255,255]})?
+        std.sys.Fs.write_atomic("$root/$file",brick_model(png))?
+        let archive = release_content(root,false,[])?.pack(root)?
+        let reader = mycelium.schema.BundleReader.from_bytes(archive)?
+        let model = gltf.parse(reader.get(file) ?? fail problem("missing brick GLB"))?
+        let doc = model.document
+        let base = doc.materials[0].base_color_texture ?? fail problem("missing base color")
+        let image_index = doc.textures[base.index].source ?? fail problem("missing color image")
+        let v = doc.buffer_views[doc.images[image_index].buffer_view ?? fail problem("missing color view")]
+        let blob = model.blob ?? fail problem("missing binary chunk")
+        assert std.bytes.eq(blob[v.byte_offset..v.byte_offset+v.byte_length],png)
+        for mat in doc.materials {
+            let slot = mat.normal_texture ?? fail problem("missing normal")
+            let index = doc.textures[slot.info.index].source ?? fail problem("missing normal image")
+            let uri = doc.images[index].uri ?? fail problem("missing normal pixels")
+            let .Some(data) = gltf.decode_data_uri(uri,SOURCE_LIMIT)? else { fail problem("unresolved normal") }
+            assert image.decode(data,image.Caps {})?.pixels == [128,215,255,255]
+        }
+        let d = AssetDaemon.ingest_all(root)?
+        assert d.changed.is_empty() && d.diagnostics.len() == 1 && d.diagnostics[0].severity == .Warning
+    }
+}
+
+fn test_wave() -> Vec<u8> {
+    let b: Vec<u8> = b"RIFF"
+    b.push_u32_le(40)
+    b.push_str("WAVEfmt ")
+    for word in [16u32,65537,48000,96000,0x100002] { b.push_u32_le(word) }
+    b.push_str("data")
+    b.push_u32_le(4)
+    b.push_u32_le(0)
+    b
+}
+fn test_bc7() -> Vec<u8> {
+    let b: Vec<u8> = [171,75,84,88,32,50,48,187,13,10,26,10]
+    for word in [146u32,1,4,4,0,0,1,1,0,104,44,0,0,0,0,0,0,160,0,16,0,16,0] { b.push_u32_le(word) }
+    for word in [44u32,0,0x00280002,0x00020186,0x303,16,0,0x007f0000,0,0,0xffffffff] { b.push_u32_le(word) }
+    b.resize_u8(176,0)
+    b[160] = 64
+    b
+}
+// One empty TrueType glyph and one Unicode mapping.
+fn test_face() -> Vec<u8> {
+    let b = Vec.zeroed_u8(124)
+    b.put_u32_be(0,65536)
+    b.put_u16_be(4,7)
+    let tags = ["head","maxp","hhea","hmtx","loca","glyf","cmap"]
+    let sizes = [54u32,6,36,4,4,0,40]
+    for i in 0..tags.len() {
+        let p = 12+i*16
+        let at = b.len()
+        for k in 0..4 { b[p+k] = tags[i].byte(k) }
+        b.put_u32_be(p+8,at.to_u32())
+        b.put_u32_be(p+12,sizes[i])
+        b.resize_u8(at+sizes[i].to_u64(),0)
+        match tags[i] {
+            "head" => b.put_u16_be(at+18,1000),
+            "maxp" => b.put_u16_be(at+4,1),
+            "hhea" => { b.put_u16_be(at+4,800); b.put_u16_be(at+6,65336); b.put_u16_be(at+34,1) },
+            "hmtx" => b.put_u16_be(at,500),
+            "cmap" => {
+                let words = [1u32,0x3000a,12,0xc0000,28,0,1,32,32,0]
+                for j in 0..words.len() { b.put_u32_be(at+4*j,words[j]) }
+            },
+            _ => (),
+        }
+    }
+    b
+}
+test "asset media caches survive corrupt replacements and retain color-space warnings" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.make_dir_all("$root/assets")?
+        let png = image.png_encode(image.Image {w:1,h:1,pixels:[0,0,255,255]})?
+        std.sys.Fs.write_atomic("$root/assets/rock_color.png",png)?
+        std.sys.Fs.write_atomic("$root/assets/rock_normal.ktx2",test_bc7())?
+        std.sys.Fs.write_atomic("$root/assets/sky.hdr","#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\nabcd")?
+        std.sys.Fs.write_atomic("$root/assets/click.wav",test_wave())?
+        std.sys.Fs.write_atomic("$root/assets/ui.ttf",test_face())?
+        let initial = AssetDaemon.ingest_all(root)?
+        assert initial.assets.len() == 5 && initial.diagnostics.len() == 1
+        assert initial.diagnostics[0].severity == .Warning && initial.diagnostics[0].path == "assets/rock_normal.ktx2"
+        for a in initial.assets {
+            let bytes = std.sys.Fs.read("$root/${a.rel_path}")?
+            std.sys.Fs.write_atomic("$root/${a.rel_path}",bytes[0..bytes.len()/2])?
+        }
+        let broken = AssetDaemon.ingest_all(root)?
+        assert broken.assets.len() == 5 && broken.changed.is_empty()
+        for a in initial.assets {
+            assert broken.diagnostics.any({ d => d.path == a.rel_path && d.severity == .Error })
+            assert std.sys.Fs.stat("$root/${a.cache_path}")?.len == a.byte_len
+        }
+    }
+}
+
+test "asset hierarchy, decimated buffers and collision query partitions" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.make_dir_all("$root/assets")?
+        let data = Vec.new<u8>()
+        for i in 0..2048 {
+            let x = (i%64).to_f32()/8.0
+            let y = (i/64).to_f32()/4.0
+            for point in [(x,y),(x+0.125,y),(x,y+0.25),(x+0.125,y),(x+0.125,y+0.25),(x,y+0.25)] {
+                for v in [point.0,point.1,0.0f32] { data.push_u32_le(v.to_bits()) }
+            }
+        }
+        for x in [0.0f32,0.0,0.0, 2.0,0.0,0.0, 0.0,3.0,0.0] { data.push_u32_le(x.to_bits()) }
+        let src = r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"mesh.bin","byteLength":147492}],
+            "bufferViews":[{"buffer":0,"byteLength":147492}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":12291,"type":"VEC3"}],
+            "scenes":[{"nodes":[0]}],"nodes":[{"children":[1],"translation":[32,0,0]},
+            {"mesh":0,"matrix":[2,0,0,0,0,1,0,0,0,0,1,0,32,0,0,1]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#
+        std.sys.Fs.write_atomic("$root/assets/mesh.bin",data)?
+        std.sys.Fs.write_atomic("$root/assets/prop.gltf",src)?
+        let d = AssetDaemon.ingest_all(root)?
+        assert d.diagnostics.is_empty() && d.assets.len() == 1
+        let artifact = std.sys.Fs.read("$root/${d.assets[0].cache_path}")?
+        let at = 84u64
+        let previous = 12292u64
+        for _ in 0..3 {
+            let n = std.bytes.load_u32_le(artifact,at).to_u64()
+            let count = std.bytes.load_u32_le(artifact,at+4).to_u64()
+            assert count < previous && count >= 3 && count%3 == 0
+            previous = count
+            let indices = at+8+48*n
+            let v = std.bytes.load_u32_le(artifact,indices+4).to_u64()
+            assert v < n && std.f32.from_bits(std.bytes.load_u32_le(artifact,at+8+48*v)) > 0.0
+            at = indices+count*4
+        }
+        assert std.bytes.load_u32_le(artifact,at) == 2
+        at += 4
+        for count in [4096u64,1] {
+            assert std.bytes.load_u32_le(artifact,at) == 2
+            assert std.bytes.load_u32_le(artifact,at+12).to_u64() == count
+            assert std.f32.from_bits(std.bytes.load_u32_le(artifact,at+28)) == (if count == 1 { 4.0f32 } else { 0.25f32 })
+            at += 16+count*36
+        }
+        assert artifact.len() == at
+        std.sys.Fs.write_atomic("$root/assets/prop.gltf",src.replace("\"scenes\"",r#""images":[{"bufferView":0,"mimeType":"image/png"}],"scenes""#))?
+        assert AssetDaemon.ingest_all(root)?.diagnostics[0].message.contains("material image")
+    }
+}
+
+test "asset box filtered PNG levels, explicit sRGB warning and RGBE convolution" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.make_dir_all("$root/assets")?
+        let pixels = Vec.zeroed_u8(256)
+        for i in 0..64 { pixels[4*i] = if i%2 == 0 { 200 } else { 0 }; pixels[4*i+3] = 255 }
+        let png = image.png_encode(image.Image {w:8,h:8,pixels})?
+        let tagged = png.slice(0,33)
+        tagged.push_u32_be(1)
+        tagged.push_str("sRGB")
+        tagged.push(0)
+        tagged.push_u32_be(std.hash.crc32(tagged[37..42]))
+        tagged.push_bytes(png[33..png.len()])
+        std.sys.Fs.write_atomic("$root/assets/rock_arm.png",png)?
+        std.sys.Fs.write_atomic("$root/assets/rock_normal.png",tagged)?
+        let hdr: Vec<u8> = b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n"
+        hdr.push_bytes([128u8,64,32,129])
+        std.sys.Fs.write_atomic("$root/assets/sky.hdr",hdr)?
+        let d = AssetDaemon.ingest_all(root)?
+        assert d.assets.len() == 3 && d.diagnostics[0].code == "texture.color_space"
+        for map in d.assets[..2] {
+            let tex = std.sys.Fs.read("$root/${map.cache_path}")?
+            let reader = ktx2.Reader.new(tex)?
+            assert reader.level_count() == 4 && reader.header().format.vk_code() == 37
+            assert reader.dfd_basic() is .Some(dfd) && !dfd.is_srgb()
+            for i in 1..4 {
+                let level = reader.level_data(i,256)?
+                let side = 8u64 >> i
+                assert level.len() == 4*side*side && level[0] == 100 && level[3] == 255
+            }
+        }
+        let env = std.sys.Fs.read("$root/${d.assets[2].cache_path}")?
+        assert env.len() == 12+6*12*(256+64+16+4+1)
+        for i in 0..(env.len()-12)/12 {
+            assert std.f32.from_bits(std.bytes.load_u32_le(env,12+12*i)) == 1.0
+            assert std.f32.from_bits(std.bytes.load_u32_le(env,20+12*i)) == 0.25
+        }
+    }
+}
+
+test "asset rejects a reserved later BC block and distinguishes CFF from truncated fonts" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let root = "/game"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.make_dir_all("$root/assets")?
+        let bc = test_bc7()
+        bc.put_u32_le(20,8)
+        bc.put_u32_le(88,32)
+        bc.put_u32_le(96,32)
+        bc.resize_u8(192,0)
+        std.sys.Fs.write_atomic("$root/assets/test.ktx2",bc)?
+        let cff = Vec.zeroed_u8(32)
+        cff.put_u32_be(0,0x4f54544f)
+        cff.put_u16_be(4,1)
+        cff.put_u32_be(12,0x43464620)
+        cff.put_u32_be(20,28)
+        cff.put_u32_be(24,4)
+        cff.put_u32_be(28,0x01000404)
+        std.sys.Fs.write_atomic("$root/assets/outline.otf",cff)?
+        let d = AssetDaemon.ingest_all(root)?
+        assert d.diagnostics.any({ diag => diag.severity == .Warning && diag.message.contains("OpenType CFF") })
+        assert d.diagnostics.any({ diag => diag.severity == .Error && diag.message.contains("block 1") })
+        std.sys.Fs.write_atomic("$root/assets/outline.otf",cff[0..30])?
+        bc[176] = 64
+        std.sys.Fs.write_atomic("$root/assets/test.ktx2",bc)?
+        let retry = AssetDaemon.ingest_all(root)?
+        assert retry.diagnostics.any({ diag => diag.severity == .Error && diag.path == "assets/outline.otf" })
+        assert retry.assets.any({ asset => asset.kind == .Texture })
+    }
+}

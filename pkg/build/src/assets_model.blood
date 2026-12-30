@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.build
+
+fn warn_dx(mut e: Entry) {
+    e.warnings.push(Warning { code:"model.normal_dx",message:"DirectX normal map hint: invert green for OpenGL (+Y)" })
+}
+fn model_resource(root: str, path: str, uri: str, mut e: Entry, mut remaining: u64,
+    mut uris: std.BTreeMap<str,str>, is_image: bool = false) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let decoded = gltf.decode_data_uri(uri,remaining) ?? fail problem("invalid model data URI")
+    if decoded is .Some(data) { remaining -= data.len(); return data.clone() }
+    let name = ""
+    try { std.enc.push_percent_decode(mut name,uri)? } catch { _ => fail problem("invalid glTF URI encoding") }
+    if name.starts_with("/") || name.contains(":") || name.contains("\\") { fail problem("external URI outside assets/") }
+    let parts = path.split("/")
+    let _ = parts.try_pop()
+    for part in name.split("/") {
+        if part == "." { continue }
+        if part == ".." {
+            if parts.len() <= 1 { fail problem("glTF URI escapes assets/") }
+            let _ = parts.try_pop()
+        } else { parts.push(part.clone()) }
+    }
+    let rel = std.text.join(parts,"/")
+    let bytes = asset_bytes(root,rel)?
+    if bytes.len() > remaining { fail problem("model source budget exceeded") }
+    remaining -= bytes.len()
+    let hash = asset_hash(bytes)
+    // Embed the exact bytes used by this compilation, even if the file is
+    // replaced before the cache entry is published.
+    if !uris.contains(uri) || is_image {
+        let mime = if is_image {
+            let header = image.probe(bytes,image.Caps { max_pixels:67108864 }) ?? fail problem("invalid material image")
+            if header.format != .Png && header.format != .Jpeg { fail problem("expected PNG or JPEG material image") }
+            header.format.mime()
+        } else { "application/octet-stream" }
+        let data_uri = "data:$mime;base64,"
+        std.enc.push_base64(mut data_uri,bytes,bytes.len(),.Standard)
+        uris.insert(uri.clone(),move data_uri)
+    }
+    for dep in e.dependencies {
+        if dep.path == rel {
+            if dep.hash != hash { fail problem("model resource changed during compilation: $rel") }
+            return move bytes
+        }
+    }
+    e.dependencies.push(Dependency { path:rel,hash })
+    move bytes
+}
+fn finite_tuple(v: [f32]) fails { Error } {
+    for x in v { if !x.is_finite() { fail problem("non-finite glTF attribute or transform") } }
+}
+fn model_vec(v: [f32;3]) -> math.Vec3 { math.Vec3.new(v[0],v[1],v[2]) }
+struct MeshSummary {
+    draws: u64 = 0, vertices: u64 = 0, indices: u64 = 0, generated: u64 = 0, lods: [u64;3] = [0;3], collision: Vec<str> = [],
+}
+fn check_skin(doc: gltf.Document, p: gltf.Primitive, buffers: [Vec<u8>], count: u64, joint_limit: u64)
+    fails { Error, gltf.Error } {
+    for pair in p.attributes {
+        if (pair.0.starts_with("WEIGHTS_") || pair.0.starts_with("JOINTS_")) && pair.0 != "WEIGHTS_0" && pair.0 != "JOINTS_0" {
+            fail problem("more than four skin influences")
+        }
+    }
+    let weights = p.attribute("WEIGHTS_0")
+    let joints = p.attribute("JOINTS_0")
+    if weights.is_none() && joints.is_none() {
+        if joint_limit <= 256 { fail problem("skinned mesh missing weights and joints") }
+        return
+    }
+    let wi = weights ?? fail problem("missing skin weights")
+    let ji = joints ?? fail problem("missing skin joints")
+    if doc.accessors[wi].count != count || doc.accessors[ji].count != count { fail problem("skin attribute count mismatch") }
+    let ws = gltf.read_weights_f32(doc,wi,buffers)?
+    let js = gltf.read_joints_u16(doc,ji,buffers)?
+    for i in 0..count {
+        let sum = 0.0f32
+        for j in 0..4 {
+            let x = ws[i][j]
+            if !x.is_finite() || x < 0.0 || js[i][j].to_u64() >= std.num.min(joint_limit,256u64) { fail problem("invalid skin weight or joint") }
+            sum += x
+        }
+        if (sum-1.0).abs() > 0.001 { fail problem("skin weights must sum to one") }
+    }
+}
+fn weld(positions: [[f32;3]], indices: [u32], level: u64) -> Vec<u64> {
+    let low = model_vec(positions[0])
+    let high = low
+    for v in positions { low = low.min(model_vec(v)); high = high.max(model_vec(v)) }
+    let extent = high.sub(low)
+    let width = std.f32.max(extent.x,std.f32.max(extent.y,extent.z))
+    let target = indices.len.to_f32()/(if level == 1 { 6.0f32 } else { 12.0f32 })
+    if !width.is_finite() || width <= 0.0 { return [] }
+    let divisions = std.f32.max(1.0,std.f32.sqrt(target/2.0).round())
+    let grid = std.BTreeMap.new<mycelium.schema.ChunkCoord,u64>()
+    let reduced = Vec.new<u64>()
+    let seen = std.BTreeSet.new<mycelium.schema.ChunkCoord>()
+    for tri in 0..indices.len/3 {
+        let corners = [0u64;3]
+        let v = [math.Vec3.ZERO;3]
+        for j in 0..3 {
+            let k = 3*tri+j
+            let point = model_vec(positions[indices[k].to_u64()])
+            let cell = point.sub(low).scale(divisions/width).round()
+            let key = mycelium.schema.ChunkCoord.new(cell.x.to_i32(),cell.y.to_i32(),cell.z.to_i32())
+            if !grid.contains(key) { grid.insert(key,k) }
+            corners[j] = grid.get_cloned(key) ?? k
+            v[j] = model_vec(positions[indices[corners[j]].to_u64()])
+        }
+        if v[1].sub(v[0]).cross(v[2].sub(v[0])).length_sq() == 0.0 { continue }
+        let face = mycelium.schema.ChunkCoord.new(corners[0].to_i32(),corners[1].to_i32(),corners[2].to_i32())
+        if seen.insert(face) { for k in corners { reduced.push(k) } }
+    }
+    reduced
+}
+
+fn mesh_primitive(doc: gltf.Document, p: gltf.Primitive, buffers: [Vec<u8>], joint_limit: u64,
+    mut summary: MeshSummary, mut collision: MeshCollision, size: f32, transforms: [math.Mat4], mut out: Vec<u8>) fails { Error, gltf.Error } {
+    if p.mode != .Triangles { fail problem("expected triangle topology") }
+    let id = p.attribute("POSITION") ?? fail problem("missing POSITION")
+    let n = doc.accessors[id].count
+    let count = if p.indices is .Some(k) { doc.accessors[k].count } else { n }
+    if n < 3 || count == 0 || count%3 != 0 || n > 4000000-summary.vertices || count > 12000000-summary.indices {
+        fail problem("invalid triangle count or model geometry budget exceeded")
+    }
+    summary.vertices += n
+    summary.indices += count
+    for pair in p.attributes {
+        if doc.accessors[pair.1].count != n { fail problem("vertex attribute count mismatch") }
+    }
+    check_skin(doc,p,buffers,n,joint_limit)?
+    let positions = gltf.read_vec3_f32(doc,id,buffers)?
+    let indices = Vec.new<u32>()
+    if p.indices is .Some(k) { indices = gltf.read_indices(doc,k,buffers)? }
+    else { for i in 0..n { indices.push(i.to_u32()) } }
+    for v in positions { finite_tuple(v)? }
+    for i in 0..count/3 {
+        let v = [math.Vec3.ZERO;3]
+        for j in 0..3 {
+            let index = indices[i*3+j].to_u64()
+            if index >= n { fail problem("triangle index out of bounds") }
+            v[j] = model_vec(positions[index])
+        }
+        let area = v[1].sub(v[0]).cross(v[2].sub(v[0])).length_sq()
+        if !area.is_finite() || area <= 0.0 { fail problem("degenerate model triangle") }
+        for transform in transforms {
+            collision.add([transform.transform_point3(v[0]),transform.transform_point3(v[1]),transform.transform_point3(v[2])],size)?
+        }
+    }
+    let normals = Vec.new<[f32;3]>()
+    if p.attribute("NORMAL") is .Some(k) {
+        normals = gltf.read_vec3_f32(doc,k,buffers)?
+        for v in normals { finite_tuple(v)? }
+    }
+    let uv = Vec.new<[f32;2]>()
+    for pair in p.attributes {
+        if pair.0.starts_with("TEXCOORD_") {
+            let coords = gltf.read_vec2_f32(doc,pair.1,buffers)?
+            for v in coords { finite_tuple(v)? }
+            if pair.0 == "TEXCOORD_0" { uv = move coords }
+        }
+    }
+    let tangent = Vec.new<[f32;4]>()
+    if p.attribute("TANGENT") is .Some(k) {
+        let ts = gltf.read_vec4_f32(doc,k,buffers)?
+        for t in ts { finite_tuple(t)? }
+        for index in indices { tangent.push(ts[index.to_u64()]) }
+    } else if !normals.is_empty() && !uv.is_empty() {
+        let generated = mikktspace.generate_default(positions,normals,uv,indices)
+        for t in generated {
+            let .Some(space) = t else { fail problem("cannot generate tangent for degenerate UVs") }
+            let row = space.encoded()
+            finite_tuple(row)?
+            tangent.push(row)
+            summary.generated += 1
+        }
+    }
+    // Keep original corner splits at full detail. Coarser grids collapse
+    // adjacent vertices together so both sides of a shared edge agree.
+    for level in 0..3 {
+        let welded = if level == 0 { Vec.new<u64>() } else { weld(positions,indices,level) }
+        let remap = Vec.filled<u64>(n,count)
+        let corners = Vec.new<u64>()
+        let compact = Vec.new<u32>()
+        let length = if welded.is_empty() { count } else { welded.len() }
+        for i in 0..length {
+            let k = if welded.is_empty() { i } else { welded[i] }
+            let index = indices[k].to_u64()
+            let slot = remap[index]
+            if slot == count || !tangent.is_empty() && tangent[corners[slot]] != tangent[k] {
+                remap[index] = corners.len()
+                corners.push(k)
+            }
+            compact.push(remap[index].to_u32())
+        }
+        summary.lods[level] += compact.len()/3
+        out.push_u32_le(corners.len().to_u32())
+        out.push_u32_le(compact.len().to_u32())
+        for corner in corners {
+            let index = indices[corner].to_u64()
+            for x in positions[index] { out.push_u32_le(x.to_bits()) }
+            for x in normals.get(index) ?? [0.0f32;3] { out.push_u32_le(x.to_bits()) }
+            for x in uv.get(index) ?? [0.0f32;2] { out.push_u32_le(x.to_bits()) }
+            for x in tangent.get(corner) ?? [0.0f32;4] { out.push_u32_le(x.to_bits()) }
+        }
+        for index in compact { out.push_u32_le(index) }
+    }
+}
+fn compile_model(root: str, path: str, bytes: [u8], mut e: Entry, mut out: Vec<u8>) -> str needs { std.sys.Fs } fails { Error } {
+    let binary = bytes.len >= 4 && std.bytes.load_u32_le(bytes,0) == 0x46546c67
+    if binary != std.text.ascii_lower_str(path).ends_with(".glb") { fail problem("glTF container mismatch") }
+    let parsed = try { gltf.parse(bytes)? } catch { err => fail problem("invalid glTF: $err") }
+    let doc = parsed.document
+    if doc.meshes.is_empty() || doc.meshes.len() > 4096 { fail problem("invalid model mesh count") }
+    let remaining = SOURCE_LIMIT-bytes.len
+    let uris = std.BTreeMap.new<str,str>()
+    let buffers = Vec.new<Vec<u8>>()
+    for buf in doc.buffers {
+        let data = if buf.uri is .Some(uri) { model_resource(root,path,uri,mut e,mut remaining,mut uris)? }
+            else { parsed.blob.clone() ?? fail problem("missing GLB buffer") }
+        if data.len() < buf.byte_length { fail problem("truncated glTF buffer") }
+        if buf.uri.is_some() && data.len() != buf.byte_length { fail problem("glTF buffer length mismatch") }
+        buffers.push(move data)
+    }
+    let normals = normal_maps(doc)
+    for mat in doc.materials {
+        for x in mat.base_color_factor { if !x.is_finite() || x < 0.0 || x > 1.0 { fail problem("invalid material base color") } }
+        for x in [mat.metallic_factor,mat.roughness_factor] {
+            if !x.is_finite() || x < 0.0 || x > 1.0 { fail problem("invalid PBR material factor") }
+        }
+    }
+    out.push_str("MMD1")
+    out.push_u32_le(doc.images.len().to_u32())
+    for i in 0..doc.images.len() {
+        let img = doc.images[i]
+        let data = if img.uri is .Some(uri) {
+            model_resource(root,path,uri,mut e,mut remaining,mut uris,true)?
+        } else {
+            let k = img.buffer_view ?? fail problem("missing material image")
+            let v = doc.buffer_views[k]
+            buffers[v.buffer].slice(v.byte_offset,v.byte_offset+v.byte_length)
+        }
+        let decoded = image.decode(data,image.Caps { max_pixels:67108864 }) ?? fail problem("invalid material image")
+        normals.convert(i,mut decoded)?
+        out.push_u32_le(decoded.w)
+        out.push_u32_le(decoded.h)
+        out.push_bytes(decoded.pixels)
+    }
+    for label in normals.labels {
+        e.warnings.push(Warning { code:"model.normal_dx",message:"Flipped DirectX normal map $label green channel for OpenGL (+Y)" })
+    }
+    let limits = Vec.filled<u64>(doc.meshes.len(),257)
+    let total = 0u64
+    for skin in doc.skins {
+        total += skin.joints.len()
+        if skin.joints.is_empty() || total > 256 { fail problem("model joint budget exceeded") }
+        if skin.inverse_bind_matrices is .Some(k) {
+            if doc.accessors[k].count != skin.joints.len() { fail problem("invalid bind matrix count") }
+            let matrices = gltf.read_mat4_f32(doc,k,buffers) ?? fail problem("invalid bind matrices")
+            for matrix in matrices { finite_tuple(matrix)? }
+        }
+    }
+    for node in doc.nodes {
+        match node.transform {
+            .Matrix(m) => finite_tuple(m)?,
+            .Decomposed {translation,rotation,scale} => { finite_tuple(translation)?; finite_tuple(rotation)?; finite_tuple(scale)? },
+        }
+        if node.mesh is .Some(m) && node.skin is .Some(s) { limits[m] = std.num.min(limits[m],doc.skins[s].joints.len()) }
+    }
+    let transforms = instances(doc)?
+    out.push_u32_le(doc.meshes.len().to_u32())
+    let summary = MeshSummary {}
+    for i in 0..doc.meshes.len() {
+        if doc.meshes[i].primitives.is_empty() { fail problem("empty model mesh") }
+        out.push_u32_le(transforms[i].len().to_u32())
+        for matrix in transforms[i] {
+            for v in [matrix.x_axis,matrix.y_axis,matrix.z_axis,matrix.w_axis] {
+                for x in [v.x,v.y,v.z,v.w] { out.push_u32_le(x.to_bits()) }
+            }
+        }
+        out.push_u32_le(doc.meshes[i].primitives.len().to_u32())
+        let collision = MeshCollision {}
+        summary.draws += doc.meshes[i].primitives.len()*transforms[i].len()
+        for p in doc.meshes[i].primitives {
+            try { mesh_primitive(doc,p,buffers,limits[i],mut summary,mut collision,e.chunk_size.to_f32(),transforms[i],mut out)? } catch {
+                Error { message,.. } => fail problem(message),
+                _ => fail problem("invalid glTF geometry"),
+            }
+        }
+        collision.emit(i,mut summary,mut out)
+    }
+    cache_model(root,bytes,binary,uris,normals,mut e)?
+    let flipped = !normals.labels.is_empty()
+    let labels = std.json.encode(normals.labels)
+    let tris = summary.indices/3
+    let lod1 = summary.lods[1].to_f64()/tris.to_f64()
+    let lod2 = summary.lods[2].to_f64()/tris.to_f64()
+    let collision = std.text.join(summary.collision,",")
+    "{\"draws\":${summary.draws},\"flipped_green_channel\":$flipped,\"flipped_normal_textures\":$labels,\"materials\":${doc.materials.len()},\"vertices\":${summary.vertices},\"indices\":${summary.indices},\"generated_tangents\":${summary.generated},\"chunk_size\":${e.chunk_size},\"collision\":[$collision],\"lods\":[{\"ratio\":1,\"triangles\":$tris},{\"ratio\":$lod1,\"triangles\":${summary.lods[1]}},{\"ratio\":$lod2,\"triangles\":${summary.lods[2]}}]}"
+}

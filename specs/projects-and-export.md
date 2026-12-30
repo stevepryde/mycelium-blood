@@ -27,7 +27,7 @@ my-game/
     client_web/               # Release Wasm client and state.c
     client_web_dev/           # Development Wasm client, Director and state.c
     server/                   # Headless server binary importing mycelium.engine (zero GPU/FFI)
-    dev/                      # Thin binary invoking pinned mycelium.dev main()
+    dev/                      # Thin binary invoking pinned mycelium.dev.run_dev_shell()
   world/                      # Instant (0–5 ms) hot-reloaded RON data
     prefabs/                  # `*.prefab.ron` entity templates
     regions/                  # `*.region.ron` spatial stamps, splines, and procgen modifiers
@@ -45,7 +45,7 @@ my-game/
   - `myce init [dir] [--2d | --showcase]` initializes or refreshes the marked Mycelium section in `AGENTS.md`, `.mcp.json`, `CLAUDE.md`, and `.gitignore` idempotently while preserving user files.
   - `myce dev [--web | --host-only] [--headless] [--port <n>] [--no-open]` starts or reuses the checkout's background `mycelium.dev` supervisor and game process. The native game normally opens a resizable window. `--headless` or `MYCELIUM_HEADLESS=1` renders to an offscreen texture on the same GPU. The dev client connects to the control WebSocket, runs the Director tools and hot reload, and services both experiment lanes. `--host-only` runs the supervisor without starting a game.
   - `myce status` and `myce stop` inspect or stop only this checkout's supervised session without invoking a rebuild.
-  - `myce gen` scans [game declarations](ecs-and-hot-reload.md#game-declarations-and-generated-registration) and updates the manifest, typed component access, tuner reads, event emitters, row codecs, static dispatch and native hot bridge. It replaces only changed files by atomic rename. `myce gen --check` exits nonzero for missing or stale output without writing. With no directives, manual projects keep their registration and bridge. If either the manifest or the hot adapter still carries the generator header, removing the final directive generates an empty registration.
+  - `myce gen` uses `mycelium.codegen` (`D-58`) to scan [game declarations](ecs-and-hot-reload.md#game-declarations-and-generated-registration) and updates the manifest, typed component access, tuner reads, event emitters, row codecs, static dispatch and native hot bridge. It replaces only changed files by atomic rename. `myce gen --check` exits nonzero for missing or stale output without writing. With no directives, manual projects keep their registration and bridge. If either the manifest or the hot adapter still carries the generator header, removing the final directive generates an empty registration.
   - `--showcase` installs the authored Lantern Court content from `examples/showcase/` and generates its GLB and WAV assets at creation time.
   - `myce new` includes generated files. Generation runs before `dev`, `check`, `test`, `bench`, `audit` and `export`, and before live native and browser builds. Generation errors appear in build diagnostics and preserve the active generation. The hot package alone uses the task scheduler and native shim for these callbacks. Release targets use the pure `game_logic` package.
   - `myce check` runs `blood check` + `blood lint`, validates `game_logic` dependency boundaries (`ARCH-2`), parses all `.ron` files against registered schemas, and validates `.slang` shaders.
@@ -56,7 +56,7 @@ my-game/
 
 ## Automated Asset Ingestion Daemon (`D-28`)
 
-`mycelium.dev` (and `myce check` / `myce export`) compiles raw assets in `assets/` into content-addressed cached runtime artifacts under `.mycelium/cache/assets/` (Git-ignored) and hot-swaps them into live processes:
+`mycelium.build` (`D-58`) compiles raw assets in `assets/` into content-addressed cached runtime artifacts under `.mycelium/cache/assets/` (Git-ignored) for checks, exports and live reload by `mycelium.dev`.
 
 - **PROJ-3 — 3D models.** Import GLB and glTF with local or embedded buffers and images. Check geometry and skinning budgets, finite values and indices. Track external dependencies and publish a self-contained runtime model. Convert DirectX normal slots to green-up without changing the image seen by color slots. Preserve the previous runtime payload when an input is incomplete or invalid.
 - **PROJ-4 — Textures and environments.** Compile PNG and JPEG to mipmapped KTX2. Infer color space from the slot, keep data maps linear, and validate authored KTX2 and Radiance HDR payloads. Keep the authored path as the runtime key. See [material kits](../docs/world-and-content.md#material-kits) for map discovery, channel conventions, overrides and fallbacks.
@@ -91,7 +91,7 @@ The starter uses the same movement function on the server and during client pred
   - Optional `--pgo` requires a regular LLVM profile file. Resolve relative paths from the game root and pass `--pgo use=<absolute-path>` to the release build without changing the driver or LTO selection (`D-39`). Web exports reject this flag.
   - The starter verifies the bundle index and payload hashes, registers game systems and loads prefabs and region stamps before ticking. Native clients and servers support `--bundle <path>`, `--ticks <n>` and `--max-ticks <n>`. Without an override they search beside the executable, in the app's Resources directory, then the working directory. The native client uses the title and canvas size in `engine.ron` and accepts `--width`, `--height`, `--connect <host:port|ws-url>` and `--name <player>`. A tick limit selects deterministic headless rendering. Without a limit, `--headless` or `MYCELIUM_HEADLESS=1` also selects offscreen rendering. The server listens on `--port <p>` (default 0), prints its bound port and handles SIGINT and SIGTERM.
   - POSIX exports stage in `export/.releases/<target>-<pid>-<nonce>` and replace the public relative symlink with one rename. Publication refuses any non-symlink or unmanaged link at `export/<target>` and leaves it untouched. Retiring the replaced version is best effort after publication.
-- **PROJ-8 — Automated Licence Notice Compliance.** Every export generates `THIRD_PARTY_NOTICES.txt` combining `sgl-blood`'s notices, locked package licences, and attributions in `assets/LICENSES.ron`. Export fails when a locked package has no resolvable licence.
+- **PROJ-8 — Automated Licence Notice Compliance.** `mycelium.build` reads SGL notices from the pinned Git commit (`SGL_REV`) in the local SGL checkout, including SPIRV-Cross for Windows D3D12. It caches them with the matching tools and aborts publication if required notices are unavailable or invalid. Every export generates `THIRD_PARTY_NOTICES.txt` combining `sgl-blood`'s notices, locked package licences, and attributions in `assets/LICENSES.ron`. Export fails when a locked package has no resolvable licence.
 
 ## Acceptance
 

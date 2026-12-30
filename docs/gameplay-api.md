@@ -292,7 +292,7 @@ To see a failure, change the default `DashRules.cooldown` to 2, run `myce gen` a
 
 ## Registration and row layout
 
-[Scanner](../pkg/dev/src/gen_scan.blood) · [layout](../pkg/dev/src/gen_layout.blood) · [emitter](../pkg/dev/src/gen_emit.blood)
+[Scanner](../pkg/codegen/src/gen_scan.blood) · [layout](../pkg/codegen/src/gen_layout.blood) · [emitter](../pkg/codegen/src/gen_emit.blood)
 
 `myce gen` scans `pkg/game_logic/src/**/*.blood` except `*_tests.blood` and `generated_manifest.blood`. Use a standalone `// @tag` on the line immediately before `pub struct` or `pub fn`. Put Blood attributes above the comment. Use one directive per declaration. Omit parentheses when there are no options. Options are comma-separated, unique and on one line.
 
