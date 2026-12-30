@@ -21,14 +21,35 @@ pub fn pack_rotation(rotation: math.Quat) -> u64 {
     let largest = 0u64
     for i in 1..4 { if std.f32.abs(v[i]) > std.f32.abs(v[largest]) { largest = i } }
     let factor = if v[largest] < 0.0 { -ROT_SCALE } else { ROT_SCALE }
-    let bits = largest
-    let shift = 2u64
+    let idx = [0u64;3]
+    let codes = [0u64;3]
+    let k = 0u64
     for i in 0..4 {
         if i == largest { continue }
-        bits |= (v[i]*factor + 16383.5).to_u64() << shift
-        shift += 15
+        idx[k] = i
+        codes[k] = (v[i]*factor + 16383.5).to_u64()
+        k += 1
     }
-    bits
+    // Rounding near a tie can change which axis is omitted on re-encoding.
+    // Move competing magnitudes inward so the decoded pose keeps the same winner.
+    for _ in 0..2 {
+        let bits = largest | (codes[0] << 2) | (codes[1] << 17) | (codes[2] << 32)
+        let u = (unpack_rotation(bits) ?? math.Quat.IDENTITY).try_normalize() ?? math.Quat.IDENTITY
+        let uv = [u.x,u.y,u.z,u.w]
+        let omitted = std.f32.abs(uv[largest])
+        let changed = false
+        for j in 0..3 {
+            let i = idx[j]
+            let magnitude = std.f32.abs(uv[i])
+            if magnitude > omitted || (magnitude == omitted && i < largest) {
+                if codes[j] > 16383 { codes[j] -= 1 }
+                else if codes[j] < 16383 { codes[j] += 1 }
+                changed = true
+            }
+        }
+        if !changed { return bits }
+    }
+    largest | (codes[0] << 2) | (codes[1] << 17) | (codes[2] << 32)
 }
 pub fn unpack_rotation(bits: u64) -> Option<math.Quat> {
     if bits >> 47 != 0 { return .None }
@@ -136,10 +157,15 @@ fn write_entity(mut b: Vec<u8>, id: mycelium.schema.EntityId, e: Indexed, ack: u
         b.push_u64_le(e.parent.value)
     }
     for row in e.rows {
-        if row.changed <= ack || (ack == 0 && row.bytes.is_empty()) { continue }
+        if row.changed <= ack || (ack == 0 && !row.present) { continue }
         count += 1
         b.push_u16_le(row.slot)
-        if row.cid == pose && row.bytes.len() == 52 {
+        if !row.present { b.push_u32_le(0) }
+        else if row.bytes.is_empty() {
+            // Reserve length zero for removal, even for a zero-sized tag.
+            b.push_u32_le(1)
+            b.push(1)
+        } else if row.cid == pose && row.bytes.len() == 52 {
             b.push_u32_le(38)
             encode_pose(mut b,row.bytes,size)
         } else {

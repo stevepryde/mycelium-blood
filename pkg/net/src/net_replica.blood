@@ -74,7 +74,7 @@ fn Replicas.spawn(mut r: Replicas, local: mycelium.schema.EntityId, server: myce
         e.snapshots.clear()
         record_sample(mut e.roots,0,.None)
         record_sample(mut e.bones,0,.None)
-        for row in mut e.rows { row.bytes.clear(); row.refs.clear() }
+        for row in mut e.rows { row.present = false; row.bytes.clear(); row.refs.clear() }
         r.items.push(move e)
     } else {
         let e = Replica { local,server }
@@ -90,13 +90,13 @@ fn Replicas.resolve(r: Replicas, server: mycelium.schema.EntityId) -> u64 {
 }
 // Resolve an AOI batch once before prediction or presentation observes it.
 // Retry links rejected as temporary cycles after a reversed edge arrives.
-fn Replicas.rebind(mut r: Replicas, mut w: mycelium.ecs.World) {
+fn Replicas.rebind(mut r: Replicas, mut s: mycelium.sim.Simulation, avatar: Option<mycelium.schema.EntityId>) {
     if !r.membership_changed && !r.parents_changed { return }
     for i in 0..r.items.len() {
         let id = r.items[i].local
         if r.items[i].parent is .Some(parent) && r.indices.lookup(parent) is .Some(p) {
-            if w.header(id) is .Some(h) && h.parent.is_none() {
-                let _ = w.set_parent(id,.Some(r.items[p].local))
+            if s.world.header(id) is .Some(h) && h.parent.is_none() {
+                let _ = s.world.set_parent(id,.Some(r.items[p].local))
             }
         }
         if !r.membership_changed { continue }
@@ -109,9 +109,10 @@ fn Replicas.rebind(mut r: Replicas, mut w: mycelium.ecs.World) {
                     changed = true
                 }
             }
-            if changed {
+            // Relocate the baseline for reconciliation without rolling live prediction back.
+            if changed && (avatar != .Some(r.items[i].server) || !s.replication[slot].predicted) {
                 let row = r.items[i].rows[slot]
-                let _ = w.insert_raw(id,row.cid,row.bytes)
+                let _ = s.world.insert_raw(id,row.cid,row.bytes)
             }
         }
     }
@@ -120,7 +121,7 @@ fn Replicas.rebind(mut r: Replicas, mut w: mycelium.ecs.World) {
 }
 fn Replica.restore(mut e: Replica, mut w: mycelium.ecs.World) {
     for row in e.rows {
-        if row.bytes.is_empty() { let _ = w.remove(e.local,row.cid) }
+        if !row.present { let _ = w.remove(e.local,row.cid) }
         else { let _ = w.insert_raw(e.local,row.cid,row.bytes) }
     }
 }
@@ -198,6 +199,7 @@ fn Replicas.apply(mut r: Replicas, mut s: mycelium.sim.Simulation, data: [u8], t
             if binding.cid == r.pose && len > 0 {
                 let raw = [0u8;52]
                 if !decode_pose(row,s.world.chunk_size(),mut raw) { return false }
+                r.items[i].rows[slot].present = true
                 r.items[i].rows[slot].bytes.clear()
                 r.items[i].rows[slot].bytes.push_bytes(raw)
             } else {

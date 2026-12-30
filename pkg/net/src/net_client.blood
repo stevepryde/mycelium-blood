@@ -9,7 +9,7 @@ pub linear struct NetClient {
     pub rejected: Option<RejectReason> = .None, pub local_tick: u64 = 0, pub replayed: u64 = 0,
     pub correction: sgl.core.Correction<math.Vec3> = sgl.core.Correction.new(std.time.nanos(100000000)),
     priv previous_avatar: Option<mycelium.api.WorldTransform3d> = .None,
-    priv installed_dev_generation: u64 = 0,
+    priv installed_dev_generation: u64 = 0, priv schema_probe_failed: bool = false,
     priv announced: Option<(u64,[u8;32])> = .None, priv retry_at_ms: Option<u64> = .None, priv last_now_ms: u64 = 0,
     priv hello: ClientHello, priv replicas: Replicas = Replicas {}, priv history: Vec<Prediction> = [],
     priv acks: Vec<Receipt> = Vec.with_capacity(ACK_HISTORY),
@@ -67,6 +67,7 @@ fn NetClient.refresh(mut c: NetClient) {
 pub fn NetClient.set_logic_generation(mut c: NetClient, gen: u64, digest: [u8;32]) {
     let schema = if digest == [0;32] { c.sim.replication_schema_digest() } else { digest }
     if c.hello.logic_generation == gen && c.hello.replication_schema_digest == schema { return }
+    c.schema_probe_failed = false
     // Client-first reload waits for the existing session's reliable notice.
     // Server-first reload waits for the loader to install that exact pair.
     let joined = c.welcome.is_some()
@@ -117,11 +118,14 @@ fn NetClient.digest(mut c: NetClient, i: u64, authoritative: bool) -> sgl.core.D
         hash.u16(slot.to_u16())
         let pose = row.cid == c.replicas.pose
         let size = c.sim.world.chunk_size()
-        if authoritative { hash_prediction(mut hash,row.bytes,pose,size) }
-        else {
+        if authoritative {
+            hash.bool(row.present)
+            if row.present { hash_prediction(mut hash,row.bytes,pose,size) }
+        } else {
             c.scratch.resize_u8(d.size,0)
-            if c.sim.world.read_raw(e.local,row.cid,mut c.scratch.view_of_mut()) { hash_prediction(mut hash,c.scratch,pose,size) }
-            else { hash.bytes([]) }
+            let has = c.sim.world.read_raw(e.local,row.cid,mut c.scratch.view_of_mut())
+            hash.bool(has)
+            if has { hash_prediction(mut hash,c.scratch,pose,size) }
         }
     }
     hash.finish()
@@ -150,7 +154,7 @@ fn NetClient.reconcile(mut c: NetClient, tick: u64,
             let row = c.replicas.items[i].rows[slot]
             if c.sim.replication[slot].predicted { continue }
             let id = c.replicas.items[i].local
-            if row.bytes.is_empty() { let _ = c.sim.world.remove(id,row.cid) }
+            if !row.present { let _ = c.sim.world.remove(id,row.cid) }
             else { let _ = c.sim.world.insert_raw(id,row.cid,row.bytes) }
         }
         return
@@ -181,6 +185,7 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
     let reliable = delivery == sgl.net.RELIABLE_ORDERED
     if tag == GENERATION && reliable && b.len() == 41 {
         let gen = std.bytes.load_u64_le(b,1)
+        c.schema_probe_failed = false
         c.leave()
         let schema = hash_at(b,9)
         c.announced = .Some((gen,schema))
@@ -191,6 +196,21 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
         if !reliable { return }
         if tag == REJECT {
             let reason = rejection(b)
+            // A dev server still on generation zero can have the old schema.
+            // Probe the installed generation once before treating this as terminal.
+            if reason == .SchemaMismatch && c.hello.dev_mode && c.hello.logic_generation == 0 &&
+                c.installed_dev_generation != 0 && !c.schema_probe_failed {
+                c.set_logic_generation(c.installed_dev_generation,c.sim.replication_schema_digest())
+                c.schema_probe_failed = true
+                return
+            }
+            let prior_schema_probe = c.schema_probe_failed
+            c.schema_probe_failed = false
+            if prior_schema_probe && reason == .InvalidHandshake {
+                // Exported servers reject nonzero generations.
+                c.rejected = .Some(.SchemaMismatch)
+                return
+            }
             if reason is .DevGenerationSkew { expected,got } {
                 if got != c.hello.logic_generation { return }
                 // Zero probed for an exported server. Let the dev server judge
@@ -212,6 +232,7 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
             if c.announced is .Some(target) {
                 if target.0 != w.logic_generation || target.1 != c.sim.replication_schema_digest() { return }
             }
+            c.schema_probe_failed = false
             c.announced = .None
             c.retry_at_ms = .None
             c.refresh()
@@ -260,7 +281,7 @@ fn NetClient.receive(mut c: NetClient, delivery: sgl.net.Delivery, b: [u8],
     let own = c.replicas.apply(mut c.sim,b[start..],tag,tick,w.avatar_entity)
     if !delta { c.replicas.sequence = seq }
     if own || (delta && b[25] & 1 != 0) {
-        c.replicas.rebind(mut c.sim.world)
+        c.replicas.rebind(mut c.sim,w.avatar_entity)
         c.reconcile(tick,run)
     }
     if delta {
@@ -294,7 +315,15 @@ pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient,
     c.acks.clear()
     io.poll_each(now_ms) { event =>
         match event {
-            .Connected => { c.disconnected = false; c.leave(); c.announced = .None; c.rejected = .None; c.retry_at_ms = .None; c.send_hello = true },
+            .Connected => {
+                c.disconnected = false
+                c.leave()
+                c.announced = .None
+                c.rejected = .None
+                c.retry_at_ms = .None
+                c.schema_probe_failed = false
+                c.send_hello = true
+            },
             .Message { delivery,payload } => {
                 c.receive(delivery,payload,run)
                 while c.deferred.count > 0 && std.bytes.load_u64_le(c.deferred.packets[0],9) <= c.replicas.sequence {
@@ -308,7 +337,7 @@ pub fn NetClient.poll_and_step<I: ?Discard + sgl.net.ClientIo>(mut c: NetClient,
             _ => { c.disconnected = !(event is .Reconnecting {..}); c.leave(); c.retry_at_ms = .None; c.send_hello = false },
         }
     }
-    c.replicas.rebind(mut c.sim.world)
+    c.replicas.rebind(mut c.sim,if c.welcome is .Some(w) { w.avatar_entity } else { .None })
     c.apply_cuts()
     // Drain the presentation delay during gaps. A returning sample must
     // never rewind an override the player has already seen.

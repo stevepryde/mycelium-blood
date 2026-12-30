@@ -320,3 +320,45 @@ test "a late mixed packet updates surviving replicas without reviving exits or o
     let quiet = capture_tick(mut s,mut server,mut client,13)
     assert quiet.fast.len() == 1 && quiet.fast[0].len() == 26 && quiet.reliable.is_empty()
 }
+
+test "network floor despawn preserves a predicted jump while avatar deltas are held" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    s.sim.physics.admit_chunk(chunk,mycelium.world.ChunkPhysicsData.new(chunk))
+    c.sim.physics.admit_chunk(chunk,mycelium.world.ChunkPhysicsData.new(chunk))
+    let floor = place(mut s.sim.world,math.Vec3.new(8.0,0.5,8.0))
+    let collider = [0u8;64]
+    mycelium.api.Collider3d { half_extents: math.Vec3.new(4.0,0.5,4.0) }.write_bytes(mut collider)
+    store(mut s.sim.world,floor,"collider3d",collider)
+    memory_tick(mut s,mut c,mut server,mut client,0)
+    let avatar = s.avatar(1).get()?
+    set_pose(mut s.sim.world,avatar,mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d.from_xyz(8.0,1.91,8.0) })
+    let row = [0u8;72]
+    mycelium.api.Mover3d { grounded: true, snap_distance: 0.0, floor_entity: mycelium.schema.PodEntityId.some(floor) }.write_bytes(mut row)
+    store(mut s.sim.world,avatar,"mover3d",row)
+    for t in 1..10 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    c.poll_and_step(mut client,10,PlayerInputFrame {},{ _,_,_,_,_ => })
+    let local = c.avatar().get()?
+    let mover = mover_of(c.sim.world,local)
+    assert mover.grounded && mover.floor_entity.get() == .Some(c.local_entity(floor).get()?)
+    mover.clear_floor()
+    mover.velocity.y = 6.0
+    mover.write_bytes(mut row)
+    store(mut c.sim.world,local,"mover3d",row)
+    for t in 11..14 { c.poll_and_step(mut client,t,PlayerInputFrame {},{ _,_,_,_,_ => }) }
+    assert mover_of(c.sim.world,local).velocity.y > 0.0
+    assert s.sim.world.despawn(floor)
+    let batch = capture_tick(mut s,mut server,mut client,14)
+    assert batch.reliable.len() == 1 && batch.reliable[0][0] == DESPAWN
+    server.send(sgl.net.SOLO_CONNECTION,sgl.net.RELIABLE_ORDERED,batch.reliable[0],14)?
+    deliver(mut c,mut client,mut server,14)
+    assert c.local_entity(floor).is_none() && c.confirmed_tick() == 10
+    let live = mover_of(c.sim.world,local)
+    assert live.velocity.y > 0.0 && !live.grounded
+}

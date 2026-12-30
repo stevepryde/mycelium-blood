@@ -263,3 +263,40 @@ test "prediction filters mixed and remote pages before writes and leaves remote 
     assert c.replayed == replayed+4 && pose_of(c.sim.world,remote).local.position.x == 2.0
     c.sim.world.read_view({ v => v.read_dirty_pages(rig_id,before,{ _,_ => assert false }) })
 }
+
+test "network zero sized tag follows spawn removal readdition and prediction correction" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let tag = mycelium.schema.Descriptor.new("stunned",1,[],[])
+    tag.flags = mycelium.schema.ComponentFlags.REPLICATED.union(mycelium.schema.ComponentFlags.PREDICTED)
+    assert !valid_row(tag,[]) && !valid_row(tag,[0]) && !valid_row(tag,[1,1])
+    let m = mycelium.api.ModuleManifest { components: [move tag] }
+    let _ = install(mut s.sim,m)
+    let _ = install(mut c.sim,m)
+    let actor = place(mut s.sim.world,math.Vec3.X)
+    store(mut s.sim.world,actor,"stunned",[])
+    for t in 0..5 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    let local = c.local_entity(actor).get()?
+    assert c.sim.world.read_view({ v => v.has_component(local,"stunned") })
+    compare_capture(mut s.tracker,mut s.sim)
+    assert s.sim.world.remove(actor,s.sim.world.resolve_id("stunned").get()?)
+    for t in 5..10 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert !c.sim.world.read_view({ v => v.has_component(local,"stunned") })
+    compare_capture(mut s.tracker,mut s.sim)
+    store(mut s.sim.world,actor,"stunned",[])
+    for t in 10..16 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.sim.world.read_view({ v => v.has_component(local,"stunned") })
+    compare_capture(mut s.tracker,mut s.sim)
+    let avatar = c.avatar().get()?
+    store(mut c.sim.world,avatar,"stunned",[])
+    memory_tick(mut s,mut c,mut server,mut client,16)
+    assert c.sim.world.read_view({ v => v.has_component(avatar,"stunned") })
+    let predicted = c.local_tick
+    for t in 17..30 { memory_tick(mut s,mut c,mut server,mut client,t) }
+    assert c.confirmed_tick() >= predicted && !c.sim.world.read_view({ v => v.has_component(avatar,"stunned") })
+}

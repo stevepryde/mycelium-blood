@@ -143,3 +143,29 @@ test "network canonical wire slots relocate late entity references and arena con
     assert c.sim.world.read_raw(local,cid,mut row.view_of_mut())
     assert c.local_entity(floor) is .Some(new_target) && new_target != target && std.bytes.load_u64_le(row,0) == new_target.raw()
 }
+
+test "network schema probe retries a newer client only against a dev server" {
+    for dev in [false,true] {
+        let (client,server) = sgl.net.memory_duplex()
+        defer client.release()
+        defer server.release()
+        let s = NetServer.new(1,60,16.0,NetConfig { dev_mode: dev })
+        let c = NetClient.new(1,60,16.0,ClientHello {})
+        defer s.release()
+        defer c.release()
+        let m = mycelium.api.ModuleManifest { components: [replicated("health")] }
+        let _ = install(mut c.sim,m)
+        for t in 0..5 {
+            c.sync_dev_logic(1)
+            memory_tick(mut s,mut c,mut server,mut client,t*16)
+            // The host treats a schema rejection as terminal on the first poll.
+            if dev { assert c.rejected.is_none() || c.rejected is .Some(.DevGenerationSkew {..}) }
+        }
+        if !dev { assert c.rejected == .Some(.SchemaMismatch); continue }
+        assert c.rejected == .Some(.DevGenerationSkew { expected: 0, got: 1 })
+        let digest = install(mut s.sim,m)
+        s.set_logic_generation(1,digest)
+        for t in 5..25 { memory_tick(mut s,mut c,mut server,mut client,t*16) }
+        assert c.welcome is .Some(w) && w.logic_generation == 1 && s.players() == 1
+    }
+}

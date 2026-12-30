@@ -383,3 +383,55 @@ test "joined prediction sees the replicated floor and corrected avatar before re
     }
     assert predicted && corrected
 }
+
+test "network rotation codes stay fixed across hemisphere ties" {
+    for yaw in [std.f32.PI/2.0,-std.f32.PI/2.0] {
+        for pitch in [0.04f32,0.1,-0.05] {
+            let aim = mycelium.api.PlayerAim { yaw,pitch }
+            let bits = pack_rotation(aim.look_quat())
+            assert unpack_rotation(bits) is .Some(q) && pack_rotation(q) == bits
+        }
+    }
+    // Every signed subset of two, three or four equal dominant axes.
+    for axes in 1..16u64 {
+        for signs in 0..16u64 {
+            if axes & (axes-1) == 0 || signs & axes != signs { continue }
+            let v = [0.0f32;4]
+            for i in 0..4 {
+                if axes & (1u64 << i) != 0 { v[i] = if signs & (1u64 << i) == 0 { 0.5 } else { -0.5 } }
+            }
+            let bits = pack_rotation(math.Quat.from_xyzw(v[0],v[1],v[2],v[3]))
+            assert unpack_rotation(bits) is .Some(q) && pack_rotation(q) == bits
+        }
+    }
+}
+
+fn face_aim(_: u64, _: mycelium.api.SystemFrame, _: mycelium.sim.SystemContext,
+    mut v: mycelium.ecs.SystemView, mut q: mycelium.ecs.CommandBuffer) {
+    let id = v.player_avatar(1) ?? return
+    let pose = mycelium.api.WorldTransform3d.ROWS.get(v,id) ?? return
+    pose.local.rotation = v.player_aim(1).look_quat()
+    mycelium.api.WorldTransform3d.ROWS.insert(v,mut q,id,pose)
+}
+test "network rotation at a held quarter turn does not replay matching predictions" {
+    let (client,server) = sgl.net.memory_duplex()
+    defer client.release()
+    defer server.release()
+    let s = NetServer.new(1,60,16.0,NetConfig {})
+    let c = NetClient.new(1,60,16.0,ClientHello {})
+    defer s.release()
+    defer c.release()
+    let m = mycelium.api.ModuleManifest { systems: [mycelium.api.SystemDescriptor { slug: "face", domain: .Predicted }] }
+    let _ = install(mut s.sim,m)
+    let _ = install(mut c.sim,m)
+    let input = PlayerInputFrame { aim: mycelium.api.PlayerAim { yaw: std.f32.PI/2.0, pitch: 0.1 } }
+    for t in 0..31 {
+        // Initial confirmations predate the client's first recorded input.
+        if t == 16 { c.replayed = 0 }
+        c.poll_and_step(mut client,t,input,face_aim)
+        s.poll_and_step(mut server,t,face_aim)
+        if t >= 16 { assert c.replayed == 0 }
+    }
+    assert c.confirmed_tick() == 30
+    assert pose_of(s.sim.world,s.avatar(1).get()?).local.rotation == input.aim.look_quat()
+}
