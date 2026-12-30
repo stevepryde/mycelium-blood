@@ -62,7 +62,7 @@ test "navigation samples triangle and terrain floors and pulls a route around a 
     let s = NavSearchScratch.new(w)
     let out = [mycelium.api.WorldPos3d {}; 32]
     assert w.find_path(a, b, mut s, mut out) == 2
-    w.set_dynamic_obstacle(1, a.chunk, math.Vec3.new(1.9, 0.0, 0.0), math.Vec3.new(2.1, 2.0, 2.0))
+    w.set_dynamic_obstacle(1, a.chunk, math.Vec3.new(1.95, 0.0, 0.0), math.Vec3.new(2.05, 2.0, 2.0))
     assert w.find_path(a, b, mut s, mut out) > 2 && out[1].local.z > 2.0
     assert w.closest_point(mycelium.api.WorldPos3d { local: math.Vec3.new(2.0, 0.0, 1.0) }).get()?.local.x < 1.6
     w.remove_dynamic_obstacle(1)
@@ -187,6 +187,12 @@ test "overhanging neighbor wall erodes second row and continuous walkable ramp s
     let start = mycelium.api.WorldPos3d { local: math.Vec3.new(0.75, 0.5, 2.0) }
     let goal = mycelium.api.WorldPos3d { local: math.Vec3.new(3.25, 2.0, 2.0) }
     assert ramp_nav.is_reachable(start, goal, mut scratch)
+    let out = [mycelium.api.WorldPos3d {}; 16]
+    let a = mycelium.api.WorldPos3d { local: math.Vec3.new(0.75, 0.47, 0.75) }
+    for z in [3.25f32, 2.25f32] {
+        let b = mycelium.api.WorldPos3d { local: math.Vec3.new(3.25, 2.03, z) }
+        assert ramp_nav.find_path(a, b, mut scratch, mut out) == 2
+    }
 }
 
 test "floor ending at y=0 bakes upper nav tile automatically and removing an overhang clears deeper border rows" {
@@ -223,4 +229,328 @@ test "floor ending at y=0 bakes upper nav tile automatically and removing an ove
     p.admit_chunk(c1, test_floor(c1, 4.0))
     p.sync_nav(mut nav)
     assert nav.locate(probe).is_some()
+}
+
+test "vertical stairs cross interior and horizontal tile seams in both directions" {
+    for start_x in [0.5f32, 2.5f32] {
+        let p = PhysicsPartition.new(4.0)
+        defer p.release()
+        let nav = NavMeshWorld.new(4.0, NavAgentProfile {})
+        defer nav.release()
+        let bottom = mycelium.api.WorldPos3d { local: math.Vec3.new(start_x + 0.25, 3.25, 1.75) }
+        let top = bottom.add_offset(math.Vec3.new(3.0, 1.5, 0.0), 4.0)
+        let lower = ChunkPhysicsData.new(bottom.chunk)
+        let upper = ChunkPhysicsData.new(top.chunk)
+        for i in 0..7 {
+            let point = bottom.add_offset(math.Vec3.new(i.to_f32() * 0.5, i.to_f32() * 0.25, 0.0), 4.0)
+            let tread = test_box(i + 1, point.local.sub(math.Vec3.new(0.0, 0.125, 0.0)), math.Vec3.new(0.25, 0.125, 2.0))
+            if i < 3 { let _ = lower.static_primitives.insert(tread) }
+            else { let _ = upper.static_primitives.insert(tread) }
+        }
+        // Evicting this tile will move a seam participant into slot zero.
+        let spare = mycelium.schema.ChunkCoord.new(-3, 0, 0)
+        nav.admit_tile(bake_chunk_nav_tile(spare, 4.0, test_floor(spare, 4.0), nav.profile)?)
+        p.admit_chunk(bottom.chunk, move lower)
+        p.admit_chunk(top.chunk, move upper)
+        p.sync_nav(mut nav)
+        let s = NavSearchScratch.new(nav)
+        let out = [mycelium.api.WorldPos3d {}; 32]
+        let islands = nav.connected_islands(ChunkRange { min: bottom.chunk, max: top.chunk })
+        let reachable = nav.is_reachable(bottom, top, mut s)
+        let n = nav_frame(nav, bottom, top, mut s, mut out)
+        assert reachable && n > 0 && islands.len() == 1
+        nav.evict_tile(spare)
+        assert nav_frame(nav, top, bottom, mut s, mut out) > 0
+        let copy = nav.fork()
+        defer copy.release()
+        let seam = bottom.add_offset(math.Vec3.new(1.5, 0.75, 0.0), 4.0)
+        nav.set_dynamic_obstacle(1, seam.chunk, math.Vec3.new(seam.local.x, 0.0, 0.0), math.Vec3.new(seam.local.x, 1.0, 4.0))
+        assert !nav.is_reachable(bottom, top, mut s) && copy.is_reachable(bottom, top, mut s)
+        nav.remove_dynamic_obstacle(1)
+        assert nav_frame(nav, bottom, top, mut s, mut out) > 0
+        nav.evict_tile(bottom.chunk)
+        assert !nav.is_reachable(top, bottom, mut s)
+    }
+}
+
+test "vertical clearance responds to adding and removing a ceiling in the chunk above" {
+    let p = PhysicsPartition.new(4.0)
+    defer p.release()
+    let nav = NavMeshWorld.new(4.0, NavAgentProfile {})
+    defer nav.release()
+    let floor = mycelium.api.WorldPos3d { local: math.Vec3.new(1.75, 3.75, 1.75) }
+    let lower = ChunkPhysicsData.new(floor.chunk)
+    let _ = lower.static_primitives.insert(test_box(1, math.Vec3.new(2.0, 3.5, 2.0), math.Vec3.new(2.0, 0.25, 2.0)))
+    p.admit_chunk(floor.chunk, move lower)
+    p.sync_nav(mut nav)
+    assert nav.locate(floor).is_some()
+    let upper = mycelium.schema.ChunkCoord.new(0, 1, 0)
+    let ceiling = ChunkPhysicsData.new(upper)
+    let _ = ceiling.static_primitives.insert(test_box(1, math.Vec3.new(2.0, 0.5, 2.0), math.Vec3.new(2.0, 0.1, 2.0)))
+    p.admit_chunk(upper, move ceiling)
+    p.sync_nav(mut nav)
+    let range = ChunkRange { min: floor.chunk, max: floor.chunk }
+    assert nav.connected_islands(range).is_empty()
+    p.evict_chunk(upper)
+    p.sync_nav(mut nav)
+    assert nav.locate(floor).is_some()
+}
+
+test "navigation normalizes remote endpoints and rejects unreachable heights" {
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile {})
+    defer nav.release()
+    let chunk = mycelium.schema.ChunkCoord.new(120000, 0, 0)
+    nav.admit_tile(bake_chunk_nav_tile(chunk, 8.0, test_floor(chunk, 8.0), nav.profile)?)
+    let a = mycelium.api.WorldPos3d { local: math.Vec3.new(960000.5, 0.5, 1.5) }
+    let b = mycelium.api.WorldPos3d { chunk: mycelium.schema.ChunkCoord.new(120001, 0, 0), local: math.Vec3.new(-1.5, 0.5, 1.5) }
+    let s = NavSearchScratch.new(nav)
+    let out = [mycelium.api.WorldPos3d {}; 16]
+    assert nav.locate(a).is_some() && nav.is_reachable(a, b, mut s)
+    assert nav.find_path(a, b, mut s, mut out) == 2
+    assert out[0].chunk == chunk && out[0].local.x == 0.5 && out[1].chunk == chunk && out[1].local.x == 6.5
+    let high = mycelium.api.WorldPos3d { chunk, local: math.Vec3.new(0.5, 6.0, 1.5) }
+    assert nav.locate(high).is_none() && nav.find_path(high, b, mut s, mut out) == 0
+    let below = mycelium.api.WorldPos3d { chunk: mycelium.schema.ChunkCoord.new(120000, -1, 0), local: math.Vec3.new(0.5, 7.75, 1.5) }
+    assert nav.find_path(below, b, mut s, mut out) == 2 && out[0].chunk == chunk
+}
+
+test "extreme obstacle bounds cut and restore both existing and newly admitted tiles" {
+    let nav = NavMeshWorld.new(4.0, NavAgentProfile {})
+    defer nav.release()
+    let a = mycelium.api.WorldPos3d { local: math.Vec3.new(1.75, 0.5, 1.75) }
+    let b = mycelium.api.WorldPos3d { chunk: mycelium.schema.ChunkCoord.new(std.i32.MAX, 0, 0), local: a.local }
+    nav.admit_tile(bake_chunk_nav_tile(a.chunk, 4.0, test_floor(a.chunk, 4.0), nav.profile)?)
+    nav.set_dynamic_obstacle(9, a.chunk, math.Vec3.new(std.f32.MAX, 1.0, 4.0), math.Vec3.new(-std.f32.MAX, 0.0, 0.0))
+    nav.admit_tile(bake_chunk_nav_tile(b.chunk, 4.0, test_floor(b.chunk, 4.0), nav.profile)?)
+    assert nav.locate(a).is_none() && nav.locate(b).is_none()
+    nav.remove_dynamic_obstacle(9)
+    assert nav.locate(a).is_some() && nav.locate(b).is_some()
+    // A remote lower corner must not round the near end of the box away.
+    nav.set_dynamic_obstacle(10, a.chunk, math.Vec3.new(-std.f32.MAX, 0.0, 0.0), math.Vec3.new(1.5, 1.0, 4.0))
+    assert nav.locate(a).is_none() && nav.locate(b).is_some()
+    nav.remove_dynamic_obstacle(10)
+    assert nav.locate(a).is_some()
+}
+
+test "raised walkable pillar cannot be skimmed by a pulled path" {
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile { cell_size: 1.0, radius: 0.4 })
+    defer nav.release()
+    let a = mycelium.api.WorldPos3d { local: math.Vec3.new(1.5, 0.5, 2.51) }
+    let b = a.add_offset(math.Vec3.X.scale(5.0), 8.0)
+    let d = test_floor(a.chunk, 8.0)
+    let _ = d.static_primitives.insert(test_box(2, math.Vec3.new(4.0, 1.25, 1.1), math.Vec3.new(0.5, 0.75, 1.1)))
+    nav.admit_tile(bake_chunk_nav_tile(a.chunk, 8.0, d, nav.profile)?)
+    let s = NavSearchScratch.new(nav)
+    let out = [mycelium.api.WorldPos3d {}; 32]
+    let n = nav.find_path(a, b, mut s, mut out)
+    assert n > 2
+    for i in 1..n {
+        let u = out[i - 1].local
+        let v = out[i].local
+        if v.x >= 3.5 && v.x <= 4.5 { assert v.z >= 2.6 }
+        for x in [3.5f32, 4.5f32] {
+            if u.x == v.x || (u.x - x) * (v.x - x) > 0.0 { continue }
+            assert u.z + (v.z - u.z) * (x - u.x) / (v.x - u.x) >= 2.6
+        }
+    }
+}
+
+test "diagonal shortcuts reject twisted corners and unsteppable halo heights" {
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile { cell_size: 1.0, radius: 0.6 })
+    defer nav.release()
+    let a = mycelium.api.WorldPos3d { local: math.Vec3.new(2.5, 0.5, 2.5) }
+    let b = a.add_offset(math.Vec3.new(1.0, 0.0, 1.0), 8.0)
+    let t = bake_chunk_nav_tile(a.chunk, 8.0, test_floor(a.chunk, 8.0), nav.profile)?
+    nav.admit_tile(t.clone())
+    let i = nav.locate(a).get()?
+    let j = nav.locate(b).get()?
+    assert nav.visible(i, j, a, b)
+    // A single raised flank makes an L-shaped step despite four walkable edges.
+    t.cells[i + 1].height = 0.75
+    nav.admit_tile(t.clone())
+    assert !nav.visible(i, j, a, b)
+    // Restore the plane and leave a walkable cliff beside the diagonal.
+    t.cells[i + 1].height = 0.5
+    t.cells[i + 1 - t.width].height = 2.0
+    nav.admit_tile(move t)
+    assert !nav.visible(i, j, a, b)
+}
+
+test "navigation selects the closest floor across a seam and rejects a distant balcony" {
+    let nav = NavMeshWorld.new(4.0, NavAgentProfile {})
+    defer nav.release()
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let upper = mycelium.schema.ChunkCoord.new(0, 1, 0)
+    let lower = test_floor(chunk, 4.0)
+    let _ = lower.static_primitives.set_position(1, math.Vec3.new(2.0, 3.25, 2.0))
+    nav.admit_tile(bake_chunk_nav_tile(chunk, 4.0, lower, nav.profile)?)
+    let high = mycelium.api.WorldPos3d { chunk, local: math.Vec3.new(1.5, 0.5, 1.5) }
+    assert nav.locate(high).is_none()
+    nav.admit_tile(bake_chunk_nav_tile(upper, 4.0, test_floor(upper, 4.0), nav.profile)?)
+    let seam = mycelium.api.WorldPos3d { chunk: upper, local: math.Vec3.new(1.5, 0.05, 1.5) }
+    assert nav.coord(nav.locate(seam).get()?) == chunk
+    assert nav.coord(nav.locate(seam.add_offset(math.Vec3.Y.scale(0.3), 4.0)).get()?) == upper
+}
+
+test "negative local floor heights do not duplicate a lower tile" {
+    let nav = NavMeshWorld.new(4.0, NavAgentProfile {})
+    defer nav.release()
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let d = test_floor(chunk, 4.0)
+    let _ = d.static_primitives.set_position(1, math.Vec3.new(2.0, -0.75, 2.0))
+    nav.admit_tile(bake_chunk_nav_tile(chunk, 4.0, d, nav.profile)?)
+    assert nav.closest_point(mycelium.api.WorldPos3d {}).is_none()
+    let p = PhysicsPartition.new(4.0)
+    defer p.release()
+    p.admit_chunk(chunk, move d)
+    p.sync_nav(mut nav)
+    let floor = nav.closest_point(mycelium.api.WorldPos3d {}).get()?
+    assert floor.chunk.y == -1 && floor.local.y == 3.75
+}
+
+test "diagonal corner checks the halo from both flanking elevations" {
+    let nav = NavMeshWorld.new(8.0, NavAgentProfile { cell_size: 1.0, radius: 1.1 })
+    defer nav.release()
+    let a = mycelium.api.WorldPos3d { local: math.Vec3.new(3.5, 0.5, 3.5) }
+    let b = a.add_offset(math.Vec3.new(1.0, 0.0, 1.0), 8.0)
+    let t = bake_chunk_nav_tile(a.chunk, 8.0, test_floor(a.chunk, 8.0), nav.profile)?
+    nav.admit_tile(t.clone())
+    let i = nav.locate(a).get()?
+    let j = nav.locate(b).get()?
+    // The diagonal follows a contour. Only the higher flank sees a drop
+    // larger than step_height, while both endpoints see a steppable drop.
+    for stride in [1u64, t.width] {
+        t.cells[i + 1].height = if stride == 1 { 0.625 } else { 0.375 }
+        t.cells[i + t.width].height = if stride == 1 { 0.375 } else { 0.625 }
+        nav.admit_tile(t.clone())
+        assert nav.visible(i, j, a, b)
+        t.cells[i + 2 * stride].height = 0.2
+        nav.admit_tile(t.clone())
+        assert !nav.visible(i, j, a, b)
+        t.cells[i + 2 * stride].height = 0.5
+    }
+}
+
+test "lower seam geometry does not mask a separate floor in the upper chunk" {
+    let nav = NavMeshWorld.new(4.0, NavAgentProfile {})
+    defer nav.release()
+    let p = PhysicsPartition.new(4.0)
+    defer p.release()
+    let a = mycelium.api.WorldPos3d { local: math.Vec3.new(2.0, 3.75, 2.0) }
+    let b = a.add_offset(math.Vec3.Y.scale(2.5), 4.0)
+    for point in [a, b] {
+        let d = ChunkPhysicsData.new(point.chunk)
+        let _ = d.static_primitives.insert(test_box(1, point.local.sub(math.Vec3.Y.scale(0.125)), math.Vec3.new(2.0, 0.125, 2.0)))
+        p.admit_chunk(point.chunk, move d)
+    }
+    p.sync_nav(mut nav)
+    assert nav.locate(a).is_some() && nav.locate(b).is_some()
+    let s = NavSearchScratch.new(nav)
+    assert !nav.is_reachable(a, b, mut s)
+}
+
+fn check_obstacle_seam(size: f32, profile: NavAgentProfile, left: f32, cells: u64) fails { sgl.physics.Unanswered } {
+    let nav = NavMeshWorld.new(size, profile)
+    defer nav.release()
+    let west = mycelium.schema.ChunkCoord.new(-1, 0, 0)
+    nav.set_dynamic_obstacle(1, mycelium.schema.ChunkCoord.ZERO, math.Vec3.new(left, 0.0, 0.0), math.Vec3.new(1.0, 1.0, 4.0))
+    nav.admit_tile(bake_chunk_nav_tile(west, size, test_floor(west, size), profile)?)
+    nav.remove_dynamic_obstacle(1)
+    let islands = nav.connected_islands(ChunkRange { min: west, max: west })
+    assert islands.len() == 1 && islands[0].cell_count == cells
+}
+
+test "obstacle seam at an exact boundary leaves every cell of a seven column tile open" {
+    check_obstacle_seam(4.0, NavAgentProfile { cell_size: 0.6, radius: 0.5 }, 0.5, 49)?
+}
+
+test "obstacle seam at a sub-ULP distance leaves every cell of a 128 metre tile open" {
+    check_obstacle_seam(128.0, NavAgentProfile {}, 0.400001, 65536)?
+}
+
+test "vertical seam anchors use world distance to the surface" {
+    let nav = NavMeshWorld.new(2.0, NavAgentProfile {})
+    defer nav.release()
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let d = test_floor(chunk, 2.0)
+    let _ = d.static_primitives.set_position(1, math.Vec3.new(1.0, 1.35, 1.0))
+    nav.admit_tile(bake_chunk_nav_tile(chunk, 2.0, d, nav.profile)?)
+    let near = mycelium.api.WorldPos3d { chunk: mycelium.schema.ChunkCoord.new(0, 1, 0), local: math.Vec3.new(1.0, 0.01, 1.0) }
+    let far = mycelium.api.WorldPos3d { chunk: near.chunk, local: math.Vec3.new(1.0, 1.6, 1.0) }
+    assert nav.anchor_island(near).is_some()
+    assert nav.anchor_island(mycelium.api.WorldPos3d { local: math.Vec3.new(1.0, 2.01, 1.0) }).is_some()
+    assert nav.locate(far).is_some() && nav.anchor_island(far).is_none()
+}
+
+test "a fork between a lower alcove and upper shelf connects both heights in either admission order" {
+    let profile = NavAgentProfile { radius: 0.2, height: 0.5, step_height: 0.4, cell_size: 0.5 }
+    let start = mycelium.api.WorldPos3d { local: math.Vec3.new(1.25, 3.9, 1.75) }
+    let goal = mycelium.api.WorldPos3d { chunk: mycelium.schema.ChunkCoord.new(0, 1, 0), local: math.Vec3.new(2.25, 0.25, 1.75) }
+    let lower = ChunkPhysicsData.new(start.chunk)
+    let upper = ChunkPhysicsData.new(goal.chunk)
+    let _ = lower.static_primitives.insert(test_box(1, math.Vec3.new(1.25, 3.8, 1.75), math.Vec3.new(0.25, 0.1, 0.25)))
+    let _ = lower.static_primitives.insert(test_box(2, math.Vec3.new(1.75, 3.45, 1.75), math.Vec3.new(0.25, 0.1, 0.25)))
+    let _ = upper.static_primitives.insert(test_box(3, math.Vec3.new(2.0, 0.225, 1.75), math.Vec3.new(0.5, 0.025, 0.25)))
+    for upper_first in [false, true] {
+        let nav = NavMeshWorld.new(4.0, profile)
+        defer nav.release()
+        if upper_first { nav.admit_tile(bake_chunk_nav_tile(goal.chunk, 4.0, upper, profile)?) }
+        nav.admit_tile(bake_chunk_nav_tile(start.chunk, 4.0, lower, profile)?)
+        if !upper_first { nav.admit_tile(bake_chunk_nav_tile(goal.chunk, 4.0, upper, profile)?) }
+        let s = NavSearchScratch.new(nav)
+        let out = [mycelium.api.WorldPos3d {}; 8]
+        assert nav.is_reachable(start, goal, mut s)
+        let n = nav_frame(nav, start, goal, mut s, mut out)
+        let islands = nav.connected_islands(ChunkRange { min: start.chunk, max: goal.chunk })
+        assert n > 0 && islands.len() == 1 && islands[0].cell_count == 4
+        assert nav_frame(nav, goal, start, mut s, mut out) > 0
+        let alcove = mycelium.api.WorldPos3d { local: math.Vec3.new(1.75, 3.55, 1.75) }
+        assert !nav.visible(nav.locate(start).get()?, nav.locate(alcove).get()?, start, alcove)
+    }
+}
+
+test "partition bake erodes borders against walls one layer above or below before neighbor admission" {
+    for dy in [1i32, -1i32] {
+        let p = PhysicsPartition.new(4.0)
+        defer p.release()
+        let nav = NavMeshWorld.new(4.0, NavAgentProfile {})
+        defer nav.release()
+        let y = if dy > 0 { 3.75f32 } else { 0.5f32 }
+        let edge = mycelium.api.WorldPos3d { local: math.Vec3.new(3.75, y, 1.75) }
+        let floor = test_floor(edge.chunk, 4.0)
+        let _ = floor.static_primitives.set_position(1, math.Vec3.new(2.0, y - 0.5, 2.0))
+        p.admit_chunk(edge.chunk, move floor)
+        let east = mycelium.schema.ChunkCoord.new(1, dy, 0)
+        let wall = ChunkPhysicsData.new(east)
+        let center = if dy > 0 { 0.6f32 } else { 3.9f32 }
+        let half = if dy > 0 { 0.5f32 } else { 1.5f32 }
+        let _ = wall.static_primitives.insert(test_box(2, math.Vec3.new(0.05, center, 2.0), math.Vec3.new(0.05, half, 2.0)))
+        p.admit_chunk(east, move wall)
+        nav.admit_tile(bake_chunk_nav_tile_in_partition(edge.chunk, p, nav.profile)?)
+        assert nav.locate(edge.add_offset(math.Vec3.X.scale(-1.0), 4.0)).is_some()
+        assert nav.locate(edge).is_none()
+    }
+}
+
+test "a wall change refreshes incoming portals on a perpendicular border" {
+    let nav = NavMeshWorld.new(4.0, NavAgentProfile {})
+    defer nav.release()
+    let start = mycelium.api.WorldPos3d { chunk: mycelium.schema.ChunkCoord.new(0, 0, -1), local: math.Vec3.new(3.75, 0.5, 3.75) }
+    let goal = mycelium.api.WorldPos3d { local: math.Vec3.new(1.75, 0.5, 1.75) }
+    let east = mycelium.schema.ChunkCoord.new(1, 0, 0)
+    let wall = ChunkPhysicsData.new(east)
+    let _ = wall.static_primitives.insert(test_box(1, math.Vec3.new(0.05, 1.5, 2.0), math.Vec3.new(0.05, 1.0, 2.0)))
+    let ledge = ChunkPhysicsData.new(start.chunk)
+    let _ = ledge.static_primitives.insert(test_box(1, math.Vec3.new(3.75, 0.25, 3.75), math.Vec3.splat(0.25)))
+    nav.admit_tile(bake_chunk_nav_tile(goal.chunk, 4.0, test_floor(goal.chunk, 4.0), nav.profile)?)
+    nav.admit_tile(bake_chunk_nav_tile(east, 4.0, wall, nav.profile)?)
+    nav.admit_tile(bake_chunk_nav_tile(start.chunk, 4.0, ledge, nav.profile)?)
+    let s = NavSearchScratch.new(nav)
+    assert !nav.is_reachable(start, goal, mut s)
+    nav.evict_tile(east)
+    assert nav.is_reachable(start, goal, mut s)
+    nav.admit_tile(bake_chunk_nav_tile(east, 4.0, wall, nav.profile)?)
+    assert !nav.is_reachable(start, goal, mut s)
+    nav.admit_tile(bake_chunk_nav_tile(east, 4.0, test_floor(east, 4.0), nav.profile)?)
+    assert nav.is_reachable(start, goal, mut s)
 }

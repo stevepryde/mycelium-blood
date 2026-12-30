@@ -118,9 +118,8 @@ fn NavMeshWorld.route(w: NavMeshWorld, start: u64, goal: u64, mut s: NavSearchSc
         let cost = s.nodes[node].cost + 1
         w.with_tile(tile,{ t =>
             for edge in t.portals {
-                if w.cluster(tile * w.area() + edge.cell) != node { continue }
-                let .Some(next) = t.neighbors[edge.side] else { continue }
-                if !w.connected(tile, edge.cell, next, edge.adjacent) { continue }
+                if !edge.linked || t.cells[edge.cell].region_id != node % w.area() + 1 { continue }
+                let .Some(next) = t.destination(edge) else { continue }
                 let j = w.cluster(next * w.area() + edge.adjacent)
                 s.offer(w, j, node, cost, w.estimate(j, target, true))
             }
@@ -128,7 +127,7 @@ fn NavMeshWorld.route(w: NavMeshWorld, start: u64, goal: u64, mut s: NavSearchSc
     }
     false
 }
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn NavMeshWorld.is_reachable(w: NavMeshWorld, a: mycelium.api.WorldPos3d, b: mycelium.api.WorldPos3d, mut scratch: NavSearchScratch) -> bool {
     let .Some(start) = w.locate(a) else { return false }
     let .Some(goal) = w.locate(b) else { return false }
@@ -151,8 +150,10 @@ fn NavMeshWorld.refine(w: NavMeshWorld, start: u64, goal: u64, mut s: NavSearchS
         }
         let cost = s.nodes[node].cost + 1
         for side in 0..4 {
-            let .Some(j) = w.step(node, side) else { continue }
-            if s.nodes[w.cluster(j)].corridor == corridor {
+            let (neighbors, n) = w.steps(node, side)
+            for k in 0..n {
+                let j = neighbors[k]
+                if s.nodes[w.cluster(j)].corridor != corridor { continue }
                 // Prefer a clear center over hugging the blocked-cell halo.
                 // Keep tight passages available to the unsmoothed path.
                 let penalty = if w.clear_segment(j, w.position(j), math.Vec3.ZERO) { 0u64 } else { 1u64 }
@@ -185,7 +186,7 @@ fn NavMeshWorld.clear_segment(w: NavMeshWorld, node: u64, from: mycelium.api.Wor
         for x in -reach..=reach {
             if x == 0 && z == 0 { continue }
             let pos = center.add_offset(math.Vec3.new(x.to_f32() * pitch, 0.0, z.to_f32() * pitch), w.chunk_size)
-            if !w.indices.contains(pos.chunk) || w.locate(pos).is_some() { continue }
+            if w.steppable_at(pos) { continue }
             let origin = pos.delta_to(from, w.chunk_size)
             let span = RayInterval {}
             if span.clip(math.Vec3.X, extent, origin, delta) && span.clip(math.Vec3.X.scale(-1.0), extent, origin, delta) &&
@@ -194,8 +195,33 @@ fn NavMeshWorld.clear_segment(w: NavMeshWorld, node: u64, from: mycelium.api.Wor
     }
     true
 }
-// Supercover line traversal. At a corner both cardinal routes must
-// be open. Retain changes in elevation so smoothing cannot skip stairs.
+// The two baked endpoints fix the slope along the chord. Each visited
+// cell narrows the interval of possible slopes perpendicular to it.
+@derive(Copy)
+struct ChordPlane { cx: f64, cy: f64, cz: f64, h_sq: f64, h: f64, lo: f64, hi: f64 }
+fn ChordPlane.new(chord: math.Vec3, step_height: f32, pitch: f32) -> ChordPlane {
+    let cx = chord.x.to_f64()
+    let cz = chord.z.to_f64()
+    let h_sq = cx * cx + cz * cz
+    let slope = 1.4142135623730951 * (step_height.to_f64() / pitch.to_f64()) + 1.0e-4
+    ChordPlane { cx, cy: chord.y.to_f64(), cz, h_sq, h: std.f64.sqrt(h_sq), lo: -slope, hi: slope }
+}
+fn ChordPlane.admit(mut p: ChordPlane, rel: math.Vec3) -> bool {
+    let eps = 0.02f64
+    if p.h_sq <= 1.0e-12 { return rel.y.to_f64().abs() <= eps }
+    let rx = rel.x.to_f64()
+    let rz = rel.z.to_f64()
+    let t = (rx * p.cx + rz * p.cz) / p.h_sq
+    let r = rel.y.to_f64() - t * p.cy
+    let d = (-rx * p.cz + rz * p.cx) / p.h
+    if d.abs() <= 1.0e-6 { return r.abs() <= eps }
+    let signed = if d > 0.0 { r } else { -r }
+    p.lo = std.f64.max(p.lo, (signed - eps) / d.abs())
+    p.hi = std.f64.min(p.hi, (signed + eps) / d.abs())
+    p.lo <= p.hi
+}
+// Supercover traversal uses the caller's XZ, while coplanarity uses only
+// baked centers. At corners both routes must reach the same surface.
 fn NavMeshWorld.visible(w: NavMeshWorld, a: u64, b: u64, from: mycelium.api.WorldPos3d, to: mycelium.api.WorldPos3d) -> bool {
     let (dx, dz) = w.grid_delta(a, b, false)
     let sx = if dx > 0 { 1u64 } else { 0u64 }
@@ -205,59 +231,71 @@ fn NavMeshWorld.visible(w: NavMeshWorld, a: u64, b: u64, from: mycelium.api.Worl
     let x = 0i64
     let z = 0i64
     let i = a
-    let origin = w.position(a).local
-    let height = origin.y
-    let half = w.with_tile(a / w.area(),{ t => t.pitch() }).to_f64() * 0.5
+    let origin = w.position(a)
+    let pitch = w.with_tile(a / w.area(), { t => t.pitch() })
+    let plane = ChordPlane.new(origin.delta_to(w.position(b), w.chunk_size), w.profile.step_height, pitch)
+    let half = pitch.to_f64() * 0.5
     let segment = from.delta_to(to, w.chunk_size)
     let delta = segment.abs()
     if !w.clear_segment(i, from, segment) { return false }
-    let offset = from.local.sub(origin)
+    let offset = origin.delta_to(from, w.chunk_size)
     let first_x = half + if dx > 0 { -offset.x.to_f64() } else { offset.x.to_f64() }
     let first_z = half + if dz > 0 { -offset.z.to_f64() } else { offset.z.to_f64() }
     while x < nx || z < nz {
         let tx = if x == nx { std.f64.MAX } else { (first_x + x.to_f64() * 2.0 * half) * delta.z.to_f64() }
         let tz = if z == nz { std.f64.MAX } else { (first_z + z.to_f64() * 2.0 * half) * delta.x.to_f64() }
         if tx == tz {
-            let .Some(other) = w.step(i, sz) else { return false }
-            if w.step(other, sx).is_none() || w.position(other).local.y != height { return false }
-        }
-        if tx <= tz {
-            let .Some(next) = w.step(i, sx) else { return false }
-            if w.position(next).local.y != height { return false }
+            let .Some(first) = w.unique_step(i, sx) else { return false }
+            let .Some(other) = w.unique_step(i, sz) else { return false }
+            let .Some(diag) = w.unique_step(first, sz) else { return false }
+            if w.unique_step(other, sx) != .Some(diag) { return false }
+            for node in [first, other, diag] {
+                if !plane.admit(origin.delta_to(w.position(node), w.chunk_size)) || !w.clear_segment(node, from, segment) { return false }
+            }
+            i = diag
+            x += 1
+            z += 1
+        } else if tx < tz {
+            let .Some(next) = w.unique_step(i, sx) else { return false }
+            if !plane.admit(origin.delta_to(w.position(next), w.chunk_size)) || !w.clear_segment(next, from, segment) { return false }
             i = next
             x += 1
-        }
-        if tz <= tx {
-            let .Some(next) = w.step(i, sz) else { return false }
-            if w.position(next).local.y != height { return false }
+        } else {
+            let .Some(next) = w.unique_step(i, sz) else { return false }
+            if !plane.admit(origin.delta_to(w.position(next), w.chunk_size)) || !w.clear_segment(next, from, segment) { return false }
             i = next
             z += 1
         }
-        if !w.clear_segment(i, from, segment) { return false }
     }
     i == b
 }
 /// Returns zero for no route or insufficient output space. Scratch must
 /// have been sized for the current resident high-water mark.
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn NavMeshWorld.find_path(w: NavMeshWorld, start: mycelium.api.WorldPos3d, goal: mycelium.api.WorldPos3d, mut scratch: NavSearchScratch, mut out: [mycelium.api.WorldPos3d], partial: bool = false) -> u64 {
-    let .Some(a) = w.locate(start) else { return 0 }
-    let .Some(b) = w.locate(goal) else { return 0 }
+    let start_norm = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(start.chunk, start.local, w.chunk_size)
+    let goal_norm = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(goal.chunk, goal.local, w.chunk_size)
+    let .Some(a) = w.surface_at(start_norm, w.profile.height) else { return 0 }
+    let .Some(b) = w.surface_at(goal_norm, w.profile.height) else { return 0 }
     if !w.route(a, b, mut scratch) || !w.refine(a, b, mut scratch) { return 0 }
     let i = scratch.raw.len() - 1
     let count = 0u64
     loop {
         if count == out.len() { return if partial { count } else { 0 } }
         let pos = w.position(scratch.raw[i])
-        if count == 0 { pos.local.x = start.local.x; pos.local.z = start.local.z }
-        if i == 0 { pos.local.x = goal.local.x; pos.local.z = goal.local.z }
+        if count == 0 || i == 0 {
+            let endpoint = if i == 0 { goal_norm } else { start_norm }
+            let local = endpoint.relative_to(pos.chunk, w.chunk_size)
+            pos.local.x = local.x
+            pos.local.z = local.z
+        }
         out[count] = pos
         count += 1
         if i == 0 { break }
         let next = i - 1
         while next > 0 {
             let candidate = scratch.raw[next - 1]
-            let end = if next == 1 { goal } else { w.position(candidate) }
+            let end = if next == 1 { goal_norm } else { w.position(candidate) }
             if !w.visible(scratch.raw[i], candidate, pos, end) { break }
             next -= 1
         }

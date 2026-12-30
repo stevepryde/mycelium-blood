@@ -17,10 +17,11 @@ fn border_geometry(data: ChunkPhysicsData, size: f32, profile: NavAgentProfile) 
     }?
     border
 }
-fn NavTile.set_border(mut t: NavTile, side: u64, geometry: [sgl.physics.Collider<math.Vec3>]) -> bool {
+fn NavTile.set_border(mut t: NavTile, side: u64, geometry: [sgl.physics.Collider<math.Vec3>], dy: i8) -> bool {
     let .Some(chunk) = cardinal(t.chunk, side) else { return false }
     let offset = mycelium.api.WorldPos3d { chunk }.relative_to(t.chunk, t.size)
-    let bit = 1u32 << side.to_u32()
+    offset.y = dy.to_f32() * t.size
+    let bit = 1u32 << (side * 3 + (dy + 1).to_u64()).to_u32()
     let changed = false
     let pitch = t.pitch()
     let overhang = 0.0f32
@@ -72,40 +73,52 @@ fn NavTile.set_border(mut t: NavTile, side: u64, geometry: [sgl.physics.Collider
     }
     changed
 }
-fn NavTile.has_content(t: NavTile) -> bool {
+pub fn NavTile.has_content(t: NavTile) -> bool {
     !t.border.is_empty() || t.cells.any({ c => c.surface })
 }
 pub fn bake_chunk_nav_tile_in_partition(chunk: mycelium.schema.ChunkCoord, physics: PhysicsPartition, profile: NavAgentProfile) -> NavTile fails { sgl.physics.Unanswered } {
-    let below: Option<u64> = if chunk.y > std.i32.MIN {
-        physics.residents.lookup(mycelium.schema.ChunkCoord.new(chunk.x, chunk.y - 1, chunk.z))
-    } else { .None }
+    let below: Option<u64> = if nav_layer(chunk, -1) is .Some(c) { physics.residents.lookup(c) } else { .None }
+    let above: Option<u64> = if nav_layer(chunk, 1) is .Some(c) { physics.residents.lookup(c) } else { .None }
     let resident = physics.residents.lookup(chunk)
-    if resident.is_none() && below.is_none() { fail sgl.physics.Unanswered {} }
-    // A floor ending at y=0 has its centre in the chunk below. Include
-    // its top face with this tile's obstacles and clearance geometry.
+    if resident.is_none() && below.is_none() && above.is_none() { fail sgl.physics.Unanswered {} }
     let size = physics.chunk_size
-    let t = if below is .Some(j) {
+    let t = if below.is_some() || above.is_some() {
         let merged = if resident is .Some(i) { physics.chunks[i].read({ d => d.clone() }) } else { ChunkPhysicsData.new(chunk) }
-        let lo = math.Vec3.new(0.0, size, 0.0)
-        let hi = math.Vec3.new(size, size*2.0, size)
+        let margin = std.f32.max(profile.radius, profile.cell_size)
         let id = std.u64.MAX
-        let result = physics.chunks[j].read({ d => try visit_static(d, lo, hi, math.Vec3.ZERO) { c =>
-            if c.position.y + c.shape.half_extents().y < size { return }
-            while merged.static_primitives.get(id).is_some() { id -= 1 }
-            let _ = merged.static_primitives.insert(sgl.physics.Collider { id, position:c.position.sub(lo), ..c })
-        } })
-        if result.is_err() { fail sgl.physics.Unanswered {} }
+        // Clip in the source layer, then translate only Y. Each triangle needs
+        // its own collider ID even when faces share an authored material ID.
+        for dy in [-1i8, 1i8] {
+            let source = if dy < 0 { below } else { above }
+            let .Some(j) = source else { continue }
+            let seam = if dy < 0 { size } else { 0.0 }
+            let lo = math.Vec3.new(-margin, seam - profile.step_height, -margin)
+            let hi = math.Vec3.new(size + margin, seam + profile.height, size + margin)
+            let offset = math.Vec3.Y.scale(dy.to_f32() * size)
+            let result = physics.chunks[j].read({ d => try visit_static(d, lo, hi, math.Vec3.ZERO) { c =>
+                if !solid_floor(c) { return }
+                let h = c.shape.half_extents()
+                if c.position.y + h.y < lo.y || c.position.y - h.y > hi.y { return }
+                while merged.static_primitives.get(id).is_some() { id -= 1 }
+                let _ = merged.static_primitives.insert(sgl.physics.Collider { id, position:c.position.add(offset), ..c })
+                id -= 1
+            } })
+            if result.is_err() { fail sgl.physics.Unanswered {} }
+        }
         bake_chunk_nav_tile(chunk, size, merged, profile)?
     } else if resident is .Some(i) {
         let .Ok(tile) = physics.chunks[i].read({ d => try bake_chunk_nav_tile(chunk, size, d, profile) }) else { fail sgl.physics.Unanswered {} }
         move tile
     } else { fail sgl.physics.Unanswered {} }
     let changed = false
-    for side in 0..4 {
-        let .Some(c) = cardinal(chunk, side) else { continue }
-        let .Some(j) = physics.residents.lookup(c) else { continue }
-        let .Ok(border) = physics.chunks[j].read({ d => try border_geometry(d, physics.chunk_size, profile) }) else { fail sgl.physics.Unanswered {} }
-        if t.set_border(side, border) { changed = true }
+    for dy in [-1i8, 0i8, 1i8] {
+        let .Some(layer) = nav_layer(chunk, dy) else { continue }
+        for side in 0..4 {
+            let .Some(c) = cardinal(layer, side) else { continue }
+            let .Some(j) = physics.residents.lookup(c) else { continue }
+            let .Ok(border) = physics.chunks[j].read({ d => try border_geometry(d, size, profile) }) else { fail sgl.physics.Unanswered {} }
+            if t.set_border(side, border, dy) { changed = true }
+        }
     }
     if changed { t.regions() }
     t

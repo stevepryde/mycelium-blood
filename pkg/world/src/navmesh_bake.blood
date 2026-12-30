@@ -17,13 +17,14 @@ struct NavCell {
     height: f32 = 0.0, surface: bool = false, cuts: u32 = 0, border: u32 = 0, region_id: u64 = 0,
 }
 @derive(Copy)
-pub struct NavPortal { pub cell: u64, pub side: u64, pub adjacent: u64, pub linked: bool = false }
+pub struct NavPortal { pub cell: u64, pub side: u64, pub adjacent: u64, pub dy: i8 = 0, pub border: bool = true, pub linked: bool = false }
 pub struct NavTile {
     pub chunk: mycelium.schema.ChunkCoord, pub profile: NavAgentProfile, pub size: f32, pub width: u64,
     pub portals: Vec<NavPortal> = [],
     priv cells: Vec<NavCell> = [], priv queue: Vec<u64> = [],
     priv border: Vec<sgl.physics.Collider<math.Vec3>> = [],
-    priv neighbors: [Option<u64>; 4] = [.None; 4],
+    priv neighbors: [[Option<u64>; 3]; 4] = [[.None; 3]; 4],
+    priv vertical: [Option<u64>; 2] = [.None; 2],
 }
 fn NavTile.pitch(t: NavTile) -> f32 { t.size / t.width.to_f32() }
 fn NavTile.center(t: NavTile, i: u64) -> mycelium.api.WorldPos3d {
@@ -54,11 +55,14 @@ fn NavTile.regions(mut t: NavTile) {
         while t.queue.try_pop() is .Some(i) {
             for side in 0..4 {
                 let (j, border) = cell_step(i, side, t.width)
-                if border {
-                    t.portals.push(NavPortal { cell: i, side, adjacent: j })
-                    continue
+                if border { t.portals.push(NavPortal { cell: i, side, adjacent: j }) }
+                if t.cells[i].height + t.profile.step_height >= t.size {
+                    t.portals.push(NavPortal { cell: i, side, adjacent: j, dy: 1, border })
                 }
-                if !t.cells[j].open() || t.cells[j].region_id != 0 { continue }
+                if t.cells[i].height < t.profile.step_height {
+                    t.portals.push(NavPortal { cell: i, side, adjacent: j, dy: -1, border })
+                }
+                if border || !t.cells[j].open() || t.cells[j].region_id != 0 { continue }
                 if (t.cells[i].height - t.cells[j].height).abs() > t.profile.step_height { continue }
                 t.cells[j].region_id = start + 1
                 t.queue.push(j)
@@ -88,13 +92,15 @@ fn sample_column(mut spans: Vec<SolidSpan>, data: ChunkPhysicsData, x: f32, z: f
             let up = math.Vec3.Y.scale(y - foot.y + 1.0)
             if single_cast(.Box(math.Vec3.ZERO), foot, up, [c]) is .Some(back) { bottom = foot.y + up.y * back.t }
         }
-        spans.push(SolidSpan { bottom, top: y, walkable: h.normal.y >= slope && y < size })
+        spans.push(SolidSpan { bottom, top: y, walkable: h.normal.y >= slope && y >= 0.0 && y < size })
     }?
     if spans.is_empty() { return NavCell {} }
     spans.sort_by { a, b => a.bottom.cmp(b.bottom) }
     let cell = NavCell { surface: spans[0].walkable, height: spans[0].top }
     for span in spans {
-        if span.bottom > cell.height + 0.0001 { break }
+        // A separate floor below this layer cannot own its column. Stop
+        // at the first gap only after the support reaches this chunk.
+        if cell.height >= 0.0 && span.bottom > cell.height + 0.0001 { break }
         if span.top > cell.height || (span.top == cell.height && span.walkable) {
             cell = NavCell { surface: span.walkable, height: span.top }
         }
