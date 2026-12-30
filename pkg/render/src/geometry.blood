@@ -5,7 +5,7 @@ fn rgb(v:math.Vec3) -> [f32;3] { [v.x,v.y,v.z] }
 fn rgba(v:math.Vec4) -> [f32;4] { [v.x,v.y,v.z,v.w] }
 
 fn mesh_cost(m:mycelium.api.ChunkVisualMesh) -> u64 {
-    m.positions.len()*std.mem.size_of<sgl.r3d.Vertex>() + m.indices.len()*4
+    m.positions.len()*std.mem.size_of<sgl.r3d.asset.Vertex>() + m.indices.len()*4
 }
 fn part(m:mycelium.api.ChunkVisualMesh,material:sgl.r3d.MaterialId,scale:math.Vec2) -> sgl.r3d.ModelMesh fails { sgl.r3d.SceneError } {
     let n = m.positions.len()
@@ -13,10 +13,10 @@ fn part(m:mycelium.api.ChunkVisualMesh,material:sgl.r3d.MaterialId,scale:math.Ve
     for len in [m.normals.len(),m.uvs.len(),m.tangents.len(),m.colors.len()] {
         if len != 0 && len != n { fail .InvalidFrame }
     }
-    let vertices = Vec.new<sgl.r3d.Vertex>()
+    let vertices = Vec.new<sgl.r3d.asset.Vertex>()
     vertices.reserve(n)
     for i in 0..n {
-        let v = sgl.r3d.Vertex {position:rgb(m.positions[i]),normal:[0.0,1.0,0.0],tangent:[1.0,0.0,0.0,1.0],
+        let v = sgl.r3d.asset.Vertex {position:rgb(m.positions[i]),normal:[0.0,1.0,0.0],tangent:[1.0,0.0,0.0,1.0],
             uv:[0.0;2],uv1:[0.0;2],color:[1.0;4]}
         if !m.normals.is_empty() { v.normal = rgb(m.normals[i]) }
         if !m.uvs.is_empty() { let uv = m.uvs[i].mul(scale); v.uv = [uv.x,uv.y] }
@@ -24,10 +24,11 @@ fn part(m:mycelium.api.ChunkVisualMesh,material:sgl.r3d.MaterialId,scale:math.Ve
         if !m.colors.is_empty() { for j in 0..4 { v.color[j] = m.colors[i][j].to_f32()/255.0 } }
         vertices.push(move v)
     }
-    sgl.r3d.ModelMesh {vertices:move vertices,indices:m.indices.clone(),material,deformation:sgl.r3d.MeshDeformation.default()}
+    sgl.r3d.ModelMesh {vertices:move vertices,indices:m.indices.clone(),material,deformation:sgl.r3d.asset.MeshDeformation.default()}
 }
 fn upload_parts(mut s:sgl.r3d.Scene,mut kits:Kits,assets:mycelium.render.AssetSource,parts:[mycelium.api.ChunkVisualMesh],
-    program:Option<sgl.r3d.ShaderId>,meta:Metadata,unique:bool) -> sgl.r3d.AssetIds needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    program:Option<sgl.r3d.ShaderId>,meta:Metadata,unique:bool)
+    -> (sgl.r3d.AssetIds,bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let meshes = Vec.new<sgl.r3d.ModelMesh>()
     let materials = Vec.new<sgl.r3d.MaterialId>()
     errdefer { for i in 0..materials.len() { let _ = try kits.release_material(mut s,materials[i]) } }
@@ -38,10 +39,11 @@ fn upload_parts(mut s:sgl.r3d.Scene,mut kits:Kits,assets:mycelium.render.AssetSo
         meshes.push(part(m,id,uv)?)
         ray = ray || m.ray_displacement
     }
+    let eligible = ray || ray_eligible(s,meshes,meta)?
     let prepared = sgl.r3d.PreparedModel.new(move meshes)?
-    let model = if ray || ray_eligible(s,prepared,meta)? { s.add_model(sgl.r3d.PreparedModel.with_ray_displacement(move prepared)?)? }
+    let model = if eligible { s.add_model(sgl.r3d.PreparedModel.with_ray_displacement(move prepared)?)? }
         else { s.add_model(move prepared)? }
-    sgl.r3d.AssetIds {model,materials:move materials,instanced:[]}
+    (sgl.r3d.AssetIds {model,materials:move materials,instanced:[]},eligible)
 }
 fn retire(mut s:sgl.r3d.Scene,mut kits:Kits, ids:sgl.r3d.AssetIds) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     for id in ids.instanced { s.remove_model(id)? }
@@ -71,6 +73,7 @@ fn MeshKey.origin(k:MeshKey) -> MeshOrigin { MeshOrigin {chunk:k.chunk,lineage:k
 struct Resident {
     key:MeshKey, row:u64 = 0, instance:sgl.r3d.InstanceId, ids:sgl.r3d.AssetIds, keep:bool = false,
     next:Option<u64> = .None, replacement:Option<u64> = .None,
+    bounds:[math.Vec3;2] = [math.Vec3.ZERO;2], vertex_count:u32 = 0,
 }
 fn Resident.retire_chunk(c:Resident,mut scene:sgl.r3d.Scene,mut table:Sources,mut kits:Kits)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -109,13 +112,15 @@ fn UploadBudget.admits(b:UploadBudget,used:u64,cost:u64) -> bool {
 }
 fn upload_chunk(mut scene:sgl.r3d.Scene,mut kits:Kits,assets:mycelium.render.AssetSource,parts:[mycelium.api.ChunkVisualMesh], origin:mycelium.schema.ChunkCoord, size:f32) -> Resident needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let m = parts[0]
-    let ids = upload_parts(mut scene,mut kits,assets,parts,.None,Metadata {},false)?
+    let (ids,_) = upload_parts(mut scene,mut kits,assets,parts,.None,Metadata {},false)?
     errdefer { let _ = try retire(mut scene,mut kits,ids) }
     let state = sgl.r3d.InstanceState.new(ids.model)
     let pos = mycelium.api.WorldPos3d {chunk:m.chunk}
     state.pose = math.Mat4.from_translation(pos.relative_to(origin,size))
     let instance = scene.add_instance(state,.Static)?
-    Resident {key:MeshKey.of(m),instance,ids:move ids}
+    let n = 0u32
+    for part in parts { n += part.positions.len().to_u32() }
+    Resident {key:MeshKey.of(m),instance,ids:move ids,bounds:parts_bounds(parts),vertex_count:n}
 }
 /// Submit positions for the exact resident generation that produced them.
 pub fn RenderBridge.chunk_ray_positions(mut b:RenderBridge,m:mycelium.api.ChunkVisualMesh,points:Option<[[f32;3]]>) fails { sgl.r3d.SceneError } {

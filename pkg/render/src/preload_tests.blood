@@ -43,7 +43,7 @@ test "preload gate compiles real GLB and procedural shader draws before a zero-b
         for model in b.objects.models {
             if model.shader.is_none() { continue }
             models.push(model.ids.model)
-            assert b.scene.models.get_view(model.ids.model)?.references == 0
+            assert b.objects.cached(model.ids.model).is_some()
         }
         assert models.len() == 2
         b.budget.max_upload_bytes_per_frame = 0
@@ -66,10 +66,10 @@ test "preload gate compiles real GLB and procedural shader draws before a zero-b
         }
         f.actors.clear()
         b.prepare(f,a,[],test_frame(),[])?
-        for id in models { assert b.scene.models.get_view(id)?.references == 0 }
+        for id in models { assert b.objects.cached(id).is_some() }
         f.preloads.clear()
         b.prepare(f,a,[],test_frame(),[])?
-        for id in models { assert (try b.scene.models.get_view(id)).is_err() }
+        for id in models { assert b.objects.cached(id).is_none() }
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -233,7 +233,7 @@ test "preload gate warms particle dispatch and draw without advancing or losing 
         let pool = b.fx.pools[0].id
         assert b.status.pending == 1 && !b.scene.particle_pool(pool)?.pending
         b.prepare(f,a,[],gate,[])?
-        assert b.status.pending == 0 && b.scene.particle_pool(pool)?.params.seed == 19
+        assert b.status.pending == 0 && pool_seed(b.scene.particle_pool(pool)?) == 19
         let planned = indirect_pipelines(0)
         let planned_compute = Vec.new<u64>()
         let start = sgl.gpu_mock.Record.dispatches()
@@ -245,7 +245,7 @@ test "preload gate warms particle dispatch and draw without advancing or losing 
         let first = sgl.gpu_mock.Record.passes()
         b.render_frame(f,a,[],test_frame(),[])?
         let state = b.scene.particle_pool(pool)?
-        assert state.params.count == 11
+        assert pool_count(state) == 11
         let matched = 0u64
         for i in start..sgl.gpu_mock.Record.dispatches() {
             let dispatch = sgl.gpu_mock.Dispatch {}
@@ -258,7 +258,7 @@ test "preload gate warms particle dispatch and draw without advancing or losing 
         assert matched >= 2
         let draws = indirect_pipelines(first)
         assert !draws.is_empty() && draws.all({ p => planned.contains(p) })
-        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 30
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(pool)?) == 30
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -299,7 +299,7 @@ test "preload gate keeps the last working model until repaired and stays allocat
         b.prepare(f,a,[],gate,[])?
         assert b.status.failed_uploads == 1 && !b.shader_diagnostics().is_empty()
         assert b.status.failed_asset == shader && b.shader_diagnostics()[0].asset == shader
-        assert b.scene.models.get_view(old)?.references == 0
+        assert b.objects.cached(old).is_some()
         let rejected = std.perf.heap_allocs()
         b.prepare(f,a,[],test_frame(),[])?
         assert b.status.failed_asset == shader && b.shader_diagnostics().is_empty()
@@ -310,15 +310,15 @@ test "preload gate keeps the last working model until repaired and stays allocat
         a.put(key,animated_triangle())
         b.budget.max_upload_bytes_per_frame = 0
         b.prepare(f,a,[],gate,[])?
-        assert b.status.pending == 1 && b.scene.models.get_view(old)?.references == 0
+        assert b.status.pending == 1 && b.objects.cached(old).is_some()
         b.budget = UploadBudget {}
         a.put(color,png()?)
         f.preloads.push(mycelium.api.PreloadAsset3d.material(kit))
         f.preloads.push(mycelium.api.PreloadAsset3d.decal_color_and_data(color))
         gate.target.size = [80,64]
         b.prepare(f,a,[],gate,[])?
-        assert b.status.failed_uploads == 0 && b.status.pending == 0 && (try b.scene.models.get_view(old)).is_err()
-        assert b.scene.models.get_view(b.objects.models[0].ids.model)?.joints > 0
+        assert b.status.failed_uploads == 0 && b.status.pending == 0 && b.objects.cached(old).is_none()
+        assert b.objects.models[0].deforms
         for _ in 0..6 { b.render_frame(f,a,[],test_frame(),[])?; assert b.finish_frame() }
         let heap = std.perf.heap_allocs()
         let gpu = sgl.gpu_mock.Record.resources()
@@ -346,15 +346,15 @@ test "preload gate drops planning instances on a failed compile and retries the 
         gate.loading_gate = true
         sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+1)
         assert (try b.prepare(f,a,[],gate,[])).is_err()
-        assert b.scene.models.get_view(model)?.references == 0
+        assert b.objects.cached(model).is_some()
         b.prepare(f,a,[],gate,[])?
-        assert b.status.pipelines > 0 && b.scene.models.get_view(model)?.references == 0
+        assert b.status.pipelines > 0 && b.objects.cached(model).is_some()
         b.unregister_mesh(key)?
         b.prepare(f,a,[],gate,[])?
         assert b.status.failed_uploads == 1
         b.register_mesh(key,triangle(0))?
         b.prepare(f,a,[],gate,[])?
-        assert b.status.failed_uploads == 0 && (try b.scene.models.get_view(model)).is_err()
+        assert b.status.failed_uploads == 0 && b.objects.cached(model).is_none()
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }

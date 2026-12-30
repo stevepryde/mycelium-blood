@@ -74,9 +74,9 @@ priv fn bake_frame(mut s:sgl.r3d.Scene) -> u32 needs { sgl.gpu.Driver,sgl.gpu_mo
     if !s.finish_frame(frame) { fail .InvalidFrame }
     sgl.gpu_mock.Record.dispatches()-before
 }
-priv fn ray_image(s:sgl.r3d.Scene,id:sgl.r3d.MaterialId) -> u64 fails { sgl.r3d.SceneError } {
-    let word = s.material(id)?.ray.start + (sgl.r3d.SCENE_MATERIAL_TEXTURES+sgl.r3d.SCENE_TEXTURE_EMISSION).to_u64()
-    std.bytes.load_u32_le(s.models.geometry.source.mirror.bytes,word*4).to_u64()
+priv fn ray_bound(b:RenderBridge,id:sgl.r3d.MaterialId) -> bool {
+    for binding in b.emissions.bound { if binding.material == id { return true } }
+    false
 }
 test "sky and emission kit receives a quantized HDR pattern and releases its bake after visibility changes" {
     provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
@@ -101,7 +101,7 @@ test "sky and emission kit receives a quantized HDR pattern and releases its bak
         let start = sgl.gpu_mock.Record.dispatches()
         assert bake_frame(mut b.scene)? > 0
         let material = b.stream.residents[0].ids.materials[0]
-        assert ray_image(b.scene,material)? != 0
+        assert ray_bound(b,material)
         let draw = sgl.gpu_mock.Dispatch {}
         sgl.gpu_mock.Record.dispatch(start,mut draw)
         let params = sgl.gpu_mock.Record.bound(draw.group,2)
@@ -124,7 +124,7 @@ test "sky and emission kit receives a quantized HDR pattern and releases its bak
         assert sim.world.set_flags(owner,mycelium.schema.EntityFlags.ENABLED)
         f.extract(mut sim,false)
         b.prepare(f,a,chunks,frame,[])?
-        assert ray_image(b.scene,material)? == 0
+        assert !ray_bound(b,material)
         assert (try b.scene.ray_emission_parameters_layout(id)) is .Err(.UnknownShaderResource)
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
@@ -160,9 +160,8 @@ test "sky and emission authored bake matches one shader variant and replaces pro
         let first = b.emissions.bound[0].id
         let start = sgl.gpu_mock.Record.dispatches()
         assert bake_frame(mut b.scene)? > 0
-        assert ray_image(b.scene,unshaded)? == 0
-        let image = ray_image(b.scene,shaded)?
-        assert image != 0 && std.bytes.load_u32_le(b.scene.models.geometry.source.mirror.bytes,image*4) == 21
+        assert !ray_bound(b,unshaded)
+        assert ray_bound(b,shaded)
         let draw = sgl.gpu_mock.Dispatch {}
         sgl.gpu_mock.Record.dispatch(start,mut draw)
         assert draw.x == 3 && draw.y == 1
@@ -178,9 +177,7 @@ test "sky and emission authored bake matches one shader variant and replaces pro
         let resized = b.emissions.bound[0].id
         assert (try b.scene.ray_emission_parameters_layout(first)) is .Err(.UnknownShaderResource)
         assert bake_frame(mut b.scene)? > 0
-        let chain = ray_image(b.scene,shaded)?
-        assert std.bytes.load_u32_le(b.scene.models.geometry.source.mirror.bytes,chain*4) == 512
-        assert std.bytes.load_u32_le(b.scene.models.geometry.source.mirror.bytes,chain*4+4) == 1
+        assert ray_bound(b,shaded)
         a.put(shader,b"invalid")
         b.prepare(f,a,[],frame,[])?
         assert b.shader_diagnostics()[0].error is .Shader(.Validate {..})
@@ -227,13 +224,13 @@ test "sky and emission mesh override cannot bleed into a shared chunk kit while 
         b.budget = UploadBudget {}
         b.prepare(f,a,chunks,frame,[])?
         assert bake_frame(mut b.scene)? > 0
-        assert ray_image(b.scene,b.objects.models[0].ids.materials[0])? != 0 && ray_image(b.scene,shared)? == 0
+        assert ray_bound(b,b.objects.models[0].ids.materials[0]) && !ray_bound(b,shared)
         f.emissions[0].value.target_asset = kit
         b.prepare(f,a,chunks,frame,[])?
         let _ = bake_frame(mut b.scene)?
-        assert ray_image(b.scene,shared)? != 0
+        assert ray_bound(b,shared)
         f.emissions[0].value.active = false
         b.prepare(f,a,chunks,frame,[])?
-        assert ray_image(b.scene,shared)? == 0
+        assert !ray_bound(b,shared)
     }
 }

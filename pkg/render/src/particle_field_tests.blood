@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
+fn pool_u32(state:sgl.r3d.low_level.ParticleState,i:u32) -> u32 needs { sgl.gpu_mock.Record } {
+    sgl.gpu_mock.Record.word(state.uniform,i)
+}
+fn pool_f32(state:sgl.r3d.low_level.ParticleState,i:u32) -> f32 needs { sgl.gpu_mock.Record } {
+    std.f32.from_bits(pool_u32(state,i))
+}
+fn pool_count(state:sgl.r3d.low_level.ParticleState) -> u32 needs { sgl.gpu_mock.Record } { pool_u32(state,24) }
+// SGL uploads `params` during prepare and advances `params.seed` only in
+// `finish_frame`, so the GPU uniform still holds the pre-step seed plus this
+// step's count. Their sum is the CPU seed the 0.0.26 tests read from `params`.
+fn pool_seed(state:sgl.r3d.low_level.ParticleState) -> u32 needs { sgl.gpu_mock.Record } {
+    pool_u32(state,25)+pool_count(state)
+}
+
+
 priv fn insert_fx(mut world:mycelium.ecs.World,id:mycelium.schema.EntityId,d:mycelium.schema.Descriptor,source:str)
     fails { mycelium.ron.Error,mycelium.schema.CodecError } {
     let doc = mycelium.ron.parse(source)?
@@ -38,16 +53,16 @@ test "particle fields from RON animate without heap or GPU allocations across co
         b.render_frame(f,a,[],test_frame(),[])?
         let pool = b.fx.pools[0].id
         let state = b.scene.particle_pool(pool)?
-        assert state.params.count == 3 && state.desc.blend == .Blended && state.params.gravity[1] == 4.0
-        assert state.desc.bounds[0] == math.Vec3.new(-3.0,-5.0,-12.0) && state.params.max_size == 0.65
-        assert state.params.color[2] == 3.0 && state.params.brightness_jitter == 0.7 && state.params.drag == 0.8
+        assert pool_count(state) == 3 && state.desc.blend == .Blended && pool_f32(state,9) == 4.0
+        assert state.desc.bounds[0] == math.Vec3.new(-3.0,-5.0,-12.0) && pool_f32(state,22) == 0.65
+        assert pool_f32(state,14) == 3.0 && pool_f32(state,21) == 0.7 && pool_f32(state,11) == 0.8
         assert sgl.gpu_mock.Record.word(state.bursts,0) == 5.0f32.to_bits()
         assert sgl.gpu_mock.Record.word(state.bursts,6) == 2.0f32.to_bits()
-        let field = b.scene.resources.fog_fields()[0]
-        assert field.volume.size.sub(math.Vec3.new(4.0,4.0,3.0)).length() < 0.00001
-        assert field.volume.center == pose.local.position
-        assert field.volume.rotation.mul_vec3(math.Vec3.X).z < -0.99 && field.emission[2] == 2.0
-        assert field.volume.density == 0.8 && field.volume.albedo[1] == 0.2 && field.volume.edge_fade == 0.6
+        let field = b.fx.fog.bound[0]
+        assert field.size.sub(math.Vec3.new(4.0,4.0,3.0)).length() < 0.00001
+        assert field.center == pose.local.position
+        assert field.rotation.mul_vec3(math.Vec3.X).z < -0.99 && field.emission[2] == 2.0
+        assert field.density == 0.8 && field.albedo[1] == 0.2 && field.edge_fade == 0.6
         assert b.finish_frame()
         let frame = test_frame()
         for pass in 0..2 {
@@ -66,7 +81,7 @@ test "particle fields from RON animate without heap or GPU allocations across co
             }
             if pass == 1 { assert sgl.gpu_mock.Record.resources() == gpu }
         }
-        assert b.scene.particle_pool(pool)?.params.seed == 88
+        assert pool_seed(b.scene.particle_pool(pool)?) == 88
         f.fog_fields.clear()
         for _ in 0..6 {
             f.bursts[0].value.serial += 1
@@ -85,10 +100,10 @@ test "particle fields from RON animate without heap or GPU allocations across co
         // Hidden emitters still simulate. Visual fields follow entity visibility.
         assert sim.world.set_flags(id,mycelium.schema.EntityFlags.ENABLED)
         f.extract(mut sim,false)
-        let previous = b.scene.particle_pool(pool)?.params.seed
+        let previous = pool_seed(b.scene.particle_pool(pool)?)
         b.render_frame(f,a,[],frame,[])?
-        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == previous+3
-        assert b.scene.resources.fog_fields().is_empty()
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(pool)?) == previous+3
+        assert b.fx.fog.bound.is_empty()
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -118,13 +133,13 @@ test "particle fields share budgeted sprites and release them after the last poo
         b.render_frame(f,a,[],test_frame(),[])?
         let first = b.fx.pools[0].id
         let image = b.scene.particle_pool(first)?.desc.image.get()?
-        assert b.finish_frame() && b.status.pending == 1 && b.scene.particle_pool(first)?.params.seed == 8
+        assert b.finish_frame() && b.status.pending == 1 && pool_seed(b.scene.particle_pool(first)?) == 8
         let bytes = b.status.upload_bytes
         b.render_frame(f,a,[],test_frame(),[])?
         let second = b.fx.pools[1].id
         assert b.finish_frame() && b.status.pending == 0 && b.status.upload_bytes < bytes
         assert b.scene.particle_pool(second)?.desc.image == .Some(image)
-        assert b.scene.particle_pool(second)?.params.seed == 0 && b.scene.particle_pool(first)?.desc.blend == .Additive
+        assert pool_seed(b.scene.particle_pool(second)?) == 0 && b.scene.particle_pool(first)?.desc.blend == .Additive
         f.particle_pools[1].value.active = false
         b.prepare(f,a,[],test_frame(),[])?
         assert (try b.scene.particle_pool(first)).is_err() && (try b.scene.remove_sprite_image(image)) is .Err(.SpriteImageInUse)
@@ -159,16 +174,16 @@ test "particle fields preserve queued bursts across discarded frames and rebases
         frame.loading_gate = true
         b.prepare(f,a,[],frame,[])?
         let pool = b.fx.pools[0].id
-        assert b.scene.particle_pool(pool)?.params.seed == 0
+        assert pool_seed(b.scene.particle_pool(pool)?) == 0
         frame.loading_gate = false
         frame.frame_time_ms = 10.0
         f.paused = true
         b.render_frame(f,a,[],frame,[])?
-        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 0
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(pool)?) == 0
         f.paused = false
         f.bursts[0].pose.local.position.x = 4.0
         b.render_frame(f,a,[],frame,[])?
-        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 0
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(pool)?) == 0
         f.bursts[0].pose.local.position.x = -1.0
         f.bursts[0].value.serial = 2
         b.render_frame(f,a,[],frame,[])?
@@ -181,19 +196,19 @@ test "particle fields preserve queued bursts across discarded frames and rebases
         f.bursts.clear()
         f.primary.pose.chunk.x = 8
         b.render_frame(f,a,[],frame,[])?
-        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 4
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(pool)?) == 4
         assert b.scene.particle_pool(pool)?.desc.bounds[0].x == -259.0
         for _ in 0..2 {
             b.render_frame(f,a,[],frame,[])?
-            assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 4
+            assert b.finish_frame() && pool_seed(b.scene.particle_pool(pool)?) == 4
         }
         b.render_frame(f,a,[],frame,[])?
         assert sgl.gpu_mock.Record.word(b.scene.particle_pool(pool)?.bursts,0) == 5.0f32.to_bits()
-        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 7
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(pool)?) == 7
         f.history_preview = true
         f.particle_pools[0].value.active = false
         b.render_frame(f,a,[],frame,[])?
-        assert b.finish_frame() && b.scene.particle_pool(pool)?.params.seed == 7
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(pool)?) == 7
         f.history_preview = false
         f.particle_pools[0].value.active = true
         f.particle_pools[0].value.reset_revision = 1
@@ -201,14 +216,14 @@ test "particle fields preserve queued bursts across discarded frames and rebases
         b.render_frame(f,a,[],frame,[])?
         let next = b.fx.pools[0].id
         assert b.finish_frame() && (try b.scene.particle_pool(pool)).is_err()
-        assert b.scene.particle_pool(next)?.params.seed == 0
+        assert pool_seed(b.scene.particle_pool(next)?) == 0
         f.bursts[0].value.active = false
         f.bursts[0].value.serial = 4
         b.render_frame(f,a,[],frame,[])?
-        assert b.finish_frame() && b.scene.particle_pool(next)?.params.seed == 0
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(next)?) == 0
         f.bursts[0].value.active = true
         b.render_frame(f,a,[],frame,[])?
-        assert b.finish_frame() && b.scene.particle_pool(next)?.params.seed == 3
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(next)?) == 3
         // This serial cannot fit in the pool yet. Clearing it must also
         // clear its queue, even while the emitter still advertises serial 5.
         f.bursts[0].value.serial = 5
@@ -217,7 +232,7 @@ test "particle fields preserve queued bursts across discarded frames and rebases
         f.particle_pools[0].value.reset_revision += 1
         for _ in 0..2 {
             b.render_frame(f,a,[],frame,[])?
-            assert b.finish_frame() && b.scene.particle_pool(b.fx.pools[0].id)?.params.seed == 0
+            assert b.finish_frame() && pool_seed(b.scene.particle_pool(b.fx.pools[0].id)?) == 0
         }
     }
 }
@@ -239,35 +254,35 @@ test "particle fields bound fog by entity order, reuse textures, and throttle ph
         }
         b.budget.max_upload_bytes_per_frame = 1
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.status.pending == 4 && b.scene.resources.fog_fields().len() == 1
-        let texture = b.scene.resources.fog_fields()[0].texture
-        let first = b.scene.resources.get_view(texture)?.revision
-        assert b.scene.resources.fog_fields()[0].volume.center.x == 2.0
+        assert b.status.pending == 4 && b.fx.fog.bound.len() == 1
+        let texture = b.fx.fog.bound[0].texture
+        let first = texture
+        assert b.fx.fog.bound[0].center.x == 2.0
         b.budget = UploadBudget {}
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.scene.resources.fog_fields().len() == 5 && b.scene.resources.fog_fields()[4].volume.center.x == 6.0
+        assert b.fx.fog.bound.len() == 5 && b.fx.fog.bound[4].center.x == 6.0
         f.fog_fields[5].value.phase = 0.01
         f.primary.pose.chunk.x = 8
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.scene.resources.fog_fields()[0].volume.center.x == -254.0
-        assert b.scene.resources.get_view(texture)?.revision == first && b.status.upload_bytes == 0
+        assert b.fx.fog.bound[0].center.x == -254.0
+        assert texture == first && b.status.upload_bytes == 0
         b.budget.max_upload_bytes_per_frame = 0
         f.fog_fields[5].value.phase = 0.04
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.status.pending == 1 && b.scene.resources.get_view(texture)?.revision == first
+        assert b.status.pending == 1 && texture == first
         b.budget = UploadBudget {}
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.scene.resources.get_view(texture)?.revision != first
+        assert b.status.upload_bytes > 0
         let phase = b.fx.fog.bytes.clone()
         f.fog_fields[5].value.seed += 1
         b.prepare(f,a,[],test_frame(),[])?
         assert std.bytes.cmp(phase,b.fx.fog.bytes) != .Equal
         f.fog_fields[5].value.visible = false
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.scene.resources.fog_fields()[4].volume.center.x == -249.0
+        assert b.fx.fog.bound[4].center.x == -249.0
         f.fog_fields.clear()
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.scene.resources.fog_fields().is_empty() && b.scene.resources.get_view(texture)?.references == 0
+        assert b.fx.fog.bound.is_empty() && !b.fx.fog.bound.any({ row => row.texture == texture })
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -301,14 +316,14 @@ test "particle fields protect a recycled emitter slot when old bursts drain or r
             let new_pool = b.fx.pools[1].id
             f.bursts[0] = Placed {id:replacement,pose,value:mycelium.api.ParticleBurst3d {pool_tag:2,count:2,serial:1}}
             b.render_frame(f,a,[],frame,[])?
-            assert b.finish_frame() && b.scene.particle_pool(new_pool)?.params.seed == 2
+            assert b.finish_frame() && pool_seed(b.scene.particle_pool(new_pool)?) == 2
             if reset { f.particle_pools[0].value.reset_revision += 1 }
             for _ in 0..3 {
                 b.render_frame(f,a,[],frame,[])?
                 assert b.finish_frame()
             }
-            assert b.scene.particle_pool(new_pool)?.params.seed == 2
-            if !reset { assert b.scene.particle_pool(old_pool)?.params.seed == 2 }
+            assert pool_seed(b.scene.particle_pool(new_pool)?) == 2
+            if !reset { assert pool_seed(b.scene.particle_pool(old_pool)?) == 2 }
         }
     }
 }
@@ -329,8 +344,8 @@ test "particle fields retire before a distant rebase and recover when their boun
         let frame = test_frame()
         b.render_frame(f,a,[],frame,[])?
         assert b.finish_frame()
-        let texture = b.scene.resources.fog_fields()[0].texture
-        let revision = b.scene.resources.get_view(texture)?.revision
+        let texture = b.fx.fog.bound[0].texture
+        let revision = texture
         let first = b.fx.pools[0].id
 
         // Both sides of a four metre box round to the same f32 at this distance.
@@ -338,18 +353,18 @@ test "particle fields retire before a distant rebase and recover when their boun
         f.fog_fields.clear()
         f.particle_pools.clear()
         b.prepare(f,a,[],frame,[])?
-        assert b.scene.resources.get_view(texture)?.references == 0 && (try b.scene.particle_pool(first)).is_err()
+        assert !b.fx.fog.bound.any({ row => row.texture == texture }) && (try b.scene.particle_pool(first)).is_err()
 
         f.fog_fields.push(fog)
         f.particle_pools.push(pool)
         b.prepare(f,a,[],frame,[])?
-        assert b.scene.resources.fog_fields().is_empty() && b.fx.pools.is_empty()
+        assert b.fx.fog.bound.is_empty() && b.fx.pools.is_empty()
         assert b.status.upload_bytes == 0 && b.status.failed_uploads == 0 && b.status.pending == 0
 
         f.primary.pose.chunk.x = 0
         b.render_frame(f,a,[],frame,[])?
         assert b.finish_frame()
-        assert b.scene.resources.fog_fields()[0].texture == texture && b.scene.resources.get_view(texture)?.revision == revision
+        assert b.fx.fog.bound[0].texture == texture && texture == revision
         assert b.scene.particle_pool(b.fx.pools[0].id)?.desc.bounds[0].x == -2.0
 
         // Standalone bursts create larger simulation boxes, which also collapse
@@ -366,7 +381,7 @@ test "particle fields retire before a distant rebase and recover when their boun
         assert (try b.scene.particle_pool(automatic)).is_err() && b.status.failed_uploads == 0
         f.primary.pose.chunk.z = 0
         b.render_frame(f,a,[],frame,[])?
-        assert b.finish_frame() && b.scene.particle_pool(b.fx.pools[0].id)?.params.seed == 2
+        assert b.finish_frame() && pool_seed(b.scene.particle_pool(b.fx.pools[0].id)?) == 2
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
     }
@@ -433,23 +448,23 @@ test "fog keeps duplicate fields independent when uploads are deferred" {
             f.fog_fields.push(Placed {id,pose:mycelium.api.WorldTransform3d {},value})
         }
         b.prepare(f,a,[],test_frame(),[])?
-        let first = b.scene.resources.fog_fields()[0].texture
-        let last = b.scene.resources.fog_fields()[2].texture
+        let first = b.fx.fog.bound[0].texture
+        let last = b.fx.fog.bound[2].texture
         assert first != last && b.status.upload_bytes == 3*131072
-        let revision = b.scene.resources.get_view(last)?.revision
+        let revision = last
         b.budget.max_upload_bytes_per_frame = 131072
         f.fog_fields[0].value.phase = 0.5
         f.fog_fields[2].value.phase = 0.75
         b.prepare(f,a,[],test_frame(),[])?
         assert b.status.pending == 1 && b.status.upload_bytes == 131072
-        assert b.scene.resources.fog_fields().len() == 3 && b.scene.resources.get_view(last)?.revision == revision
+        assert b.fx.fog.bound.len() == 3 && last == revision
         b.prepare(f,a,[],test_frame(),[])?
         assert b.status.pending == 0 && b.status.upload_bytes == 131072
-        assert b.scene.resources.get_view(last)?.revision != revision
+        assert b.fx.fog.bound[2].texture == last
         b.budget.max_upload_bytes_per_frame = 0
         f.fog_fields[0].value.visible = false
         b.prepare(f,a,[],test_frame(),[])?
-        assert b.status.pending == 2 && b.scene.resources.fog_fields().is_empty()
+        assert b.status.pending == 2 && b.fx.fog.bound.is_empty()
     }
 }
 

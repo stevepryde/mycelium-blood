@@ -10,10 +10,11 @@ enum ModelPin { None, UntilFirstUse, Declared }
 struct Model {
     pin:ModelPin = .None, dedicated:bool = false,
     asset_revision:u64 = 0, shader_revision:u64 = 0, emission:Option<sgl.r3d.RayEmissionId> = .None,
-    meta:Metadata = Metadata {}, rig:Option<sgl.r3d.Rig> = .None,
-    authored:Vec<sgl.r3d.AssetMaterial> = [],
+    meta:Metadata = Metadata {}, rig:Option<sgl.anim.Rig> = .None,
+    authored:Vec<sgl.r3d.asset.Material> = [],
     shader:mycelium.schema.AssetId = mycelium.schema.AssetId.NONE, program:Option<sgl.r3d.ShaderId> = .None,
     textures:Vec<sgl.r3d.TextureId> = [],
+    deforms:bool = false, ray_displacement:bool = false, bounds:[math.Vec3;2] = [math.Vec3.ZERO;2],
     key:mycelium.schema.AssetId, ids:sgl.r3d.AssetIds, used:bool = false,
 }
 struct Registration { key:mycelium.schema.AssetId, parts:Vec<mycelium.api.ChunkVisualMesh> }
@@ -158,19 +159,20 @@ fn Objects.stage(mut o:Objects,mut s:sgl.r3d.Scene,mesh:mycelium.api.Mesh3d,asse
             program = .Some(o.add_shader(mut s,mesh.shader,meta)?)
         }
         errdefer { if program is .Some(id) { let _ = try s.remove_shader(id) } }
-        let ids = upload_parts(mut s,mut o.kits,assets,m.parts,program,meta,unique)?
+        let (ids,displaced) = upload_parts(mut s,mut o.kits,assets,m.parts,program,meta,unique)?
         status.upload_bytes += cost+(s.frame_upload_bytes()-before)
-        return .Some(Model {key,shader:mesh.shader,program,meta,ids:move ids})
+        return .Some(Model {key,shader:mesh.shader,program,meta,ids:move ids,
+            bounds:parts_bounds(m.parts),ray_displacement:displaced})
     }
     let .Some(bytes) = assets.resolve_bytes(key) else { fail .MissingMesh }
-    let .Ok(asset) = try sgl.r3d.load_slice(bytes) else { fail .MissingMesh }
+    let .Ok(asset) = try sgl.r3d.asset.load_slice(bytes) else { fail .MissingMesh }
     if ray_storage_limit(s) is .Some(limit) { fit_glb_maps(mut asset,meta.reflective,limit)? }
     let cost = sgl.r3d.estimate_asset_upload_bytes(asset)
     if !budget.admits(status.upload_bytes,cost) { return .None }
     let before = s.frame_upload_bytes()
     errdefer { status.upload_bytes += s.frame_upload_bytes()-before }
     let model = if mesh.shader.is_none() && !unique {
-        Model {key,ids:s.add_asset(asset)?}
+        Model {key,ids:s.add_asset(asset)?,deforms:asset_deforms(asset),bounds:asset_bounds(asset)}
     } else {
         o.shaded_model(mut s,asset,key,mesh.shader,meta)?
     }
@@ -187,7 +189,9 @@ fn Objects.update_retained(mut o:Objects,mut s:sgl.r3d.Scene,mut table:Sources,a
     defer o.slots[i] = .Some(move obj)
     if obj.actor.id != a.id || obj.actor.mesh.asset != a.mesh.asset { return }
     let next = a.clone()
-    if model.is_none() && s.models.get_view(obj.model)?.deforms() { next.mobility = .Moving }
+    if model.is_none() {
+        if o.cached(obj.model) is .Some(i) && o.models[i].deforms { next.mobility = .Moving }
+    }
     if obj.actor.mobility != next.mobility { return }
     let swapped = false
     if model is .Some(id) && id != obj.model {
@@ -288,8 +292,8 @@ fn Objects.admit(mut o:Objects,mut s:sgl.r3d.Scene,f:Presentation,assets:myceliu
             }
         }
     }
-    if selected is .Some(id) && meta.auto_ray && meta.displacement > 0.0 && s.models.get_view(id)?.ray_displacement {
-        mesh.gpu_ray_displacement = true
+    if selected is .Some(id) && meta.auto_ray && meta.displacement > 0.0 {
+        if o.cached(id) is .Some(i) && o.models[i].ray_displacement { mesh.gpu_ray_displacement = true }
     }
     selected
 }
@@ -302,10 +306,9 @@ fn Objects.update_actor(mut o:Objects,mut s:sgl.r3d.Scene,mut table:Sources,f:Pr
     let shader = a.mesh.shader
     let selected = o.admit(mut s,f,assets,budget,mut status,mut a.mesh,emission,false)?
     if selected is .Some(id) {
-        let model = s.models.get_view(id)?
         // A rig revision can turn a static prop into a deforming parent.
         // SGL requires a movable instance before admitting that model.
-        if model.deforms() { a.mobility = .Moving }
+        if o.cached(id) is .Some(i) && o.models[i].deforms { a.mobility = .Moving }
     }
     // Model changes clear ray displacement. Stage a separate instance when
     // enabling it could fail, so the old displaced model survives rejection.
@@ -358,8 +361,9 @@ pub fn RenderBridge.register_model(mut b:RenderBridge,key:mycelium.schema.AssetI
     if b.recording || b.objects.registered.any({ r => r.key == key }) || b.objects.models.any({ m => m.key == key }) { fail .InvalidFrame }
     if parts.is_empty() || parts.any({ p => p.positions.is_empty() || p.indices.is_empty() }) { fail .MissingMesh }
     if parts.all({ part => part.material_key.is_none() }) {
-        let ids = upload_parts(mut b.scene,mut b.objects.kits,mycelium.render.AssetSource.new(),parts,.None,Metadata {},false)?
-        b.objects.models.push(Model {key,ids:move ids,pin:.UntilFirstUse})
+        let (ids,displaced) = upload_parts(mut b.scene,mut b.objects.kits,mycelium.render.AssetSource.new(),parts,.None,Metadata {},false)?
+        b.objects.models.push(Model {key,ids:move ids,pin:.UntilFirstUse,bounds:parts_bounds(parts),
+            ray_displacement:displaced})
     }
     b.objects.registered.push(Registration {key,parts:parts.to_vec()})
 }

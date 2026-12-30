@@ -1,6 +1,6 @@
 # Agent Instructions — Mycelium Engine for Blood
 
-Mycelium Engine for Blood is an AI-first game engine written in [Blood `0.0.26`](https://github.com/anomalyco/blood) on top of [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents are the sole authors and maintainers of both this engine and the games built on it; the human owner steers visually and spatially from inside the running game (`D-1`, `D-11`, `D-12`).
+Mycelium Engine for Blood is an AI-first game engine written in [Blood `0.0.27`](https://github.com/anomalyco/blood) on top of [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents are the sole authors and maintainers of both this engine and the games built on it; the human owner steers visually and spatially from inside the running game (`D-1`, `D-11`, `D-12`).
 
 Never assume a person writes Blood/RON/Slang by hand or performs authoring steps in a traditional GUI editor. Every build, hot-reload, spatial inspection, visual/audio capture, automated QA audit, simulation fork, playtest, and release export must be deterministic and drivable programmatically by agents.
 
@@ -16,6 +16,7 @@ Never assume a person writes Blood/RON/Slang by hand or performs authoring steps
 4. **Large-World First & Pure-Blood Physics (`D-15`..`D-20`):** Never build flat global scene or global `TriangleSet` assumptions. All spatial systems operate on `(ChunkCoord, LocalPos)` chunks, `ProcGen ⊕ .region.ron Stamps ⊕ Entities` layers, chunk-aligned `sgl.r3d.Scene.move_origin`, chunk-local pure-Blood `sgl.physics` worlds (no rigid-body FFI; respecting `4,096` triangle/cell query caps), `Mobility.Static` defaults, and dirty-checked skeletal deformations.
 5. **Linear Ownership & Native/Browser Parity (`ARCH-10`, `D-25`):** Linear owners (worlds, render bridges, `sgl.r3d` scenes/views, audio outputs, capture writers, network handles, dylib generations) are released explicitly (`Type.release(move x)` / `defer` / `errdefer`). Desktop native (`sgl.host` + `scripts/sgl-cc`) and `wasm32-unknown-unknown` (WebGPU) are both first-class targets.
 6. **SGL Upstream Boundary (`ARCH-11`, `D-26`):** Consume `sgl-blood` packages at one shared Git revision pinned in `package.lock` (`https://github.com/stevepryde/sgl-blood.git`). Never fork or vendor patched SGL code; land reusable rendering, audio, physics, or transport primitives upstream in `sgl-blood`.
+7. **TLS backend (`D-51`):** Anything that uses TLS (`http`, WebSockets, downloads, `jwt`/`crypto.Crypto`) must take the backend from **one** shared layer, `mycelium.tls_backend.TlsBackend`, provided once at each `main`/`test` root. Blood 0.0.27 does not ship AWS-LC (only `tls.Unaudited`, Linux-only FFI `tls.openssl.Live`, and fail-closed `tls.Disabled`; AWS-LC is draft [anomalyco/blood#12067](https://github.com/anomalyco/blood/pull/12067)). Mycelium's MCP/HTTP/WebSocket surfaces are plaintext `127.0.0.1`, so the layer is `pub layer TlsBackend = { tls.Disabled }`. Switching to AWS-LC later is that one-line change; do not invent `tls.awslc`. Packages that never need TLS omit the layer.
 
 ## Read by Task
 
@@ -32,7 +33,7 @@ Never assume a person writes Blood/RON/Slang by hand or performs authoring steps
 
 ## Verification Commands
 
-Run from the repository root (`workspace.blood` pins Blood `0.0.26`):
+Run from the repository root (`workspace.blood` pins Blood `0.0.27`):
 
 ```sh
 blood check                                     # Type-check & ownership verify workspace
@@ -47,7 +48,7 @@ blood bench --samples 5                         # Engine hot paths, add -k SUBST
 blood guide perf                                # Benchmarks, profiles, budgets and PGO
 blood map --sig 'mycelium.*'                    # Inspect exact signatures across packages
 blood show --callers mycelium.ecs.World.spawn   # Find direct callers before changing an API
-blood guide list                                # Blood 0.0.26 language/std/ffi/traps reference
+blood guide list                                # Blood 0.0.27 language/std/ffi/traps reference
 ```
 
 ## Workflow & Engineering Discipline
@@ -55,5 +56,5 @@ blood guide list                                # Blood 0.0.26 language/std/ffi/
 - **Spec before code:** If an implementation reveals a better boundary or contradicts a spec, amend the owning `specs/*.md` and record/supersede the decision in [specs/decisions.md](specs/decisions.md) in the same change. Leave no compatibility shims or dead paths behind (`ARCH-12`).
 - **Performance:** Warm fixtures before timing. Use private test wrappers for budgets and keep engine benchmarks in `*_bench.blood` so local game snapshots exclude them. Interleave runs on one machine before changing layouts. See [Performance and budgets](docs/gameplay-api.md#performance-and-budgets).
 - **Cohesion:** Keep `.blood` modules focused on a single responsibility (split files before ~600 LoC where distinct concerns emerge).
-- **Blood `0.0.26` rules:** Prefer `blood guide` / `blood map` over guessing stdlib or `sgl.*` signatures. Avoid hidden clones (`v.get_view(i)` / `v[i]` over `v.get(i)`), use `std.SecureMap` for untrusted keys, and test zero-allocation hot paths with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` / `std.perf.heap_allocs()`. In `match`, `is`, `let`, `catch`, and `quote` patterns, `{ CONST }` always binds a local; write `{ CONST: CONST }` to match a const or unit variant.
+- **Blood `0.0.27` rules:** Prefer `blood guide` / `blood map` over guessing stdlib or `sgl.*` signatures. Avoid hidden clones (`v.get_view(i)` / `v[i]` over `v.get(i)`), use `std.SecureMap` for untrusted keys, and test zero-allocation hot paths with `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` / `std.perf.heap_allocs()`. In `match`, `is`, `let`, `catch`, and `quote` patterns, `{ CONST }` always binds a local; write `{ CONST: CONST }` to match a const or unit variant.
 - **Determinism & allocation guards:** Accompany ECS, physics, worldgen, and netcode features with canonical `BLAKE3` `state_digest()` (`sgl.core.StateHasher`) tests and zero-steady-state-allocation tests.
