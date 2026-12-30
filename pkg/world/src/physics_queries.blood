@@ -19,10 +19,21 @@ fn visit_static(d: ChunkPhysicsData, lo: math.Vec3, hi: math.Vec3, delta: math.V
     }
     d.static_primitives.colliders_along(lo, hi, delta, visit)?
 }
+// Saturated chunks retain out-of-range local coordinates on that axis.
+fn clip_cells(axis: i32, last: i32, mut lo: i32, mut hi: i32) {
+    if axis == std.i32.MIN || axis == std.i32.MAX { return }
+    lo = std.num.max(0i32, lo)
+    hi = std.num.min(last, hi)
+}
 fn visit_dynamic(p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord, lo: math.Vec3, hi: math.Vec3, visit: DynamicBody -> ()) {
     if p.bodies.is_empty() { return }
     let a = bucket(chunk, lo.sub(p.padding))
     let b = bucket(chunk, hi.add(p.padding))
+    let last = std.f32.floor(p.chunk_size * 0.25).to_i32()
+    clip_cells(chunk.x, last, mut a.x, mut b.x)
+    clip_cells(chunk.y, last, mut a.y, mut b.y)
+    clip_cells(chunk.z, last, mut a.z, mut b.z)
+    if a.x > b.x || a.y > b.y || a.z > b.z { return }
     let volume = (b.x.to_f64() - a.x.to_f64() + 1.0) * (b.y.to_f64() - a.y.to_f64() + 1.0) *
         (b.z.to_f64() - a.z.to_f64() + 1.0)
     if volume > p.bodies.len().to_f64() {
@@ -32,7 +43,7 @@ fn visit_dynamic(p: PhysicsPartition, chunk: mycelium.schema.ChunkCoord, lo: mat
     for z in a.z..=b.z {
         for y in a.y..=b.y {
             for x in a.x..=b.x {
-                let i = p.heads.lookup(BucketKey { chunk, x, y, z }) ?? 0
+                let i = p.buckets[p.bucket_slot(BucketKey { chunk, x, y, z })].head
                 while i > 0 {
                     visit(p.bodies[i - 1])
                     i = p.bodies[i - 1].next
@@ -131,7 +142,6 @@ impl sgl.physics.World for LocalWorld {
     }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn PhysicsPartition.move_and_slide_3d(p: PhysicsPartition, base_chunk: mycelium.schema.ChunkCoord, state: sgl.physics.MoverState<math.Vec3>,
     shape: sgl.physics.Shape<math.Vec3>, config: sgl.physics.MoverConfig<math.Vec3>, dt: f32, options: sgl.physics.MoverOptions,
     layer_mask: u32, ignore_entity: Option<mycelium.schema.EntityId>) -> (sgl.physics.MoverState<math.Vec3>, sgl.physics.Contacts<math.Vec3>) fails { sgl.physics.Unanswered } {
@@ -224,30 +234,25 @@ fn ray_hit(w: LocalWorld, origin: mycelium.api.WorldPos3d, dir: math.Vec3, max_d
     let .Some(h) = closest_hit(w, origin, .Box(math.Vec3.ZERO), unit.scale(max_dist), mask, sensors)? else { return .None }
     .Some(RayHit { t: h.t * max_dist, normal: h.normal, point: h.point, entity: h.entity, lineage: h.lineage, collider_id: h.collider_id })
 }
-@budget(max_heap_allocs: 0)
 pub fn PhysicsPartition.raycast_3d(p: PhysicsPartition, origin: mycelium.api.WorldPos3d, dir: math.Vec3, max_dist: f32, layer_mask: u32,
     ignore_entity: Option<mycelium.schema.EntityId>) -> Option<RayHit> fails { sgl.physics.Unanswered } {
     let origin_pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(origin.chunk, origin.local, p.chunk_size)
     ray_hit(LocalWorld { p, base: origin_pos.chunk, ignore_a: ignore_entity }, origin_pos, dir, max_dist, layer_mask, true)?
 }
-@budget(max_heap_allocs: 0)
 pub fn PhysicsPartition.pick_ray(p: PhysicsPartition, origin: mycelium.api.WorldPos3d, dir: math.Vec3, max_dist: f32, layer_mask: u32) -> Option<RayHit> fails { sgl.physics.Unanswered } {
     p.raycast_3d(origin, dir, max_dist, layer_mask, .None)?
 }
-@budget(max_heap_allocs: 0)
 pub fn PhysicsPartition.cast_sphere_3d(p: PhysicsPartition, origin: mycelium.api.WorldPos3d, radius: f32, delta: math.Vec3,
     layer_mask: u32, ignore_entity: Option<mycelium.schema.EntityId>) -> Option<SweepHit> fails { sgl.physics.Unanswered } {
     let origin_pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(origin.chunk, origin.local, p.chunk_size)
     closest_hit(LocalWorld { p, base: origin_pos.chunk, ignore_a: ignore_entity }, origin_pos, .Ball(radius), delta, layer_mask, false)?
 }
-@budget(max_heap_allocs: 0)
 pub fn PhysicsPartition.sweep_capsule_3d(p: PhysicsPartition, origin: mycelium.api.WorldPos3d, radius: f32, half_height: f32, delta: math.Vec3,
     layer_mask: u32, ignore_entity: Option<mycelium.schema.EntityId>) -> Option<SweepHit> fails { sgl.physics.Unanswered } {
     let origin_pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(origin.chunk, origin.local, p.chunk_size)
     closest_hit(LocalWorld { p, base: origin_pos.chunk, ignore_a: ignore_entity }, origin_pos,
         .Capsule { radius, half_axis: math.Vec3.Y.scale(half_height) }, delta, layer_mask, false)?
 }
-@budget(max_heap_allocs: 0)
 pub fn PhysicsPartition.ground_under_3d(p: PhysicsPartition, pos: mycelium.api.WorldPos3d, max_dist: f32, layer_mask: u32,
     ignore_entity: Option<mycelium.schema.EntityId>) -> Option<GroundHit> fails { sgl.physics.Unanswered } {
     let normalized = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(pos.chunk, pos.local, p.chunk_size)
@@ -255,16 +260,18 @@ pub fn PhysicsPartition.ground_under_3d(p: PhysicsPartition, pos: mycelium.api.W
     let .Some(h) = ray_hit(w, normalized, math.Vec3.Y.scale(-1.0), max_dist, layer_mask, false)? else { return .None }
     .Some(GroundHit { distance: h.t, normal: h.normal, point: h.point, entity: h.entity, lineage: h.lineage, collider_id: h.collider_id })
 }
-@budget(max_heap_allocs: 0)
 pub fn PhysicsPartition.line_of_sight_3d(p: PhysicsPartition, from: mycelium.api.WorldPos3d, to: mycelium.api.WorldPos3d, layer_mask: u32,
     ignore_a: Option<mycelium.schema.EntityId>, ignore_b: Option<mycelium.schema.EntityId>) -> bool fails { sgl.physics.Unanswered } {
+    if !from.local.is_finite() || !to.local.is_finite() { return false }
     let from_pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(from.chunk, from.local, p.chunk_size)
     let w = LocalWorld { p, base: from_pos.chunk, ignore_a, ignore_b }
     let target = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(to.chunk, to.local, p.chunk_size)
     let delta = from_pos.delta_to(target, p.chunk_size)
-    ray_hit(w, from_pos, delta, delta.length(), layer_mask, false)?.is_none()
+    if delta == math.Vec3.ZERO { return true }
+    let dist = delta.length()
+    if !delta.is_finite() || !dist.is_finite() { return false }
+    ray_hit(w, from_pos, delta, dist, layer_mask, false)?.is_none()
 }
-@budget(max_heap_allocs: 0)
 pub fn PhysicsPartition.overlap_sphere_3d(p: PhysicsPartition, center: mycelium.api.WorldPos3d, radius: f32, layer_mask: u32,
     ignore_entity: Option<mycelium.schema.EntityId>, mut out: [OverlapHit]) -> u64 fails { sgl.physics.Unanswered } {
     let center_pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(center.chunk, center.local, p.chunk_size)

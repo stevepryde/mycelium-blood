@@ -3,6 +3,7 @@ namespace mycelium.sim
 
 struct Platform {
     id: mycelium.schema.EntityId, pivot: mycelium.api.WorldPos3d, rotation: math.Quat,
+    body_center: mycelium.api.WorldPos3d, body_delta: math.Vec3 = math.Vec3.ZERO,
     layers: u32 = 0,
     delta: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY,
     collider: Option<sgl.physics.Collider<math.Vec3>> = .None, chunk: mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
@@ -16,7 +17,7 @@ fn platform_body(w: mycelium.ecs.ReadView, columns: mycelium.world.BodyColumns, 
     let c = mycelium.api.Collider3d.read_bytes(row)
     if c.active && !c.is_sensor { .Some(c) } else { .None }
 }
-fn snapshot_platforms(v: mycelium.ecs.SystemView, hierarchy: mycelium.world.HierarchyTransformCache, mut scratch: Scratch) {
+fn snapshot_platforms(v: mycelium.ecs.SystemView, hierarchy: mycelium.world.HierarchyTransformCache, size: f32, mut scratch: Scratch) {
     scratch.platforms.clear()
     let w = v.read_view()
     let columns = mycelium.world.body_columns(w)
@@ -25,7 +26,11 @@ fn snapshot_platforms(v: mycelium.ecs.SystemView, hierarchy: mycelium.world.Hier
     for id in scratch.ids {
         if platform_body(w, columns, id).is_none() { continue }
         let .Some(p) = hierarchy.pose(id) else { continue }
-        scratch.platforms.push(Platform { id, pivot: p.position, rotation: p.rotation })
+        let slot = mycelium.world.PoseSlot { id: mycelium.schema.PodEntityId.some(id), pose: p }
+        let body_center = if mycelium.world.body_from_view(w, slot, size, columns) is .Some(b) {
+            mycelium.api.WorldPos3d { chunk: b.chunk, local: b.collider.position }
+        } else { p.position }
+        scratch.platforms.push(Platform { id, pivot: p.position, rotation: p.rotation, body_center })
     }
 }
 fn update_platforms(w: mycelium.ecs.ReadView, hierarchy: mycelium.world.HierarchyTransformCache,
@@ -38,14 +43,18 @@ fn update_platforms(w: mycelium.ecs.ReadView, hierarchy: mycelium.world.Hierarch
         let .Some(now) = hierarchy.pose(p.id) else { continue }
         let slot = mycelium.world.PoseSlot { id: mycelium.schema.PodEntityId.some(p.id), pose: now }
         let .Some(body) = mycelium.world.body_from_view(w, slot, size, columns) else { continue }
-        if !physics.has_chunk(body.chunk) { continue }
-        let delta = p.pivot.delta_to(now.position, size)
-        if delta.length() > clamp { continue }
+        // Riders turn about the pivot. An offset collider can move even when the pivot is fixed.
+        let pivot_delta = p.pivot.delta_to(now.position, size)
+        let center = mycelium.api.WorldPos3d { chunk: body.chunk, local: body.collider.position }
+        let body_delta = p.body_center.delta_to(center, size)
+        if !pivot_delta.is_finite() || !body_delta.is_finite() ||
+            pivot_delta.length() > clamp || body_delta.length() > clamp { continue }
         p.layers = c.layers
         p.turn = now.rotation.mul(p.rotation.inverse()).normalize_or_identity()
-        p.delta = delta
-        if delta == math.Vec3.ZERO { continue }
-        let col = body.collider.with_velocity(delta.scale(1.0 / dt))
+        p.delta = pivot_delta
+        p.body_delta = body_delta
+        if body_delta == math.Vec3.ZERO { continue }
+        let col = body.collider.with_velocity(body_delta.scale(1.0 / dt))
         physics.upsert_dynamic(body.chunk, col, p.id, h.lineage)
         p.collider = .Some(col)
         p.chunk = body.chunk
@@ -66,7 +75,7 @@ fn sync_soft_bodies(w: mycelium.ecs.ReadView, mut physics: mycelium.world.Physic
         let .Some(pose) = hierarchy.pose(id) else { continue }
         let slot = mycelium.world.PoseSlot { id: mycelium.schema.PodEntityId.some(id), pose }
         let .Some(body) = mycelium.world.body_from_view(w, slot, physics.chunk_size, columns) else { continue }
-        if !physics.has_chunk(body.chunk) || body.collider.kind == .Sensor { continue }
+        if body.collider.kind == .Sensor { continue }
         physics.upsert_dynamic(body.chunk, body.collider.with_push(m.push()), id, h.lineage)
     }
 }
@@ -74,18 +83,33 @@ fn twist(q: math.Quat) -> math.Quat {
     if q.y * q.y + q.w * q.w <= 1e-8 { return math.Quat.IDENTITY }
     math.Quat.from_xyzw(0.0, q.y, 0.0, q.w).normalize_or_identity()
 }
-// Rotation sweeps the arc here. Translation alone is swept with other
-// forced motion. Keep the platform's displacement separate from pushes.
+// Rotation sweeps the arc here. The caller sweeps translation before external pushes.
 @derive(Copy)
 struct Carry {
-    swept: bool = false,
+    swept: bool = false, crushed: bool = false,
     delta: math.Vec3 = math.Vec3.ZERO,
 }
-fn apply_carry(physics: mycelium.world.PhysicsPartition, platforms: [Platform], mut events: Vec<mycelium.api.CollisionEvent3d>,
+// Use the actual upward step even when SGL classifies a steep ceiling
+// as a wall. The event reports the carrier's full intended displacement.
+fn carry_contact(mut scratch: Scratch, id: mycelium.schema.EntityId, m: mycelium.api.Mover3d,
+    raw: u64, normal: math.Vec3, step_y: f32, delta: math.Vec3) -> bool {
+    let other = mycelium.schema.PodEntityId { value: raw }
+    collision(mut scratch.collisions, id, other, normal)
+    if m.grounded && normal.y < -0.7 && step_y > 0.0 {
+        scratch.crushes.push(mycelium.api.CrushEvent3d {
+            victim: mycelium.schema.PodEntityId.some(id), crusher: m.floor_entity, support_entity: other,
+            press_translation: delta, from_carrier: true,
+        })
+        return true
+    }
+    false
+}
+fn apply_carry(physics: mycelium.world.PhysicsPartition, mut scratch: Scratch, cfg: sgl.physics.MoverConfig<math.Vec3>,
     id: mycelium.schema.EntityId, mut m: mycelium.api.Mover3d, mut t: mycelium.api.WorldTransform3d, dt: f32) -> Carry fails { sgl.physics.Unanswered } {
     if !m.grounded || m.floor_entity.is_none() { return Carry {} }
-    for p in platforms {
-        if p.id.raw() != m.floor_entity.value { continue }
+    for index in 0..scratch.platforms.len() {
+        if scratch.platforms[index].id.raw() != m.floor_entity.value { continue }
+        let p = scratch.platforms[index]
         if (p.layers & m.collision_mask) == 0 {
             m.clear_floor()
             return Carry {}
@@ -98,25 +122,30 @@ fn apply_carry(physics: mycelium.world.PhysicsPartition, platforms: [Platform], 
         // its own rider at intermediate points along the turn.
         let world = ContactWorld { local: mycelium.world.LocalWorld {
             p: physics, base: t.chunk, ignore_a: .Some(id), ignore_b: .Some(p.id),
-        } }
+        }, drop: m.drop_through }
         let pos = mycelium.api.WorldPos3d { chunk: t.chunk, local: t.local.position }
         let arm = p.pivot.delta_to(pos, physics.chunk_size)
         let angle = 2.0 * std.f32.acos(std.f32.min(1.0, p.turn.w.abs()))
         // Sagitta <= arm_length * step_angle^2 / 8.
         let limit = std.f32.min(0.15, std.f32.sqrt(2.0 * m.radius / std.f32.max(m.radius, arm.length())))
         let steps = std.f32.max(1.0, std.f32.min(256.0, std.f32.ceil(angle / limit))).to_u64()
-        let cfg = sgl.physics.MoverConfig.new(m.settings(0.00001))
         let interval = dt / steps.to_f32()
         let delta = p.turn.mul_vec3(arm).sub(arm).add(p.delta)
         for i in 1..=steps {
             let fraction = i.to_f32() / steps.to_f32()
             let turn = math.Quat.IDENTITY.slerp(p.turn, fraction)
             let target = pos.local.add(turn.mul_vec3(arm).sub(arm)).add(p.delta.scale(fraction))
-            let state = sgl.physics.MoverState { position: t.local.position, velocity: target.sub(t.local.position).scale(1.0 / interval), floor: .None }
+            let step_delta = target.sub(t.local.position)
+            let state = sgl.physics.MoverState { position: t.local.position, velocity: step_delta.scale(1.0 / interval), floor: .None }
             let hits = sgl.physics.move_and_slide(mut state, m.body(), interval, world, cfg, m.options())?
             t.local.position = state.position
+            if hits.last_ceiling_id is .Some(raw) && carry_contact(mut scratch, id, m, raw, hits.last_ceiling_normal, step_delta.y, delta) {
+                return Carry { swept: true, crushed: true }
+            }
             if hits.last_wall_id is .Some(raw) {
-                collision(mut events, id, mycelium.schema.PodEntityId { value: raw }, hits.last_wall_normal)
+                if carry_contact(mut scratch, id, m, raw, hits.last_wall_normal, step_delta.y, delta) {
+                    return Carry { swept: true, crushed: true }
+                }
                 delta = math.Vec3.ZERO
                 break
             }

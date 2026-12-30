@@ -271,9 +271,17 @@ test "a lift pressing its rider against a stationary ceiling identifies the carr
     let roof = solid(mut s.world, math.Vec3.new(5.0, 4.0, 5.0), half)
     let id = actor(mut s.world, math.Vec3.new(5.0, 2.5, 5.0), math.Vec3.NEG_Y.scale(12.0))
     idle(mut s)
+    let landing = pose_of(s.world, id)
     let trapped = false
     s.step_tick({ _, frame, _, mut v, mut q =>
         if frame.phase != .PostSim {
+            // Gameplay writes the same point relative to the neighbouring chunk.
+            let raw = landing
+            raw.chunk.x -= 1
+            raw.local.position.x += 16.0
+            let row = [0u8; 52]
+            raw.write_bytes(mut row)
+            if v.component_id("world_transform3d") is .Some(cid) { q.insert(id, cid, row) }
             change_pose(mut v, mut q, lift, math.Vec3.Y.scale(0.4), math.Quat.IDENTITY)
             return
         }
@@ -283,6 +291,7 @@ test "a lift pressing its rider against a stationary ceiling identifies the carr
         })
     })
     assert trapped
+    assert pose_of(s.world, id) == landing
 }
 
 test "impact order follows entity id across different archetypes" {
@@ -583,4 +592,261 @@ test "static edits replace resident paths and unchanged navigation ticks reuse s
     assert floor_route(mut s) == 2
     assert s.world.despawn(floor)
     assert floor_route(mut s) == 0
+}
+
+fn move_and_read_crush(mut s: Simulation, platform: mycelium.schema.EntityId, delta: math.Vec3,
+    rotation: math.Quat) -> Option<mycelium.api.CrushEvent3d> {
+    let crush: Option<mycelium.api.CrushEvent3d> = .None
+    s.step_tick({ _, frame, _, mut v, mut q =>
+        if frame.phase != .PostSim {
+            change_pose(mut v, mut q, platform, delta, rotation)
+            return
+        }
+        v.read_events(mycelium.schema.fnv1a_64("crush3d"), { row =>
+            crush = .Some(mycelium.api.CrushEvent3d.read_bytes(row))
+        })
+    })
+    assert !s.faulted
+    crush
+}
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn warmed_crush(mut s: Simulation, platform: mycelium.schema.EntityId, delta: math.Vec3,
+    rotation: math.Quat) -> Option<mycelium.api.CrushEvent3d> {
+    move_and_read_crush(mut s, platform, delta, rotation)
+}
+fn press_rider(mut s: Simulation, id: mycelium.schema.EntityId, platform: mycelium.schema.EntityId,
+    delta: math.Vec3, rotation: math.Quat) -> Option<mycelium.api.CrushEvent3d> {
+    s.prewarm(8, 0, 8)
+    // Warm the event streams and command buffers, restoring the landing between presses.
+    let landing = pose_of(s.world, id)
+    let start = pose_of(s.world, platform)
+    let row = [0u8; 72]
+    mover_of(s.world, id).write_bytes(mut row)
+    for _ in 0..6 {
+        let _ = move_and_read_crush(mut s, platform, delta, rotation)
+        set_pose(mut s.world, platform, start)
+        set_pose(mut s.world, id, landing)
+        store(mut s.world, id, "mover3d", row)
+    }
+    warmed_crush(mut s, platform, delta, rotation)
+}
+test "descending roof crushes a grounded rider against its entity floor without allocation" {
+    let s = basic()
+    defer s.release()
+    listeners(mut s)
+    let half = math.Vec3.new(2.0, 0.5, 2.0)
+    let floor = solid(mut s.world, math.Vec3.new(5.0, 0.5, 5.0), half)
+    let id = actor(mut s.world, math.Vec3.new(5.0, 2.0, 5.0), math.Vec3.NEG_Y.scale(12.0))
+    idle(mut s)
+    assert mover_of(s.world, id).floor_entity.get() == .Some(floor)
+    let roof = solid(mut s.world, math.Vec3.new(5.0, 3.35, 5.0), half)
+    let event = press_rider(mut s, id, roof, math.Vec3.NEG_Y.scale(0.30), math.Quat.IDENTITY).get()?
+    assert event.victim.get() == .Some(id) && event.crusher.get() == .Some(roof)
+    assert event.support_entity.get() == .Some(floor) && !event.from_carrier
+    assert pose_of(s.world, id).local.position.y >= 1.90 && mover_of(s.world, id).grounded
+}
+
+test "rotating lift reports a ceiling crush and restores the rider without allocation" {
+    let s = basic()
+    defer s.release()
+    listeners(mut s)
+    let half = math.Vec3.new(2.0, 0.5, 2.0)
+    let lift = solid(mut s.world, math.Vec3.new(5.0, 1.0, 5.0), half)
+    let roof = solid(mut s.world, math.Vec3.new(5.0, 4.0, 5.0), half)
+    let id = actor(mut s.world, math.Vec3.new(6.0, 2.5, 5.0), math.Vec3.NEG_Y.scale(12.0))
+    idle(mut s)
+    assert mover_of(s.world, id).floor_entity.get() == .Some(lift)
+    let landing = pose_of(s.world, id)
+    let event = press_rider(mut s, id, lift, math.Vec3.Y.scale(0.4), math.Quat.from_rotation_y(0.05)).get()?
+    assert event.victim.get() == .Some(id) && event.crusher.get() == .Some(lift)
+    assert event.support_entity.get() == .Some(roof) && event.from_carrier
+    assert pose_of(s.world, id) == landing
+}
+
+fn one_way_floor(mut s: Simulation, center: math.Vec3) {
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let data = mycelium.world.ChunkPhysicsData.new(chunk)
+    let shape = sgl.physics.Shape.Box(math.Vec3.new(2.0, 0.1, 2.0))
+    let _ = data.static_primitives.insert(sgl.physics.Collider.new(1, shape, center).with_kind(.OneWay))
+    s.physics.admit_chunk(chunk, move data)
+}
+test "one-way floors pass upward carry and block downward presses unless dropping through" {
+    for drop in [false, true] {
+        let s = basic()
+        defer s.release()
+        listeners(mut s)
+        one_way_floor(mut s, math.Vec3.new(5.0, 0.9, 5.0))
+        let id = actor(mut s.world, math.Vec3.new(5.0, 2.0, 5.0), math.Vec3.NEG_Y.scale(12.0))
+        idle(mut s)
+        let m = mover_of(s.world, id)
+        assert m.grounded
+        m.drop_through = drop
+        let row = [0u8; 72]
+        m.write_bytes(mut row)
+        store(mut s.world, id, "mover3d", row)
+        let roof = solid(mut s.world, math.Vec3.new(5.0, 3.35, 5.0), math.Vec3.new(2.0, 0.5, 2.0))
+        let crush = move_and_read_crush(mut s, roof, math.Vec3.NEG_Y.scale(0.30), math.Quat.IDENTITY)
+        if drop {
+            assert crush.is_none() && pose_of(s.world, id).local.position.y < 1.65 && !mover_of(s.world, id).grounded
+        } else {
+            let e = crush.get()?
+            assert e.victim.get() == .Some(id) && e.crusher.get() == .Some(roof) && !e.from_carrier
+            assert e.support_entity.is_none() && pose_of(s.world, id).local.position.y >= 1.90
+        }
+    }
+    let s = basic()
+    defer s.release()
+    listeners(mut s)
+    one_way_floor(mut s, math.Vec3.new(5.0, 3.1, 5.0))
+    let lift = solid(mut s.world, math.Vec3.new(5.0, 0.5, 5.0), math.Vec3.new(2.0, 0.5, 2.0))
+    let id = actor(mut s.world, math.Vec3.new(5.0, 2.0, 5.0), math.Vec3.NEG_Y.scale(12.0))
+    idle(mut s)
+    assert mover_of(s.world, id).floor_entity.get() == .Some(lift)
+    let crush = move_and_read_crush(mut s, lift, math.Vec3.Y.scale(2.5), math.Quat.IDENTITY)
+    assert crush.is_none() && pose_of(s.world, id).local.position.y > 4.4
+    assert mover_of(s.world, id).floor_entity.get() == .Some(lift)
+}
+
+test "one-way side faces pass external pushes without masking a solid wall" {
+    let s = basic()
+    defer s.release()
+    listeners(mut s)
+    one_way_floor(mut s, math.Vec3.new(7.5, 2.0, 5.0))
+    let half = math.Vec3.new(0.5, 2.0, 2.0)
+    let pusher = solid(mut s.world, math.Vec3.new(4.0, 2.0, 5.0), half)
+    let wall = solid(mut s.world, math.Vec3.new(7.0, 2.0, 5.0), half)
+    let id = actor(mut s.world, math.Vec3.new(5.0, 2.0, 5.0), math.Vec3.ZERO)
+    let e = move_and_read_crush(mut s, pusher, math.Vec3.X.scale(1.4), math.Quat.IDENTITY).get()?
+    assert e.victim.get() == .Some(id) && e.crusher.get() == .Some(pusher) && e.support_entity.get() == .Some(wall)
+}
+
+test "elevator carries a rider into a chunk without static geometry" {
+    let s = basic()
+    defer s.release()
+    gameplay(mut s)
+    floor_chunk(mut s, mycelium.schema.ChunkCoord.ZERO)
+    let lift = solid(mut s.world, math.Vec3.new(5.0, 15.5, 5.0), math.Vec3.new(2.0, 0.5, 2.0))
+    let id = actor(mut s.world, math.Vec3.new(5.0, 17.0, 5.0), math.Vec3.NEG_Y.scale(12.0))
+    idle(mut s)
+    let start = pose_of(s.world, id)
+    for _ in 0..10 {
+        ride(mut s, lift, math.Vec3.Y.scale(0.2), math.Quat.IDENTITY)
+        let m = mover_of(s.world, id)
+        assert m.grounded && m.floor_entity.get() == .Some(lift)
+    }
+    let end = pose_of(s.world, id)
+    assert end.chunk.y == 1 && (end.local.position.y - start.local.position.y - 2.0).abs() < 0.001
+}
+
+fn soft_actor(mut w: mycelium.ecs.World, pos: math.Vec3) -> mycelium.schema.EntityId {
+    let id = place(mut w, pos)
+    let row = [0u8; 72]
+    mycelium.api.Mover3d { soft_push_limit: 0.1, collision_mask: 0 }.write_bytes(mut row)
+    store(mut w, id, "mover3d", row)
+    id
+}
+test "soft movers stay passable in a chunk without static geometry" {
+    let s = basic()
+    defer s.release()
+    let _ = soft_actor(mut s.world, math.Vec3.new(5.0, 18.0, 2.0))
+    let id = actor(mut s.world, math.Vec3.new(3.0, 18.0, 2.0), math.Vec3.X.scale(240.0))
+    idle(mut s)
+    let t = pose_of(s.world, id)
+    assert t.chunk.y == 1 && t.local.position.x > 6.0
+}
+test "rotation of an offset barrier pushes along the collider centre displacement" {
+    let s = basic()
+    defer s.release()
+    gameplay(mut s)
+    let arm = place(mut s.world, math.Vec3.new(5.0, 2.0, 5.0))
+    let row = [0u8; 64]
+    mycelium.api.Collider3d { offset: math.Vec3.new(3.0, 0.0, 1.0), half_extents: math.Vec3.new(0.25, 1.0, 0.25) }.write_bytes(mut row)
+    store(mut s.world, arm, "collider3d", row)
+    // Turn (3, 0, 1) to (3, 0, -1). Neither endpoint touches the actor.
+    let id = actor(mut s.world, math.Vec3.new(8.0, 2.0, 5.0), math.Vec3.ZERO)
+    let turn = math.Quat.from_xyzw(0.0, 1.0, 0.0, 3.0).normalize_or_identity()
+    ride(mut s, arm, math.Vec3.ZERO, turn)
+    assert !s.faulted && pose_of(s.world, id).local.position.z < 3.6
+}
+
+test "soft separation survives a snapshot rebuild after a bucket crossing" {
+    let s = basic()
+    defer s.release()
+    let a = soft_actor(mut s.world, math.Vec3.new(6.0, 2.0, 2.0))
+    let _ = soft_actor(mut s.world, math.Vec3.new(2.0, 2.0, 1.9))
+    let _ = actor(mut s.world, math.Vec3.splat(2.0), math.Vec3.ZERO)
+    s.sync_spatial()
+    set_pose(mut s.world, a, mycelium.api.WorldTransform3d { local: mycelium.api.Transform3d.from_xyz(1.9, 2.0, 2.0) })
+    s.sync_spatial()
+    let snap = s.world.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move snap)
+    let restored = basic()
+    defer restored.release()
+    restored.world.restore(snap)
+    idle(mut s)
+    idle(mut restored)
+    assert !s.faulted && !restored.faulted && s.world.state_digest() == restored.world.state_digest()
+}
+test "soft separation is independent of distant actors and query strategy" {
+    let s = basic()
+    defer s.release()
+    // Straddle three cell boundaries so a sparse world scans bodies and a populated one probes cells.
+    let _ = soft_actor(mut s.world, math.Vec3.new(3.5, 3.6, 3.6))
+    let _ = soft_actor(mut s.world, math.Vec3.new(3.6, 3.6, 3.5))
+    let id = actor(mut s.world, math.Vec3.splat(3.6), math.Vec3.ZERO)
+    let snap = s.world.snapshot()
+    defer mycelium.ecs.WorldSnapshot.release(move snap)
+    let local = basic()
+    defer local.release()
+    local.world.restore(snap)
+    for i in 0..20 { let _ = actor(mut s.world, math.Vec3.new(32.0 + i.to_f32() * 2.0, 2.0, 2.0), math.Vec3.ZERO) }
+    idle(mut s)
+    idle(mut local)
+    assert !s.faulted && !local.faulted && pose_of(s.world, id) == pose_of(local.world, id)
+}
+
+fn move_crowd(mut s: Simulation, ids: [mycelium.schema.EntityId], tick: u64) {
+    let row = [0u8; 72]
+    for i in 0..ids.len() {
+        let target = math.Vec3.new(2.0 + 6.0 * i.to_f32(), 2.0, 2.0)
+        if tick >= 20 && tick < 60 {
+            // Cross a seam each tick and keep advancing to fresh keys.
+            target.x = if tick % 2 == 0 { 3.9 } else { 4.1 }
+            target.z = 2.0 + 4.0 * ((tick - 20) / 2 + i % 2).to_f32()
+        }
+        let velocity = target.sub(pose_of(s.world, ids[i]).local.position).scale(60.0)
+        mycelium.api.Mover3d { velocity, collision_mask: 0 }.write_bytes(mut row)
+        store(mut s.world, ids[i], "mover3d", row)
+    }
+    idle(mut s)
+    assert !s.faulted
+}
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn crowd_crossings(mut s: Simulation, ids: [mycelium.schema.EntityId]) fails { sgl.physics.Unanswered } {
+    let hits = [mycelium.world.OverlapHit {}; 20]
+    for tick in 0..80 {
+        move_crowd(mut s, ids, tick)
+        let clustered = tick >= 20 && tick < 60
+        for i in 0..ids.len() {
+            let pos = mycelium.api.WorldPos3d { local: pose_of(s.world, ids[i]).local.position }
+            let count = s.physics.overlap_sphere_3d(pos, 0.1, mycelium.api.LAYER_ACTOR, .None, mut hits)?
+            assert count == (if clustered { 10 } else { 1 })
+            if !clustered { assert hits[0].entity == .Some(ids[i]) }
+        }
+    }
+}
+test "moving crowds cluster and spread across fresh buckets without allocations" {
+    let s = Simulation.new(123, 60, .Standalone, 128.0)
+    defer s.release()
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    s.physics.admit_chunk(chunk, mycelium.world.ChunkPhysicsData.new(chunk))
+    let ids = Vec.new<mycelium.schema.EntityId>()
+    for i in 0..20 {
+        ids.push(actor(mut s.world, math.Vec3.new(2.0 + 6.0 * i.to_f32(), 2.0, 2.0), math.Vec3.ZERO))
+    }
+    s.prewarm(32, 0, 32)
+    for _ in 0..6 { move_crowd(mut s, ids, 0) }
+    let before = std.perf.heap_allocs()
+    crowd_crossings(mut s, ids)?
+    assert std.perf.heap_allocs() == before
 }

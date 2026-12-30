@@ -373,3 +373,51 @@ test "dynamic sync keeps unchanged neighbors and replaces overrides, shapes and 
     assert p.pick_ray(remote,math.Vec3.X,6.0,LAYER_SENSOR)?.is_none()
     assert p.pick_ray(origin,math.Vec3.X,6.0,LAYER_ALL)?.get()?.entity == .Some(b)
 }
+
+test "visibility rejects overflowing ranges and non-finite endpoints" {
+    let p = PhysicsPartition.new(16.0)
+    defer p.release()
+    let d = ChunkPhysicsData.new(mycelium.schema.ChunkCoord.ZERO)
+    let _ = d.static_primitives.insert(test_box(1, math.Vec3.new(0.0, 1.0, 1.0), math.Vec3.ONE))
+    p.admit_chunk(mycelium.schema.ChunkCoord.ZERO, move d)
+    for x in [2.0e38f32, 1.0e20f32, std.f32.INFINITY] {
+        let a = mycelium.api.WorldPos3d { local: math.Vec3.new(-x, 1.0, 1.0) }
+        let b = mycelium.api.WorldPos3d { local: math.Vec3.new(x, 1.0, 1.0) }
+        assert !p.line_of_sight_3d(a, b, LAYER_ALL, .None, .None)?
+    }
+}
+test "removing an oversized trigger contracts dynamic query padding" {
+    let p = PhysicsPartition.new(16.0)
+    defer p.release()
+    let id = mycelium.schema.EntityId.new(1, 1).get()?
+    let sensor = test_box(1, math.Vec3.ONE, math.Vec3.splat(256.0)).with_kind(.Sensor)
+    p.upsert_dynamic(mycelium.schema.ChunkCoord.ZERO, sensor, id, mycelium.schema.LineageId.DYNAMIC)
+    p.remove_dynamic(id)
+    assert p.padding == math.Vec3.ZERO
+}
+
+test "shrinking a collider keeps only the largest live extent per axis" {
+    let p = PhysicsPartition.new(16.0)
+    defer p.release()
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    let a = mycelium.schema.EntityId.new(1, 1).get()?
+    let b = mycelium.schema.EntityId.new(2, 1).get()?
+    let line = mycelium.schema.LineageId.DYNAMIC
+    p.upsert_dynamic(chunk, test_box(1, math.Vec3.ONE, math.Vec3.splat(256.0)), a, line)
+    p.upsert_dynamic(chunk, test_box(2, math.Vec3.ONE, math.Vec3.new(4.0, 1.0, 3.0)), b, line)
+    p.upsert_dynamic(chunk, test_box(1, math.Vec3.ONE, math.Vec3.new(1.0, 2.0, 1.0)), a, line)
+    assert p.padding == math.Vec3.new(4.0, 2.0, 3.0)
+}
+test "a long query entering one corner probes only reachable dynamic cells" {
+    let p = PhysicsPartition.new(16.0)
+    defer p.release()
+    let chunk = mycelium.schema.ChunkCoord.ZERO
+    for i in 1u64..=2 {
+        let id = mycelium.schema.EntityId.new(i.to_u32(), 1).get()?
+        let center = if i == 1 { math.Vec3.ONE } else { math.Vec3.splat(14.0) }
+        p.upsert_dynamic(chunk, test_box(i, center, math.Vec3.ONE), id, mycelium.schema.LineageId.DYNAMIC)
+    }
+    let visited = 0u64
+    visit_dynamic(p, chunk, math.Vec3.splat(-1000.0), math.Vec3.ONE, { _ => visited += 1 })
+    assert visited == 1
+}

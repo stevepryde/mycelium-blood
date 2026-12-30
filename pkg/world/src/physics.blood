@@ -34,7 +34,7 @@ struct DynamicBody {
     source: Option<BodySource> = .None,
     chunk: mycelium.schema.ChunkCoord, collider: sgl.physics.Collider<math.Vec3>, owner: ColliderOwner, next: u64 = 0,
 }
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq)
 struct BucketKey { chunk: mycelium.schema.ChunkCoord, x: i32, y: i32, z: i32 }
 fn bucket(chunk: mycelium.schema.ChunkCoord, v: math.Vec3) -> BucketKey {
     let cell = v.scale(0.25).floor()
@@ -53,7 +53,8 @@ pub linear struct PhysicsPartition {
     priv chunks: Vec<ResidentChunk> = Vec.new_linear<ResidentChunk>(),
     priv residents: Map<mycelium.schema.ChunkCoord, u64> = Map.new<mycelium.schema.ChunkCoord, u64>(),
     priv bodies: Vec<DynamicBody> = [],
-    priv heads: Map<BucketKey, u64> = Map.new<BucketKey, u64>(),
+    priv buckets: Vec<BucketSlot> = [],
+    priv occupied: u64 = 0,
     priv static_padding: math.Vec3 = math.Vec3.ZERO,
     priv padding: math.Vec3 = math.Vec3.ZERO,
 }
@@ -127,17 +128,78 @@ pub fn PhysicsPartition.evict_chunk(mut p: PhysicsPartition, chunk: mycelium.sch
 // One linked list per occupied 4 m cell. Index centres once and expand
 // queries by the largest extents so a body straddling a seam is still found.
 fn DynamicBody.key(b: DynamicBody) -> BucketKey { bucket(b.chunk, b.collider.position) }
+@derive(Copy)
+struct BucketSlot {
+    key: BucketKey = BucketKey { chunk: mycelium.schema.ChunkCoord.ZERO, x: 0, y: 0, z: 0 },
+    head: u64 = 0,
+}
+fn BucketKey.home(k: BucketKey, mask: u64) -> u64 {
+    let x = (k.chunk.x.to_u32().to_u64() << 32) | k.x.to_u32().to_u64()
+    let y = (k.chunk.y.to_u32().to_u64() << 32) | k.y.to_u32().to_u64()
+    let z = (k.chunk.z.to_u32().to_u64() << 32) | k.z.to_u32().to_u64()
+    std.rand.splitmix_mix(std.rand.splitmix_mix(std.rand.splitmix_mix(x) ^ y) ^ z) & mask
+}
+// Linear probing at no more than half load always reaches an empty slot.
+fn PhysicsPartition.bucket_slot(p: PhysicsPartition, key: BucketKey) -> u64 {
+    let mask = p.buckets.len() - 1
+    let i = key.home(mask)
+    while p.buckets[i].head != 0 && p.buckets[i].key != key { i = (i + 1) & mask }
+    i
+}
+fn PhysicsPartition.reserve_buckets(mut p: PhysicsPartition, needed: u64) {
+    let cap = 16u64
+    while cap < needed * 2 { cap *= 2 }
+    if cap <= p.buckets.len() { return }
+    let old = std.mem.replace(mut p.buckets, Vec.filled(cap, BucketSlot {}))
+    for slot in old {
+        if slot.head == 0 { continue }
+        let i = p.bucket_slot(slot.key)
+        p.buckets[i] = slot
+    }
+}
+pub fn PhysicsPartition.prewarm(mut p: PhysicsPartition, body_cap: u64) {
+    if body_cap > p.bodies.len() { p.bodies.reserve(body_cap - p.bodies.len()) }
+    if 5 * body_cap > p.changed_ids.len() { p.changed_ids.reserve(5 * body_cap - p.changed_ids.len()) }
+    p.overrides.reserve(body_cap)
+    p.reserve_buckets(body_cap)
+}
+// Move a later entry into the hole only if its probe path crosses it.
+// Other entries can be at home even in the middle of a cluster.
+fn PhysicsPartition.erase_bucket(mut p: PhysicsPartition, index: u64) {
+    let mask = p.buckets.len() - 1
+    let hole = index
+    let i = (hole + 1) & mask
+    while p.buckets[i].head != 0 {
+        let home = p.buckets[i].key.home(mask)
+        if (hole.wrapping_sub(home) & mask) < (i.wrapping_sub(home) & mask) {
+            p.buckets[hole] = p.buckets[i]
+            hole = i
+        }
+        i = (i + 1) & mask
+    }
+    p.buckets[hole].head = 0
+    p.occupied -= 1
+}
 fn PhysicsPartition.link(mut p: PhysicsPartition, i: u64) {
     let key = p.bodies[i].key()
-    p.bodies[i].next = p.heads.lookup(key) ?? 0
-    p.heads.insert(key, i + 1)
+    if p.buckets.is_empty() { p.reserve_buckets(1) }
+    let slot = p.bucket_slot(key)
+    if p.buckets[slot].head == 0 {
+        if (p.occupied + 1) * 2 > p.buckets.len() {
+            p.reserve_buckets(p.occupied + 1)
+            slot = p.bucket_slot(key)
+        }
+        p.occupied += 1
+    }
+    p.bodies[i].next = p.buckets[slot].head
+    p.buckets[slot] = BucketSlot { key, head: i + 1 }
 }
 fn PhysicsPartition.unlink(mut p: PhysicsPartition, i: u64) {
-    let key = p.bodies[i].key()
-    let prev = p.heads.lookup(key) ?? 0
+    let slot = p.bucket_slot(p.bodies[i].key())
+    let prev = p.buckets[slot].head
     let next = p.bodies[i].next
     if prev == i + 1 {
-        if next == 0 { let _ = p.heads.remove(key) } else { p.heads.insert(key, next) }
+        if next == 0 { p.erase_bucket(slot) } else { p.buckets[slot].head = next }
         return
     }
     while prev != 0 {
@@ -148,37 +210,47 @@ fn PhysicsPartition.unlink(mut p: PhysicsPartition, i: u64) {
         prev = p.bodies[prev - 1].next
     }
 }
-fn PhysicsPartition.reindex(mut p: PhysicsPartition) {
-    p.heads.clear()
+fn PhysicsPartition.recompute_padding(mut p: PhysicsPartition) {
     p.padding = math.Vec3.ZERO
-    for i in 0..p.bodies.len() {
-        p.padding = p.padding.max(p.bodies[i].collider.shape.half_extents())
-        p.link(i)
-    }
+    for b in p.bodies { p.padding = p.padding.max(b.collider.shape.half_extents()) }
+}
+fn PhysicsPartition.touches_padding(p: PhysicsPartition, h: math.Vec3) -> bool {
+    h.x >= p.padding.x || h.y >= p.padding.y || h.z >= p.padding.z
+}
+fn PhysicsPartition.reindex(mut p: PhysicsPartition) {
+    for slot in mut p.buckets { slot.head = 0 }
+    p.occupied = 0
+    p.recompute_padding()
+    for i in 0..p.bodies.len() { p.link(i) }
 }
 fn PhysicsPartition.write_body(mut p: PhysicsPartition, i: u64, move b: DynamicBody) {
-    p.padding = p.padding.max(b.collider.shape.half_extents())
+    let h = b.collider.shape.half_extents()
+    let shrink = false
     if i == p.bodies.len() {
         p.bodies.push(move b)
-    } else if p.bodies[i].key() == b.key() {
-        b.next = p.bodies[i].next
-        p.bodies[i] = move b
-        return
+        p.link(i)
     } else {
-        p.unlink(i)
+        let old = p.bodies[i].collider.shape.half_extents()
+        shrink = (old.x >= p.padding.x && h.x < old.x) || (old.y >= p.padding.y && h.y < old.y) ||
+            (old.z >= p.padding.z && h.z < old.z)
+        let moved = p.bodies[i].key() != b.key()
+        if moved { p.unlink(i) } else { b.next = p.bodies[i].next }
         p.bodies[i] = move b
+        if moved { p.link(i) }
     }
-    p.link(i)
+    if shrink { p.recompute_padding() } else { p.padding = p.padding.max(h) }
 }
 pub fn PhysicsPartition.remove_dynamic(mut p: PhysicsPartition, entity: mycelium.schema.EntityId) {
     p.spatial_sync = .None
     for i in 0..p.bodies.len() {
         if p.bodies[i].owner.entity != .Some(entity) { continue }
         p.dynamic_cursor = mycelium.ecs.ChangeCursor.start()
+        let shrink = p.touches_padding(p.bodies[i].collider.shape.half_extents())
         p.unlink(i)
         let last = p.bodies.len() - 1
         if last != i { p.unlink(last); p.bodies.swap(i, last); p.link(i) }
         let _ = p.bodies.try_pop()
+        if shrink { p.recompute_padding() }
         return
     }
 }
@@ -275,10 +347,14 @@ fn PhysicsPartition.sync_dynamic_colliders_view(mut p: PhysicsPartition, world: 
             written += 1
         }
     }
+    let shrink = false
     while p.bodies.len() > written {
-        p.unlink(p.bodies.len() - 1)
+        let last = p.bodies.len() - 1
+        shrink = shrink || p.touches_padding(p.bodies[last].collider.shape.half_extents())
+        p.unlink(last)
         let _ = p.bodies.try_pop()
     }
+    if shrink { p.recompute_padding() }
 }
 
 // Hierarchy slots have stable order. Compare within each normalized chunk
