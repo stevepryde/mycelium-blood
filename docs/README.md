@@ -52,7 +52,7 @@ myce export web
 myce help
 ```
 
-- **Create.** `new` requires a missing or empty directory. `init` defaults to the current directory. With an existing `engine.ron` it refreshes integrations only and rejects creation options. `--2d` changes the sample pose. A local engine path copies runtime sources and a filtered lock. A URL selects Git dependencies on `main`. Omit `--engine` for the current engine at its root or the default Git URL elsewhere.
+- **Create.** `new` requires a missing or empty directory. `init` defaults to the current directory. With an existing `engine.ron` it refreshes integrations only and rejects creation options. `--2d` changes the sample pose. A local engine path copies runtime sources and a filtered lock. A URL resolves `main` once, pins every engine dependency to that commit and writes `package.lock`. Omit `--engine` for the current engine at its root or the default Git URL elsewhere.
 - **Run.** Bare `myce` means `dev`. It reuses the project host and a running role when available. `--web` selects the browser role, `--no-open` suppresses browser launch, `--host-only` starts supervision without a game and `--headless` requests a windowless native game. `--port` selects the MCP listener (1–65535, default 7801). `status` prints session PID and endpoint. `stop` requests host shutdown. Inspect `.mycelium/dev.log` for startup failures.
 - **Generate.** `gen` updates bindings. `gen --check` fails on missing or stale generated output without writing it. `dev`, `check`, `test`, `bench`, `audit` and `export` generate first.
 - **Verify.** `check` covers configuration, world and tape data, assets, package boundaries, Blood checks and lint, and prefab loading. `test` runs Blood tests and replays matching tapes. A filter passes to Blood `-k` and matches tape filenames or names. `audit` selects affected region chunks or an inclusive box of at most 512 chunks, e.g. `myce audit --chunks -1,0,-1..1,0,1`. Use `audit_region` for a running simulation.
@@ -69,7 +69,7 @@ Use `blood --json check` for structured diagnostics, `blood test --skip-tag slow
 
 | Path | Owner and use |
 | --- | --- |
-| `workspace.blood`, `package.lock` | Workspace members, grants and dependency resolution. Git-based creation defers the lock to dependency resolution, e.g. `blood pkg lock`. |
+| `workspace.blood`, `package.lock` | Workspace members, grants and pinned dependency lock written in both local and Git modes. |
 | `engine.ron` | Simulation, input, presentation and role settings. |
 | `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, `.gitignore` | Managed integrations. Keep project guidance outside the `myce:begin` / `myce:end` block. |
 | `world.annotations.json` | Shared Director notes, rules and instructions. |

@@ -1,6 +1,6 @@
 # Rendering and Media
 
-`mycelium.render` bridges the authoritative world to `sgl.r3d`, `sgl.r2d`, `sgl.audio`, `sgl.input`, and `sgl.capture` (`sgl-blood`), managing floating-origin streaming, shared `AssetSource` resolution, multi-view rendering (`PlayerView`, `DirectorView`, `AgentView`), stall-free GPU readback, spatial/offline audio, and deterministic MP4 video capture (`D-13`..`D-15`, `D-20`, `D-21`, `D-24`).
+`mycelium.render` bridges the authoritative world to `sgl.r3d`, `sgl.r2d`, `sgl.audio` and `sgl.input` (`sgl-blood`), managing floating-origin streaming, shared `AssetSource` resolution, multi-view rendering (`PlayerView`, `DirectorView`, `AgentView`), stall-free GPU readback, and spatial/offline audio. `mycelium.director` uses `sgl.capture` for deterministic MP4 video capture (`D-13`..`D-15`, `D-20`, `D-21`, `D-24`).
 
 ## `sgl.r3d` & `sgl.r2d` Presentation Bridge
 

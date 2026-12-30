@@ -4,26 +4,27 @@ namespace myce
 const ENGINE_URL: str = "https://github.com/stevepryde/mycelium-blood.git"
 const DEV_CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]"
 
-fn workspace(local: bool) -> str {
+fn workspace(url: str) -> str {
     let web = r#"        Grant { via: ["watch", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }"#
     let gpu = r#"        Grant { via: ["sgl.r3d", "sgl.fidelity"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/fidelity" }, allow_ffi: true }
         Grant { via: ["sgl.r3d", "sgl.post_fx"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/post_fx" }, allow_ffi: true }"#
-    let grants = if local { "$web\n$gpu" } else {
+    let grants = if url.is_empty() { "$web\n$gpu" } else {
         let nested = web.replace("via: [", "via: [\"mycelium.dev\", ")
-        let render = gpu.replace("via: [", "via: [\"mycelium.host\", ")
+        let render = gpu.replace("via: [", "via: [\"mycelium.web\", ")
         let roots = r#"        Grant { via: ["mycelium.dev", "watch"], source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
         Grant { via: ["mycelium.dev", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["mycelium.host_dev", "mycelium.client_dev"], source: .Git { url: "https://github.com/stevepryde/mycelium-blood.git", path: "pkg/client_dev" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }"#
-        let client = r#"        Grant { via: ["mycelium.host", "mycelium.client"], source: .Git { url: "https://github.com/stevepryde/mycelium-blood.git", path: "pkg/client" }, caps: [.Fs, .Process], allow_ffi: true }
-        Grant { via: ["mycelium.host", "mycelium.render"], source: .Git { url: "https://github.com/stevepryde/mycelium-blood.git", path: "pkg/render" }, caps: [.Fs, .Process], allow_ffi: true }
-        Grant { via: ["mycelium.host", "sgl.r3d"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/r3d" }, caps: [.Fs], allow_ffi: true }
-        Grant { via: ["mycelium.host", "mycelium.render", "sgl.r2d"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/r2d" }, caps: [.Fs], allow_ffi: true }
-        Grant { via: ["mycelium.host", "mycelium.render", "sgl.capture"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/capture" }, caps: [.Fs, .Process] }"#
+        Grant { via: ["mycelium.tls_backend", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["mycelium.host_dev", "mycelium.client_dev"], source: .Git { url: ENGINE_URL, path: "pkg/client_dev" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }"#
+        let client = r#"        Grant { via: ["mycelium.web", "mycelium.client"], source: .Git { url: ENGINE_URL, path: "pkg/client" }, allow_ffi: true }
+        Grant { via: ["mycelium.web", "mycelium.render"], source: .Git { url: ENGINE_URL, path: "pkg/render" }, allow_ffi: true }
+        Grant { via: ["mycelium.web", "sgl.r3d"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/r3d" }, allow_ffi: true }
+        Grant { via: ["mycelium.web", "mycelium.render", "sgl.r2d"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/r2d" }, allow_ffi: true }
+        Grant { via: ["mycelium.director", "sgl.capture"], source: .Git { url: "https://github.com/stevepryde/sgl-blood.git", path: "pkg/capture" }, caps: [.Fs, .Process] }"#
         // Blood keys grants by target, including targets shared by both shells.
         // Direct imports such as mycelium.director carry caps on their Dep.
-        "$roots\n$nested\n$client\n$render"
+        "$roots\n$nested\n$client\n$render".replace("ENGINE_URL",std.json.encode(url))
     }
     "Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"pkg/*\", \"shells/*\"]\n    grants: [\n$grants\n    ]\n}\n"
 }
@@ -175,11 +176,25 @@ fn snapshot_engine(mut p: ProjectFiles, engine: str) needs { std.sys.Fs } fails 
     p.create("package.lock", move lock)?
 }
 
-fn dependency(url: str, member: str, extra: str = "") -> str {
-    let src = if url.is_empty() {
+// Resolve once so an update during creation cannot split the engine graph.
+fn engine_revision(url: str) -> str needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["ls-remote","--exit-code","--",url.clone(),"refs/heads/main"]
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io(e) }
+    let fields = out.stdout.trim().split("\t")
+    if out.status != .Code(0) || fields.len() != 2 || fields[1] != "refs/heads/main" {
+        fail problem("Cannot resolve the engine's main branch with git ls-remote")
+    }
+    fields[0].clone()
+}
+
+struct EngineSource { url: str = "", rev: str = "" }
+
+fn EngineSource.dependency(engine: EngineSource, member: str, extra: str = "") -> str {
+    let src = if engine.url.is_empty() {
         ".Path { path: \"../../pkg/$member\" }"
     } else {
-        ".Git { url: ${std.json.encode(url)}, branch: \"main\", path: \"pkg/$member\" }"
+        ".Git { url: ${std.json.encode(engine.url)}, rev: ${std.json.encode(engine.rev)}, path: \"pkg/$member\" }"
     }
     "Dep { name: \"mycelium.$member\", source: $src$extra }"
 }
@@ -191,7 +206,9 @@ fn sgl_dep(member: str, extra: str = "") -> str {
 fn package_text(name: str, deps: Vec<str>, shell: bool) -> str {
     let entry = if shell { "\n    entry: \"$name.main\"" } else { "" }
     let caps = match name {
-        "server" | "client" | "client_web" | "client_web_dev" | "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
+        "client_web" => "[.Clock, .Net, .Random, .Scheduler]",
+        "client_web_dev" => DEV_CAPS,
+        "server" | "client" | "dev" | "client_dev" => "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]",
         _ => "[]",
     }
     let exports = if name == "client_web" || name == "client_web_dev" {
@@ -202,23 +219,27 @@ fn package_text(name: str, deps: Vec<str>, shell: bool) -> str {
     "Package {\n    name: \"$name\"$entry\n    caps: $caps$exports\n    deps: [\n        $body\n    ]\n}\n"
 }
 
-fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let engine = o.engine.clone()
-    if engine.is_empty() && o.showcase { engine = showcase_checkout(cwd)? }
-    if engine.is_empty() {
-        engine = if kind("$cwd/pkg/myce/package.blood")?.is_some() && kind("$cwd/pkg/api/package.blood")?.is_some() { cwd.clone() } else { ENGINE_URL }
+fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    let location = o.engine.clone()
+    if location.is_empty() && o.showcase { location = showcase_checkout(cwd)? }
+    if location.is_empty() {
+        location = if kind("$cwd/pkg/myce/package.blood")?.is_some() && kind("$cwd/pkg/api/package.blood")?.is_some() { cwd.clone() } else { ENGINE_URL }
     }
-    let local = !engine.contains("://") && !engine.starts_with("git@")
+    let local = !location.contains("://") && !location.starts_with("git@")
     let template = ""
     if o.showcase {
-        let checkout = if local { std.path.join(cwd,engine) } else { showcase_checkout(cwd)? }
+        let checkout = if local { std.path.join(cwd,location) } else { showcase_checkout(cwd)? }
         template = "$checkout/examples/showcase"
     }
-    if local {
-        snapshot_engine(mut p, resolve(std.path.join(cwd, engine))?)?
-        engine = ""
-    } else if kind("${p.root}/package.lock")?.is_some() { fail problem("package.lock already exists") }
-    p.create("workspace.blood", workspace(local))?
+    let engine = if local {
+        snapshot_engine(mut p, resolve(std.path.join(cwd, location))?)?
+        EngineSource {}
+    } else {
+        if kind("${p.root}/package.lock")?.is_some() { fail problem("package.lock already exists") }
+        let rev = engine_revision(location)?
+        EngineSource {url:move location,rev:move rev}
+    }
+    p.create("workspace.blood", workspace(engine.url))?
     let title = std.path.file_name_in(std.path.host_flavor(), p.root) ?? "Mycelium Game"
     let cfg = mycelium.protocol.EngineConfig { title, mcp_port: port, watchdog_ms: 5000 }
     for role in ["standalone","client","server","web"] {
@@ -229,10 +250,10 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
     }
     let text = try { cfg.to_ron_pretty()? } catch { e => fail problem(e.message) }
     p.create("engine.ron", move text)?
-    let api = dependency(engine, "api")
+    let api = engine.dependency("api")
     let game = "Dep { name: \"game_logic\" }"
     let logic_package = package_text("game_logic", [
-        api.clone(), dependency(engine, "schema"), sgl_dep("core"), sgl_dep("physics"),
+        api.clone(), engine.dependency("schema"), sgl_dep("core"), sgl_dep("physics"),
         "Dep { name: \"math\", source: .Blood }",
     ], false)
     let transform = if o.two_d { "Transform2d" } else { "Transform3d" }
@@ -244,32 +265,34 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
     p.create("pkg/game_logic/src/game.blood", move source)?
     for (path,text) in files { p.create(path,text.clone())? }
     for name in ["server", "client", "client_dev","client_web","client_web_dev"] {
-        let deps: Vec<str> = [game.clone(), dependency(engine, "tls_backend", ", caps: [.Fs]")]
-        if name != "client" { deps.push(dependency(engine, "engine", ", caps: [.Clock, .Net, .Random, .Scheduler]")) }
+        let deps: Vec<str> = [game.clone()]
+        if name != "client" { deps.push(engine.dependency("engine", ", caps: [.Clock, .Net, .Random, .Scheduler]")) }
         if name == "client" || name == "client_dev" {
             let host = if name == "client" { "host" } else { "host_dev" }
-            deps.push(dependency(engine,host,", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"))
-            for member in ["world","api","ecs","sim"] { deps.push(dependency(engine,member)) }
+            deps.push(engine.dependency(host,", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"))
+            for member in ["world","api","ecs","sim"] { deps.push(engine.dependency(member)) }
             for member in ["host","gpu","audio","input"] { deps.push(sgl_dep(member,", allow_ffi: true")) }
             if name == "client_dev" {
-                for member in ["protocol","ron","schema"] { deps.push(dependency(engine,member)) }
+                deps.push(engine.dependency("tls_backend", ", caps: [.Fs]"))
+                for member in ["protocol","ron","schema"] { deps.push(engine.dependency(member)) }
                 p.create("shells/client_dev/src/replay.blood", REPLAY.clone())?
-                deps.push(dependency(engine, "loader", ", allow_ffi: true"))
+                deps.push(engine.dependency("loader", ", allow_ffi: true"))
             }
         } else {
-            for member in ["schema","api","ecs","world","ron"] { deps.push(dependency(engine, member)) }
-            deps.push(dependency(engine,"sim"))
-            deps.push(dependency(engine,"net",", caps: [.Clock, .Net, .Random, .Scheduler]"))
-            deps.push(sgl_dep("net", ", caps: [.Clock, .Net, .Random, .Scheduler]"))
+            for member in ["schema","api","ecs","world","sim"] { deps.push(engine.dependency(member)) }
+            if name == "server" {
+                deps.push(engine.dependency("net",", caps: [.Clock, .Net, .Random, .Scheduler]"))
+                deps.push(sgl_dep("net", ", caps: [.Clock, .Net, .Random, .Scheduler]"))
+            }
             p.create("shells/$name/src/bundle.blood","namespace $name\n$BUNDLE")?
         }
         let web = name == "client_web" || name == "client_web_dev"
         if web {
             for member in ["gpu","audio"] { deps.push(sgl_dep(member,", allow_ffi: true")) }
-            deps.push(dependency(engine,"web",", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"))
+            deps.push(engine.dependency("web",", allow_ffi: true, caps: [.Clock, .Net, .Random, .Scheduler]"))
             let dev = name == "client_web_dev"
             if dev {
-                deps.push(dependency(engine,"director",", allow_ffi: true, caps: $DEV_CAPS"))
+                deps.push(engine.dependency("director",", allow_ffi: true, caps: $DEV_CAPS"))
                 p.create("shells/$name/src/director.blood", WEB_DIRECTOR.clone())?
             }
             p.create("shells/$name/state.c", STATE.clone())?
@@ -277,8 +300,8 @@ fn scaffold(mut p: ProjectFiles, cwd: str, o: Options, port: u16) needs { std.sy
         } else { p.create("shells/$name/src/main.blood", "${shell_source(name)}$RUN_GAME")? }
         p.create("shells/$name/package.blood", package_text(name, deps, !web))?
     }
-    let dev = dependency(engine, "dev", ", allow_ffi: true, caps: $DEV_CAPS")
-    let tls = dependency(engine, "tls_backend", ", caps: [.Fs]")
+    let dev = engine.dependency("dev", ", allow_ffi: true, caps: $DEV_CAPS")
+    let tls = engine.dependency("tls_backend", ", caps: [.Fs]")
     p.create("shells/dev/package.blood", package_text("dev", [dev, tls.clone()], true))?
     p.create("shells/dev/src/main.blood", DEV_SHELL.clone())?
     if o.showcase {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-namespace mycelium.host
+namespace mycelium.host_dev
 
 pub linear struct Capture { priv slot:Option<Offscreen> = .None }
 linear struct Offscreen {
@@ -22,11 +22,11 @@ fn Offscreen.release(move s:Offscreen) needs { sgl.host.Native,sgl.gpu.Driver } 
     staging.release()
     clip_ring.release()
     bridge.release()
-    release_target(target)
+    mycelium.host.release_target(target)
     sgl.host.Native.gpu_close(raw)
 }
 fn enable_timing(raw:u64) -> bool needs { sgl.host.Native } {
-    sgl.host.Native.gpu_has_timestamps(raw) != 0 && sgl.host.Native.timing_init(raw,CAPACITY) != 0
+    sgl.host.Native.gpu_has_timestamps(raw) != 0 && sgl.host.Native.timing_init(raw,mycelium.host.TIMING_CAPACITY) != 0
 }
 fn Offscreen.open(size:[u32;2],clip:bool) -> Offscreen
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
@@ -35,8 +35,8 @@ fn Offscreen.open(size:[u32;2],clip:bool) -> Offscreen
     if raw == 0 { fail std.sys.io(.Invalid,"capture device") }
     errdefer sgl.host.Native.gpu_close(raw)
     let device = sgl.host.Native.gpu_device(raw)
-    let target = offscreen(device,size)?
-    errdefer release_target(target)
+    let target = mycelium.host.offscreen(device,size)?
+    errdefer mycelium.host.release_target(target)
     let timing:Option<bool> = if clip { .Some(enable_timing(raw)) } else { .None }
     let bridge = capture_bridge(raw,device,target)?
     let staging = Readback {ring:sgl.r3d.ReadbackRing.new(4)}
@@ -54,20 +54,6 @@ fn capture_bridge(raw:u64,device:u64,target:sgl.r3d.ViewTarget) -> mycelium.rend
         max_chunk_uploads_per_frame:std.u64.MAX}
     move bridge
 }
-pub fn Capture.configure(mut c:Capture,size:[u32;2],clip:bool,
-    setup:(mut mycelium.render.gpu.RenderBridge) -> Result<(),std.sys.IoError>)
-    needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
-    let s = if c.slot.take() is .Some(prior) { move prior } else { Offscreen.open(size,clip)? }
-    let result = setup(mut s.bridge)
-    let old = std.mem.replace(mut c.slot,.Some(move s))
-    if move old is .Some(previous) { previous.release() }
-    if result is .Err(e) { fail e }
-}
-pub fn Capture.submit(mut c:Capture,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
-    camera:mycelium.render.gpu.Camera3d,size:[u32;2],clip:bool,frame_time_ms:f32 = 16.666666,elapsed_seconds:f64 = 0.0)
-    needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
-    c.submit_chunks(scene,assets,[],camera,size,clip,frame_time_ms,elapsed_seconds)?
-}
 pub fn Capture.submit_chunks(mut c:Capture,scene:mycelium.render.gpu.Presentation,assets:mycelium.render.AssetSource,
     chunks:[mycelium.api.ChunkVisualMesh],camera:mycelium.render.gpu.Camera3d,size:[u32;2],clip:bool,frame_time_ms:f32 = 16.666666,elapsed_seconds:f64 = 0.0,reset:bool = false)
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
@@ -78,8 +64,8 @@ pub fn Capture.submit_chunks(mut c:Capture,scene:mycelium.render.gpu.Presentatio
         if move old is .Some(previous) { previous.release() }
     }
     if s.target.size != size {
-        let next = offscreen(s.device,size)?
-        release_target(s.target)
+        let next = mycelium.host.offscreen(s.device,size)?
+        mycelium.host.release_target(s.target)
         s.target = next
     }
     // Different frozen worlds can reuse entity and generation IDs. Start
@@ -116,7 +102,7 @@ fn Offscreen.draw(mut s:Offscreen,scene:mycelium.render.gpu.Presentation,assets:
     let timed = clip && s.timing == .Some(true)
     if timed {
         let query = sgl.host.Native.timing_acquire(s.raw,mut slot)
-        s.bridge.begin_timing(query,CAPACITY) ?? fail std.sys.io(.Invalid,"capture timing")
+        s.bridge.begin_timing(query,mycelium.host.TIMING_CAPACITY) ?? fail std.sys.io(.Invalid,"capture timing")
     }
     s.bridge.render_prepared(scene,frame) ?? fail std.sys.io(.Invalid,"capture render failed")
     errdefer { if !submitted { let _ = s.bridge.discard_frame() } }
@@ -139,7 +125,7 @@ fn Offscreen.draw(mut s:Offscreen,scene:mycelium.render.gpu.Presentation,assets:
 }
 
 // Clip readback runs on the owning experiment worker.
-pub fn Capture.collect(mut c:Capture,camera:mycelium.render.gpu.Camera3d,mut rgba:[u8]) -> Option<Pixels>
+pub fn Capture.collect(mut c:Capture,camera:mycelium.render.gpu.Camera3d,mut rgba:[u8]) -> Option<mycelium.director.Readback>
     needs { sgl.host.Native,sgl.gpu.Driver } fails { std.sys.IoError } {
     let .Some(s) = c.slot.take() else { fail std.sys.io(.Invalid,"capture unavailable") }
     defer {
@@ -162,14 +148,14 @@ pub fn Capture.collect(mut c:Capture,camera:mycelium.render.gpu.Camera3d,mut rgb
             return .None
         }
         s.awaiting = false
-        ms = elapsed_gpu(ticks[..count.to_u64()],sgl.host.Native.gpu_timestamp_period(s.raw))
+        ms = mycelium.host.elapsed_gpu(ticks[..count.to_u64()],sgl.host.Native.gpu_timestamp_period(s.raw))
     }
     let bytes = s.stats.copy_bytes()
     s.staging.read(.Capture(s.raw),(s.stats.buffer(),bytes,0))?
     s.stats.finish(s.staging.raw[..bytes],true) ?? fail std.sys.io(.Invalid,"capture counter readback")
     let geometry = s.stats.latest ?? fail std.sys.io(.Invalid,"missing capture counters")
     let status = s.bridge.render_status()
-    let pixels = Pixels {telemetry:.Some(mycelium.render.GpuTelemetry {frame:status.frame,
+    let pixels = mycelium.director.Readback {rgba:[],telemetry:.Some(mycelium.director.GpuTelemetry {frame:status.frame,
         draws:status.primary.counters.opaque_draws.to_u32(),triangles:geometry.total().1,instances:status.instances,
         chunks:status.chunks,gpu_ms:ms})}
     if clip {

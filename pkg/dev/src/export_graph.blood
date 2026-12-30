@@ -108,11 +108,26 @@ fn dependency_name(n: mycelium.ron.Node) -> str fails { Error } {
     name
 }
 
-fn forbidden_release(name: str, target: ExportTarget) -> bool {
+fn forbidden_release(parent: str, name: str, target: ExportTarget) -> bool {
+    // WebGPU shares the release renderer. Only its actual presentation edges
+    // can import these packages, even when another path already visited them.
+    if target == .Web || target == .Server {
+        if name.starts_with("sgl.r3d") || name.starts_with("sgl.r2d") ||
+            name == "sgl.fidelity" || name == "sgl.post_fx" || name == "sgl.velox" {
+            if target == .Server { return true }
+            return match name {
+                "sgl.r3d" => parent != "mycelium.web" && parent != "mycelium.client" && parent != "mycelium.render",
+                "sgl.r2d" => parent != "mycelium.render",
+                "sgl.r3d.asset" => parent != "mycelium.render" && parent != "sgl.r3d",
+                "sgl.fidelity" | "sgl.post_fx" => parent != "sgl.r3d",
+                _ => true,
+            }
+        }
+    }
     match name {
         "mycelium.host_dev" | "mycelium.director" | "mycelium.client_dev" | "mycelium.loader" | "mycelium.protocol" |
-        "mycelium.dev" | "sgl.gpu_mock" | "watch" => true,
-        "sgl.gpu" | "sgl.r3d" | "sgl.r2d" | "sgl.audio" | "sgl.input" => target == .Server,
+        "mycelium.dev" | "mycelium.tls_backend" | "sgl.capture" | "sgl.gpu_mock" | "watch" => true,
+        "sgl.gpu" | "mycelium.render" | "mycelium.client" | "mycelium.web" | "sgl.audio" | "sgl.input" => target == .Server,
         "sgl.host" | "mycelium.host" => target == .Server || target == .Web,
         _ => false,
     }
@@ -145,13 +160,13 @@ fn release_graph(root: str, target: ExportTarget, locked: std.BTreeMap<str,mycel
     let seen = std.BTreeSet.new<str>()
     while queue.try_pop() is .Some(name) {
         if !seen.insert(name.clone()) || name == "std" { continue }
-        if forbidden_release(name,target) { fail problem("ARCH-7: $shell depends on $name") }
         let n = members.get_view(name) ?? locked.get_view(name) ?? fail problem("ARCH-7: unresolved dependency $name")
         if server { server_ffi(n,name)? }
         let .Some(field) = n.field("deps") else { continue }
         let deps = field.as_list() ?? fail problem("invalid dependencies for $name")
         for dep in deps {
             let child = dependency_name(dep)?
+            if forbidden_release(name,child,target) { fail problem("ARCH-7: $name depends on $child") }
             if server { server_ffi(dep,child)? }
             queue.push(move child)
         }

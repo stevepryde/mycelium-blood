@@ -5,12 +5,11 @@ fn manifest(path: str) -> mycelium.ron.Node needs { std.sys.Fs } fails { Error }
     try { mycelium.dev.read_manifest(path)? } catch { e => fail problem(e.message) }
 }
 
-fn forbidden(name: str) -> bool {
-    match name {
-        "sgl.r3d" | "sgl.r2d" | "sgl.host" | "sgl.audio" | "sgl.capture" | "sgl.input" |
-        "sgl.post_fx" | "sgl.net" | "sgl.gpu" | "sgl.gpu_mock" | "ui" | "http" | "watch" |
-        "mycelium.net" | "mycelium.dev" | "mycelium.loader" | "mycelium.render" | "mycelium.director" |
-        "mycelium.web" | "mycelium.host" | "mycelium.host_dev" | "mycelium.client" | "mycelium.client_dev" => true,
+fn allowed(parent: str, child: str, testing: bool) -> bool {
+    match child {
+        "mycelium.api" | "mycelium.schema" | "sgl.core" | "sgl.physics" | "math" | "std" => true,
+        "mycelium.ron" => testing || parent == "mycelium.schema",
+        "mycelium.sim" | "mycelium.world" | "mycelium.ecs" | "verify" => testing,
         _ => false,
     }
 }
@@ -27,9 +26,11 @@ fn reject_ffi(n: mycelium.ron.Node, name: str) fails { Error } {
     }
 }
 
-fn dependencies(n: mycelium.ron.Node, mut queue: Vec<str>) fails { Error } {
+priv fn dependencies(n: mycelium.ron.Node, local: bool, testing: bool, mut queue: Vec<(str,bool)>) fails { Error } {
     let name = package_name(n)?
     reject_ffi(n, name)?
+    // Omitted caps grant all locally. Locked dependencies omit empty grants.
+    if local && n.field("caps").is_none() { fail problem("ARCH-2: $name requires explicit caps: []") }
     for key in ["caps", "test_caps"] {
         if n.field(key) is .Some(field) {
             if !(field.as_list() is .Some(items) && items.len == 0) {
@@ -40,24 +41,17 @@ fn dependencies(n: mycelium.ron.Node, mut queue: Vec<str>) fails { Error } {
     for key in ["deps", "test_deps"] {
         let .Some(field) = n.field(key) else { continue }
         let .Some(deps) = field.as_list() else { fail problem("invalid $key in $name") }
+        let test_edge = testing || key == "test_deps"
         for dep in deps {
-            if dep.as_str() is .Some(s) { queue.push(s.to_owned()) }
-            else {
-                let child = package_name(dep)?
-                reject_ffi(dep, child)?
-                queue.push(move child)
-            }
+            let child = if dep.as_str() is .Some(s) { s.to_owned() } else { package_name(dep)? }
+            reject_ffi(dep, child)?
+            if !allowed(name,child,test_edge) { fail problem("ARCH-2: $name depends on $child") }
+            queue.push((move child,test_edge))
         }
     }
 }
 
 fn boundary(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    let game = manifest("$root/pkg/game_logic/package.blood")?
-    if package_name(game)? != "game_logic" || game.field("caps").is_none() {
-        fail problem("ARCH-2: game_logic requires explicit caps: []")
-    }
-    let queue = Vec.new<str>()
-    dependencies(game, mut queue)?
     let packages = std.BTreeMap.new<str, mycelium.ron.Node>()
     let lock_path = "$root/package.lock"
     if kind(lock_path)?.is_some() {
@@ -72,15 +66,17 @@ fn boundary(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     while paths.pop_first() is .Some(path) {
         let package = manifest("$path/package.blood")?
         let name = package_name(package)?
-        if members.contains(name) { fail problem("duplicate workspace package $name") }
+        if path == "$root/pkg/game_logic" && name != "game_logic" { fail problem("ARCH-2: expected game_logic at $path") }
+        if packages.contains(name) { fail problem("duplicate workspace package $name") }
         members.push(name.clone())
         packages.insert(move name, move package)
     }
+    let queue: Vec<(str,bool)> = [("game_logic",false)]
     let seen = std.BTreeSet.new<str>()
-    while (try queue.pop()) is .Ok(name) {
-        if forbidden(name) { fail problem("ARCH-2: game_logic depends on $name") }
-        if !seen.insert(name.clone()) { continue }
-        if packages.get_view(name) is .Some(package) { dependencies(package, mut queue)? }
+    while queue.try_pop() is .Some((name,testing)) {
+        // A test path cannot exempt a later production path to the same package.
+        if !seen.insert("$testing:$name") { continue }
+        if packages.get_view(name) is .Some(package) { dependencies(package,members.contains(name),testing,mut queue)? }
         else if name != "std" && name != "math" { fail problem("ARCH-2: unresolved dependency $name") }
     }
     members.sort()

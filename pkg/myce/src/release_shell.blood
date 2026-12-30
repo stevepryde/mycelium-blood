@@ -2,6 +2,30 @@
 namespace myce
 
 const BUNDLE: str = r#"
+fn config(reader: mycelium.schema.BundleReader) -> Option<mycelium.engine.RuntimeManifest> {
+    if (try reader.verify_hashes()).is_err() { return .None }
+    let text = std.bytes.to_str(reader.get("engine.ron")?) ?? return .None
+    .Some(mycelium.engine.RuntimeManifest.from_ron_str(text) ?? return .None)
+}
+
+fn mount(mut sim: mycelium.sim.Simulation, reader: mycelium.schema.BundleReader) -> bool {
+    mycelium.engine.mount_bundle_world(mut sim,reader,game_logic.manifest())
+}
+"#
+
+const CLIENT: str = r#"namespace client
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, sgl.host.Native, sgl.gpu.Driver, sgl.audio.Driver, sgl.input.Driver } {
+        mycelium.host.run_client(game_logic.manifest(),
+            run_game,
+            { i,ctx,_,mut out => game_logic.generate_chunk(i,ctx,mut out); true })
+    }
+}
+"#
+
+const SERVER: str = r#"namespace server
+
 struct Launch { path: str = "", port: u16 = 0, ticks: Option<u64> = .None }
 
 fn launch() -> Launch needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -35,16 +59,6 @@ fn launch() -> Launch needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails {
     fail std.sys.io(.NotFound,"game.bundle")
 }
 
-fn config(reader: mycelium.schema.BundleReader) -> Option<mycelium.engine.RuntimeManifest> {
-    if (try reader.verify_hashes()).is_err() { return .None }
-    let text = std.bytes.to_str(reader.get("engine.ron")?) ?? return .None
-    .Some(mycelium.engine.RuntimeManifest.from_ron_str(text) ?? return .None)
-}
-
-fn mount(mut sim: mycelium.sim.Simulation, reader: mycelium.schema.BundleReader) -> bool {
-    mycelium.engine.mount_bundle_world(mut sim,reader,game_logic.manifest())
-}
-
 fn progress(s: mycelium.sim.Simulation, limit: Option<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if s.faulted { fail std.sys.io(.Invalid,"simulation tick failed") }
     let tick = s.world.tick()
@@ -52,20 +66,6 @@ fn progress(s: mycelium.sim.Simulation, limit: Option<u64>) needs { std.sys.Stdi
         std.sys.Stdio.write_out("tick=$tick entities=${s.world.entities().len()} digest=${s.world.state_digest().to_hex()}\n")?
     }
 }
-"#
-
-const CLIENT: str = r#"namespace client
-
-pub fn main() {
-    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks, sgl.host.Native, sgl.gpu.Driver, sgl.audio.Driver, sgl.input.Driver } {
-        mycelium.host.run_client(game_logic.manifest(),
-            run_game,
-            { i,ctx,_,mut out => game_logic.generate_chunk(i,ctx,mut out); true })
-    }
-}
-"#
-
-const SERVER: str = r#"namespace server
 
 fn serve(o: Launch, bytes: [u8]) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net,
     std.sys.Signals, std.sys.Random, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -113,7 +113,7 @@ fn serve(o: Launch, bytes: [u8]) needs { std.sys.Stdio, std.sys.Clock, std.sys.N
 }
 
 pub fn main() {
-    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
             if std.os.args().contains("--module-manifest") {
                 std.sys.Stdio.write_out(game_logic.manifest().to_json().encode())?
