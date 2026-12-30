@@ -622,3 +622,65 @@ test "dirty page cursors distinguish writes inside one tick and invalidate acros
         assert count == ids.len()
     }
 }
+
+test "ValidationPlan matches valid_column and write_component enforces O(1) validation, domains and rollback" {
+    let mixed = mycelium.schema.Descriptor.new("mixed", 8, [
+        mycelium.schema.FieldDescriptor.new("id", .U32, 0),
+        mycelium.schema.FieldDescriptor.new("v", .Vec3, 4),
+        mycelium.schema.FieldDescriptor.new("flag", .Bool, 16),
+        mycelium.schema.FieldDescriptor.new("target", .EntityId, 24),
+        mycelium.schema.FieldDescriptor.new("d", .F64, 32),
+    ], Vec.zeroed_u8(40))
+    let trivial_d = mycelium.schema.Descriptor.new("ints", 4, [
+        mycelium.schema.FieldDescriptor.new("a", .U32, 0),
+        mycelium.schema.FieldDescriptor.new("b", .I32, 4),
+    ], Vec.zeroed_u8(8))
+    let plan = ValidationPlan.compile(mixed)
+    let trivial_plan = ValidationPlan.compile(trivial_d)
+    assert !plan.trivial && trivial_plan.trivial
+    let good = mixed.default_bytes.clone()
+    good.put_u32_le(4, 1.5f32.to_bits())
+    good[16] = 1
+    good.put_u64_le(24, mycelium.schema.EntityId.new(1, 2).get()?.raw())
+    good.put_u64_le(32, 2.5f64.to_bits())
+    assert plan.valid_row(mixed, good) && valid_column(mixed, good, 1)
+    let bad_f32 = good.clone(); bad_f32.put_u32_le(8, std.f32.NAN.to_bits())
+    assert !plan.valid_row(mixed, bad_f32) && !valid_column(mixed, bad_f32, 1)
+    let bad_bool = good.clone(); bad_bool[16] = 2
+    assert !plan.valid_row(mixed, bad_bool) && !valid_column(mixed, bad_bool, 1)
+    let bad_eid = good.clone(); bad_eid.put_u64_le(24, 1u64)
+    assert !plan.valid_row(mixed, bad_eid) && !valid_column(mixed, bad_eid, 1)
+    let bad_f64 = good.clone(); bad_f64.put_u64_le(32, std.f64.INFINITY.to_bits())
+    assert !plan.valid_row(mixed, bad_f64) && !valid_column(mixed, bad_f64, 1)
+
+    let w = World.new(7, 60, .Standalone)
+    defer w.release()
+    let manifest = mycelium.api.ModuleManifest {
+        components: [mixed.clone()],
+        systems: [
+            mycelium.api.SystemDescriptor { slug: "auth", phase: .Gameplay, domain: .Authority },
+            mycelium.api.SystemDescriptor { slug: "pres", phase: .PostSim, domain: .Presentation },
+        ],
+    }
+    let _ = w.apply_module_manifest(manifest)?
+    let cid = w.resolve_id("mixed").get()?
+    let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    assert w.insert_raw(e, cid, good)
+    w.trace.enabled = true
+    let updated = good.clone()
+    updated.put_u32_le(4, 3.25f32.to_bits())
+    let pres_blocked = false
+    w.step_with({ i, _, _, mut v, mut _q =>
+        if i == 0 { assert v.write_component(e, cid, updated) }
+        else { pres_blocked = !v.write_component(e, cid, good) }
+    })
+    assert pres_blocked && w.tick() == 1
+    let read_back = [0u8; 40]
+    assert w.read_raw(e, cid, mut read_back) && std.bytes.eq(read_back, updated)
+    // Invalid write_component must fault and roll back the tick.
+    w.step_with({ i, _, _, mut v, mut _q =>
+        if i == 0 { assert !v.write_component(e, cid, bad_f32) }
+    })
+    assert w.tick() == 1
+    assert w.read_raw(e, cid, mut read_back) && std.bytes.eq(read_back, updated)
+}

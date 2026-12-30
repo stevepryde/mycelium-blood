@@ -83,6 +83,16 @@ fn sample_column(mut spans: Vec<SolidSpan>, data: ChunkPhysicsData, x: f32, z: f
     spans.clear()
     visit_static(data, top, top, down) { c =>
         if !solid_floor(c) { return }
+        if c.shape is .Box(h) && c.cut.is_none() {
+            if (x - c.position.x).abs() > h.x || (z - c.position.z).abs() > h.z { return }
+            let box_top = c.position.y + h.y
+            let box_bot = c.position.y - h.y
+            if box_top < -profile.step_height || box_bot > top.y { return }
+            if top.y > box_top {
+                spans.push(SolidSpan { bottom: box_bot, top: box_top, walkable: 1.0 >= slope && box_top >= 0.0 && box_top < size })
+                return
+            }
+        }
         let .Some(h) = single_cast(.Box(math.Vec3.ZERO), top, down, [c]) else { return }
         let y = top.y + down.y * h.t
         let base = c.position.y - c.shape.half_extents().y
@@ -114,8 +124,24 @@ fn sample_column(mut spans: Vec<SolidSpan>, data: ChunkPhysicsData, x: f32, z: f
     let r = math.Vec3.new(extent, 0.0, extent)
     let ramp_low = std.f32.min(profile.height - 0.05,
         std.f32.max(profile.step_height, extent * 1.4142136 * std.f32.tan(profile.max_slope_deg * 0.01745329252) + 0.02))
+    let box_low = std.f32.min(profile.step_height, profile.height)
+    let box_axis = math.Vec3.Y.scale(std.f32.max(0.0, profile.height - box_low - 0.002) * 0.5)
+    let box_center = feet.add(math.Vec3.Y.scale(box_low)).add(box_axis)
+    let box_half = r.add(box_axis)
     visit_static(data, feet.sub(r), feet.add(r), up) { c =>
-        if !solid_floor(c) { return }
+        if !cell.surface || !solid_floor(c) { return }
+        if c.shape is .Box(h) && c.cut.is_none() {
+            if (x - c.position.x).abs() <= h.x && (z - c.position.z).abs() <= h.z {
+                let bot = c.position.y - h.y
+                if bot > feet.y && bot < feet.y + up.y { cell.surface = false; return }
+            }
+            if (box_center.x - c.position.x).abs() <= box_half.x + h.x &&
+                (box_center.y - c.position.y).abs() <= box_half.y + h.y &&
+                (box_center.z - c.position.z).abs() <= box_half.z + h.z {
+                cell.surface = false
+            }
+            return
+        }
         if single_cast(.Box(math.Vec3.ZERO), feet, up, [c]) is .Some(h) && h.t > 0.0 && h.t < 1.0 {
             cell.surface = false
         }
@@ -138,6 +164,10 @@ pub fn bake_chunk_nav_tile(chunk: mycelium.schema.ChunkCoord, chunk_size: f32, p
     assert profile.valid() && chunk_size > 0.0 && chunk_size.is_finite() && chunk == physics_data.chunk
     let n = std.f32.ceil(chunk_size / profile.cell_size).to_u64()
     let t = NavTile { chunk, profile, size: chunk_size, width: n }
+    if !physics_data.has_geometry() {
+        for _ in 0..n * n { t.cells.push(NavCell {}) }
+        return t
+    }
     t.border = border_geometry(physics_data, chunk_size, profile)?
     let slope = std.f32.cos(profile.max_slope_deg * 0.01745329252)
     let pitch = t.pitch()

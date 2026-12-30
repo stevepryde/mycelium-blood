@@ -94,6 +94,11 @@ impl mycelium.api.WorldView for SystemView {
         let _ = std.slice.copy_bytes(mut row, data)
         true
     }
+    fn write_component(mut w: SystemView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) -> bool {
+        write_single_row(mut w.state, mut w.pools.pages, w.pages, w.pools.slots, w.frozen, mut w.trace,
+            w.phase, w.domain, w.system, mut w.write_faulted, mut w.wrote_pages, w.pools.generations, w.schemas,
+            entity, id, row)
+    }
     fn read_pages(w: SystemView, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], [u8]) -> ()) {
         w.read_view().read_dirty_pages(id, ChangeCursor {}, visit)
     }
@@ -148,12 +153,43 @@ fn SystemView.edit_pages(mut w: SystemView, id: mycelium.schema.ComponentId, tar
     edit_columns(mut w.state, mut w.pools.pages, w.pages, mut w.trace, w.phase, w.domain, w.system,
         mut w.write_faulted, mut w.wrote_pages, w.pools.generations, w.schemas, id, target, visit)
 }
+priv fn write_single_row(mut state: State, mut pages: PageStore, base: Option<view Vec<FrozenPage>>,
+    slots: Pool<Vec<Slot>>, frozen: Option<view FrozenBase>, mut trace: CausalTraceRing,
+    phase: mycelium.api.SystemPhase, domain: mycelium.api.SystemDomain, system: str,
+    mut write_faulted: bool, mut wrote_pages: bool, generations: Pool<Generation>, schemas: Option<view Vec<GenerationSchema>>,
+    entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) -> bool {
+    if !writable(domain, state.predicted_avatar, entity) { return false }
+    let .Some(h) = state.directory.lookup(slots, frozen_slots(frozen), entity) else { return false }
+    let .Some(binding) = generation_schema(generations, schemas, state.generation).registry.binding(id) else { return false }
+    let loc = h.location
+    let table_idx = loc.archetype_id.to_u64()
+    let .Some(col) = state.storage.tables[table_idx].layout.column_index(id) else { return false }
+    if !binding.plan.valid_row(binding.descriptor, row) {
+        write_faulted = true
+        state.rejected_pages += 1
+        trace.record(state.tick, phase, system, .InvalidWrite, .Some(entity), binding.descriptor.slug, [], [])
+        return false
+    }
+    wrote_pages = true
+    if trace.enabled {
+        let before = state.storage.tables[table_idx].read(pages, base, loc, state.storage.tables[table_idx].layout.columns[col])
+        if !std.bytes.eq(before, row) {
+            trace.record(state.tick, phase, system, .ComponentMutated, .Some(entity), binding.descriptor.slug, before, row)
+        }
+    }
+    state.changes.cursor.revision += 1
+    state.storage.tables[table_idx].write(mut pages, base, loc, col, state.stamp(), row)
+    true
+}
+
 priv fn edit_columns(mut state: State, mut pages: PageStore, base: Option<view Vec<FrozenPage>>,
     mut trace: CausalTraceRing, phase: mycelium.api.SystemPhase, domain: mycelium.api.SystemDomain,
     system: str, mut write_faulted: bool, mut wrote_pages: bool, generations: Pool<Generation>, schemas: Option<view Vec<GenerationSchema>>,
     id: mycelium.schema.ComponentId, target: Option<(u64, u64)>,
     visit: (u64, [mycelium.schema.EntityId], mut [u8]) -> ()) -> mycelium.api.AbiStatus {
-    let .Some(d) = generation_schema(generations, schemas, state.generation).registry.descriptor(id) else { return .NotBound }
+    let .Some(binding) = generation_schema(generations, schemas, state.generation).registry.binding(id) else { return .NotBound }
+    let d = binding.descriptor
+    let plan = binding.plan
     let avatar = state.predicted_avatar
     let filtered = domain == .Presentation || avatar.is_some()
     let cursor = 0u64
@@ -196,12 +232,12 @@ priv fn edit_columns(mut state: State, mut pages: PageStore, base: Option<view V
                     let start = c.offset + first * c.size
                     let limit = c.offset + at * c.size
                     visit(first * c.size, entities[first..at], mut pages.pages[index].bytes[start..limit])
-                    valid = valid_column(d, pages.pages[index].bytes[start..limit], at - first)
+                    valid = plan.valid_column(d, pages.pages[index].bytes[start..limit], at - first)
                     if !valid { break }
                 }
             } else {
                 visit(0, entities, mut pages.pages[index].bytes[c.offset..end])
-                valid = valid_column(d, pages.pages[index].bytes[c.offset..end], n)
+                valid = plan.valid_column(d, pages.pages[index].bytes[c.offset..end], n)
             }
             if !valid {
                 if index != old {

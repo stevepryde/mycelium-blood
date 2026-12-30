@@ -1,6 +1,92 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.ecs
 
+@derive(Copy)
+struct FloatSpan { offset: u64, count: u64 }
+
+// Precompiled flat validation plan built once per component registration so
+// hot writes never walk recursive FieldDescriptor trees or check integer fields.
+struct ValidationPlan {
+    size: u64 = 0,
+    f32_spans: Vec<FloatSpan> = [],
+    f64_offsets: Vec<u64> = [],
+    bool_offsets: Vec<u64> = [],
+    entity_offsets: Vec<u64> = [],
+    has_enums: bool = false,
+    trivial: bool = true,
+}
+
+fn ValidationPlan.push_f32_span(mut p: ValidationPlan, offset: u64, count: u64) {
+    if count == 0 { return }
+    let n = p.f32_spans.len()
+    if n > 0 {
+        let last = p.f32_spans[n - 1]
+        if last.offset + last.count * 4 == offset {
+            p.f32_spans[n - 1] = FloatSpan { offset: last.offset, count: last.count + count }
+            return
+        }
+    }
+    p.f32_spans.push(FloatSpan { offset, count })
+}
+
+fn ValidationPlan.collect_kind(mut p: ValidationPlan, kind: mycelium.schema.FieldKind, base: u64, size: u64) {
+    match kind {
+        .Bool => p.bool_offsets.push(base),
+        .F64 => p.f64_offsets.push(base),
+        .F32 | .Vec2 | .Vec3 | .Vec4 | .Quat | .Mat4 => p.push_f32_span(base, size / 4),
+        .EntityId => p.entity_offsets.push(base),
+        .Record { fields, .. } => {
+            for f in fields { p.collect_kind(f.kind, base + f.offset, f.size) }
+        },
+        .Enum { .. } => p.has_enums = true,
+        .Array { elem, len, stride } => {
+            let width = elem.view().byte_size()
+            for i in 0..len { p.collect_kind(elem.view(), base + i * stride, width) }
+        },
+        _ => {},
+    }
+}
+
+fn ValidationPlan.compile(d: mycelium.schema.Descriptor) -> ValidationPlan {
+    let p = ValidationPlan { size: d.size }
+    for f in d.fields { p.collect_kind(f.kind, f.offset, f.size) }
+    p.trivial = !p.has_enums && p.f32_spans.is_empty() && p.f64_offsets.is_empty() &&
+        p.bool_offsets.is_empty() && p.entity_offsets.is_empty()
+    move p
+}
+
+fn ValidationPlan.valid_row(p: ValidationPlan, d: mycelium.schema.Descriptor, row: [u8]) -> bool {
+    if row.len() != p.size { return false }
+    if p.trivial { return true }
+    if p.has_enums { return valid_fields(d.fields, row) }
+    for span in p.f32_spans {
+        let off = span.offset
+        for k in 0..span.count {
+            if !std.f32.is_finite(std.f32.from_bits(std.bytes.load_u32_le(row, off + k * 4))) { return false }
+        }
+    }
+    for off in p.f64_offsets {
+        if !std.f64.is_finite(std.f64.from_bits(std.bytes.load_u64_le(row, off))) { return false }
+    }
+    for off in p.bool_offsets {
+        if row[off] > 1 { return false }
+    }
+    for off in p.entity_offsets {
+        let raw = std.bytes.load_u64_le(row, off)
+        if raw != 0 && mycelium.schema.EntityId.from_raw(raw).is_none() { return false }
+    }
+    true
+}
+
+fn ValidationPlan.valid_column(p: ValidationPlan, d: mycelium.schema.Descriptor, bytes: [u8], count: u64) -> bool {
+    if bytes.len() != p.size * count { return false }
+    if p.trivial { return true }
+    for i in 0..count {
+        if !p.valid_row(d, bytes[i * p.size..(i + 1) * p.size]) { return false }
+    }
+    true
+}
+
 // Descriptors are bounds-checked at registration. Unlike the schema codec,
 // rejection in a hot callback must not allocate a path or an error message.
 fn valid_column(d: mycelium.schema.Descriptor, bytes: [u8], count: u64) -> bool {
