@@ -1,7 +1,67 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.dev
 
-fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+// IoSlot uses Poll and a coalescing kernel waker. Register the inbox before
+// checking shutdown or draining the outbox so a racing notification sticks.
+struct SocketWait {
+    slot: std.sync.IoSlot,
+    read: std.sync.WaitSource,
+    inbox: std.sync.WaitSource,
+    id: u64,
+}
+
+fn Host.watch_socket(h: Host, fd: std.os.Fd) -> SocketWait needs { std.sys.Poll } fails { std.sys.IoError } {
+    let slot = std.sync.IoSlot.new()
+    errdefer { let _ = try std.sync.IoSlot.close(move slot) }
+    let read = slot.io(fd.borrow(), std.sys.Interest.of(.Readable))?
+    let inbox = slot.inbox()
+    let id = h.state.with { mut s =>
+        s.sequence += 1
+        let .Some(signal) = move slot.inbox_signal(inbox) else { fail std.sys.io(.Invalid, "socket inbox") }
+        s.sockets.push((s.sequence, move signal))
+        s.sequence
+    }
+    SocketWait { slot, read, inbox, id }
+}
+
+fn SocketWait.close(move w: SocketWait, h: Host) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let id = w.id
+    h.state.with { mut s =>
+        for i in 0..s.sockets.len() {
+            if s.sockets[i].0 != id { continue }
+            if move s.sockets.try_remove(i) is .Some((_, signal)) { std.sync.InboxSignal.release(move signal) }
+            break
+        }
+    }
+    std.sync.IoSlot.close(move w.slot)?
+}
+
+fn wait_ready(mut slot: std.sync.IoSlot, sources: [std.sync.WaitSource], deadline: Option<u64>) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    try { std.sync.wait_any(mut slot, sources, deadline)?.is_some() }
+    catch { std.tasks.Cancelled {} => fail std.sys.io(.Other { code: std.os.ECANCELED }, "socket wait"), _ => ? }
+}
+
+fn SocketWait.wait(mut w: SocketWait, deadline: Option<u64>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = wait_ready(mut w.slot, [w.inbox, w.read], deadline)?
+}
+
+fn SocketWait.receive(mut w: SocketWait, fd: std.os.Fd, mut rx: std.bytes.Bytes, deadline: Option<u64>)
+    -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    try { std.sys.Net.recv_upto(fd, mut rx, 65536)? > 0 } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { w.wait(deadline)?; true },
+        _ => ?,
+    }
+}
+
+fn socket_ready(fd: std.os.Fd, interest: std.sys.InterestFlag, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let slot = std.sync.IoSlot.new()
+    defer std.sync.IoSlot.close(move slot)?
+    let source = slot.io(fd.borrow(), std.sys.Interest.of(interest))?
+    wait_ready(mut slot, [source], .Some(std.sync.wait_clock_ns() + timeout_ms * 1000000))?
+}
+
+fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let at = 0u64
     let start = now_ms()
     while at < tx.len() {
@@ -10,14 +70,16 @@ fn send_bytes(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.C
             std.sys.IoError { kind: .WouldBlock, .. } => 0,
             _ => ?,
         }
-        if n == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+        if n == 0 && !socket_ready(fd, .Writable, 5000u64.saturating_sub(now_ms() - start))? {
+            fail std.sys.io(.TimedOut, "send")
+        }
         at += n
     }
 }
 
-fn receive_bytes(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+fn receive_bytes(fd: std.os.Fd, mut rx: std.bytes.Bytes, timeout_ms: u64 = 3000) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     try { std.sys.Net.recv_upto(fd, mut rx, 65536)? > 0 } catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); true },
+        std.sys.IoError { kind: .WouldBlock, .. } => socket_ready(fd, .Readable, timeout_ms)?,
         _ => ?,
     }
 }
@@ -31,7 +93,7 @@ fn header(rx: [u8], head: http.RequestHead, name: str) -> str {
     if (try http.header(rx, head, name)) is .Ok(range) { span(rx, range) } else { "" }
 }
 
-fn reply(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+fn reply(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let tx = std.bytes.Bytes.new()
     tx.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
     tx.push_str(body)
@@ -48,17 +110,23 @@ fn local_authority(name: str) -> bool {
 }
 
 fn permitted(rx: [u8], head: http.RequestHead, web_origin: str) -> bool {
-    if !local_authority(header(rx, head, "Host")) { return false }
-    let headers = span(rx, head.headers)
-    if headers.is_empty() { return false }
-    let seen = false
-    for line in headers.lines() {
-        let colon = line.find(":") ?? 0
-        if !line[..colon].eq_ignore_ascii_case("Origin") { continue }
-        if seen { return false }
-        seen = true
-        let origin = line[colon + 1..].trim()
-        if origin != web_origin { return false }
+    let host = false
+    let origin = false
+    let site = false
+    for line in span(rx, head.headers).lines() {
+        let .Ok(colon) = (try line.find(":")) else { continue }
+        let name = line[..colon]
+        let value = line[colon+1..].trim()
+        if name.eq_ignore_ascii_case("Host") {
+            if host || !local_authority(value) { return false }
+            host = true
+        } else if name.eq_ignore_ascii_case("Origin") {
+            if origin || value != web_origin { return false }
+            origin = true
+        } else if name.eq_ignore_ascii_case("Sec-Fetch-Site") {
+            if site || (!value.eq_ignore_ascii_case("same-origin") && !value.eq_ignore_ascii_case("none")) { return false }
+            site = true
+        }
     }
-    true
+    host
 }

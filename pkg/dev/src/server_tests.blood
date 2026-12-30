@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.dev
 
-fn post(addr: str, host: str, origin: str, body: str) -> http.Reply needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn post(addr: str, host: str, origin: str, body: str) -> http.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let extra = if origin.is_empty() { "" } else { "Origin: $origin\r\n" }
     exchange(addr, "POST /mcp HTTP/1.1\r\nHost: $host\r\n${extra}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
 }
 
-fn call(addr: str, method: str, params: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn call(addr: str, method: str, params: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let body = obj([("jsonrpc", .Str("2.0")), ("method", .Str(method.clone())), ("id", num(9)), ("params", params.clone())])
     let reply = post(addr, addr, "", body.encode())?
     if reply.status != 200 { fail problem("HTTP ${reply.status}") }
@@ -15,11 +15,11 @@ fn call(addr: str, method: str, params: std.json.Value) -> std.json.Value needs 
     field(rpc, "result")
 }
 
-fn invoke(addr: str, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn invoke(addr: str, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     call(addr, "tools/call", obj([("name", .Str(name.clone())), ("arguments", args.clone())]))?
 }
 
-fn data(addr: str, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn data(addr: str, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let result = invoke(addr, name, args)?
     if field(result, "isError").as_bool() ?? true { fail problem(result.encode()) }
     field(result, "structuredContent")
@@ -91,5 +91,91 @@ test "loopback MCP, offline annotations and checkout shutdown" {
             }
         }
         assert !std.sys.Fs.exists("$root/.mycelium/session.json")?
+    }
+}
+
+test "MCP rejects cross-site metadata, duplicate authority and simple posts" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let server = start_host(t.path(), mycelium.schema.EngineConfig { mcp_port:0 })?
+        defer RunningHost.close(move server)?
+        scope {
+            let task = fork { server.accept_loop(server.mcp,false) }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let addr = server.session.mcp_addr
+            let statuses = Vec.new<u16>()
+            for extra in ["Sec-Fetch-Site: cross-site","Host: evil.example","Sec-Fetch-Site: same-site",
+                          "Sec-Fetch-Site: none\r\nSec-Fetch-Site: same-origin","Sec-Fetch-Site: NONE"] {
+                let reply = exchange(addr,"POST /mcp HTTP/1.1\r\nHost: $addr\r\n$extra\r\nContent-Type: Application/JSON; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}")?
+                statuses.push(reply.status)
+            }
+            statuses.push(exchange(addr,"POST /mcp HTTP/1.1\r\nHost: $addr\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}")?.status)
+            assert statuses[0] == 403
+            assert statuses[1] == 403
+            assert statuses[2] == 403 && statuses[3] == 403
+            assert statuses[4] == 200 && statuses[5] == 415
+        }
+    }
+}
+
+test "control drops oversized messages before Hello without decoding" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let server = start_host(t.path(), mycelium.schema.EngineConfig { mcp_port:0 })?
+        defer RunningHost.close(move server)?
+        scope {
+            let task = fork { server.accept_loop(server.control,true) }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let addr = server.session.control_addr
+            for fragmented in [false,true] {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.parse(addr)?,.None)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd,upgrade(addr,""))?
+                let head = std.bytes.Bytes.new()
+                while !(head.to_str() ?? "").contains("\r\n\r\n") { assert std.sys.Net.recv(fd,mut head)? > 0 }
+                assert head.to_str()?.starts_with("HTTP/1.1 101")
+                let payload = Vec.filled(if fragmented { 35000u64 } else { 70000u64 },32u8)
+                let frames = http.ws_encode_frame(!fragmented,1,payload,.Some([1,2,3,4]))
+                if fragmented { frames.push_bytes(http.ws_encode_frame(true,0,payload,.Some([1,2,3,4]))) }
+                std.sys.Net.send(fd,frames)?
+                let rx = std.bytes.Bytes.new()
+                let n = try { std.sys.Net.recv(fd,mut rx)? } catch { std.sys.IoError {kind:.Other {code},..} if code == std.os.ECONNRESET => 0, _ => ? }
+                assert n == 0
+            }
+        }
+    }
+}
+
+test "HTTP admission waits for capacity and resumes after a client leaves" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let server = start_host(t.path(), mycelium.schema.EngineConfig { mcp_port:0 })?
+        defer RunningHost.close(move server)?
+        scope {
+            let task = fork { server.accept_loop(server.mcp,false) }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            let addr = server.session.mcp_addr
+            let to = std.sys.SocketAddr.parse(addr)?
+            let held = Vec.new<std.os.Fd>()
+            defer { for fd in move held { std.sys.Net.close_quiet(move fd) } }
+            for _ in 0..16 { held.push(std.sys.Net.connect(to,.None)?) }
+            let next = std.sys.Net.connect(to,.None)?
+            defer std.sys.Net.close_quiet(move next)
+            std.sys.Net.send(next,"GET /health HTTP/1.1\r\nHost: $addr\r\n\r\n")?
+            let slot = std.sync.IoSlot.new()
+            defer std.sync.IoSlot.close(move slot)?
+            let read = slot.io(next.borrow(),std.sys.Interest.of(.Readable))?
+            assert std.sync.wait_any(mut slot,[read],.Some(std.sync.wait_clock_ns()+200000000))?.is_none()
+            std.sys.Net.close_quiet(held.pop()?)
+            assert std.sync.wait_any(mut slot,[read],.Some(std.sync.wait_clock_ns()+2000000000))?.is_some()
+            let rx = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(next,mut rx)? > 0 && rx.to_str()?.starts_with("HTTP/1.1 200")
+        }
     }
 }

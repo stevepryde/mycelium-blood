@@ -18,14 +18,14 @@ fn BuildStatus.publication(status: BuildStatus) -> PublishedBuild {
 
 fn Process.send_build(mut p: Process, status: PublishedBuild) {
     if !p.browser && status.last_dylib_path is .Some(path) {
-        p.queue.push(.SwapLogic { generation: status.generation, dylib_path: path.clone() })
+        p.enqueue_message(.SwapLogic { generation: status.generation, dylib_path: path.clone() })
     }
-    if status.errors is .Some(count) { p.queue.push(.BuildDiagnostics(count)) }
+    if status.errors is .Some(count) { p.enqueue_message(.BuildDiagnostics(count)) }
 }
 
 fn Process.check_release(mut p: Process, target: str) {
     if p.web_release is .Some(version) && target != ".releases/$version" {
-        p.queue.push(.Restart)
+        p.enqueue_message(.Restart)
         // A draft may defer reload across further publications. One request
         // loads the latest files, and each reconnect reports its own version.
         p.web_release = .None
@@ -54,21 +54,21 @@ pub fn Host.sync_before_tool(h: Host) -> BuildStatus needs { std.sys.Fs, std.sys
 // Publish the native build and its diagnostics before any web release goes
 // live. A fresh page can connect as soon as its link changes, even while the
 // next role compiles. Never hold the process lock during those builds.
-fn Host.queue_build(h: Host, status: BuildStatus, result: SyncResult) -> std.BTreeSet<str> {
+fn Host.queue_build(h: Host, status: BuildStatus, result: SyncResult) -> bool {
     let asset_errors = status.asset_diagnostics.any({ d => d.severity == .Error })
     h.state.with { mut s =>
-        let roles = std.BTreeSet.new<str>()
         // Removing a failed import or reverting to its last good bytes clears
         // diagnostics without changing native payloads. Retry any blocked page.
         let waiting = s.published.web_waiting_for_assets
         let rebuild_web = result.code == .Built || !result.content.paths.is_empty() || (waiting && !asset_errors)
         s.published = status.publication()
+        if rebuild_web && s.starting_web is .Some(role) { let _ = s.dirty_web.insert(role.clone()) }
         for p in mut s.processes {
             if p.info.state != "running" { continue }
             if p.browser && !p.external {
-                if rebuild_web { let _ = roles.insert(p.info.role.clone()) }
+                if rebuild_web { let _ = s.dirty_web.insert(p.info.role.clone()) }
                 else if p.info.connected && result.code == .Failed {
-                    p.queue.push(.BuildDiagnostics(std.num.max(1u64, status.diagnostics.len())))
+                    p.enqueue_message(.BuildDiagnostics(std.num.max(1u64, status.diagnostics.len())))
                 }
                 continue
             }
@@ -81,43 +81,62 @@ fn Host.queue_build(h: Host, status: BuildStatus, result: SyncResult) -> std.BTr
                 continue
             }
             if !result.content.paths.is_empty() {
-                if p.browser { p.queue.push(.Content(result.content.files.clone())) }
-                else { p.queue.push(.FilesChanged(result.content.paths.clone())) }
+                if p.browser { p.enqueue_message(.Content(result.content.files.clone())) }
+                else { p.enqueue_message(.FilesChanged(result.content.paths.clone())) }
             }
             if result.code == .Built {
-                if p.browser { p.queue.push(.Restart) } else { p.send_build(s.published) }
+                if p.browser { p.enqueue_message(.Restart) } else { p.send_build(s.published) }
             } else if result.code == .Failed {
-                p.queue.push(.BuildDiagnostics(status.diagnostics.len()))
+                p.enqueue_message(.BuildDiagnostics(status.diagnostics.len()))
             }
         }
         s.published.web_waiting_for_assets = waiting && asset_errors
-        roles
+        !s.dirty_web.is_empty()
     }
 }
 
-// Caller holds sync_lock through the outbox update and all web rebuilds.
-fn Host.publish_changes(h: Host, result: SyncResult) -> BuildStatus needs { std.sys.Fs, std.sys.Process } {
+// The dirty set is authoritative. A single buffered notification is enough
+// even if another edit arrives during a build or before the worker starts.
+fn Host.publish_changes(h: Host, result: SyncResult) -> BuildStatus {
     let status = h.compiler.build_status()
     // A child may already be reading assets between spawn and registration.
-    let roles = if result.content.paths.is_empty() { h.queue_build(status, result) } else {
+    let dirty = if result.content.paths.is_empty() { h.queue_build(status, result) } else {
         h.lifecycle.with { mut guard => let _ = guard; h.queue_build(status, result) }
     }
-    while roles.pop_first() is .Some(role) {
-        if (try h.build_web(role)) is .Err(e) {
-            h.fault(role,e.message)
-            h.state.with { mut s =>
-                // The web packer rescans after the native compile. A broken
-                // save can arrive between that earlier snapshot and this one.
-                if e.asset_path.is_some() { s.published.web_waiting_for_assets = true }
-                for p in mut s.processes {
-                    if p.browser && !p.external && p.info.role == role && p.info.connected && p.info.state == "running" {
-                        p.queue.push(.BuildDiagnostics(std.num.max(1u64, status.diagnostics.len())))
+    if dirty { let _ = h.web_ready.try_send(()) }
+    status
+}
+
+fn Host.serve_web_builds(h: Host) needs { std.sys.Fs, std.sys.Process } {
+    while !h.stopped() && (try h.web_ready.recv()).is_ok() { h.flush_web() }
+}
+
+// Lock order is launch_lock -> web_lock -> sync_lock -> lifecycle -> children
+// -> state. Only browser tools join the worker at this publication boundary.
+fn Host.flush_web(h: Host) needs { std.sys.Fs, std.sys.Process } {
+    h.web_lock.with { mut guard =>
+        let _ = guard
+        let roles = h.state.with { mut s => std.mem.replace(mut s.dirty_web, std.BTreeSet.new<str>()) }
+        while !h.stopped() && roles.pop_first() is .Some(role) {
+            let active = h.state.with { mut s =>
+                s.processes.any({ p => p.browser && !p.external && p.info.role == role && p.info.state == "running" })
+            }
+            if !active { continue }
+            if (try h.build_web(role)) is .Err(e) {
+                h.fault(role,e.message)
+                h.state.with { mut s =>
+                    // The web packer rescans after the native compile. A broken
+                    // save can arrive between that earlier snapshot and this one.
+                    if e.asset_path.is_some() { s.published.web_waiting_for_assets = true }
+                    for p in mut s.processes {
+                        if p.browser && !p.external && p.info.role == role && p.info.connected && p.info.state == "running" {
+                            p.enqueue_message(.BuildDiagnostics(std.num.max(1u64, s.published.errors ?? 0)))
+                        }
                     }
                 }
             }
         }
     }
-    status
 }
 
 pub fn Host.sync_from_watcher(h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -175,12 +194,12 @@ fn Host.accept_game(h: Host, id: str, hello: mycelium.protocol.Hello, browser: b
         if s.processes[i].external { s.processes[i].info.pid = hello.pid }
         s.processes[i].started_at = now_ms()
         s.processes[i].last_pong = s.sequence
-        s.processes[i].queue.push(.Welcome)
-        if browser && s.processes[i].external { s.processes[i].queue.push(.Content(move files)) }
+        s.processes[i].enqueue_message(.Welcome)
+        if browser && s.processes[i].external { s.processes[i].enqueue_message(.Content(move files)) }
         if !s.processes[i].pending_files.is_empty() {
             let paths = Vec.new<str>()
             while s.processes[i].pending_files.pop_first() is .Some(path) { paths.push(move path) }
-            s.processes[i].queue.push(.FilesChanged(move paths))
+            s.processes[i].enqueue_message(.FilesChanged(move paths))
         }
         s.processes[i].send_build(s.published)
         if browser && !s.processes[i].external {
@@ -223,11 +242,11 @@ fn Host.receive(h: Host, id: str, epoch: u64, msg: mycelium.protocol.GameMessage
         if s.processes[i].epoch != epoch { fail problem("superseded connection") }
         if msg is .DirectorInstruction { id: note, revision, ticket } {
             if s.processes[i].browser || ticket.is_empty() || s.processes[i].proof != ticket {
-                s.processes[i].queue.push(.DirectorDelivery { id: note.clone(), error: .Some("Invalid launch credentials.") })
+                s.processes[i].enqueue_message(.DirectorDelivery { id: note.clone(), error: .Some("Invalid launch credentials.") })
             } else { s.submit(h.root, i, note, revision) }
         } else if msg is .BrowserAnnotations(request) && s.processes[i].browser {
             let (reply, send) = browser_notes(h.root, mut s.processes[i].undo, request)
-            s.processes[i].queue.push(move reply)
+            s.processes[i].enqueue_message(move reply)
             if send is .Some((note, revision)) { s.submit(h.root, i, note, revision) }
         } else { h.apply_message(mut s.processes[i], msg)? }
     }
@@ -236,7 +255,10 @@ fn Host.receive(h: Host, id: str, epoch: u64, msg: mycelium.protocol.GameMessage
 fn Host.apply_message(h: Host, mut p: Process, msg: mycelium.protocol.GameMessage) needs { std.sys.Clock } fails { Error } {
     match msg {
         .Response { id, outcome } => {
-            if p.pending.contains(id) { p.pending.insert(id, .Some(outcome.clone())) }
+            if move p.take_request(id) is .Some(sink) {
+                let _ = sink.try_send(outcome.clone())
+                std.sync.Sink.release(move sink)
+            }
         },
         .Log { level, message } => p.log(level, message),
         .Diagnostic(d) => {
@@ -264,29 +286,37 @@ fn Host.apply_message(h: Host, mut p: Process, msg: mycelium.protocol.GameMessag
     }
 }
 
-pub fn Host.forward_tool(h: Host, process: str, tool: str, args: std.json.Value) -> mycelium.protocol.ToolOutcome needs { std.sys.Clock } fails { Error } {
+fn Process.take_request(mut p: Process, id: u64) -> Option<std.sync.Sink<mycelium.protocol.ToolOutcome>> {
+    for i in 0..p.pending.len() {
+        if p.pending[i].0 == id && move p.pending.try_remove(i) is .Some((_, sink)) { return .Some(move sink) }
+    }
+    .None
+}
+
+pub fn Host.forward_tool(h: Host, process: str, tool: str, args: std.json.Value) -> mycelium.protocol.ToolOutcome fails { Error } {
+    let replies = std.sync.Channel.new<mycelium.protocol.ToolOutcome>(1)
+    defer std.sync.Channel.release(move replies)
     let request = h.state.with { mut s =>
         let i = s.index(process)?
-        if !s.processes[i].info.connected || s.processes[i].info.state != "running" { fail problem("process is disconnected") }
+        if h.stopped() || !s.processes[i].info.connected || s.processes[i].info.state != "running" { fail problem("process is disconnected") }
         s.sequence += 1
         let id = s.sequence
-        s.processes[i].pending.insert(id, .None)
-        s.processes[i].queue.push(.Request { id, tool: tool.clone(), args: args.clone() })
+        s.processes[i].pending.push((id, replies.sink()))
+        s.processes[i].enqueue_message(.Request { id, tool: tool.clone(), args: args.clone() })
         (i, id, s.request_ms)
     }
-    let start = now_ms()
-    loop {
-        let expired = now_ms() - start >= request.2 || h.stopped()
-        let answer = h.state.with { mut s =>
-            let pending = s.processes[request.0].pending.get_view(request.1)
-            let .Some(value) = pending else { fail problem("process disconnected") }
-            if value.is_some() || expired { s.processes[request.0].pending.remove(request.1) ?? .None }
-            else { Option<mycelium.protocol.ToolOutcome>.None }
+    // A response consumes the only sink. Disconnect releases it without a
+    // value, waking this caller even if another epoch has already attached.
+    let timeout = request.2.saturating_mul(1000000)
+    let answer = replies.recv_timeout(timeout)
+    if answer is .Err(err) {
+        h.state.with { mut s =>
+            if move s.processes[request.0].take_request(request.1) is .Some(sink) { std.sync.Sink.release(move sink) }
         }
-        if answer is .Some(result) { return result.clone() }
-        if expired { fail problem("tool $tool timed out") }
-        std.sys.Clock.sleep(std.time.millis(2))
+        if err == .Timeout { fail problem("tool $tool timed out") }
+        fail problem("process disconnected")
     }
+    std.Result.ok(move answer) ?? fail problem("process disconnected")
 }
 
 fn Process.drain_queue(mut p: Process) -> Vec<mycelium.protocol.HostMessage> {

@@ -50,6 +50,7 @@ test "long watchdog intervals do not count hung time toward healthy recovery" {
         info: ProcessInfo { id: "demo", data_dir: "", role: "client" },
         external: true, browser: false, started_at: 1, last_pong_at: .Some(300),
     }
+    defer Process.release(move p)
     assert p.failure(.None, 30701, 30400) is .Some(fault) && fault.restart
     p.recovered_at = .Some(30701)
     p.started_at = 30701
@@ -282,6 +283,32 @@ test "a wedged native process reports its stack when sampling is available" {
             let logged = false
             for line in h.read_logs("demo", 2000, true)? { if line.message.contains("Call graph:") { logged = true } }
             assert logged
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "concurrent singleton launches reuse the same child" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        child_fixture(t.path())?
+        let cfg = mycelium.schema.EngineConfig {}
+        cfg.roles.insert("server",mycelium.schema.RoleConfig { package:"client_dev" })
+        let h = Host.new(t.path(),cfg,"","")?
+        defer Host.release(move h)
+        let ready = std.sync.Latch.new(2)
+        scope {
+            let a = fork { ready.arrive_and_wait(); try h.start_process("server","",true,.None) }
+            let b = fork { ready.arrive_and_wait(); try h.start_process("server","",true,.None) }
+            let left = std.tasks.Task.join_ok(move a)
+            let right = std.tasks.Task.join_ok(move b)
+            let first = left?
+            let second = right?
+            assert first.id == second.id && first.pid.is_some() && first.pid == second.pid
+            assert h.list_processes().len() == 1
+            std.sys.Fs.write_atomic("${first.data_dir}/stop","")?
         }
     }
 }

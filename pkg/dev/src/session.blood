@@ -43,13 +43,13 @@ fn session_record(project_root: str) -> SessionInfo needs { std.sys.Fs } fails {
     }
 }
 
-pub fn read_session(project_root: str) -> SessionInfo needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error } {
+pub fn read_session(project_root: str) -> SessionInfo needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let session = session_record(project_root)?
     let _ = health(session)?
     session
 }
 
-fn health(session: SessionInfo) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn health(session: SessionInfo) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let addr = session.mcp_addr
     let reply = exchange(addr, "GET /health HTTP/1.1\r\nHost: $addr\r\nConnection: close\r\n\r\n", 1500)?
     if reply.status != 200 { fail problem("stale session") }
@@ -58,7 +58,7 @@ fn health(session: SessionInfo) -> std.json.Value needs { std.sys.Net, std.sys.C
     status
 }
 
-fn exchange(addr: str, request: str, timeout_ms: u64 = 35000) -> http.Reply needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn exchange(addr: str, request: str, timeout_ms: u64 = 35000) -> http.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let .Ok(socket) = (try std.sys.SocketAddr.parse(addr)) else { fail problem("bad address") }
     let fd = try { std.sys.Net.connect(socket, std.sys.poll_timespec(.Some(timeout_ms * 1000000)))? } catch { e => fail io(e) }
     defer std.sys.Net.close_quiet(move fd)
@@ -70,17 +70,17 @@ fn exchange(addr: str, request: str, timeout_ms: u64 = 35000) -> http.Reply need
         let rx = std.bytes.Bytes.new()
         let start = now_ms()
         while now_ms() - start < timeout_ms && rx.len() < 67108864 {
-            if !receive_bytes(fd, mut rx)? { break }
+            if !receive_bytes(fd, mut rx, timeout_ms.saturating_sub(now_ms() - start))? { break }
         }
         http.parse_reply(rx, false) ?? fail problem("invalid HTTP reply")
     } catch { std.sys.IoError { path, kind } => fail problem("$path: $kind"), _ => ? }
 }
 
-pub fn session_status(project_root: str) -> std.json.Value needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error } {
+pub fn session_status(project_root: str) -> std.json.Value needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     health(session_record(project_root)?)?
 }
 
-pub fn shutdown_session(project_root: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Error } {
+pub fn shutdown_session(project_root: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let session = read_session(project_root)?
     let reply = exchange(session.mcp_addr, "POST /shutdown HTTP/1.1\r\nHost: ${session.mcp_addr}\r\nX-Mycelium-Key: ${session.key}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
     if reply.status != 200 { fail problem("session rejected request") }

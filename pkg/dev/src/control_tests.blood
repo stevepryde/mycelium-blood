@@ -6,7 +6,7 @@ fn upgrade(addr: str, origin: str) -> str {
     "GET / HTTP/1.1\r\nHost: $addr\r\n${extra}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
 }
 
-fn connect_game(addr: str, origin: str, hello: mycelium.protocol.GameMessage) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn connect_game(addr: str, origin: str, hello: mycelium.protocol.GameMessage) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let to = std.sys.SocketAddr.parse(addr) ?? fail problem("bad address")
     let fd = try { std.sys.Net.connect(to, .None)? } catch { e => fail io(e) }
     errdefer std.sys.Net.close_quiet(move fd)
@@ -25,13 +25,13 @@ fn connect_game(addr: str, origin: str, hello: mycelium.protocol.GameMessage) ->
     fd
 }
 
-fn game_send(fd: std.os.Fd, msg: mycelium.protocol.GameMessage) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn game_send(fd: std.os.Fd, msg: mycelium.protocol.GameMessage) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let text = try { msg.to_json()? } catch { e => fail problem(e.message) }
     let frame = http.ws_encode_frame(true, 1, text, .Some([1,2,3,4]))
     try { send_bytes(fd, frame)? } catch { e => fail io(e) }
 }
 
-fn game_read(fd: std.os.Fd, mut rx: std.bytes.Bytes, include_ping: bool = false) -> mycelium.protocol.HostMessage needs { std.sys.Net, std.sys.Clock } fails { Error } {
+fn game_read(fd: std.os.Fd, mut rx: std.bytes.Bytes, include_ping: bool = false) -> mycelium.protocol.HostMessage needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let start = now_ms()
     while now_ms() - start < 4000 {
         match http.ws_decode_frame(rx, 1048576) {
@@ -363,5 +363,91 @@ test "twelve live control sockets exchange messages while MCP remains available"
             }
             assert field(data(server.session.mcp_addr, "list_processes", obj([]))?, "processes").len() == 12
         }
+    }
+}
+
+test "idle control sockets and concurrent tool replies progress without clock sleeps" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let server = start_host(t.path(), mycelium.schema.EngineConfig { mcp_port:0 })?
+        defer RunningHost.close(move server)?
+        let _ = server.host.register_external_process("demo","standalone")?
+        provide { std.sys.Clock.Test } {
+            scope {
+                let task = fork { server.accept_loop(server.control,true) }
+                defer std.tasks.Task.join_ok(move task)
+                defer server.host.shutdown()
+                let fd = connect_game(server.session.control_addr,"",.Hello(game_hello()))?
+                defer std.sys.Net.close_quiet(move fd)
+                let rx = std.bytes.Bytes.new()
+                assert game_read(fd,mut rx)? is .Welcome
+                scope {
+                    let first = fork { try server.host.forward_tool("demo","step_sim",obj([])) }
+                    defer {
+                        let reply = std.tasks.Task.join_ok(move first)
+                        assert reply is .Ok(.Ok(content)) && content[0] is .Text(text) && text == "done"
+                    }
+                    let .Request {id,..} = game_read(fd,mut rx)? else { fail problem("expected a request") }
+                    let other = fork { try server.host.forward_tool("demo","read_world",obj([])) }
+                    defer { assert std.tasks.Task.join_ok(move other) is .Err(e) && e.message == "process disconnected" }
+                    assert game_read(fd,mut rx)? is .Request {tool,..} && tool == "read_world"
+                    game_send(fd,.Response {id,outcome:.Ok([.Text("done")])})?
+                    send_bytes(fd,http.ws_encode_frame(true,8,[],.Some([1,2,3,4])))?
+                }
+                assert std.sys.Clock.Test.reading() == 0
+            }
+        }
+    }
+}
+
+shareable service WebGate {
+    fn paused() -> bool
+    fn resume_build()
+    fn pause_build()
+}
+
+layer WebGate.Test: WebGate {
+    let entered:std.sync.Latch = std.sync.Latch.new(1)
+    let resume:std.sync.Latch = std.sync.Latch.new(1)
+    fn paused() -> bool { entered.wait_timeout(std.time.millis(3000)) }
+    fn resume_build() { resume.count_down() }
+    fn pause_build() {
+        entered.count_down()
+        let _ = resume.wait_timeout(std.time.millis(5000))
+    }
+}
+
+layer HoldWebManifest: std.sys.Fs needs { std.sys.Fs, WebGate } {
+    fn read_text(path:str) -> str fails { std.sys.IoError,std.Malformed } {
+        if path.ends_with("/package.lock") { WebGate.pause_build() }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "build status returns while the browser rebuild is reading its manifest" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/package.lock","Lock { deps: [] }")?
+        let server = start_host(root,mycelium.schema.EngineConfig {mcp_port:0})?
+        defer RunningHost.close(move server)?
+        let _ = server.host.sync_before_tool()?
+        let _ = server.host.launch("page","web",.Build)?
+        std.sys.Fs.make_dir_all("$root/world")?
+        std.sys.Fs.write_atomic("$root/world/level.ron","()")?
+        provide { WebGate.Test, HoldWebManifest } { scope {
+            let task = fork { server.run() }
+            defer std.tasks.Task.join_ok(move task)
+            defer server.host.shutdown()
+            defer WebGate.resume_build()
+            assert WebGate.paused()
+            let start = now_ms()
+            let status = data(server.session.mcp_addr,"build_status",obj([]))?
+            assert field(status,"last_content_reload_paths").at(0)? == .Str("world/level.ron")
+            assert now_ms() - start < 3000
+        } }
     }
 }

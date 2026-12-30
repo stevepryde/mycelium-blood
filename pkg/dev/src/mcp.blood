@@ -93,6 +93,16 @@ fn outcome(value: mycelium.protocol.ToolOutcome) -> std.json.Value {
     }
 }
 
+// Tools that query a supervised page need its restart queued before their
+// request. Offline annotation edits and native calls never wait for Wasm.
+fn Host.sync_browser(h: Host, process: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let browser = h.state.with { mut s =>
+        let p = s.processes[s.index(process)?]
+        p.browser && !p.external
+    }
+    if browser { h.flush_web() }
+}
+
 fn Host.dispatch(h: Host, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Error } {
     let status = h.sync_before_tool()?
     let process = string(args, "process")
@@ -131,8 +141,11 @@ fn Host.dispatch(h: Host, name: str, args: std.json.Value) -> std.json.Value nee
             export_with_env(h.root,ExportTarget.parse(string(args,"target"))?,.Some(env))?.to_json()
         },
         "list_annotations" | "add_annotation" | "update_annotation" | "delete_annotation" => {
-            if name == "add_annotation" && args.get_view("entity").is_some() && !status.last_build_ok {
-                return response(obj([("error", .Str(status.failure())), ("diagnostics", diagnostics_json(status.diagnostics))]), true)
+            if name == "add_annotation" && args.get_view("entity").is_some() {
+                if !status.last_build_ok {
+                    return response(obj([("error", .Str(status.failure())), ("diagnostics", diagnostics_json(status.diagnostics))]), true)
+                }
+                h.sync_browser(process)?
             }
             let result = h.notes_tool(name, args)?
             if name == "list_annotations" { obj([("annotations", result)]) } else { result }
@@ -143,6 +156,7 @@ fn Host.dispatch(h: Host, name: str, args: std.json.Value) -> std.json.Value nee
                 if !status.last_build_ok {
                     return response(obj([("error", .Str(status.failure())), ("diagnostics", diagnostics_json(status.diagnostics))]), true)
                 }
+                h.sync_browser(process)?
                 return outcome(h.forward_tool(process, tool.name, properties(args, false))?)
             }
             fail problem("unknown tool $name")

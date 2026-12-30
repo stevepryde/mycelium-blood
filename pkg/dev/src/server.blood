@@ -50,14 +50,23 @@ pub fn RunningHost.close(move server: RunningHost) needs { std.sys.Net, std.sys.
     try { std.sys.Fs.remove(server.session.path())? } catch { e => fail io(e) }
 }
 
-fn RunningHost.handle(server: RunningHost, fd: std.os.Fd, control: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+fn RunningHost.handle(server: RunningHost, fd: std.os.Fd, control: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
     let rx = std.bytes.Bytes.new()
     let scan_at = 0u64
-    let start = now_ms()
-    while !server.host.stopped() && now_ms() - start < 5000 {
-        match http.next_request(rx, mut scan_at, 16777216) {
-            .More => { if !receive_bytes(fd, mut rx)? { return } },
-            .Refused { status, .. } => { reply(fd, "$status Invalid Request", "")?; return },
+    let wait = server.host.watch_socket(fd)?
+    defer SocketWait.close(move wait, server.host)?
+    let deadline = std.sync.wait_clock_ns() + 5000000000
+    while !server.host.stopped() && std.sync.wait_clock_ns() < deadline {
+        match http.next_request(rx, mut scan_at, if control { 0 } else { 16777216 }) {
+            .More => { if !wait.receive(fd, mut rx, .Some(deadline))? { return } },
+            .Refused { status, at } => {
+                // Blood rejects a second Host at its field name before permitted().
+                if status == 400 && at > 0 && at+5 <= rx.len() &&
+                    (std.text.from_utf8_slice(rx.view_of()[at..at+5]) ?? "").eq_ignore_ascii_case("Host:") {
+                    reply(fd, "403 Forbidden", "")?
+                } else { reply(fd, "$status Invalid Request", "")? }
+                return
+            },
             .Whole(req) => {
                 let head = req.head
                 if !permitted(rx, head, server.host.web_origin) {
@@ -75,7 +84,7 @@ fn RunningHost.handle(server: RunningHost, fd: std.os.Fd, control: bool) needs {
                     send_bytes(fd, tx)?
                     let browser = !header(rx, head, "Origin").is_empty()
                     rx.consume(req.body.off.to_u64() + req.body.len.to_u64())
-                    server.host.control(fd, mut rx, browser)?
+                    server.host.control(fd, mut rx, browser, mut wait)?
                     return
                 }
                 let path = http.path(rx, head)
@@ -89,6 +98,12 @@ fn RunningHost.handle(server: RunningHost, fd: std.os.Fd, control: bool) needs {
                         server.host.shutdown()
                     }
                 } else if path == "/mcp" && head.method == .Post {
+                    let ct = header(rx, head, "Content-Type")
+                    let media = (ct.split(";").get(0) ?? "").trim()
+                    if !media.eq_ignore_ascii_case("application/json") {
+                        reply(fd, "415 Unsupported Media Type", "")?
+                        return
+                    }
                     let answer = server.host.rpc(span(rx, req.body))
                     reply(fd, if answer.is_empty() { "202 Accepted" } else { "200 OK" }, answer)?
                 } else if head.method == .Get {
@@ -100,17 +115,32 @@ fn RunningHost.handle(server: RunningHost, fd: std.os.Fd, control: bool) needs {
     }
 }
 
-fn RunningHost.serve(server: RunningHost, move fd: std.os.Fd, control: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+fn RunningHost.serve(server: RunningHost, move fd: std.os.Fd, control: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     defer std.sys.Net.close_quiet(move fd)
     if (try server.handle(fd, control)) is .Err(e) {
         if e.kind != .BrokenPipe { server.host.fault("connection", io(e).message) }
     }
 }
 
-fn RunningHost.accept_loop(server: RunningHost, listener_fd: std.os.Fd, control: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
-    let sockets = std.sync.Channel.new<std.os.Fd>(0)
+fn RunningHost.accept_loop(server: RunningHost, listener_fd: std.os.Fd, control: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    if (try server.listen_ready(listener_fd, control)) is .Err(e) {
+        server.host.fault("listener", io(e).message)
+        server.host.shutdown()
+    }
+}
+
+// Keep separate capacity for control and HTTP so long-lived games cannot
+// starve MCP. At capacity the kernel backlog owns new connections.
+const CONNECTION_LIMIT: u64 = 16
+
+fn RunningHost.listen_ready(server: RunningHost, listener_fd: std.os.Fd, control: bool)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let wait = server.host.watch_socket(listener_fd)?
+    defer SocketWait.close(move wait, server.host)?
+    let sockets = std.sync.Channel.new<std.os.Fd>(CONNECTION_LIMIT)
     defer std.sync.Channel.close_drain(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
-    let done = std.sync.Channel.new<u64>(0)
+    let done = std.sync.Channel.new<u64>(CONNECTION_LIMIT)
     defer std.sync.Channel.release(move done)
     scope {
         // Task.id is a handle address, while job_id identifies the executor.
@@ -118,7 +148,10 @@ fn RunningHost.accept_loop(server: RunningHost, listener_fd: std.os.Fd, control:
         let jobs = Vec.new<(u64, std.tasks.Task<(), std.tasks.NoError>)>()
         let next = 0u64
         while !server.host.stopped() {
-            while done.try_recv() is .Ok(id) {
+            loop {
+                let id = if jobs.len() == CONNECTION_LIMIT {
+                    done.recv() ?? break
+                } else if done.try_recv() is .Ok(value) { value } else { break }
                 for i in 0..jobs.len() {
                     if jobs[i].0 == id {
                         if move jobs.try_remove(i) is .Some((_, job)) { std.tasks.Task.join_ok(move job) }
@@ -126,6 +159,7 @@ fn RunningHost.accept_loop(server: RunningHost, listener_fd: std.os.Fd, control:
                     }
                 }
             }
+            if server.host.stopped() { break }
             let accepted = try std.sys.Net.accept_nonblocking(listener_fd)
             match move accepted {
                 .Ok(fd) => {
@@ -144,8 +178,12 @@ fn RunningHost.accept_loop(server: RunningHost, listener_fd: std.os.Fd, control:
                     jobs.push((id, move job))
                 },
                 .Err(e) => {
-                    if e.kind != .WouldBlock && !e.is_interrupted() { server.host.fault("listener", io(e).message) }
-                    std.sys.Clock.sleep(std.time.millis(5))
+                    if e.is_interrupted() { continue }
+                    if e.kind == .WouldBlock {
+                        let .Err(error) = (try wait.wait(.None)) else { continue }
+                        server.host.fault("listener", io(error).message)
+                    } else { server.host.fault("listener", io(e).message) }
+                    server.host.shutdown()
                 },
             }
         }
@@ -155,8 +193,9 @@ fn RunningHost.accept_loop(server: RunningHost, listener_fd: std.os.Fd, control:
 
 /// Borrow the bound host in a scoped fork. Shutdown wakes the loops and
 /// returning joins all connection owners before the caller closes the host.
-pub fn RunningHost.run(server: RunningHost) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+pub fn RunningHost.run(server: RunningHost) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     scope {
+        let web = fork { server.host.serve_web_builds() }
         let watcher = fork {
             server.host.watch_files()
         }
@@ -166,6 +205,7 @@ pub fn RunningHost.run(server: RunningHost) needs { std.sys.Net, std.sys.Clock, 
         server.accept_loop(server.mcp, false)
         std.tasks.Task.join_ok(move control)
         std.tasks.Task.join_ok(move watcher)
+        std.tasks.Task.join_ok(move web)
         std.tasks.Task.join_ok(move watchdog)
         std.tasks.Task.join_ok(move delivery)
     }

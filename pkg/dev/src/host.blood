@@ -54,7 +54,8 @@ struct Process {
     logs: Vec<LogLine> = [],
     focus: Option<mycelium.protocol.DirectorFocusState> = .None,
     queue: Vec<mycelium.protocol.HostMessage> = [],
-    pending: Map<u64, Option<mycelium.protocol.ToolOutcome>> = Map.new<u64, Option<mycelium.protocol.ToolOutcome>>(),
+    wake: Option<std.sync.InboxSignal> = .None,
+    pending: Vec<(u64, std.sync.Sink<mycelium.protocol.ToolOutcome>)> = [],
 }
 
 fn Process.log(mut p: Process, level: mycelium.protocol.LogLevel, message: str) {
@@ -62,6 +63,20 @@ fn Process.log(mut p: Process, level: mycelium.protocol.LogLevel, message: str) 
         let text = if p.proof.is_empty() { line.clone() } else { line.replace(p.proof, "[REDACTED]") }
         bounded(mut p.logs, LogLine { level, message: text }, 2000)
     }
+}
+
+fn Process.enqueue_message(mut p: Process, move message: mycelium.protocol.HostMessage) {
+    p.queue.push(move message)
+    if p.wake is .Some(signal) { let _ = signal.signal() }
+}
+
+fn Process.cancel_requests(mut p: Process) {
+    while move p.pending.try_pop() is .Some((_, sink)) { std.sync.Sink.release(move sink) }
+}
+
+fn Process.release(move p: Process) {
+    if move p.wake is .Some(signal) { std.sync.InboxSignal.release(move signal) }
+    for (_, sink) in move p.pending { std.sync.Sink.release(move sink) }
 }
 
 fn Process.disconnect(mut p: Process) {
@@ -73,18 +88,30 @@ fn Process.disconnect(mut p: Process) {
     p.focus = .None
     p.undo = .None
     p.agent = mycelium.protocol.AgentStatus {}
-    p.pending.clear()
+    p.cancel_requests()
+    if move p.wake.take() is .Some(signal) {
+        let _ = signal.signal()
+        std.sync.InboxSignal.release(move signal)
+    }
     p.queue.clear()
 }
 
 struct State {
     published: PublishedBuild = PublishedBuild {},
+    starting_web: Option<str> = .None,
+    dirty_web: std.BTreeSet<str> = std.BTreeSet.new<str>(),
     processes: Vec<Process> = [],
+    sockets: Vec<(u64, std.sync.InboxSignal)> = [],
     deliveries: Vec<Delivery> = [],
     probes: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
     sequence: u64 = 0,
     watchdog_ms: u64,
     request_ms: u64 = 30000,
+}
+
+fn State.release(move s: State) {
+    for p in move s.processes { Process.release(move p) }
+    for (_, signal) in move s.sockets { std.sync.InboxSignal.release(move signal) }
 }
 
 fn State.index(s: State, id: str) -> u64 fails { Error } {
@@ -124,6 +151,8 @@ pub struct Host {
     priv state: std.sync.Mutex<State>,
     priv children: std.sync.Mutex<Vec<Child>>,
     priv launch_lock: std.sync.Mutex<bool>,
+    priv web_lock: std.sync.Mutex<bool>,
+    priv web_ready: std.sync.Channel<()>,
     priv lifecycle: std.sync.Mutex<bool>,
     priv sync_lock: std.sync.Mutex<bool>,
     priv stopping: std.sync.Atomic<bool>,
@@ -152,19 +181,27 @@ pub fn Host.new(root: str, config: mycelium.schema.EngineConfig, control_url: st
         state: std.sync.Mutex.new(State { watchdog_ms: timeout, published }),
         children: std.sync.Mutex.new(Vec.new<Child>()),
         launch_lock: std.sync.Mutex.new(false), lifecycle: std.sync.Mutex.new(false), sync_lock: std.sync.Mutex.new(false),
+        web_lock: std.sync.Mutex.new(false), web_ready: std.sync.Channel.new<()>(1),
         stopping: std.sync.Atomic.new(false),
     }
 }
 
 pub fn Host.shutdown(h: Host) needs { std.sys.Clock, std.sys.Process } {
     h.stopping.store(true, .Release)
+    h.web_ready.close()
+    h.state.with { mut s =>
+        for (_, signal) in s.sockets { let _ = signal.signal() }
+        for p in mut s.processes { p.cancel_requests() }
+    }
     h.stop_all()
 }
 fn Host.stopped(h: Host) -> bool { h.stopping.load(.Acquire) }
 
 pub fn Host.release(move h: Host) needs { std.sys.Clock, std.sys.Process } {
     h.stop_all()
-    let _ = std.sync.Mutex.into_inner(move h.state)
+    State.release(std.sync.Mutex.into_inner(move h.state))
+    std.sync.Channel.release(move h.web_ready)
+    let _ = std.sync.Mutex.into_inner(move h.web_lock)
     let _ = std.sync.Mutex.into_inner(move h.launch_lock)
     let _ = std.sync.Mutex.into_inner(move h.lifecycle)
     let _ = std.sync.Mutex.into_inner(move h.sync_lock)
@@ -219,9 +256,13 @@ priv fn Host.install(h: Host, info: ProcessInfo, external: bool, browser: bool, 
             p.info.watchdog_restarts = prior.info.watchdog_restarts
             p.logs = prior.logs.clone()
             p.epoch = prior.epoch + 1
-            s.processes[i] = p.clone()
-        } else { s.processes.push(p.clone()) }
-        p.info.clone()
+            let result = p.info.clone()
+            Process.release(std.mem.replace(mut s.processes[i], move p))
+            return result
+        }
+        let result = p.info.clone()
+        s.processes.push(move p)
+        result
     }
 }
 
@@ -327,10 +368,12 @@ fn Host.build_and_launch(h: Host, id: str, role: str, headless:bool, thread: str
         if info.id == id && info.state == "running" { fail problem("process already running") }
     }
     if cfg.browser {
-        // Register the first process before the watcher can consume another
-        // edit and decide which running browser roles need a rebuild.
-        return h.sync_lock.with { mut guard =>
+        // Include edits published during the first build, before a running
+        // process exists. The web worker cannot drain them until registration.
+        return h.web_lock.with { mut guard =>
             let _ = guard
+            h.state.with { mut s => s.starting_web = .Some(role.clone()) }
+            defer { h.state.with { mut s => s.starting_web = .None } }
             h.build_web(role)?
             h.lifecycle.with { mut launch => let _ = launch; h.launch(id, role, .Build, headless, thread)? }
         }
@@ -382,7 +425,7 @@ pub fn Host.start_process(h: Host, role: str, name: str = "", headless:bool = fa
             let n = 1u64
             while used.contains("client-$n") { n += 1 }
             id = "client-$n"
-        }
+        } else if h.reuse(id, role, director_thread)? is .Some(info) { return info }
         h.build_and_launch(id, role, headless, thread)?
     }
 }
@@ -402,7 +445,7 @@ fn Host.grace(h: Host, targets: [str]) needs { std.sys.Clock } {
             let has_child = live.contains(s.processes[i].info.id)
             if !s.processes[i].info.connected && !has_child { continue }
             s.processes[i].info.state = "stopping"
-            if s.processes[i].info.connected { s.processes[i].queue.push(.Shutdown) }
+            if s.processes[i].info.connected { s.processes[i].enqueue_message(.Shutdown) }
             indices.push((i,has_child && s.processes[i].info.connected))
         }
         indices

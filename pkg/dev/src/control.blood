@@ -3,10 +3,13 @@ namespace mycelium.dev
 
 const HELLO_TIMEOUT: u64 = 5000
 
-fn refuse(fd: std.os.Fd, reason: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let message = mycelium.protocol.HostMessage.Refused(reason.clone())
+fn send_message(fd: std.os.Fd, message: mycelium.protocol.HostMessage) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let text = try { message.to_json()? } catch { e => fail std.sys.io(.Invalid, e.message) }
     send_bytes(fd, http.ws_encode_frame(true, 1, text, .None))?
+}
+
+fn refuse(fd: std.os.Fd, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    send_message(fd, .Refused(reason.clone()))?
     send_bytes(fd, http.ws_encode_frame(true, 8, [], .None))?
 }
 
@@ -18,9 +21,9 @@ fn Host.handshake(h: Host, msg: mycelium.protocol.GameMessage, browser: bool) ->
     }
 }
 
-fn Host.control(h: Host, fd: std.os.Fd, mut rx: std.bytes.Bytes, browser: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+fn Host.control(h: Host, fd: std.os.Fd, mut rx: std.bytes.Bytes, browser: bool, mut wait: SocketWait) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     // Established sessions keep pumping until the shutdown grace period ends.
-    let started = now_ms()
+    let deadline = std.sync.wait_clock_ns() + HELLO_TIMEOUT * 1000000
     let session: Option<(str, u64)> = .None
     defer { if session is .Some(p) { h.detach(p.0, p.1) } }
     let fragments = std.bytes.Bytes.new()
@@ -32,17 +35,20 @@ fn Host.control(h: Host, fd: std.os.Fd, mut rx: std.bytes.Bytes, browser: bool) 
             }
             for m in outgoing {
                 let text = try { m.to_json()? } catch { e => {
-                    if m is .Content(_) { h.fault(p.0,e.message); continue }
-                    fail std.sys.io(.Invalid,e.message)
+                    if m is .Content(_) { h.fault(p.0, e.message); continue }
+                    fail std.sys.io(.Invalid, e.message)
                 } }
                 send_bytes(fd, http.ws_encode_frame(true, 1, text, .None))?
             }
-        } else if now_ms() - started >= HELLO_TIMEOUT {
+        } else if std.sync.wait_clock_ns() >= deadline {
             refuse(fd, "Hello timeout")?
             return
         }
-        match http.ws_decode_frame(rx, mycelium.protocol.MAX_WIRE_JSON_BYTES) {
-            .Incomplete => { if !receive_bytes(fd, mut rx)? { return } },
+        let max_frame = if session.is_none() { 65536u64 } else { mycelium.protocol.MAX_WIRE_JSON_BYTES }
+        match http.ws_decode_frame(rx, max_frame) {
+            .Incomplete => {
+                if !wait.receive(fd, mut rx, if session.is_none() { .Some(deadline) } else { .None })? { return }
+            },
             .Frame { frame, consumed } => {
                 rx.consume(consumed)
                 if !frame.masked { return }
@@ -62,7 +68,7 @@ fn Host.control(h: Host, fd: std.os.Fd, mut rx: std.bytes.Bytes, browser: bool) 
                     0 if fragmented => (),
                     _ => return,
                 }
-                if fragments.len() + frame.payload.len() > mycelium.protocol.MAX_WIRE_JSON_BYTES { return }
+                if fragments.len() + frame.payload.len() > max_frame { return }
                 fragments.push_bytes(frame.payload)
                 fragmented = !frame.fin
                 if fragmented { continue }
@@ -73,7 +79,16 @@ fn Host.control(h: Host, fd: std.os.Fd, mut rx: std.bytes.Bytes, browser: bool) 
                     if (try h.receive(p.0, p.1, msg)) is .Err(e) { refuse(fd, e.message)?; return }
                 } else {
                     match (try h.handshake(msg, browser)) {
-                        .Ok(pair) => session = .Some(pair.clone()),
+                        .Ok(pair) => {
+                            session = .Some(pair.clone())
+                            h.state.with { mut s =>
+                                let .Ok(i) = (try s.index(pair.0)) else { return }
+                                if s.processes[i].epoch == pair.1 {
+                                    let old = std.mem.replace(mut s.processes[i].wake, wait.slot.inbox_signal(wait.inbox))
+                                    if move old is .Some(signal) { std.sync.InboxSignal.release(move signal) }
+                                }
+                            }
+                        },
                         .Err(e) => { refuse(fd, e.message)?; return },
                     }
                 }
