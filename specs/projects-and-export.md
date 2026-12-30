@@ -4,11 +4,11 @@ How a Blood game workspace is structured, how the automated asset daemon prepare
 
 ## Game Repository Layout
 
-One Git repository holds one game (`D-27`). `myce new <name>` scaffolds a self-contained Blood `0.0.27` workspace that compiles, opens a 3D window, and serves MCP with zero manual edits.
+One Git repository holds one game (`D-27`). `myce new <name>` scaffolds a self-contained Blood `0.0.28` workspace that compiles, opens a 3D window, and serves MCP with zero manual edits.
 
 ```text
 my-game/
-  workspace.blood             # Pins Blood 0.0.27; members: ["pkg/*", "shells/*"]
+  workspace.blood             # Pins Blood 0.0.28; members: ["pkg/*", "shells/*"]
   package.lock                # Committed; pins exact mycelium-blood & sgl-blood revisions
   engine.ron                  # Project manifest: title, mcp_port, chunk_size, tick_hz, roles, input actions
   .mcp.json                   # MCP server URL (`http://127.0.0.1:<mcp_port>/mcp`)
