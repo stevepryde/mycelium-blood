@@ -1,6 +1,6 @@
 # Mycelium Engine for Blood — Specifications
 
-Mycelium Engine for Blood is an AI-first game engine written in Blood `0.0.28` on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents author all gameplay Blood, RON data, procedural generators, and Slang shaders while the game runs; the human steers from inside the live game window via Director Mode (`@pin` / `@zone` spatial deixis, 60-second read-only rewind preview, and `@tune` feel sliders).
+Mycelium Engine for Blood is an AI-first game engine written in Blood `0.0.29` on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents author all gameplay Blood, RON data, procedural generators, and Slang shaders while the game runs; the human steers from inside the live game window via Director Mode (`@pin` / `@zone` spatial deixis, 60-second read-only rewind preview, and `@tune` feel sliders).
 
 Every boundary has one owning contract below. Keep requirement and decision identifiers stable when amending specs.
 
