@@ -1,6 +1,6 @@
 ---
 name: mycelium
-description: Create, edit, run and playtest Mycelium games in Blood 0.0.28 using myce, the Director MCP server, world annotations and regression tapes. Use for Blood game workspaces with engine.ron and pkg/game_logic.
+description: Create, edit, run and playtest Mycelium games in Blood 0.0.29 using myce, the Director MCP server, world annotations and regression tapes. Use for Blood game workspaces with engine.ron and pkg/game_logic.
 ---
 
 # Mycelium for Blood
