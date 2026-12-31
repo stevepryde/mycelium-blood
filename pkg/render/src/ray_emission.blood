@@ -16,6 +16,7 @@ struct EmissionSlot {
 @derive(Copy)
 struct EmissionBinding { material:sgl.r3d.MaterialId, id:sgl.r3d.RayEmissionId, used:bool = false }
 struct Emissions {
+    spare:Option<Bake> = .None,
     slots:Vec<EmissionSlot> = [], bound:Vec<EmissionBinding> = [],
     wanted:Vec<u64> = [], targets:Vec<sgl.r3d.MaterialId> = [],
     retired:Vec<sgl.r3d.RayEmissionId> = [],
@@ -56,7 +57,8 @@ fn Emissions.resolve(mut e:Emissions,mut s:sgl.r3d.Scene,a:mycelium.render.Asset
     e.slots[i].used = true
     if e.slots[i].attempted != .Some(request) {
         e.slots[i].attempted = .Some(request)
-        match try request.compile(mut s,a) {
+        let warm:Option<Bake> = if v.shader.is_none() { e.spare.take() } else { .None }
+        match try { if warm is .Some(bake) { bake } else { request.compile(mut s,a)? } } {
             .Err(error) => {
                 diagnostics.push(ShaderDiagnostic {asset:v.shader,error:move error})
                 e.slots[i].rejected = true
@@ -120,6 +122,12 @@ fn Emissions.retire(mut e:Emissions,mut s:sgl.r3d.Scene) needs { sgl.gpu.Driver 
 }
 fn RenderBridge.sync_emissions(mut b:RenderBridge,f:Presentation,a:mycelium.render.AssetSource)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let declared = f.preloads.any({ row => row.kind == mycelium.api.PreloadAssetKind3d.RayEmissionPattern.tag() })
+    if !declared && b.emissions.spare.take() is .Some(bake) { b.scene.remove_ray_emission_shader(bake.id)? }
+    if declared && b.status.loading_gate && b.emissions.spare.is_none() {
+        let request = EmissionRequest {shader:ShaderVersion {key:mycelium.schema.AssetId.NONE,revision:0},size:[64;2]}
+        b.emissions.spare = .Some(request.compile(mut b.scene,a)?)
+    }
     b.emissions.wanted.clear()
     for i in 0..f.emissions.len() {
         let v = f.emissions[i].value

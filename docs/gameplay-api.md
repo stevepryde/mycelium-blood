@@ -483,6 +483,14 @@ Keep declarations alive while the asset can spawn. Even disabled or hidden owner
 | 1, 2, 3 | `decal_color(asset)`, `decal_data(asset)`, `decal_color_and_data(asset)` | Color, linear data or both atlas channels. |
 | 4 | `audio(clip)` | Imported clip. Clients attempt up to 24 new audio preloads per native frame or 8 on web. |
 | 5 | `material(key)` | A kit and its maps. An invalid explicit preload blocks completion even if a live mesh could use a fallback. |
+| 6 | `blended_model(asset)` or `blended_model_with_shader(asset, shader)` | Both opaque and fading draws. |
+| 7 | `sprite2d(asset)` | HUD or world sprite. The gate always warms the white texture. |
+| 8 | `font(asset)` | Printable ASCII at 14, 16, 18, 22, 24, 28, 36 and 48 px. Use `AssetId.NONE` for the embedded face. |
+| 9 | `light_cookie(asset)` | Spot cookie in the color decal atlas. |
+| 10 | `particle_texture(asset)` | Particle sprite and both additive and blended draw variants. |
+| 11 | `ray_emission_pattern()` | Shared built-in ray emission program. Declare the target model too. |
+
+Hidden scene meshes participate in pipeline planning. After loading, inspect `RenderStatus.mid_game_uploads` for frames with nonzero asset uploads, `mid_game_decodes` for audio, image, GLB and font decode attempts, and `mid_game_pso_compiles` for newly compiled 3D pipelines. The next loading gate resets all three.
 
 ## Presentation controls
 
@@ -532,7 +540,7 @@ An interned clip name takes priority over `clip_hash` and then `clip_index`. Bas
 
 - **Attachments.** The renderer composes the parent mesh pose, sampled rig node and attachment `local_position`, `local_rotation`, `local_scale`. This leaves simulation transforms unchanged. A nonempty name takes precedence over the index. An unresolved node falls back to the parent origin. Missing parents and attachment cycles suppress the child mesh.
 - **Particles.** Enabled pools and bursts can be hidden. Use a unique `pool_tag` per active pool. The lowest eligible owner ID wins a duplicate tag. Place bursts inside that pool and keep each count within capacity. The pool supplies lifetime, gravity, drag, seed, color, size, fades, jitter, optional sprite `image` and `blend` (0 additive, 1 blended). Moving or reconfiguring the pool resets its particles. With no tag-zero pool declared, tag-zero bursts use their own size, color, gravity and lifetime. Unmatched nonzero tags emit nothing.
-- **Fog.** Enable atmosphere in the environment and allow atmosphere and fog fields in graphics. The lowest five valid visible field IDs win. Rotation and absolute scale apply. Set `pattern` to 0 plume, 1 fireball, 2 drifting mist or 3 threshold haze. Advance `phase` in seconds for 30 Hz updates.
+- **Fog.** Enable atmosphere in the environment and allow atmosphere and fog fields in graphics. The lowest five valid visible field IDs win. Rotation and absolute scale apply. Set `pattern` to 0 plume, 1 fireball, 2 drifting mist, 3 threshold haze or 4 rising steam. Advance `phase` in seconds. Mist and steam scroll continuously through a fixed density texture. Other patterns update at 30 Hz.
 - **Live probes.** Up to 16 share one face size. Host probes reserve slots first, then the lowest active visible entity IDs win. The first ECS probe in an empty array rounds `face_size` up to a power of two within 64–1024. Boxes follow translation and rotation, ignoring scale. Disable the box proxy with `use_box_proxy:false`. Set `refresh_pace` to 0 for one face per call, 1 for faces then filtering, or 2 for a whole capture. `warmup_refreshes` defaults to 2. Increment `refresh_revision` after room edits or set `refresh_interval_frames` for periodic captures (0 disables them).
 
 ## Water, shaders and procedural models

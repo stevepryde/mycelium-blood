@@ -8,6 +8,7 @@ struct DecalRequest { key:mycelium.schema.AssetId, sampling:u32 }
 struct PreloadState {
     kits:Vec<PinnedKit> = [], decals:Vec<DecalRequest> = [],
     neutral:Option<sgl.r3d.DecalImageId> = .None,
+    emission:Option<sgl.r3d.MaterialId> = .None,
     instances:Vec<sgl.r3d.InstanceId> = [],
     particles:Vec<sgl.r3d.ParticlePoolId> = [], warmed:u32 = 0,
 }
@@ -19,7 +20,7 @@ fn RenderBridge.release_preloads(mut b:RenderBridge,f:Presentation)
     if !b.status.loading_gate { b.preload.warmed = 0 }
     for model in mut b.objects.models {
         if model.pin == .Declared && !f.preloads.any({ row => row.asset == model.key && row.shader == model.shader &&
-            mycelium.api.PreloadAssetKind3d.from_u32(row.kind) == .Model }) { model.pin = .None }
+            mycelium.api.PreloadAssetKind3d.from_u32(row.kind) is .Model | .BlendedModel }) { model.pin = .None }
     }
     let i = b.preload.kits.len()
     while i > 0 {
@@ -31,7 +32,9 @@ fn RenderBridge.release_preloads(mut b:RenderBridge,f:Presentation)
     }
     // The three decal tags are color and data bits. Combine repeated requests.
     b.preload.decals.clear()
-    for row in f.preloads {
+    for entry in f.preloads {
+        let row = entry
+        if row.kind == mycelium.api.PreloadAssetKind3d.LightCookie.tag() { row.kind = mycelium.api.PreloadAssetKind3d.DecalColor.tag() }
         if row.asset.is_none() || !(mycelium.api.PreloadAssetKind3d.from_u32(row.kind) is .DecalColor | .DecalData | .DecalColorAndData) { continue }
         let merged = for d in mut b.preload.decals {
             if d.key == row.asset { d.sampling |= row.kind; break true }
@@ -70,7 +73,7 @@ fn RenderBridge.preload_kit(mut b:RenderBridge,a:mycelium.render.AssetSource,key
         if authored.micro_detail.is_some() || authored.wetness.is_some() { cost += 32 }
         if !b.budget.admits(b.status.upload_bytes,cost) { b.status.pending += 1; return }
         let before = b.scene.frame_upload_bytes()
-        defer b.status.upload_bytes += b.scene.frame_upload_bytes()-before
+        defer b.status.charge_asset(b.scene.frame_upload_bytes()-before)
         let (material,_) = b.objects.kits.acquire(mut b.scene,a,parts[0],.None,Metadata {},false)?
         material
     }
@@ -122,7 +125,7 @@ fn RenderBridge.preload_decal(mut b:RenderBridge,a:mycelium.render.AssetSource,d
         img.charged = d.sampling
         break
     }
-    b.status.upload_bytes += bytes
+    b.status.charge_asset(bytes)
     for img in mut b.fx.images {
         if img.key == d.key && img.id != image_id && img.anchor is .Some(id) {
             b.scene.remove_decal(id)?
@@ -138,7 +141,7 @@ fn RenderBridge.sync_preloads(mut b:RenderBridge,f:Presentation,a:mycelium.rende
         if row.asset.is_none() || row.kind == mycelium.api.PreloadAssetKind3d.Audio.tag() ||
             f.preloads[..i].any({ prev => prev == row }) { continue }
         match mycelium.api.PreloadAssetKind3d.from_u32(row.kind) {
-            .Model => {
+            .Model | .BlendedModel => {
                 let mesh = mycelium.api.Mesh3d {asset:row.asset,shader:row.shader}
                 let .Some(id) = b.objects.admit(mut b.scene,f,a,b.budget,mut b.status,mut mesh,.None,true)? else { continue }
                 for m in mut b.objects.models {
@@ -160,45 +163,85 @@ fn RenderBridge.sync_preloads(mut b:RenderBridge,f:Presentation,a:mycelium.rende
 
 // These objects exist only for the planning encoder. They never enter the
 // actor/source tables, and must be removed even if SGL rejects compilation.
-fn RenderBridge.bootstrap_preloads(mut b:RenderBridge,camera:Camera3d,size:f32)
+fn RenderBridge.bootstrap_preloads(mut b:RenderBridge,camera:Camera3d,f:Presentation)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     errdefer { b.preload.warmed = 0; let _ = try b.retire_bootstraps() }
     let distance = std.num.clamp(2.5f32,camera.lens.near,camera.lens.far)
     let offset = camera.pose.local.rotation.mul_vec3(math.Vec3.Z).scale(-distance)
-    let pos = relative(camera.pose,b.render_origin_chunk,size).add(offset)
+    let pos = relative(camera.pose,b.render_origin_chunk,f.size).add(offset)
     for m in b.objects.models {
-        if m.pin != .Declared { continue }
-        let bounds = m.bounds
-        let center = bounds[0].add(bounds[1]).scale(0.5)
-        let state = sgl.r3d.InstanceState.new(m.ids.model)
-        state.pose = math.Mat4.from_scale_rotation_translation(math.Vec3.splat(0.01),math.Quat.IDENTITY,pos.sub(center.scale(0.01)))
-        let id = b.scene.add_instance(state,.Moving)?
-        b.preload.instances.push(id)
-        if m.meta.auto_ray && m.meta.displacement > 0.0 && m.ray_displacement {
-            b.scene.use_material_ray_displacement(id)?
+        let hidden = false
+        let blended = f.preloads.any({ row => row.asset == m.key && row.shader == m.shader &&
+            row.kind == mycelium.api.PreloadAssetKind3d.BlendedModel.tag() })
+        for cell in b.objects.slots {
+            if cell is .Some(obj) && obj.model == m.ids.model && !obj.actor.mesh.visible {
+                hidden = true
+                if obj.actor.mesh.base_color.w < 1.0 { blended = true }
+            }
+        }
+        if m.pin != .Declared && !hidden { continue }
+        let center = m.bounds[0].add(m.bounds[1]).scale(0.5)
+        let pose = math.Mat4.from_scale_rotation_translation(math.Vec3.splat(0.01),math.Quat.IDENTITY,pos.sub(center.scale(0.01)))
+        for fade in [false,true] {
+            if fade && !blended { continue }
+            let place = sgl.r3d.WorldPlacement.local(sgl.r3d.RenderOrigin {world:b.scene.render_origin()},pose)
+            if fade { place.material_override = .Some(sgl.r3d.MaterialOverride {alpha:0.5,..sgl.r3d.MaterialOverride.default()}) }
+            let mobility = sgl.r3d.Mobility.Moving
+            if !fade && b.preload.emission.is_none() && b.emissions.spare is .Some(bake) && m.emission.is_none() {
+                for mat in m.ids.materials {
+                    if b.emissions.bound.any({ binding => binding.material == mat }) { continue }
+                    b.scene.set_procedural_ray_emission(mat,.Some(bake.id))?
+                    b.preload.emission = .Some(mat)
+                    mobility = .MovingStructure
+                    break
+                }
+            }
+            let id = b.scene.add_world_instance(m.ids.model,mobility,place)?
+            b.preload.instances.push(id)
+            if m.meta.auto_ray && m.meta.displacement > 0.0 && m.ray_displacement {
+                b.scene.use_material_ray_displacement(id)?
+            }
         }
     }
     // SGL preserves pending steps on discard. Use a one-particle pool with
     // the real sprite and blend variant to exercise emit, simulate and draw
     // without consuming any event or seed in the live pool.
-    for pool in b.fx.pools {
-        let desc = b.scene.particle_pool(pool.id)?.desc.clone()
-        let variant = if desc.image.is_none() { 1u32 } else { 4u32 }
-        if desc.blend == .Blended { variant *= 2 }
-        if b.preload.warmed & variant != 0 { continue }
-        let cost = 112 + 24 + 32
-        if !b.budget.admits(b.status.upload_bytes,cost) { b.status.pending += 1; continue }
-        desc.capacity = 1
-        desc.bounds = [pos.sub(math.Vec3.ONE),pos.add(math.Vec3.ONE)]
-        let before = b.scene.frame_upload_bytes()
-        let id = b.scene.add_particle_pool(desc)?
-        b.preload.particles.push(id)
-        b.scene.step_particle_pool(id,0.01,[sgl.r3d.ParticleBurst {count:1,position:pos,velocity:math.Vec3.ZERO,spread:0.0}])?
-        b.status.upload_bytes += b.scene.frame_upload_bytes()-before
-        b.preload.warmed |= variant
+    for i in 0..b.fx.pools.len() {
+        let desc = b.scene.particle_pool(b.fx.pools[i].id)?.desc.clone()
+        b.warm_particles(move desc,pos)?
+    }
+    for i in 0..b.fx.particle_images.len() {
+        let img = b.fx.particle_images[i]
+        if !f.preloads.any({ row => row == mycelium.api.PreloadAsset3d.particle_texture(img.key) }) { continue }
+        for blend in [sgl.r3d.ParticleBlend.Additive,.Blended] {
+            let desc = sgl.r3d.ParticlePool.new(1,[pos.sub(math.Vec3.ONE),pos.add(math.Vec3.ONE)])
+            desc.image = .Some(img.id)
+            desc.blend = blend
+            b.warm_particles(move desc,pos)?
+        }
+    }
+    if f.bursts.any({ row => b.fx.route(f,row) is .Some(event) && event.owner.is_none() }) {
+        b.warm_particles(sgl.r3d.ParticlePool.new(1,[pos.sub(math.Vec3.ONE),pos.add(math.Vec3.ONE)]),pos)?
     }
 }
+fn RenderBridge.warm_particles(mut b:RenderBridge,move desc:sgl.r3d.ParticlePool,pos:math.Vec3)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let variant = if desc.image.is_none() { 1u32 } else { 4u32 }
+    if desc.blend == .Blended { variant *= 2 }
+    if b.preload.warmed & variant != 0 { return }
+    let cost = 112 + 24 + 32
+    if !b.budget.admits(b.status.upload_bytes,cost) { b.status.pending += 1; return }
+    desc.capacity = 1
+    desc.bounds = [pos.sub(math.Vec3.ONE),pos.add(math.Vec3.ONE)]
+    let before = b.scene.frame_upload_bytes()
+    let id = b.scene.add_particle_pool(desc)?
+    b.preload.particles.push(id)
+    b.scene.step_particle_pool(id,0.01,[sgl.r3d.ParticleBurst {count:1,position:pos,velocity:math.Vec3.ZERO,spread:0.0}])?
+    b.status.upload_bytes += b.scene.frame_upload_bytes()-before
+    b.preload.warmed |= variant
+}
 fn RenderBridge.retire_bootstraps(mut b:RenderBridge) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.preload.emission.take() is .Some(mat) { b.scene.set_procedural_ray_emission(mat,.None)? }
     while b.preload.instances.try_pop() is .Some(id) { b.scene.remove_instance(id)? }
     while b.preload.particles.try_pop() is .Some(id) { b.scene.remove_particle_pool(id)? }
 }

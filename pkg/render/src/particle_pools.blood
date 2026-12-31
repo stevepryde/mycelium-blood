@@ -56,12 +56,12 @@ fn PoolConfig.descriptor(c:PoolConfig,origin:mycelium.schema.ChunkCoord,size:f32
 
 // Keep the radial-orb fallback usable while a sprite is missing or malformed.
 // The pool config includes the asset revision, so a corrected image rebinds it.
-fn Effects.sprite_pixels(mut e:Effects,a:mycelium.render.AssetSource,c:PoolConfig) -> Option<image.Image> {
-    let key = c.value.image
-    if e.rejected.lookup(key) == .Some(c.revision) { return .None }
+fn Effects.sprite_pixels(mut e:Effects,a:mycelium.render.AssetSource,key:mycelium.schema.AssetId,revision:u64) -> Option<image.Image> {
+    if e.rejected.lookup(key) == .Some(revision) { return .None }
     let bytes = a.resolve_bytes(key)?
+    e.decodes += 1
     let .Ok(pixels) = try decode_texture(bytes) else {
-        e.rejected.insert(key,c.revision)
+        e.rejected.insert(key,revision)
         return .None
     }
     .Some(move pixels)
@@ -93,9 +93,11 @@ fn Effects.admit_pool(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.AssetS
         for img in e.particle_images {
             if img.key == key && img.revision == c.revision { desc.image = .Some(img.id); break }
         }
-        if desc.image.is_none() && e.sprite_pixels(a,c) is .Some(pixels) {
+        if desc.image.is_none() && e.sprite_pixels(a,key,c.revision) is .Some(pixels) {
             if !budget.admits(status.upload_bytes,cost+sprite_cost(pixels)) { status.pending += 1; return }
             let id = s.add_sprite_image(.Rgba8(move pixels))?
+            status.charge_asset(s.frame_upload_bytes()-before)
+            before = s.frame_upload_bytes()
             e.particle_images.push(ParticleImage {key,revision:c.revision,id})
             desc.image = .Some(id)
         }
@@ -160,10 +162,24 @@ fn Effects.sync_fields(mut e:Effects,mut s:sgl.r3d.Scene,a:mycelium.render.Asset
             kept += 1
         }
         e.wanted.truncate(kept)
+        for row in f.preloads {
+            if row.kind != mycelium.api.PreloadAssetKind3d.ParticleTexture.tag() { continue }
+            let key = row.asset
+            let revision = a.revision(key)
+            if e.particle_images.any({ img => img.key == key && img.revision == revision }) { continue }
+            if !budget.admits(status.upload_bytes,1) { status.pending += 1; continue }
+            let .Some(pixels) = e.sprite_pixels(a,key,revision) else { status.reject_asset(key,.Image); continue }
+            let cost = sprite_cost(pixels)
+            if !budget.admits(status.upload_bytes,cost) { status.pending += 1; continue }
+            let id = s.add_sprite_image(.Rgba8(move pixels))?
+            e.particle_images.push(ParticleImage {key,revision,id})
+            status.charge_asset(cost)
+        }
         i = e.particle_images.len()
         while i > 0 {
             i -= 1
             let img = e.particle_images[i]
+            if a.revision(img.key) == img.revision && f.preloads.any({ row => row == mycelium.api.PreloadAsset3d.particle_texture(img.key) }) { continue }
             if e.pools.any({ p => p.config is .Some(c) && c.value.image == img.key && c.revision == img.revision }) { continue }
             s.remove_sprite_image(img.id)?
             if (try e.particle_images.swap_remove(i)).is_err() { fail .InvalidFrame }

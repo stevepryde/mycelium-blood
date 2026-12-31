@@ -135,7 +135,7 @@ fn placement(a:Actor, size:f32,socket:Option<SocketPose>) -> sgl.r3d.WorldPlacem
         pose:if socket is .Some(at) { at.pose } else { math.Mat4.from_scale_rotation_translation(t.scale,t.rotation,p) },
         world:if socket is .Some(at) { at.world } else { world_position(a.pose,size) },
         shader_data:[mesh.shader_data.x,mesh.shader_data.y,mesh.shader_data.z,mesh.shader_data.w],
-        visible:mesh.visible && !mesh.shadow_only,capture_visible:mesh.visible,
+        visible:mesh.visible && !mesh.shadow_only,capture_visible:mesh.visible && !mesh.shadow_only,
         casts_shadows:mesh.casts_shadow,material_override:.Some(material)}
 }
 fn Objects.stage(mut o:Objects,mut s:sgl.r3d.Scene,mesh:mycelium.api.Mesh3d,assets:mycelium.render.AssetSource,
@@ -150,31 +150,32 @@ fn Objects.stage(mut o:Objects,mut s:sgl.r3d.Scene,mesh:mycelium.api.Mesh3d,asse
         defer o.kits.staged.clear()
         if !budget.admits(status.upload_bytes,cost+textures) { return .None }
         let before = s.frame_upload_bytes()
-        errdefer { status.upload_bytes += cost+(s.frame_upload_bytes()-before) }
+        errdefer { status.charge_asset(cost+(s.frame_upload_bytes()-before)) }
         let program:Option<sgl.r3d.ShaderId> = .None
         if !mesh.shader.is_none() {
             program = .Some(o.add_shader(mut s,mesh.shader,meta)?)
         }
         errdefer { if program is .Some(id) { let _ = try s.remove_shader(id) } }
         let (ids,displaced) = upload_parts(mut s,mut o.kits,assets,m.parts,program,meta,unique)?
-        status.upload_bytes += cost+(s.frame_upload_bytes()-before)
+        status.charge_asset(cost+(s.frame_upload_bytes()-before))
         return .Some(Model {key,shader:mesh.shader,program,meta,ids:move ids,
             bounds:parts_bounds(m.parts),ray_displacement:displaced})
     }
     let .Some(bytes) = assets.resolve_bytes(key) else { fail .MissingMesh }
+    if !status.loading_gate { status.mid_game_decodes += 1 }
     let .Ok(asset) = try sgl.r3d.asset.load_slice(bytes) else { fail .MissingMesh }
     if ray_storage_limit(s) is .Some(limit) { fit_glb_maps(mut asset,meta.reflective,limit)? }
     let cost = sgl.r3d.estimate_asset_upload_bytes(asset)
     if !budget.admits(status.upload_bytes,cost) { return .None }
     let before = s.frame_upload_bytes()
-    errdefer { status.upload_bytes += s.frame_upload_bytes()-before }
+    errdefer { status.charge_asset(s.frame_upload_bytes()-before) }
     let model = if mesh.shader.is_none() && !unique {
         Model {key,ids:s.add_asset(asset)?,deforms:asset_deforms(asset),bounds:asset_bounds(asset)}
     } else {
         o.shaded_model(mut s,asset,key,mesh.shader,meta)?
     }
     model.rig = .Some(move asset.rig)
-    status.upload_bytes += cost
+    status.charge_asset(cost)
     .Some(move model)
 }
 // Apply presentation changes independently of a shader variant being admitted.

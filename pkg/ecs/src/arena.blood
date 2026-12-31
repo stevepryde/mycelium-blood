@@ -8,6 +8,9 @@ pub const LOCAL_SYMBOL_BIT: u32 = 0x80000000
 pub const LOCAL_BLOB_BIT: u64 = 0x8000000000000000
 
 struct HandleTable {
+    // Prefix fingerprints distinguish a rewind followed by a different suffix,
+    // even when the next dispatch sees the same counts.
+    symbol_keys:Vec<u64> = [], blob_keys:Vec<u64> = [],
     priv symbols: Vec<str> = [],
     priv names: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
     priv assets: Map<mycelium.schema.AssetId, u32> = Map.new<mycelium.schema.AssetId, u32>(),
@@ -41,6 +44,7 @@ fn HandleTable.intern_symbol(mut a: HandleTable, text: str, bit: u32) -> myceliu
     a.names.insert(text.clone(), value)
     // Normalized aliases resolve to the first spelling interned.
     let _ = a.assets.ensure(mycelium.schema.AssetId.from_path(text), value)
+    extend_prefix(mut a.symbol_keys,text)
     a.symbols.push(text.clone())
     mycelium.schema.SymbolId { value }
 }
@@ -52,6 +56,8 @@ fn HandleTable.refill(mut dst: HandleTable, src: HandleTable, bit: u32) {
     }
     dst.truncate_symbols(common)
     for name in src.symbols[common..] { let _ = dst.intern_symbol(name, bit) }
+    dst.blob_keys.clear()
+    dst.blob_keys.append_copy(src.blob_keys)
     dst.blobs.clear()
     dst.blobs.append_copy(src.blobs)
 }
@@ -63,6 +69,7 @@ fn HandleTable.truncate_symbols(mut dst: HandleTable, common: u64) {
             let _ = dst.assets.remove(asset)
         }
     }
+    dst.symbol_keys.truncate(common)
     dst.symbols.truncate(common)
 }
 fn Arena.resolve_asset_path(a: Arena, id: mycelium.schema.AssetId) -> Option<view str> from { a } {
@@ -89,9 +96,11 @@ fn Arena.alloc_blob(mut a: Arena, mut store: PageStore, base: Option<view Vec<Fr
     })
     let blob = Blob { page, offset, size }
     if local {
+        extend_prefix(mut a.local.blob_keys,data)
         a.local.blobs.push(blob)
         return mycelium.schema.BlobId { value: LOCAL_BLOB_BIT | a.local.blobs.len() }
     }
+    extend_prefix(mut a.authority.blob_keys,data)
     a.authority.blobs.push(blob)
     mycelium.schema.BlobId { value: a.authority.blobs.len() }
 }
@@ -160,6 +169,8 @@ fn Arena.rewind_session(mut a: Arena, mut store: PageStore, base: Option<view Ve
     for b in a.local.blobs[mark.local_blobs..] {
         keep.push(store.read_with(base,a.pages[b.page])[b.offset..b.offset+b.size].to_vec())
     }
+    a.local.blob_keys.truncate(mark.local_blobs)
+    a.authority.blob_keys.truncate(mark.blobs)
     a.local.blobs.truncate(mark.local_blobs)
     a.authority.blobs.truncate(mark.blobs)
     for h in a.pages[mark.pages..] { store.release(h) }

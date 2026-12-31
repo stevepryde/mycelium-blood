@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace mycelium.render.gpu
 
-struct FontEntry { revision:u64, renderer:sgl.r2d.TextRenderer, used:bool = false }
+struct FontEntry { revision:u64, renderer:sgl.r2d.TextRenderer, used:bool = false, warmed:bool = false }
+
+fn FontEntry.warm_ascii(mut font:FontEntry) {
+    if font.warmed { return }
+    let text = r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##
+    for px in [14.0f32,16.0,18.0,22.0,24.0,28.0,36.0,48.0] {
+        let style = sgl.r2d.TextStyle.new(px,[1.0;4])
+        style.outline = .Some(sgl.r2d.Outline {width:1.0,color:[0.0,0.0,0.0,1.0]})
+        font.renderer.draw(text,math.Vec2.ZERO,style,0.0,.World)
+    }
+    font.used = true
+    font.warmed = true
+}
 
 pub fn RenderBridge.set_default_font(mut b:RenderBridge,key:mycelium.schema.AssetId) { b.canvas.default_font = key }
 
@@ -24,18 +36,20 @@ fn Canvas.font(mut c:Canvas,key:mycelium.schema.AssetId,explicit:bool,assets:myc
         return .None
     }
     if !budget.admits(status.upload_bytes,bytes.len()) { status.pending += 1; return .None }
+    if !status.loading_gate { status.mid_game_decodes += 1 }
     if c.fonts.index_of_opt(key) is .Some(index) {
         let ok = true
         c.fonts.with_value_mut(index,{ mut entry =>
             if (try entry.renderer.replace_font(bytes)).is_err() { ok = false; return }
             entry.revision = revision
+            entry.warmed = false
         })
         if !ok { status.reject_asset(key,.Font); return .None }
-        status.upload_bytes += bytes.len()
+        status.charge_asset(bytes.len())
         return .Some(index)
     }
     let .Ok(renderer) = try sgl.r2d.TextRenderer.new(bytes) else { status.reject_asset(key,.Font); return .None }
-    status.upload_bytes += bytes.len()
+    status.charge_asset(bytes.len())
     c.fonts.insert(key,FontEntry {revision,renderer:move renderer})
     c.fonts.index_of_opt(key)
 }
@@ -70,7 +84,7 @@ fn Canvas.draw_text(mut c:Canvas,mut r:sgl.r2d.Renderer,assets:mycelium.render.A
         let cost = tex.rgba.len()
         if !budget.admits(status.upload_bytes,cost) { status.pending += 1; continue }
         if (try r.upload_texture(h,tex)).is_err() { status.failed_uploads += 1; continue }
-        status.upload_bytes += cost
+        status.charge_asset(cost)
         if (try c.dirty.swap_remove(i)).is_err() { status.failed_uploads += 1 }
     }
     if !c.dirty.is_empty() {

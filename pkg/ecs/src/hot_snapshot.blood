@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+pub fn SystemView.binding_key(v:SystemView) -> u64 {
+    generation_schema(v.pools.generations,v.schemas,v.state.generation).layout_key
+}
+pub fn ReadView.binding_key(v:ReadView) -> u64 {
+    generation_schema(v.pools.generations,frozen_schemas(v.frozen),v.state.generation).layout_key
+}
+fn prefix(keys:[u64],n:u64) -> u64 {
+    if n == 0 || n > keys.len() { return 0 }
+    keys[n-1]
+}
+@overflow(wrap)
+fn extend_prefix(mut keys:Vec<u64>,data:[u8]) {
+    let next = (prefix(keys,keys.len()) ^ mycelium.schema.fnv1a_64(data))*1099511628211u64
+    keys.push(next)
+}
+fn HandleTable.header(t:HandleTable,symbols:u64,blobs:u64,mut out:Vec<u8>) {
+    for (keys,n) in [(t.symbol_keys.view_of(),symbols),(t.blob_keys.view_of(),blobs)] {
+        out.push_u64_le(keys.len())
+        out.push_u64_le(prefix(keys,n))
+        out.push_u64_le(prefix(keys,keys.len()))
+    }
+}
+fn IdSource.header(ids:IdSource,mut out:Vec<u8>) {
+    out.push_u64_le(ids.next.to_u64())
+    out.push_u64_le(ids.free.len())
+    for id in ids.free { out.push_u64_le(id.raw()) }
+}
+/// Snapshot immutable input and the reservation cursors at this system's
+/// position in the phase. Pending handles affect IDs but are not readable yet.
+pub fn SystemView.hot_snapshot(v:SystemView,q:CommandBuffer,prior:[u8],mut out:Vec<u8>) {
+    let schema = generation_schema(v.pools.generations,v.schemas,v.state.generation)
+    out.push_bytes(schema.digest.bytes)
+    out.push_u64_le(schema.layout_key)
+    let arena = v.pools.arenas.entries[v.state.arena].data
+    arena.authority.header(std.bytes.load_u64_le(prior,0),std.bytes.load_u64_le(prior,8),mut out)
+    arena.local.header(std.bytes.load_u64_le(prior,16),std.bytes.load_u64_le(prior,24),mut out)
+    let local = q.domain == .Presentation
+    out.push_u64_le(if local { 1 } else { 0 })
+    out.push_u64_le(if (local && q.role.has_presentation()) || q.predicted_avatar.is_some() { 1 } else { 0 })
+    out.push_u64_le(if q.predicted_avatar is .Some(e) { e.raw() } else { 0 })
+    let ids = q.reservations.entries[q.ids].data
+    ids.authority.header(mut out)
+    ids.local.header(mut out)
+    let pending = if local { q.list.local } else { q.list.authority }
+    out.push_u64_le(pending.blobs.len())
+    out.push_u64_le(pending.symbols.len())
+    for name in pending.symbols { out.push_u64_le(name.len()); out.push_bytes(name) }
+    let p = v.pools.inputs.entries[v.state.inputs].data
+    let f = p.presentation
+    for x in [f.viewport_size.x,f.viewport_size.y,f.cursor_position.x,f.cursor_position.y,f.frame_time_ms] {
+        out.push_u32_le(x.to_bits())
+    }
+    out.push_u64_le(p.ids.len())
+    for i in 0..p.ids.len() {
+        let frame = p.frames[i]
+        let aim = frame.aim
+        out.push_u32_le(p.ids[i])
+        out.push_u64_le(if frame.avatar is .Some(e) && v.is_alive(e) { e.raw() } else { 0 })
+        for x in [aim.yaw,aim.pitch,aim.delta_yaw,aim.delta_pitch] { out.push_u32_le(x.to_bits()) }
+        out.push_u64_le(frame.actions.len())
+        for action in frame.actions {
+            out.push_u64_le(action.hash)
+            out.push(if action.held { 1 } else { 0 })
+            out.push_u32_le(action.value.to_bits())
+        }
+    }
+    // Include entities without components too. Structural edits wait for the barrier.
+    for table in v.state.storage.tables {
+        for page in table.pages {
+            for e in v.pools.pages.entities_with(v.pages,page) {
+                let .Some(h) = v.header(e) else { continue }
+                out.push_u64_le(e.raw())
+                out.push_u16_le(h.flags.value)
+            }
+        }
+    }
+}

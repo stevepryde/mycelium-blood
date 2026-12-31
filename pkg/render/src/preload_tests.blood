@@ -33,7 +33,10 @@ test "preload gate compiles real GLB and procedural shader draws before a zero-b
         gate.loading_gate = true
         b.budget.max_upload_bytes_per_frame = 1
         b.prepare(f,a,[],gate)?
-        assert b.status.pending == 1 && b.status.failed_uploads == 0 && b.status.upload_bytes > 1
+        // Two models and the built-in white sprite each take one oversized admission.
+        assert b.status.pending == 2 && b.status.failed_uploads == 0 && b.status.upload_bytes > 1
+        b.prepare(f,a,[],gate)?
+        assert b.status.pending == 1 && b.status.upload_bytes > 1
         let first = sgl.gpu_mock.Record.passes()
         b.prepare(f,a,[],gate)?
         assert b.status.pending == 0 && b.status.failed_uploads == 0 && b.status.upload_bytes > 1
@@ -86,13 +89,15 @@ test "preload gate retains only requested decal channels for stamps and spot coo
         let normal = mycelium.schema.AssetId {value:1005}
         a.put(color,png()?)
         a.put(normal,png()?)
-        f.preloads.push(mycelium.api.PreloadAsset3d.decal_color(color))
+        f.preloads.push(mycelium.api.PreloadAsset3d.light_cookie(color))
         f.preloads.push(mycelium.api.PreloadAsset3d.decal_data(normal))
         let gate = test_frame()
         gate.loading_gate = true
         b.budget.max_upload_bytes_per_frame = 1
         b.prepare(f,a,[],gate)?
-        assert b.status.pending == 1 && b.fx.images.len() == 1
+        assert b.status.pending == 2 && b.fx.images.len() == 1
+        b.prepare(f,a,[],gate)?
+        assert b.status.pending == 1 && b.fx.images.len() == 2
         b.prepare(f,a,[],gate)?
         assert b.status.pending == 0 && b.status.failed_uploads == 0
         let base = b.fx.images[0].id
@@ -231,6 +236,8 @@ test "preload gate warms particle dispatch and draw without advancing or losing 
         b.budget.max_upload_bytes_per_frame = 1
         b.prepare(f,a,[],gate)?
         let pool = b.fx.pools[0].id
+        assert b.status.pending == 2 && !b.scene.particle_pool(pool)?.pending
+        b.prepare(f,a,[],gate)?
         assert b.status.pending == 1 && !b.scene.particle_pool(pool)?.pending
         b.prepare(f,a,[],gate)?
         assert b.status.pending == 0 && pool_seed(b.scene.particle_pool(pool)?) == 19
@@ -357,5 +364,156 @@ test "preload gate drops planning instances on a failed compile and retries the 
         assert b.status.failed_uploads == 0 && b.objects.cached(model).is_none()
         b.release()
         assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "preload gate covers hidden and fading actors and reports a cold shader and sprite" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let f = Presentation {}
+        let gate = test_frame()
+        gate.loading_gate = true
+        let glb_key = mycelium.schema.AssetId {value:201}
+        let shader = mycelium.schema.AssetId {value:202}
+        let other = mycelium.schema.AssetId {value:203}
+        let ui = mycelium.schema.AssetId {value:204}
+        a.put(glb_key,glb())
+        a.put(other,glb())
+        a.put(shader,mock_shader("Material"))
+        a.put(ui,png()?)
+        f.preloads.push(mycelium.api.PreloadAsset3d.blended_model(glb_key))
+        let pose = mycelium.api.WorldTransform3d {}
+        pose.local.position.z = -3.0
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        f.actors.push(Actor {id,pose,mobility:.Moving,mesh:mycelium.api.Mesh3d {asset:other,shader,visible:false}})
+        b.prepare(f,a,[],gate)?
+        assert b.status.pending == 0 && b.status.failed_uploads == 0
+        let planned = indirect_pipelines(0)
+        let first = sgl.gpu_mock.Record.passes()
+        f.actors[0].mesh.visible = true
+        let faded = mycelium.api.Mesh3d {asset:glb_key}
+        faded.base_color.w = 0.4
+        f.actors.push(Actor {id:mycelium.schema.EntityId.new(2,1).get()?,pose,mobility:.Moving,mesh:faded})
+        b.render_frame(f,a,[],test_frame())?
+        assert b.finish_frame()
+        let live = indirect_pipelines(first)
+        assert !live.is_empty() && live.all({ p => planned.contains(p) })
+        assert b.status.mid_game_pso_compiles == 0 && b.status.mid_game_decodes == 0 && b.status.mid_game_uploads == 0
+        f.sprites.push(Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {texture:ui}})
+        b.render_frame(f,a,[],test_frame())?
+        assert b.finish_frame() && b.status.mid_game_decodes == 1 && b.status.mid_game_uploads == 1
+        b.render_frame(f,a,[],test_frame())?
+        assert b.finish_frame() && b.status.mid_game_decodes == 1 && b.status.mid_game_uploads == 1
+        let cold = mycelium.schema.AssetId {value:205}
+        a.put(cold,mock_shader("Material"))
+        f.actors[1].mesh.shader = cold
+        b.render_frame(f,a,[],test_frame())?
+        assert b.finish_frame() && b.status.mid_game_pso_compiles > 0
+        b.prepare(f,a,[],gate)?
+        assert b.status.mid_game_uploads == 0 && b.status.mid_game_decodes == 0 && b.status.mid_game_pso_compiles == 0
+    }
+}
+
+test "declared HUD images and outlined ASCII are drawable on a zero upload budget" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let font = mycelium.schema.AssetId {value:301}
+        let ui = mycelium.schema.AssetId {value:302}
+        a.put(font,default_font_bytes())
+        a.put(ui,png()?)
+        let f = Presentation {text_buffer:"09Az!~"}
+        f.preloads.push(mycelium.api.PreloadAsset3d.sprite2d(ui))
+        f.preloads.push(mycelium.api.PreloadAsset3d.font(font))
+        let gate = test_frame()
+        gate.loading_gate = true
+        b.prepare(f,a,[],gate)?
+        assert b.status.pending == 0 && b.status.failed_uploads == 0 && b.canvas.draws.screen.is_empty()
+        b.budget.max_upload_bytes_per_frame = 0
+        let pose = mycelium.api.Transform2d {}
+        for texture in [ui,mycelium.schema.AssetId.NONE] { f.sprites.push(Sprite {pose,sprite:mycelium.api.Sprite2d {texture}}) }
+        for font_size in [14.0f32,16.0,18.0,22.0,24.0,28.0,36.0,48.0] {
+            f.texts.push(Text {pose,start:0,end:6,style:mycelium.api.Text2d {font,font_size,screen_space:true}})
+        }
+        b.prepare(f,a,[],test_frame())?
+        assert b.status.pending == 0 && b.status.failed_uploads == 0 && b.canvas.draws.screen.len() >= 50
+        assert b.status.mid_game_uploads == 0 && b.status.mid_game_decodes == 0
+    }
+}
+
+test "declared particle sprites and ray emission are reused by the first live effect" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let f = Presentation {}
+        let a = mycelium.render.AssetSource.new()
+        let model = mycelium.schema.AssetId {value:400}
+        let smoke = mycelium.schema.AssetId {value:401}
+        a.put(model,glb())
+        a.put(smoke,png()?)
+        f.preloads.push(mycelium.api.PreloadAsset3d.model(model))
+        f.preloads.push(mycelium.api.PreloadAsset3d.ray_emission_pattern())
+        f.preloads.push(mycelium.api.PreloadAsset3d.particle_texture(smoke))
+        let gate = test_frame()
+        gate.loading_gate = true
+        b.prepare(f,a,[],gate)?
+        assert b.status.pending == 0 && b.status.failed_uploads == 0
+        let bake = b.emissions.spare ?? fail sgl.r3d.SceneError.UnknownShaderResource
+        let sprite = b.fx.particle_images[0].id
+        let pose = mycelium.api.WorldTransform3d {}
+        pose.local.position.z = -3.0
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        f.actors.push(Actor {id,pose,mobility:.Moving,mesh:mycelium.api.Mesh3d {asset:model}})
+        f.emissions.push(Placed {id,pose,value:mycelium.api.RayEmission3d {target_asset:model,pattern:1}})
+        f.particle_pools.push(Placed {id,pose,value:mycelium.api.ParticlePool3d {capacity:8,image:smoke,blend:1}})
+        f.bursts.push(Placed {id,pose,value:mycelium.api.ParticleBurst3d {serial:1,count:3}})
+        for pattern in [mycelium.api.FogFieldPattern3d.Fireball,.Plume,.ThresholdHaze] {
+            let owner = mycelium.schema.EntityId.new(2+pattern.tag(),1).get()?
+            f.fog_fields.push(Placed {id:owner,pose,value:mycelium.api.FogField3d {pattern:pattern.tag()}})
+        }
+        for i in 0..2 {
+            for field in mut f.fog_fields { field.value.phase = i.to_f32()*0.04 }
+            f.particle_pools[0].value.reset_revision = i.to_u32()
+            b.render_frame(f,a,[],test_frame())?
+            assert b.finish_frame() && b.fx.fog.bound.len() == 3 && b.status.upload_bytes > 3*131072
+            assert b.status.mid_game_uploads == 0 && b.status.mid_game_decodes == 0 && b.status.mid_game_pso_compiles == 0
+        }
+        assert b.emissions.bound[0].id == bake.id && b.scene.particle_pool(b.fx.pools[0].id)?.desc.image == .Some(sprite)
+    }
+}
+
+test "cold GLB and font loads and font replacement count once per revision after loading" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let a = mycelium.render.AssetSource.new()
+        let model = mycelium.schema.AssetId.from_path("cold.glb")
+        let font = mycelium.schema.AssetId.from_path("cold.ttf")
+        a.put(model,glb())
+        a.put(font,default_font_bytes())
+        let f = Presentation {text_buffer:"A"}
+        let gate = test_frame()
+        gate.loading_gate = true
+        b.prepare(f,a,[],gate)?
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        f.actors.push(Actor {id,pose:mycelium.api.WorldTransform3d {},mobility:.Moving,mesh:mycelium.api.Mesh3d {asset:model}})
+        b.prepare(f,a,[],test_frame())?
+        assert b.status.instances == 1 && b.status.mid_game_decodes == 1 && b.status.mid_game_uploads == 1
+        f.texts.push(Text {pose:mycelium.api.Transform2d {},start:0,end:1,style:mycelium.api.Text2d {font,screen_space:true}})
+        for revision in 2u64..=3 {
+            if revision == 3 { a.put(font,default_font_bytes()) }
+            for _ in 0..2 {
+                b.prepare(f,a,[],test_frame())?
+                assert !b.canvas.draws.screen.is_empty() && b.status.failed_uploads == 0
+                assert b.status.mid_game_decodes == revision && b.status.mid_game_uploads == revision
+            }
+        }
     }
 }

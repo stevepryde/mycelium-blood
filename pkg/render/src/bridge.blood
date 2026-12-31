@@ -9,8 +9,16 @@ pub struct RenderStatus {
     pub material_fallbacks:u64 = 0, pub pending:u64 = 0, pub failed_uploads:u64 = 0, pub upload_bytes:u64 = 0,
     pub failed_asset:mycelium.schema.AssetId = mycelium.schema.AssetId.NONE, pub failed_kind:UploadKind = .Asset,
     pub instances:u64 = 0, pub instance_edits:u64 = 0,
+    pub asset_uploaded:bool = false,
+    pub mid_game_uploads:u64 = 0, pub mid_game_decodes:u64 = 0, pub mid_game_pso_compiles:u64 = 0,
     pub loading_gate:bool = false, pub pipelines:u64 = 0,
     pub primary:sgl.r3d.FrameStats = sgl.r3d.FrameStats {}, pub rays:sgl.r3d.RayTracingStats = sgl.r3d.RayTracingStats {},
+}
+// Count frames with lazy asset uploads once, even when several assets
+// arrive together. Procedural writes consume only the shared byte budget.
+fn RenderStatus.charge_asset(mut status:RenderStatus,bytes:u64) {
+    status.upload_bytes += bytes
+    if bytes > 0 { status.asset_uploaded = true }
 }
 // Keep the first identifiable blocker in admission order. Resolve its name
 // only when the development host needs to emit a new diagnostic.
@@ -72,6 +80,9 @@ fn RenderBridge.begin_prepare(mut b:RenderBridge,loading:bool,audio:mycelium.ren
     if b.recording { fail .InvalidFrame }
     b.objects.diagnostics.clear()
     b.status = RenderStatus { pending:audio.pending,
+        mid_game_uploads:if loading { 0 } else { b.status.mid_game_uploads },
+        mid_game_decodes:if loading { 0 } else { b.status.mid_game_decodes+audio.decodes },
+        mid_game_pso_compiles:if loading { 0 } else { b.status.mid_game_pso_compiles },
         frame:b.status.frame,timed_frame:b.status.timed_frame,gpu_ms:b.status.gpu_ms,loading_gate:loading,rays:b.scene.ray_tracing_stats() }
     if audio.failed > 0 { b.status.reject_asset(audio.failed_asset,.Audio,audio.failed) }
 }
@@ -80,6 +91,13 @@ pub fn RenderBridge.prepare(mut b:RenderBridge,f:Presentation,assets:mycelium.re
     frame:Frame) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     if f.size <= 0.0 { fail .InvalidFrame }
     b.begin_prepare(frame.loading_gate,frame.audio)?
+    let decodes = b.fx.decodes
+    defer {
+        if !frame.loading_gate {
+            if b.status.asset_uploaded { b.status.mid_game_uploads += 1 }
+            b.status.mid_game_decodes += b.fx.decodes-decodes
+        }
+    }
     b.status.pending += frame.pending_chunks
     let camera = frame.director.clone() ?? f.primary.clone()
     let previous_origin = b.render_origin_chunk
@@ -111,7 +129,7 @@ pub fn RenderBridge.prepare(mut b:RenderBridge,f:Presentation,assets:mycelium.re
     b.canvas.prepare(mut b.overlay,assets,f,frame.camera2d,frame.target.size,b.budget,mut b.status,
         frame.hide_hud && !frame.loading_gate)?
     if frame.loading_gate {
-        b.bootstrap_preloads(camera,f.size)?
+        b.bootstrap_preloads(camera,f)?
         errdefer { b.preload.warmed = 0; let _ = try b.retire_bootstraps() }
         b.plan_shaders(f,true)
         defer b.plan_shaders(f,false)
@@ -142,6 +160,7 @@ pub fn RenderBridge.render_prepared(mut b:RenderBridge,f:Presentation,frame:Fram
     defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
     if frame.loading_gate { fail .InvalidFrame }
     b.renderer.render(mut b.scene,frame.encoder,mut views)?
+    b.status.mid_game_pso_compiles += b.renderer.frame_pso_compiles()
     errdefer { let _ = b.renderer.discard_frame(mut b.scene,mut views) }
     if !b.canvas.draws.screen.is_empty() {
         if (try b.overlay.try_encode_overlay(b.renderer.gpu.queue,frame.encoder,frame.target.view_id,

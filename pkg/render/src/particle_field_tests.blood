@@ -248,7 +248,7 @@ test "particle fields bound fog by entity order, reuse textures, and throttle ph
             let id = mycelium.schema.EntityId.new(n,1).get()?
             let pose = mycelium.api.WorldTransform3d {}
             pose.local.position.x = n.to_f32()
-            let value = mycelium.api.FogField3d {pattern:n%4,seed:n}
+            let value = mycelium.api.FogField3d {pattern:if n == 2 { 1 } else { n%4 },seed:n}
             if n == 1 { value.density = -1.0 }
             f.fog_fields.push(Placed {id,pose,value})
         }
@@ -398,11 +398,6 @@ priv fn fog_texel(pattern:u32,x:f32,y:f32,z:f32,t:f32,offset:f32) -> [f32;4] {
         let glow = core*core
         return [core,glow,glow*glow,smooth((1.0-r)*6.0)*(1.0-0.7*core)]
     }
-    if pattern == mycelium.api.FogFieldPattern3d.DriftingMist.tag() {
-        let layer = std.f32.cos(17.0*y+2.0*wave+std.f32.sin(x*4.0-t))
-        let w = smooth(1.0-y.abs())*smooth(0.45+0.5*layer+0.3*wave)
-        return [w;4]
-    }
     if pattern == mycelium.api.FogFieldPattern3d.ThresholdHaze.tag() {
         let w = smooth(1.0-(x+0.04*eddy).abs()*5.0)*smooth(1.0-z.abs())*(0.8+0.2*wave)
         return [w*w,w*w,w*w,w]
@@ -415,10 +410,10 @@ priv fn fog_texel(pattern:u32,x:f32,y:f32,z:f32,t:f32,offset:f32) -> [f32;4] {
     [w;4]
 }
 
-test "fog synthesis matches scalar texels for every pattern without warm allocations" {
+test "fog synthesis matches scalar texels for non-scrolling patterns without warm allocations" {
     let fog = FogFields {}
     fog.synthesize(FogKey {pattern:0,seed:0,tick:0.0})
-    for pattern in [mycelium.api.FogFieldPattern3d.Plume,.Fireball,.DriftingMist,.ThresholdHaze] {
+    for pattern in [mycelium.api.FogFieldPattern3d.Plume,.Fireball,.ThresholdHaze] {
         for seed in [0u32,1,37219,std.u32.MAX] {
             for (phase,tick) in [(-1e9f32,std.i32.MIN.to_f32()),(-2.42,-73.0),(0.0,0.0),(10.38,311.0),(1e9,std.i32.MAX.to_f32())] {
                 let key = fog_key(mycelium.api.FogField3d {pattern:pattern.tag(),seed,phase})
@@ -501,5 +496,35 @@ test "rendering all 24 fog phase orders reuses warmed GPU resources and heap sto
         }
         assert sgl.gpu_mock.Record.resources() == resources
         assert std.perf.heap_allocs() == heap
+    }
+}
+
+test "mist and steam scroll between 30 Hz ticks without touching their volume textures" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = test_bridge()?
+        defer b.release()
+        let f = Presentation {}
+        let a = mycelium.render.AssetSource.new()
+        for pattern in [mycelium.api.FogFieldPattern3d.DriftingMist,.RisingSteam] {
+            let id = mycelium.schema.EntityId.new(pattern.tag(),1).get()?
+            f.fog_fields.push(Placed {id,pose:mycelium.api.WorldTransform3d {},value:mycelium.api.FogField3d {pattern:pattern.tag()}})
+        }
+        b.prepare(f,a,[],test_frame())?
+        assert b.status.upload_bytes == 262144
+        let mist = b.fx.fog.bound[0]
+        let steam = b.fx.fog.bound[1]
+        b.budget.max_upload_bytes_per_frame = 0
+        for t in 1..121 {
+            for row in mut f.fog_fields { row.value.phase = t.to_f32()/120.0 }
+            b.prepare(f,a,[],test_frame())?
+            assert b.status.pending == 0 && b.status.upload_bytes == 0
+            let next = b.fx.fog.bound[0]
+            let rising = b.fx.fog.bound[1]
+            assert next.texture == mist.texture && rising.texture == steam.texture
+            assert next.uvw_offset.x > mist.uvw_offset.x && rising.uvw_offset.y < steam.uvw_offset.y
+            mist = next
+            steam = rising
+        }
     }
 }

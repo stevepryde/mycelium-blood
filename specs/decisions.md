@@ -110,3 +110,9 @@ Durable architectural decisions for Mycelium Engine for Blood (ported from [myce
 
 - **D-58** Split tooling into independent `mycelium.codegen` (filesystem-only directive scanning and emission) and `mycelium.build` (environment, filesystem and processes for assets, Slang, bundles, locked SGL notices and exports). Both feed `myce` and `mycelium.dev`, the live MCP/WebSocket supervisor, watcher, watchdog, browser Director and T3 delivery host.
   *Why* Generation needs no compiler or network. Offline builds need no live host. Reading notices from the same pinned SGL revision as the compiler prevents stale vendored copies.
+
+- **D-59** Logic ABI 6 requires snapshot, column, batch and rejected-write operations. Use one host snapshot per native hot system, lazy column reads and one ordered write batch after a successful join. Keep the scoped worker and the host's copy-on-write and command barriers. Cache IDs by manifest and bound slot layout, and reuse unchanged handle prefixes across systems.
+  *Why* Repeated row and input queries otherwise synchronize with the host for each access. A trapped worker must leave its pending writes and reservations uncommitted. Rewound worlds can reuse handle numbers for different content.
+
+- **D-60** Plan hidden and translucent draws, HUD glyphs and declared effects inside the loading gate. Count uploads, decodes and pipeline compiles after the gate. Animate mist and steam by translating coordinates in a repeating volume.
+  *Why* First use during play can otherwise trigger image decoding and pipeline creation. Translating a periodic field preserves motion without regenerating or uploading 32³ texels per phase update.

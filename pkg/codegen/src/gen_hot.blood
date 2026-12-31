@@ -180,76 +180,101 @@ pub fn bind_ids(bridge: std.ffi.Ptr<u8>, mut ids: [u16]) -> u32 {
     0
 }
 
+struct Rows { data:Vec<u8> = [], entities:Vec<mycelium.schema.EntityId> = [] }
 struct Packet {
     op:mycelium.api.HostOp = .Reserved, a:u64 = 0, b:u64 = 0,
     src:Vec<u8> = [], data:Vec<u8> = [],
     result:mycelium.api.AbiHostResult = mycelium.api.AbiHostResult { status:.BadArg,value0:0,value1:0,out_len:0 },
 }
-struct Rows { data:Vec<u8> = [], entities:Vec<mycelium.schema.EntityId> = [] }
-struct Buffers { packet:Packet = Packet {}, rows:Vec<Rows> = [] }
+// Each side owns its channel endpoints. The worker borrows its half only
+// during an RPC, never across game code that may trap.
+linear struct WorkerPort {
+    requests:std.sync.Sink<Packet>, replies:std.sync.Channel<Packet>,
+    packet:Packet = Packet {},
+}
+fn WorkerPort.release(move w:WorkerPort) {
+    let WorkerPort {requests,replies,..} = move w
+    requests.release()
+    replies.release()
+}
+linear struct Channels {
+    requests:std.sync.Channel<Packet>, replies:std.sync.Sink<Packet>, worker:u64,
+}
+fn Channels.new() -> Option<Channels> {
+    let requests = std.sync.Channel.new<Packet>(1)
+    let replies = std.sync.Channel.new<Packet>(1)
+    let sink = replies.sink()
+    let client = WorkerPort {requests:requests.sink(),replies:move replies}
+    match move std.hot.try_box_new_shared(move client) {
+        .Ok(worker) => .Some(Channels {requests:move requests,replies:move sink,worker}),
+        .Err(unused) => { unused.release(); sink.release(); requests.release(); .None },
+    }
+}
+fn Channels.release(move ch:Channels) {
+    let Channels {requests,replies,worker} = move ch
+    std.hot.box_into_inner<WorkerPort>(worker).release()
+    requests.release()
+    replies.release()
+}
 linear struct Cache {
-    requests:std.sync.Channel<Packet>, replies:std.sync.Channel<Packet>,
-    buffers:std.sync.Mutex<Buffers>, arena:Arena = Arena {},
+    channels:Option<Channels> = .None,
+    arena:Arena = Arena {}, rows:Vec<Rows> = [], columns:Vec<Column> = [],
+    bindings:Map<str,mycelium.schema.ComponentId> = Map.new<str,mycelium.schema.ComponentId>(),
+    writes:Vec<u8> = [], pending:Vec<str> = [], names:u64 = 0, blobs:u64 = 0,
+    authority:Ids = Ids {}, local:Ids = Ids {},
 }
 fn Cache.release(move c:Cache) {
-    let Cache { requests,replies,buffers,.. } = move c
-    std.sync.Channel.release(move requests)
-    std.sync.Channel.release(move replies)
-    let _ = std.sync.Mutex.into_inner(move buffers)
-}
-fn Cache.new() -> Cache {
-    Cache { requests:std.sync.Channel.new<Packet>(1), replies:std.sync.Channel.new<Packet>(1),
-        buffers:std.sync.Mutex.new(Buffers {}) }
+    let Cache {channels,..} = move c
+    if move channels is .Some(ch) { ch.release() }
 }
 @export("hot_recover")
 pub fn recover(handle:u64) -> u64 {
-    if std.hot.try_box_put(handle,Cache.new()) is .Some(unused) {
-        Cache.release(move unused)
-        return 0
-    }
+    if std.hot.try_with_box_mut<Cache,bool>(handle,{ mut c => c.writes.clear(); true }).is_some() { return handle }
+    if std.hot.try_box_put(handle,Cache {}) is .Some(unused) { unused.release(); return 0 }
     handle
 }
 @export("hot_release")
 pub fn release(handle:u64) {
-    if std.hot.try_box_into_inner<Cache>(handle) is .Some(c) { Cache.release(move c) }
+    if std.hot.try_box_into_inner<Cache>(handle) is .Some(c) { c.release() }
 }
 @derive(Copy)
 struct Port {
-    requests:view std.sync.Channel<Packet>, replies:view std.sync.Channel<Packet>,
-    buffers:view std.sync.Mutex<Buffers>,
+    handle:u64, worker:u64,
 }
 
 // The export thread alone calls the host. Move the same pair of byte buffers
 // back and forth. A visitor may issue nested requests after we return them.
 fn call(port:Port,op:mycelium.api.HostOp,a:u64,b:u64,src:[u8],mut dst:[u8]) -> mycelium.api.AbiHostResult {
-    let p = port.buffers.with { mut pool => std.mem.replace(mut pool.packet,Packet {}) }
+    let endpoint = std.hot.box_take<WorkerPort>(port.worker)
+    defer std.hot.box_put(port.worker,move endpoint)
+    let p = std.mem.replace(mut endpoint.packet,Packet {})
     p.op = op
     p.a = a
     p.b = b
     p.src.clear()
     p.src.push_bytes(src)
     p.data.resize_u8(dst.len(),0)
-    assert port.requests.send(move p).is_ok()
-    let response = port.replies.recv() ?? return Packet {}.result
+    assert endpoint.requests.send(move p).is_ok()
+    let response = endpoint.replies.recv() ?? return Packet {}.result
     let r = response.result
-    let exact = op == .ReadComponent || op == .ReadTuner
+    let exact = op == .ReadTuner
     if r.status == .Ok && r.out_len <= dst.len() && (!exact || r.out_len == dst.len()) {
         let _ = std.slice.copy_bytes(mut dst,response.data[..r.out_len])
     }
-    port.buffers.with { mut pool => pool.packet = move response }
+    endpoint.packet = move response
     r
 }
-fn serve(bridge:std.ffi.Ptr<u8>,port:Port) needs { Bridge } {
+fn serve(bridge:std.ffi.Ptr<u8>,port:Channels) -> bool needs { Bridge } {
     // A trapped worker cannot send the sentinel. Blood 0.0.28 polls
     // cancellation at 20 ms inside @export, longer than a 60 Hz tick.
     // Bound cancellation latency only, never the duration of a system.
     loop {
         let request = port.requests.recv_timeout(500_000)
         if request is .Err(.Timeout) { continue }
-        let .Ok(req) = move request else { break }
-        if req.op == .Reserved { break }
+        let .Ok(req) = move request else { return false }
+        if req.op == .Reserved { return true }
         req.result = Bridge.call(bridge,req.op,req.a,req.b,req.src,mut req.data)
-        if port.replies.send(move req).is_err() { break }
+        if port.replies.send(move req).is_err() { return false }
     }
 }
 fn spatial_request(port:Port,op:mycelium.api.HostOp,r:mycelium.api.SpatialRequest,
@@ -314,7 +339,7 @@ fn read(b:Port,op:mycelium.api.HostOp,a:u64,b0:u64,mut dst:[u8]) -> mycelium.api
 }
 fn fetch(b:Port,op:mycelium.api.HostOp,a:u64,b0:u64,mut data:Vec<u8>) -> Option<mycelium.api.AbiHostResult> {
     let r = read(b,op,a,b0,mut data)
-    if r.status == .BufferTooSmall || (r.status == .Ok && op == .ReadComponent && r.out_len != data.len()) {
+    if r.status == .BufferTooSmall {
         data.resize_u8(r.out_len,0)
         r = read(b,op,a,b0,mut data)
     }
@@ -325,12 +350,18 @@ fn fetch(b:Port,op:mycelium.api.HostOp,a:u64,b0:u64,mut data:Vec<u8>) -> Option<
 }
 struct Handles {
     symbols:Vec<str> = [], blobs:Vec<Vec<u8>> = [], symbol_count:u64 = 0, blob_count:u64 = 0,
+    symbol_key:u64 = 0, blob_key:u64 = 0, lookup:Map<str,u32> = Map.new<str,u32>(),
 }
-struct Arena { shared:Handles = Handles {}, local:Handles = Handles {}, players:Vec<u32> = [], data:Vec<u8> = [] }
+struct Arena {
+    shared:Handles = Handles {}, local:Handles = Handles {}, players:Vec<u32> = [],
+    frames:Vec<u64> = [], header:Vec<u8> = [], data:Vec<u8> = [], presentation_at:u64 = 0,
+    flags:Map<u64,u16> = Map.new<u64,u16>(), presentation:bool = false, force_local:bool = false, avatar:u64 = 0,
+    digest:[u8;32] = [0;32], layout:u64 = 0,
+}
 @derive(Copy)
-struct HotWorldView { bridge:Port, presentation:bool, arena:view Arena }
+struct HotWorldView { bridge:Port, arena:view Arena }
 @derive(Copy)
-struct HotCommandQueue { bridge:Port }
+struct HotCommandQueue { bridge:Port, arena:view Arena }
 
 fn load(bridge:std.ffi.Ptr<u8>,op:mycelium.api.HostOp,id:u64,mut data:Vec<u8>) -> bool needs { Bridge } {
     let r = Bridge.call(bridge,op,id,0,[],mut data)
@@ -343,103 +374,326 @@ fn load(bridge:std.ffi.Ptr<u8>,op:mycelium.api.HostOp,id:u64,mut data:Vec<u8>) -
     data.truncate(r.out_len)
     true
 }
-// Refresh even previously seen handles: a different world or rewind can
-// reuse an ID. Retain high-water capacity, expose only the current counts.
-fn Handles.refresh(mut h:Handles,bridge:std.ffi.Ptr<u8>,bit:u64,mut data:Vec<u8>) needs { Bridge } {
-    h.symbol_count = 0
-    while load(bridge,.ResolveSymbol,bit+1+h.symbol_count,mut data) {
+fn word(data:[u8],mut at:u64) -> u64 {
+    let n = std.bytes.load_u64_le(data,at)
+    at += 8
+    n
+}
+fn Handles.refresh(mut h:Handles,bridge:std.ffi.Ptr<u8>,bit:u64,mut data:Vec<u8>,header:[u8],mut at:u64) needs { Bridge } {
+    let symbols = word(header,mut at)
+    let prior = word(header,mut at)
+    if symbols < h.symbol_count || prior != h.symbol_key { h.symbol_count = 0; h.lookup.clear() }
+    h.symbol_key = word(header,mut at)
+    while h.symbol_count < symbols {
         let i = h.symbol_count
+        assert load(bridge,.ResolveSymbol,bit+1+i,mut data)
         if i == h.symbols.len() { h.symbols.push("") }
         h.symbols[i].clear()
         assert (try std.text.push_utf8(mut h.symbols[i],data)).is_ok()
+        h.lookup.insert(h.symbols[i].clone(),(bit+1+i).to_u32())
         h.symbol_count += 1
     }
-    h.blob_count = 0
-    while load(bridge,.ReadBlob,(bit<<32)+1+h.blob_count,mut data) {
+    let blobs = word(header,mut at)
+    let old = word(header,mut at)
+    if blobs < h.blob_count || old != h.blob_key { h.blob_count = 0 }
+    h.blob_key = word(header,mut at)
+    while h.blob_count < blobs {
         let i = h.blob_count
+        assert load(bridge,.ReadBlob,(bit<<32)+1+i,mut data)
         if i == h.blobs.len() { h.blobs.push([]) }
         h.blobs[i].clear()
         h.blobs[i].push_bytes(data)
         h.blob_count += 1
     }
 }
-fn Arena.refresh(mut w:Arena,bridge:std.ffi.Ptr<u8>) needs { Bridge } {
-    w.players.clear()
-    if load(bridge,.Players,0,mut w.data) {
-        for i in 0..w.data.len()/4 { w.players.push(std.bytes.load_u32_le(w.data,i*4)) }
+struct Ids { next:u64 = 0, free:Vec<u64> = [] }
+fn Ids.refresh(mut ids:Ids,header:[u8],mut at:u64) {
+    ids.next = word(header,mut at)
+    ids.free.clear()
+    let n = word(header,mut at)
+    for _ in 0..n { ids.free.push(word(header,mut at)) }
+}
+fn Ids.reserve(mut ids:Ids,bit:u64) -> u64 {
+    if ids.free.try_pop() is .Some(id) { return id }
+    assert ids.next < 0x80000000
+    ids.next += 1
+    0x100000000u64 | bit | (ids.next-1)
+}
+fn Cache.name(mut c:Cache,text:[u8]) -> u64 {
+    for i in 0..c.names { if std.bytes.eq(c.pending[i],text) { return i } }
+    let i = c.names
+    if i == c.pending.len() { c.pending.push("") }
+    c.pending[i].clear()
+    assert (try std.text.push_utf8(mut c.pending[i],text)).is_ok()
+    c.names += 1
+    i
+}
+fn Cache.bind_column(mut c:Cache,id:u16,move d:mycelium.schema.Descriptor) {
+    let k = id.to_u64()
+    while k >= c.columns.len() { c.columns.push(Column {}) }
+    c.bindings.insert(d.slug.clone(),mycelium.schema.ComponentId {value:id})
+    let plan = mycelium.schema.ValidationPlan.compile(d)
+    c.columns[k].binding = .Some(Binding {descriptor:move d,plan:move plan})
+}
+fn Cache.refresh(mut c:Cache,bridge:std.ffi.Ptr<u8>,ids:[u16]) -> Arena needs { Bridge } {
+    let w = std.mem.replace(mut c.arena,Arena {})
+    let counts = [w.shared.symbol_count,w.shared.blob_count,w.local.symbol_count,w.local.blob_count]
+    let prior = [0u8;32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut prior,i*8,counts[i]) }
+    let r = Bridge.call(bridge,.SnapshotSystem,0,0,prior,mut w.header)
+    if r.status == .BufferTooSmall {
+        w.header.resize_u8(r.out_len,0)
+        r = Bridge.call(bridge,.SnapshotSystem,0,0,prior,mut w.header)
     }
-    w.shared.refresh(bridge,0,mut w.data)
-    w.local.refresh(bridge,0x80000000,mut w.data)
+    assert r.status == .Ok
+    let data = w.header[..r.out_len]
+    let at = 32u64
+    let layout = word(data,mut at)
+    if !std.bytes.eq(w.digest,data[..32]) || layout != w.layout {
+        let _ = std.slice.copy_bytes(mut w.digest,data[..32])
+        w.layout = layout
+        // Builtins occupy the ABI registry prefix. Game slots come from
+        // the loader because migrations can leave inactive gaps.
+        c.bindings.clear()
+        for col in mut c.columns { col.binding = .None }
+        let builtins = mycelium.api.builtin_component_descriptors()
+        let i = 0u64
+        for d in move builtins { c.bind_column(i.to_u16(),move d); i += 1 }
+        let game = game_logic.manifest()
+        assert game.components.len() == ids.len()
+        i = 0
+        for d in move game.components { c.bind_column(ids[i],move d); i += 1 }
+    }
+    w.shared.refresh(bridge,0,mut w.data,data,mut at)
+    w.local.refresh(bridge,0x80000000,mut w.data,data,mut at)
+    w.presentation = word(data,mut at) != 0
+    w.force_local = word(data,mut at) != 0
+    w.avatar = word(data,mut at)
+    c.authority.refresh(data,mut at)
+    c.local.refresh(data,mut at)
+    c.blobs = word(data,mut at)
+    c.names = 0
+    let names = word(data,mut at)
+    for _ in 0..names {
+        let n = word(data,mut at)
+        let _ = c.name(data[at..at+n])
+        at += n
+    }
+    w.presentation_at = at
+    at += 20
+    w.players.clear()
+    w.frames.clear()
+    let players = word(data,mut at)
+    for _ in 0..players {
+        w.players.push(std.bytes.load_u32_le(data,at))
+        w.frames.push(at+4)
+        at += 28
+        let actions = word(data,mut at)
+        at += actions*13
+    }
+    w.flags.clear()
+    while at < data.len() {
+        let raw = word(data,mut at)
+        w.flags.insert(raw,std.bytes.load_u16_le(data,at))
+        at += 2
+    }
+    for col in mut c.columns { col.loaded = false }
+    c.writes.clear()
+    move w
 }
 fn Port.borrow_rows(p:Port) -> Rows {
-    p.buffers.with { mut pool => pool.rows.pop() ?? Rows {} }
+    std.hot.with_box_mut<Cache,Rows>(p.handle,{ mut c => c.rows.pop() ?? Rows {} })
 }
 fn Port.recycle(p:Port,move rows:Rows) {
-    p.buffers.with { mut pool => pool.rows.push(move rows) }
+    let c = std.hot.box_take<Cache>(p.handle)
+    c.rows.push(move rows)
+    std.hot.box_put(p.handle,move c)
+}
+fn Arena.frame(a:Arena,player:u32) -> Option<u64> {
+    let .Ok(i) = try a.players.index_of(player) else { return .None }
+    .Some(a.frames[i])
+}
+fn Arena.action(a:Arena,player:u32,hash:u64) -> Option<u64> {
+    let at = a.frame(player)?+24
+    let n = word(a.header,mut at)
+    for _ in 0..n {
+        if word(a.header,mut at) == hash { return .Some(at) }
+        at += 5
+    }
+    .None
+}
+fn Arena.writable(a:Arena,e:mycelium.schema.EntityId) -> bool {
+    e.is_local() || (!a.presentation && (a.avatar == 0 || a.avatar == e.raw()))
 }
 fn Arena.handles(a:Arena,local:bool) -> view Handles {
     if local { return a.local }
     a.shared
 }
 fn lane(bytes:[u8],offset:u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes,offset)) }
+@derive(Copy)
+struct Page { start:u64, end:u64, first:u64, last:u64 }
+struct Binding { descriptor:mycelium.schema.Descriptor, plan:mycelium.schema.ValidationPlan }
+struct Column {
+    binding:Option<Binding> = .None,
+    loaded:bool = false, width:u64 = 0, data:Vec<u8> = [], pages:Vec<Page> = [],
+    entities:Vec<mycelium.schema.EntityId> = [], offsets:Map<u64,u64> = Map.new<u64,u64>(),
+}
+fn Cache.ensure(mut c:Cache,p:Port,id:u64) {
+    while id >= c.columns.len() { c.columns.push(Column {}) }
+    if !c.columns[id].loaded { c.columns[id].load_column(p,id) }
+}
+fn Column.load_column(mut col:Column,p:Port,id:u64) {
+    col.entities.clear()
+    col.pages.clear()
+    col.offsets.clear()
+    col.loaded = true
+    let r = read(p,.ReadColumn,id,0,mut col.data)
+    if r.status == .BufferTooSmall {
+        col.data.resize_u8(r.out_len,0)
+        r = read(p,.ReadColumn,id,0,mut col.data)
+    }
+    assert r.status == .Ok
+    let at = 0u64
+    while at < r.out_len {
+        let n = word(col.data,mut at)
+        let bytes = word(col.data,mut at)
+        let start = at+8*n
+        let first = col.entities.len()
+        if n != 0 { col.width = bytes/n }
+        for i in 0..n {
+            let raw = word(col.data,mut at)
+            col.entities.push(mycelium.schema.EntityId.from_row(raw))
+            col.offsets.insert(raw,start+i*col.width)
+        }
+        at += bytes
+        col.pages.push(Page {start,end:at,first,last:first+n})
+    }
+}
+fn Port.valid_rows(p:Port,k:u64,rows:[u8],count:u64) -> bool {
+    std.hot.with_box<Cache,bool>(p.handle,{ c =>
+        let .Some(b) = c.columns[k].binding else { return false }
+        b.plan.valid_column(b.descriptor,rows,count)
+    })
+}
+fn enqueue(mut writes:Vec<u8>,op:mycelium.api.HostOp,a:u64,b:u64,src:[u8]) {
+    for i in 0..mycelium.api.HOT_WRITES.len() {
+        if mycelium.api.HOT_WRITES[i] != op { continue }
+        writes.push_u64_le(i)
+        writes.push_u64_le(a)
+        writes.push_u64_le(b)
+        writes.push_u64_le(src.len())
+        writes.push_bytes(src)
+        return
+    }
+    assert false
+}
 fn HotWorldView.pages(w:HotWorldView,id:mycelium.schema.ComponentId,write:bool,
     visit:([mycelium.schema.EntityId],mut [u8]) -> ()) {
-    let Rows { data,entities } = w.bridge.borrow_rows()
-    defer w.bridge.recycle(Rows { data:move data,entities:move entities })
+    if id == mycelium.schema.ComponentId.UNBOUND { return }
+    let p = w.bridge
+    let k = id.value.to_u64()
+    let rows = p.borrow_rows()
+    defer p.recycle(move rows)
     let page = 0u64
-    let key = id.value.to_u64()
-    while fetch(w.bridge,.ReadPages,key,page,mut data) is .Some(r) {
-        entities.clear()
-        for i in 0..r.value0 { entities.push(mycelium.schema.EntityId.from_row(std.bytes.load_u64_le(data,i*8))) }
-        let start = r.value0*8
-        if write && w.presentation {
+    loop {
+        let c = std.hot.box_take<Cache>(p.handle)
+        c.ensure(p,k)
+        if page >= c.columns[k].pages.len() { std.hot.box_put(p.handle,move c); break }
+        let span = c.columns[k].pages[page]
+        rows.entities.clear()
+        for e in c.columns[k].entities[span.first..span.last] { rows.entities.push(e) }
+        rows.data.clear()
+        rows.data.push_bytes(c.columns[k].data[span.start..span.end])
+        std.hot.box_put(p.handle,move c)
+        let valid = true
+        if write && (w.arena.presentation || w.arena.avatar != 0) {
             let at = 0u64
-            while at < entities.len() {
-                if !entities[at].is_local() { at += 1; continue }
+            let width = rows.data.len()/std.num.max(1u64,rows.entities.len())
+            while at < rows.entities.len() {
+                if !w.arena.writable(rows.entities[at]) { at += 1; continue }
                 let first = at
-                while at < entities.len() && entities[at].is_local() { at += 1 }
-                visit(entities[first..at],mut data[start+first*r.value1..start+at*r.value1])
+                while at < rows.entities.len() && w.arena.writable(rows.entities[at]) { at += 1 }
+                visit(rows.entities[first..at],mut rows.data[first*width..at*width])
+                valid = p.valid_rows(k,rows.data[first*width..at*width],at-first)
+                if !valid { break }
             }
-        } else { visit(entities,mut data[start..]) }
-        if write && send(w.bridge,.WritePages,key,page,data[start..]).status != .Ok { return }
+        } else {
+            visit(rows.entities,mut rows.data)
+            if write { valid = p.valid_rows(k,rows.data,rows.entities.len()) }
+        }
+        if write {
+            let cache = std.hot.box_take<Cache>(p.handle)
+            if !valid {
+                enqueue(mut cache.writes,.RejectWrite,0,k,[])
+                std.hot.box_put(p.handle,move cache)
+                return
+            }
+            let _ = std.slice.copy_bytes(mut cache.columns[k].data[span.start..span.end],rows.data)
+            enqueue(mut cache.writes,.WritePages,k,page,rows.data)
+            std.hot.box_put(p.handle,move cache)
+        }
         page += 1
     }
 }
 impl mycelium.api.WorldView for HotWorldView {
-    fn is_alive(w:HotWorldView,e:mycelium.schema.EntityId) -> bool {
-        if e.generation() == 0 { return false }
-        send(w.bridge,.IsAlive,e.raw(),0,[]).value0 != 0
-    }
+    fn is_alive(w:HotWorldView,e:mycelium.schema.EntityId) -> bool { w.arena.flags.contains(e.raw()) }
     fn entity_flags(w:HotWorldView,e:mycelium.schema.EntityId) -> Option<mycelium.schema.EntityFlags> {
-        if e.generation() == 0 { return .None }
-        let r = send(w.bridge,.EntityFlags,e.raw(),0,[])
-        if r.status != .Ok { return .None }
-        .Some(mycelium.schema.EntityFlags { value:r.value0.to_u16() })
+        .Some(mycelium.schema.EntityFlags { value:w.arena.flags.lookup(e.raw())? })
     }
     fn component_id(w:HotWorldView,slug:str) -> Option<mycelium.schema.ComponentId> {
         w.component_id_hashed(slug,0)
     }
     fn component_id_hashed(w:HotWorldView,slug:str,hash:u64) -> Option<mycelium.schema.ComponentId> {
-        let r = send(w.bridge,.ComponentId,hash,0,slug)
-        if r.status != .Ok { return .None }
-        .Some(mycelium.schema.ComponentId { value:r.value0.to_u16() })
+        let c = std.hot.box_take<Cache>(w.bridge.handle)
+        defer std.hot.box_put(w.bridge.handle,move c)
+        let id = c.bindings.lookup(slug)?
+        let .Some(binding) = c.columns[id.value.to_u64()].binding else { return .None }
+        if hash != 0 && hash != binding.descriptor.slug_hash { return .None }
+        .Some(id)
     }
     fn read_component(w:HotWorldView,e:mycelium.schema.EntityId,id:mycelium.schema.ComponentId,mut row:[u8]) -> bool {
-        if e.generation() == 0 { return false }
-        let r = read(w.bridge,.ReadComponent,e.raw(),id.value.to_u64(),mut row)
-        r.status == .Ok && r.out_len == row.len()
-    }
-    fn with_component(w:HotWorldView,e:mycelium.schema.EntityId,id:mycelium.schema.ComponentId,visit:[u8] -> ()) -> bool {
-        if e.generation() == 0 { return false }
-        let rows = w.bridge.borrow_rows()
-        defer w.bridge.recycle(move rows)
-        if fetch(w.bridge,.ReadComponent,e.raw(),id.value.to_u64(),mut rows.data).is_none() { return false }
-        visit(rows.data)
+        if !w.is_alive(e) || id == mycelium.schema.ComponentId.UNBOUND { return false }
+        let k = id.value.to_u64()
+        let c = std.hot.box_take<Cache>(w.bridge.handle)
+        defer std.hot.box_put(w.bridge.handle,move c)
+        c.ensure(w.bridge,k)
+        let col = c.columns[k]
+        let .Some(at) = col.offsets.lookup(e.raw()) else { return false }
+        if row.len() != col.width { return false }
+        let _ = std.slice.copy_bytes(mut row,col.data[at..at+col.width])
         true
     }
+    fn with_component(w:HotWorldView,e:mycelium.schema.EntityId,id:mycelium.schema.ComponentId,visit:[u8] -> ()) -> bool {
+        if !w.is_alive(e) || id == mycelium.schema.ComponentId.UNBOUND { return false }
+        let k = id.value.to_u64()
+        let rows = w.bridge.borrow_rows()
+        defer w.bridge.recycle(move rows)
+        let c = std.hot.box_take<Cache>(w.bridge.handle)
+        c.ensure(w.bridge,k)
+        let found = c.columns[k].offsets.lookup(e.raw())
+        if found is .Some(at) {
+            rows.data.clear()
+            rows.data.push_bytes(c.columns[k].data[at..at+c.columns[k].width])
+        }
+        std.hot.box_put(w.bridge.handle,move c)
+        if found.is_some() { visit(rows.data) }
+        found.is_some()
+    }
     fn write_component(mut w:HotWorldView,e:mycelium.schema.EntityId,id:mycelium.schema.ComponentId,row:[u8]) -> bool {
-        if e.generation() == 0 { return false }
-        send(w.bridge,.WriteComponent,e.raw(),id.value.to_u64(),row).status == .Ok
+        if !w.arena.writable(e) || !w.is_alive(e) || id == mycelium.schema.ComponentId.UNBOUND { return false }
+        let k = id.value.to_u64()
+        let c = std.hot.box_take<Cache>(w.bridge.handle)
+        defer std.hot.box_put(w.bridge.handle,move c)
+        c.ensure(w.bridge,k)
+        let .Some(at) = c.columns[k].offsets.lookup(e.raw()) else { return false }
+        let .Some(b) = c.columns[k].binding else { return false }
+        if row.len() != c.columns[k].width || !b.plan.valid_row(b.descriptor,row) {
+            enqueue(mut c.writes,.RejectWrite,e.raw(),k,[])
+            return false
+        }
+        enqueue(mut c.writes,.WriteComponent,e.raw(),k,row)
+        let _ = std.slice.copy_bytes(mut c.columns[k].data[at..at+row.len()],row)
+        true
     }
     fn read_pages(w:HotWorldView,id:mycelium.schema.ComponentId,visit:([mycelium.schema.EntityId],[u8]) -> ()) {
         w.pages(id,false,{ entities,mut rows => visit(entities,rows) })
@@ -479,22 +733,23 @@ impl mycelium.api.WorldView for HotWorldView {
     }
     fn players(w:HotWorldView) -> [u32] { w.arena.players.view_of() }
     fn player_avatar(w:HotWorldView,player:u32) -> Option<mycelium.schema.EntityId> {
-        let r = send(w.bridge,.PlayerAvatar,player.to_u64(),0,[])
-        if r.status != .Ok { return .None }
-        mycelium.schema.EntityId.from_raw(r.value0)
+        mycelium.schema.EntityId.from_raw(std.bytes.load_u64_le(w.arena.header,w.arena.frame(player)?))
     }
     fn player_aim(w:HotWorldView,player:u32) -> mycelium.api.PlayerAim {
-        let data = [0u8;16]
-        let _ = read(w.bridge,.PlayerAim,player.to_u64(),0,mut data)
+        let .Some(at) = w.arena.frame(player) else { return mycelium.api.PlayerAim {} }
+        let data = w.arena.header[at+8..]
         mycelium.api.PlayerAim { yaw:lane(data,0),pitch:lane(data,4),delta_yaw:lane(data,8),delta_pitch:lane(data,12) }
     }
-    fn action_held(w:HotWorldView,player:u32,action:u64) -> bool { send(w.bridge,.ActionHeld,player.to_u64(),action,[]).value0 != 0 }
+    fn action_held(w:HotWorldView,player:u32,action:u64) -> bool {
+        let .Some(at) = w.arena.action(player,action) else { return false }
+        w.arena.header[at] != 0
+    }
     fn action_value(w:HotWorldView,player:u32,action:u64) -> f32 {
-        std.f32.from_bits(send(w.bridge,.ActionValue,player.to_u64(),action,[]).value0.to_u32())
+        let .Some(at) = w.arena.action(player,action) else { return 0.0 }
+        lane(w.arena.header,at+1)
     }
     fn presentation_input(w:HotWorldView) -> mycelium.schema.PresentationInput {
-        let data = [0u8;20]
-        let _ = read(w.bridge,.PresentationInput,0,0,mut data)
+        let data = w.arena.header[w.arena.presentation_at..]
         mycelium.schema.PresentationInput { viewport_size:math.Vec2.new(lane(data,0),lane(data,4)),
             cursor_position:math.Vec2.new(lane(data,8),lane(data,12)),frame_time_ms:lane(data,16) }
     }
@@ -502,42 +757,75 @@ impl mycelium.api.WorldView for HotWorldView {
 }
 
 fn HotCommandQueue.command(q:HotCommandQueue,op:mycelium.api.HostOp,a:u64,b:u64,src:[u8]) -> u64 {
-    let r = send(q.bridge,op,a,b,src)
-    assert r.status == .Ok
-    r.value0
+    if op == .SubmitProbeOutcome {
+        assert send(q.bridge,op,a,b,src).status == .Ok
+        return 0
+    }
+    let c = std.hot.box_take<Cache>(q.bridge.handle)
+    defer std.hot.box_put(q.bridge.handle,move c)
+    let result = b
+    if op == .Spawn {
+        let flags = mycelium.schema.EntityFlags {value:a.to_u16()}
+        result = if q.arena.force_local || flags.contains(mycelium.schema.EntityFlags.LOCAL_ONLY) {
+            c.local.reserve(0x80000000)
+        } else { c.authority.reserve(0) }
+    } else if op == .InternSymbol || op == .AllocBlob {
+        if src.is_empty() { return 0 }
+        let h = q.arena.handles(q.arena.presentation)
+        if op == .InternSymbol {
+            result = h.symbol_count+c.name(src)+1
+            if q.arena.presentation { result |= 0x80000000 }
+        } else {
+            c.blobs += 1
+            result = h.blob_count+c.blobs
+            if q.arena.presentation { result |= 0x8000000000000000 }
+        }
+    }
+    enqueue(mut c.writes,op,a,result,src)
+    result
 }
 impl mycelium.api.CommandQueue for HotCommandQueue {
     fn spawn(mut q:HotCommandQueue,flags:mycelium.schema.EntityFlags) -> mycelium.schema.EntityId {
         mycelium.schema.EntityId.from_row(q.command(.Spawn,flags.value.to_u64(),0,[]))
     }
     fn despawn(mut q:HotCommandQueue,e:mycelium.schema.EntityId) {
-        if e.generation() == 0 { return }
+        if e.generation() == 0 || (!e.is_local() && (q.arena.presentation || q.arena.avatar != 0)) { return }
         let _ = q.command(.Despawn,e.raw(),0,[])
     }
     fn insert(mut q:HotCommandQueue,e:mycelium.schema.EntityId,id:mycelium.schema.ComponentId,row:[u8]) {
-        if e.generation() == 0 { return }
+        if id == mycelium.schema.ComponentId.UNBOUND { return }
+        if e.generation() == 0 || !q.arena.writable(e) { return }
         let _ = q.command(.Insert,e.raw(),id.value.to_u64(),row)
     }
     fn remove(mut q:HotCommandQueue,e:mycelium.schema.EntityId,id:mycelium.schema.ComponentId) {
-        if e.generation() == 0 { return }
+        if id == mycelium.schema.ComponentId.UNBOUND { return }
+        if e.generation() == 0 || !q.arena.writable(e) { return }
         let _ = q.command(.Remove,e.raw(),id.value.to_u64(),[])
     }
     fn emit_event(mut q:HotCommandQueue,hash:u64,row:[u8]) { let _ = q.command(.EmitEvent,hash,0,row) }
     fn send_intent(mut q:HotCommandQueue,player:u32,hash:u64,row:[u8]) { let _ = q.command(.SendIntent,player.to_u64(),hash,row) }
-    fn write_tuner(mut q:HotCommandQueue,hash:u64,row:[u8]) { let _ = q.command(.WriteTuner,hash,0,row) }
+    fn write_tuner(mut q:HotCommandQueue,hash:u64,row:[u8]) {
+        if q.arena.presentation { return }
+        let _ = q.command(.WriteTuner,hash,0,row)
+    }
     fn intern_symbol(mut q:HotCommandQueue,text:str) -> mycelium.schema.SymbolId {
+        if q.arena.handles(q.arena.presentation).lookup.lookup(text) is .Some(value) {
+            return mycelium.schema.SymbolId {value}
+        }
         mycelium.schema.SymbolId { value:q.command(.InternSymbol,0,0,text).to_u32() }
     }
     fn alloc_blob(mut q:HotCommandQueue,bytes:[u8]) -> mycelium.schema.BlobId {
         mycelium.schema.BlobId { value:q.command(.AllocBlob,0,0,bytes) }
     }
     fn set_bot_action(mut q:HotCommandQueue,player:u32,action:u64,held:bool,value:f32) {
+        if q.arena.presentation { return }
         let data = [0u8;5]
         data[0] = if held { 1 } else { 0 }
         std.bytes.store_u32_le_slice(mut data,1,value.to_bits())
         let _ = q.command(.SetBotAction,player.to_u64(),action,data)
     }
     fn set_bot_aim(mut q:HotCommandQueue,player:u32,aim:mycelium.api.PlayerAim) {
+        if q.arena.presentation { return }
         let data = [0u8;16]
         let values = [aim.yaw,aim.pitch,aim.delta_yaw,aim.delta_pitch]
         for i in 0..4 { std.bytes.store_u32_le_slice(mut data,i*4,values[i].to_bits()) }
@@ -546,11 +834,9 @@ impl mycelium.api.CommandQueue for HotCommandQueue {
     fn request_scene_load(mut q:HotCommandQueue) { let _ = q.command(.RequestSceneLoad,0,0,[]) }
 }
 
-// Bind the service inside the worker's synchronous call. A fork must not
-// capture a layer holding borrowed channel state.
 fn run_logic(port:Port,arena:Arena,index:u64,step:u64,frame:mycelium.api.SystemFrame,probe:bool) {
-    let w = HotWorldView { bridge:port,arena,presentation:!probe && game_logic.presentation_system(index) }
-    let q = HotCommandQueue { bridge:port }
+    let w = HotWorldView { bridge:port,arena }
+    let q = HotCommandQueue { bridge:port,arena }
     provide { HotSpatial(port) } {
         if !probe {
             game_logic.run_system(index,frame,mut w,mut q)
@@ -565,39 +851,50 @@ fn run_logic(port:Port,arena:Arena,index:u64,step:u64,frame:mycelium.api.SystemF
     }
 }
 
-fn execute(c:Cache,bridge:std.ffi.Ptr<u8>,index:u64,step:u64,frame:mycelium.api.SystemFrame,probe:bool)
-    -> u32 needs { Bridge,std.tasks.Tasks } {
-    let port = Port { requests:c.requests,replies:c.replies,buffers:c.buffers }
-    let arena = c.arena
+fn dispatch(mut handle:u64,bridge:std.ffi.Ptr<u8>,index:u64,step:u64,frame:mycelium.api.SystemFrame,probe:bool,ids:[u16]) -> u32 needs { Bridge,std.tasks.Tasks } {
+    if handle == 0 {
+        match move std.hot.try_box_new_shared(Cache {}) {
+            .Ok(id) => handle = id,
+            .Err(c) => { c.release(); return 1 },
+        }
+    }
+    let c = std.hot.box_take<Cache>(handle)
+    let arena = c.refresh(bridge,ids)
+    if c.channels.is_none() {
+        if std.mem.replace(mut c.channels,Channels.new()) is .Some(old) { old.release() }
+    }
+    let .Some(ch) = move c.channels.take() else { std.hot.box_put(handle,move c); return 1 }
+    std.hot.box_put(handle,move c)
+    let port = Port {handle,worker:ch.worker}
     scope {
         let job = fork {
             run_logic(port,arena,index,step,frame,probe)
-            assert port.requests.send(Packet {}).is_ok()
+            std.hot.with_box<WorkerPort,()>(port.worker,{ w => assert w.requests.send(Packet {}).is_ok() })
         }
-        serve(bridge,port)
+        let complete = serve(bridge,ch)
+        // join_ok propagates traps without defer. Return the endpoints now.
+        // The scoped loan prevents moving the immutable snapshot until join,
+        // so retain a copy only on cancellation, including the handle prefix.
+        let saved = std.hot.box_take<Cache>(handle)
+        if !complete { saved.arena = arena.clone(); saved.writes.clear() }
+        if std.mem.replace(mut saved.channels,.Some(move ch)) is .Some(old) { old.release() }
+        std.hot.box_put(handle,move saved)
         std.tasks.Task.join_ok(move job)
     }
+    let result = std.hot.box_take<Cache>(handle)
+    defer std.hot.box_put(handle,move result)
+    result.arena = move arena
+    let empty:[u8;0] = []
+    if !result.writes.is_empty() && Bridge.call(bridge,.FlushWrites,0,0,result.writes,mut empty).status != .Ok { return 1 }
     0
 }
-fn dispatch(mut handle:u64,bridge:std.ffi.Ptr<u8>,index:u64,step:u64,frame:mycelium.api.SystemFrame,probe:bool) -> u32 needs { Bridge,std.tasks.Tasks } {
-    if handle == 0 {
-        match move std.hot.try_box_new_shared(Cache.new()) {
-            .Ok(id) => handle = id,
-            .Err(c) => { Cache.release(move c); return 1 },
-        }
-    }
-    std.hot.with_box_mut<Cache,u32>(handle,{ mut c =>
-        c.arena.refresh(bridge)
-        execute(c,bridge,index,step,frame,probe)
-    })
-}
 @export("hot_system")
-pub fn run_system(mut handle:u64,index:u64,frame:mycelium.api.SystemFrame,_ids:[mycelium.schema.ComponentId],bridge:std.ffi.Ptr<u8>) -> u32 {
-    provide { Bridge,std.tasks.PoolTasks } { dispatch(mut handle,bridge,index,0,frame,false) }
+pub fn run_system(mut handle:u64,index:u64,frame:mycelium.api.SystemFrame,ids:[u16],bridge:std.ffi.Ptr<u8>) -> u32 {
+    provide { Bridge,std.tasks.PoolTasks } { dispatch(mut handle,bridge,index,0,frame,false,ids) }
 }
 @export("hot_probe")
-pub fn step_probe(mut handle:u64,index:u64,step:u64,frame:mycelium.api.SystemFrame,_ids:[u16],bridge:std.ffi.Ptr<u8>) -> u32 {
-    provide { Bridge,std.tasks.PoolTasks } { dispatch(mut handle,bridge,index,step,frame,true) }
+pub fn step_probe(mut handle:u64,index:u64,step:u64,frame:mycelium.api.SystemFrame,ids:[u16],bridge:std.ffi.Ptr<u8>) -> u32 {
+    provide { Bridge,std.tasks.PoolTasks } { dispatch(mut handle,bridge,index,step,frame,true,ids) }
 }
 
 @export("hot_generate")

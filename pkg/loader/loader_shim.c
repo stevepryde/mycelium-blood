@@ -37,7 +37,7 @@ enum { MAX_HOST_IO_BYTES = 64 * 1024 * 1024 };
 static Result host(void *ctx, Call c, const uint8_t *in, uint8_t *out) {
     Bridge *b = ctx;
     uintptr_t i = (uintptr_t)in, o = (uintptr_t)out;
-    if (!b || c.op > 37 || (!in && c.len) || (!out && c.cap) ||
+    if (!b || c.op > 41 || (!in && c.len) || (!out && c.cap) ||
         c.len > MAX_HOST_IO_BYTES || c.cap > MAX_HOST_IO_BYTES ||
         c.len > UINTPTR_MAX - i || c.cap > UINTPTR_MAX - o ||
         (c.len && c.cap && i < o + c.cap && o < i + c.len))
@@ -81,7 +81,7 @@ Status mycelium_loader_entry(Module *m, Table *out) {
     if (!table || (uintptr_t)table % _Alignof(Table)) return 1;
     memset(out, 0, sizeof *out);
     memcpy(out, table, offsetof(Table, counts));
-    if (out->magic == 0x4d5943454c4f4749ULL && out->version == 5 && !out->reserved)
+    if (out->magic == 0x4d5943454c4f4749ULL && out->version == 6 && !out->reserved)
         memcpy(out->counts, table->counts, sizeof out->counts);
     return 0;
 }

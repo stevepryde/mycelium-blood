@@ -159,6 +159,71 @@ pub fn inspect_floor<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
     .Some(mycelium.api.ProbeOutcome {passed:true,ticks_run:1})
 }
 
+// @system
+pub fn bulk<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    frame:mycelium.api.SystemFrame,mut w:W,mut q:Q) {
+    let id = w.component_id("sample_actor") ?? return
+    let e = w.player_avatar(7) ?? return
+    let row = [0u8;4]
+    for _ in 0..128 {
+        assert w.entity_flags(e) is .Some(flags) && flags == mycelium.schema.EntityFlags.DEFAULT_ACTOR
+        assert w.player_aim(7).pitch == 0.25 && w.action_held(7,99) && w.action_value(7,99) == -0.5
+        assert w.presentation_input().frame_time_ms == 12.0
+        assert w.read_component(e,id,mut row)
+        let next = std.bytes.load_u32_le(row,0)+1
+        std.bytes.store_u32_le_slice(mut row,0,next)
+        assert w.write_component(e,id,row)
+        assert SampleActor.get(w,e) is .Some(now) && now.health == next
+    }
+    let child = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    SampleActor { health:37 }.insert(w,mut q,child)
+    assert !w.is_alive(child)
+    if frame.tick == 446 { assert false }
+    if frame.tick == 3 || frame.tick == 447 {
+        assert w.resolve_symbol(mycelium.schema.SymbolId {value:1}) is .Some(name) && name == "alternate"
+        assert w.read_blob(mycelium.schema.BlobId {value:1}) is .Some(data) && data[0] == 20
+    } else {
+        assert w.resolve_symbol(mycelium.schema.SymbolId {value:1}) is .Some(name) && name == "original"
+        assert w.read_blob(mycelium.schema.BlobId {value:1}) is .Some(data) && data[0] == 10
+    }
+}
+// @system
+pub fn invalid_edits<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(
+    frame:mycelium.api.SystemFrame,mut w:W,mut q:Q) {
+    let e = w.player_avatar(7) ?? return
+    let actor = w.component_id("sample_actor") ?? return
+    assert w.component_id_hashed("sample_actor",mycelium.schema.fnv1a_64("dash_reserve")).is_none()
+    if frame.tick == 0 {
+        q.insert(e,mycelium.schema.ComponentId.UNBOUND,[5])
+        q.remove(e,mycelium.schema.ComponentId.UNBOUND)
+        q.insert(e,actor,[75,0,0,0])
+        return
+    }
+    let (slug,width,offset,bits):(str,u64,u64,u32) = match frame.tick {
+        1 => ("sample_actor",4u64,0u64,0u32),
+        2 => ("bone_attachment3d",56,16,std.f32.NAN.to_bits()),
+        3 => ("bone_attachment3d",56,16,std.f32.INFINITY.to_bits()),
+        4 => ("dash_reserve",24,0,2),
+        5 => ("bone_attachment3d",56,0,1),
+        6 => ("graphics_settings3d",mycelium.api.GraphicsSettings3d.ROW_SIZE,0,99),
+        _ => ("dash_reserve",24,0,2),
+    }
+    let id = w.component_id(slug) ?? return
+    let prior = [0u8;128]
+    assert w.read_component(e,id,mut prior[..width])
+    if frame.tick == 7 {
+        w.write_pages(id,{ _,mut rows => rows[0] = 2 })
+    } else {
+        let bad = prior
+        std.bytes.store_u32_le_slice(mut bad,offset,bits)
+        let n = if frame.tick == 1 { 3u64 } else { width }
+        assert !w.write_component(e,id,bad[..n])
+    }
+    let current = [0u8;128]
+    assert w.read_component(e,id,mut current[..width]) && current == prior
+    assert w.write_component(e,actor,[frame.tick.to_u8(),0,0,0])
+    assert SampleActor.get(w,e) is .Some(a) && a.health == frame.tick.to_u32()
+}
 fn exercise_world<W:mycelium.api.WorldView,Q:mycelium.api.CommandQueue>(mut w:W,mut q:Q) {
     let actor = w.component_id("sample_actor") ?? return
     let absent = mycelium.schema.EntityId.from_row(0)
@@ -202,10 +267,26 @@ const METER:str = r#"
 #undef mycelium_logic_run_system
 extern U blood_last_trap_code(void);
 extern U hot_allocations(void);
+typedef struct { HotHostCall host; void *ctx; U calls, lookups, columns, batches; } Meter;
+static Result measure_call(void *ctx, Call c, const uint8_t *in, uint8_t *out) {
+    Meter *m = ctx;
+    ++m->calls;
+    if (c.op == 3 || c.op == 10 || c.op == 11) ++m->lookups;
+    if (c.op == 39) ++m->columns;
+    if (c.op == 40) ++m->batches;
+    return m->host(m->ctx,c,in,out);
+}
 Status mycelium_logic_run_system(U i, const SystemFrame *frame, const uint16_t *ids,
                                   U count, void *ctx, HotHostCall host) {
     U before = hot_allocations();
-    Status result = run_measured(i,frame,ids,count,ctx,host);
+    Meter m = { .host=host, .ctx=ctx };
+    Status result = run_measured(i,frame,ids,count,&m,measure_call);
+    if (i == 5 && (frame->tick == 445 || frame->tick == 447)) {
+        fprintf(stderr,"bulk calls=%llu lookups=%llu columns=%llu batches=%llu\n",
+            (unsigned long long)m.calls,(unsigned long long)m.lookups,
+            (unsigned long long)m.columns,(unsigned long long)m.batches);
+        if (m.lookups || m.columns != 1 || m.batches != 1 || m.calls != 3) return 1;
+    }
     if (result || blood_last_trap_code()) return result;
     U delta = hot_allocations() - before;
     if (frame->tick > 5 && delta) {
@@ -217,6 +298,90 @@ Status mycelium_logic_run_system(U i, const SystemFrame *frame, const uint16_t *
 "#
 
 const HOT_DRIVER:str = r#"namespace client_dev
+test "warmed dispatch matches static readback, rejection and later writes in a direct visit" {
+    provide { mycelium.loader.Native,mycelium.api.EmptySpatial } {
+        let header = mycelium.api.LogicModuleHeader.for_compiler(VERSION)
+        let loader = mycelium.loader.LogicLoader.new(header)
+        defer loader.release()
+        let hot = mycelium.ecs.World.with_header(1,60,.Standalone,header)
+        defer hot.release()
+        let _ = loader.swap_and_migrate(mut hot,1,LIBRARY)?
+        let actor = hot.resolve_id("sample_actor").get()?
+        let e = hot.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert hot.insert_raw(e,actor,[4,0,0,0])
+        for d in [mycelium.api.BoneAttachment3d.schema(),mycelium.api.GraphicsSettings3d.schema()] {
+            assert hot.insert_raw(e,hot.resolve_id(d.slug).get()?,d.default_bytes)
+        }
+        hot.visit({ mut v,mut q => game_logic.Reserve {}.insert(v,mut q,e) })
+        hot.set_network_input(7,e,mycelium.api.PlayerAim {},[])
+        let reference = hot.fork()
+        defer reference.release()
+        for tick in 0u64..=7 {
+            let f = mycelium.api.SystemFrame {tick,fixed_dt:0.01,chunk_size:64.0,phase:.Gameplay,role:.Standalone,system_index:6,lane:0}
+            reference.visit({ mut v,mut q =>
+                game_logic.run_system(6,f,mut v,mut q)
+                assert v.write_faulted() == (tick != 0)
+            })
+            hot.visit({ mut v,mut q =>
+                assert loader.run_system(6,f,mut v,mut q) == .Ok
+                assert v.write_faulted() == (tick != 0)
+            })
+            let out = [0u8;4]
+            assert hot.read_raw(e,actor,mut out) && out[0] == (if tick == 0 { 75u8 } else { tick.to_u8() })
+            assert hot.rejected_pages() == tick && reference.rejected_pages() == tick
+            assert hot.state_digest() == reference.state_digest()
+        }
+    }
+}
+
+test "warmed dispatch batches rows and reservations and rejects a trapped system before commit" {
+    provide { mycelium.loader.Native,mycelium.api.EmptySpatial } {
+        let header = mycelium.api.LogicModuleHeader.for_compiler(VERSION)
+        let loader = mycelium.loader.LogicLoader.new(header)
+        defer loader.release()
+        let w = mycelium.ecs.World.with_header(1,60,.Standalone,header)
+        defer w.release()
+        let _ = loader.swap_and_migrate(mut w,1,LIBRARY)?
+        let id = w.resolve_id("sample_actor").get()?
+        let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(e,id,[3,0,0,0])
+        w.set_network_input(7,e,mycelium.api.PlayerAim {pitch:0.25},[mycelium.ecs.Action {hash:99,held:true,value:-0.5}])
+        w.set_presentation_input(mycelium.schema.PresentationInput {frame_time_ms:12.0})
+        let empty = w.snapshot()
+        defer empty.release()
+        let _ = w.intern_symbol("original")
+        let _ = w.alloc_blob([10])
+        let reference = w.fork()
+        defer reference.release()
+        let f = mycelium.api.SystemFrame {tick:1,fixed_dt:0.01,chunk_size:64.0,phase:.Gameplay,role:.Standalone,system_index:5,lane:0}
+        let original = w.snapshot()
+        defer original.release()
+        reference.visit({ mut v,mut q => game_logic.run_system(5,f,mut v,mut q) })
+        for tick in [1u64,2,445] {
+            w.restore(original)
+            f.tick = tick
+            w.visit({ mut v,mut q => assert loader.run_system(5,f,mut v,mut q) == .Ok })
+            assert w.state_digest() == reference.state_digest()
+        }
+        w.restore(empty)
+        let _ = w.intern_symbol("alternate")
+        let _ = w.alloc_blob([20])
+        f.tick = 3
+        w.visit({ mut v,mut q => assert loader.run_system(5,f,mut v,mut q) == .Ok })
+        let row = [0u8;4]
+        assert w.read_raw(e,id,mut row) && row[0] == 131
+        let before = w.state_digest()
+        f.tick = 446
+        w.visit({ mut v,mut q => assert loader.run_system(5,f,mut v,mut q) == .Trapped })
+        assert w.state_digest() == before
+        // The first call after a trap must reuse the warmed channels and
+        // resolve the unchanged symbol/blob prefix without any host lookup.
+        f.tick = 447
+        w.visit({ mut v,mut q => assert loader.run_system(5,f,mut v,mut q) == .Ok })
+        assert w.read_raw(e,id,mut row) && std.bytes.load_u32_le(row,0) == 259
+    }
+}
+
 test "warmed dispatch typed edits preserve adjacent padded rows and an earlier fork" {
     let w = mycelium.ecs.World.new(71,60,.Standalone)
     defer w.release()
@@ -434,7 +599,10 @@ pub fn allocations() -> u64 { std.perf.heap_allocs() }
         let ext = if mac { "dylib" } else { "so" }
         let raw = "$root/raw.$ext"
         let lib = "$root/meter.$ext"
-        let _ = blood(root,["build","game_logic_hot","--dev","--opt","1","--emit","cdylib","-o",raw.clone()])?
+        if (try blood(root,["build","game_logic_hot","--dev","--opt","2","--emit","cdylib","-o",raw.clone()])) is .Err(e) {
+            std.sys.Stdio.eprintln(e.message)
+            fail e
+        }
         std.sys.Fs.write_atomic("$root/meter.c",METER)?
         let cmd = std.sys.command("cc")
         cmd.cwd = root.clone()

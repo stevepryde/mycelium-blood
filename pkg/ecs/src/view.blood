@@ -42,9 +42,10 @@ pub struct SystemView {
     priv fault_message: Option<str> = .None,
     priv write_faulted: bool = false, priv wrote_pages: bool = false,
 }
-/// A direct visit has no tick transaction. Restore a snapshot or repair the
-/// column before continuing if a callback left a unique page invalid.
+/// A direct visit rejects the invalid edit but keeps other valid row writes.
+/// A scheduled tick rolls back the whole transaction on a write fault.
 pub fn SystemView.write_faulted(w: SystemView) -> bool { w.write_faulted }
+pub fn SystemView.rejected_pages(w: SystemView) -> u64 { w.state.rejected_pages }
 pub fn SystemView.header(w: SystemView, entity: mycelium.schema.EntityId) -> Option<Header> {
     w.state.directory.lookup(w.pools.slots, frozen_slots(w.frozen), entity)
 }
@@ -158,6 +159,18 @@ fn SystemView.edit_pages(mut w: SystemView, id: mycelium.schema.ComponentId, tar
     edit_columns(mut w.state, mut w.pools.pages, w.pages, mut w.trace, w.phase, w.domain, w.system,
         mut w.write_faulted, mut w.wrote_pages, w.pools.generations, w.schemas, id, target, visit)
 }
+// Guest rejections travel in the ordered batch, so a trapped worker
+// cannot publish a fault or trace entry before the host commits the batch.
+pub fn SystemView.reject_write(mut v: SystemView, entity: Option<mycelium.schema.EntityId>,
+    id: mycelium.schema.ComponentId) -> mycelium.api.AbiStatus {
+    let registry = generation_schema(v.pools.generations, v.schemas, v.state.generation).registry
+    let .Some(d) = registry.descriptor(id) else { return .NotBound }
+    v.write_faulted = true
+    v.state.rejected_pages += 1
+    if entity.is_none() { v.wrote_pages = true }
+    v.trace.record(v.state.tick, v.phase, v.system, .InvalidWrite, entity, d.slug, [], [])
+    .Ok
+}
 priv fn write_single_row(mut state: State, mut pages: PageStore, base: Option<view Vec<FrozenPage>>,
     slots: Pool<Vec<Slot>>, frozen: Option<view FrozenBase>, mut trace: CausalTraceRing,
     phase: mycelium.api.SystemPhase, domain: mycelium.api.SystemDomain, system: str,
@@ -220,9 +233,9 @@ priv fn edit_columns(mut state: State, mut pages: PageStore, base: Option<view V
             let index = t.pages[j].value.to_u64()
             let n = pages.pages[index].entities.len()
             let end = c.offset + n * c.size
-            // Tracing alone needs a before-image on a unique page. On a
-            // detached page the retained version already contains it.
-            if trace.enabled && old == index {
+            // A unique page needs a before-image for rejection as well as
+            // tracing. Detached pages already retain the original bytes.
+            if (trace.enabled || !plan.trivial) && old == index {
                 trace.before.clear()
                 trace.before.push_bytes(pages.pages[index].bytes[c.offset..end])
             }
@@ -250,6 +263,8 @@ priv fn edit_columns(mut state: State, mut pages: PageStore, base: Option<view V
                     pages.retain(prior)
                     pages.release(t.pages[j])
                     t.pages[j] = prior
+                } else {
+                    let _ = std.slice.copy_bytes(mut pages.pages[index].bytes[c.offset..end], trace.before)
                 }
                 write_faulted = true
                 state.rejected_pages += 1

@@ -64,6 +64,49 @@ fn HostBridge.call(mut bridge: HostBridge, mut reg: Registration, mut v: myceliu
         .Raycast3d | .GroundUnder | .LineOfSight | .OverlapSphere | .NavPath =>
             return spatial_call(mut reg, op, a, b, src, mut dst),
         .Reserved => return reply(.BadArg),
+        .SnapshotSystem => {
+            if src.len() != 32 { return reply(.BadArg) }
+            reg.scratch.clear()
+            v.hot_snapshot(q,src,mut reg.scratch)
+            return transfer(reg.scratch,mut dst)
+        },
+        .ReadColumn => {
+            if a >= 65535 { return reply(.NotBound) }
+            reg.scratch.clear()
+            v.read_pages(mycelium.schema.ComponentId {value:a.to_u16()},{ entities,rows =>
+                reg.scratch.push_u64_le(entities.len())
+                reg.scratch.push_u64_le(rows.len())
+                for e in entities { reg.scratch.push_u64_le(e.raw()) }
+                reg.scratch.push_bytes(rows)
+            })
+            return transfer(reg.scratch,mut dst)
+        },
+        .RejectWrite => {
+            if b >= 65535 || !src.is_empty() { return reply(.BadArg) }
+            let entity = mycelium.schema.EntityId.from_raw(a)
+            if a != 0 && entity.is_none() { return reply(.BadArg) }
+            return reply(v.reject_write(entity,mycelium.schema.ComponentId {value:b.to_u16()}))
+        },
+        .FlushWrites => {
+            let at = 0u64
+            while at < src.len() {
+                if src.len()-at < 32 { return reply(.BadArg) }
+                let tag = std.bytes.load_u64_le(src,at)
+                let x = std.bytes.load_u64_le(src,at+8)
+                let y = std.bytes.load_u64_le(src,at+16)
+                let n = std.bytes.load_u64_le(src,at+24)
+                at += 32
+                if tag >= mycelium.api.HOT_WRITES.len() || n > src.len()-at { return reply(.BadArg) }
+                let write = mycelium.api.HOT_WRITES[tag]
+                let rejected = v.rejected_pages()
+                let result = bridge.call(mut reg,mut v,mut q,write,x,y,src[at..at+n],mut dst)
+                // A validation fault belongs to the ECS transaction. A direct
+                // visit still observes subsequent writes before the barrier.
+                if result.status != .Ok && rejected == v.rejected_pages() { return result }
+                if (write is .Spawn | .InternSymbol | .AllocBlob) && result.value0 != y { return reply(.BadArg) }
+                at += n
+            }
+        },
         .IsAlive | .EntityFlags | .ReadComponent | .WriteComponent | .Despawn | .Insert | .Remove => {
             let .Some(e) = mycelium.schema.EntityId.from_raw(a) else { return reply(.BadArg) }
             if op == .IsAlive { return boolean(v.is_alive(e)) }
@@ -79,9 +122,9 @@ fn HostBridge.call(mut bridge: HostBridge, mut reg: Registration, mut v: myceliu
                 return transfer(row, mut dst)
             }
             if op == .WriteComponent {
-                let before_fault = v.write_faulted()
+                let rejected = v.rejected_pages()
                 if v.write_component(e, id, src) { return reply(.Ok) }
-                return reply(if !before_fault && v.write_faulted() { .BadArg } else { .NotBound })
+                return reply(if rejected != v.rejected_pages() { .BadArg } else { .NotBound })
             }
             if op == .Insert { q.insert(e, id, src) } else { q.remove(e, id) }
         },

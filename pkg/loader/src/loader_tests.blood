@@ -216,7 +216,7 @@ pub fn fixture(dir: std.r#test.TempDir, mode: str) -> str needs { std.sys.Fs, st
     src.push("#define STAGES ${m.procgen_stages.len()}\n")
     src.push("#define SLUG \"$slug\"\n")
     match mode {
-        "MAGIC_FAIL" => h.magic = 0, "VERSION_FAIL" => h.abi_version = 4,
+        "MAGIC_FAIL" => h.magic = 0, "VERSION_FAIL" => h.abi_version = 5,
         "RESERVED_FAIL" => h.reserved = 1, "COMPILER_FAIL" => h.compiler_version_hash += 1,
         "HASH_FAIL" => h.engine_api_hash[0] ^= 1, _ => {},
     }
@@ -479,6 +479,36 @@ test "presentation page writes preserve authority rows between local runs" {
         let row = [0u8; 4]
         let expected = [99u8,20,99,40]
         for i in 0..4 { assert w.read_raw(entities[i], id, mut row) && row[0] == expected[i] }
+    }
+}
+
+test "batch replay continues after host validation rejects rows and pages in a direct visit" {
+    provide { mycelium.api.EmptySpatial } {
+        let w = mycelium.ecs.World.new(1,60,.Standalone)
+        defer w.release()
+        let id = w.resolve_id("gameplay_pause").get()?
+        let e = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert w.insert_raw(e,id,[0u8])
+        let reg = Registration {}
+        let bridge = HostBridge {}
+        let batch = Vec.new<u8>()
+        // ABI 6 row, page and row records. The last edit must still land.
+        for (tag,x,y,value) in [(0u64,e.raw(),id.value.to_u64(),2u8),
+            (1u64,id.value.to_u64(),0u64,3u8),(0u64,e.raw(),id.value.to_u64(),1u8)] {
+            for word in [tag,x,y,1] { batch.push_u64_le(word) }
+            batch.push(value)
+        }
+        w.visit({ mut v,mut q =>
+            let empty:[u8;0] = []
+            assert bridge.call(mut reg,mut v,mut q,.FlushWrites,0,0,batch,mut empty).status == .Ok
+            assert v.write_faulted()
+            // An existing fault must not turn malformed input into success.
+            batch.truncate(33)
+            batch.put_u64_le(16,65535)
+            assert bridge.call(mut reg,mut v,mut q,.FlushWrites,0,0,batch,mut empty).status == .BadArg
+        })
+        let row = [0u8;1]
+        assert w.rejected_pages() == 2 && w.read_raw(e,id,mut row) && row[0] == 1
     }
 }
 

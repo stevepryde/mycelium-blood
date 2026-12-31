@@ -11,7 +11,7 @@ struct FogSlot { id:sgl.r3d.ShaderResourceId, key:FogKey, owner:mycelium.schema.
 struct FogRequest { row:u64, key:FogKey }
 @derive(Copy)
 struct FogBound {
-    id:sgl.r3d.FogVolumeId,
+    id:sgl.r3d.FogVolumeId, uvw_offset:math.Vec3,
     center:math.Vec3, rotation:math.Quat, size:math.Vec3,
     density:f32, albedo:[f32;3], edge_fade:f32,
     texture:sgl.r3d.ShaderResourceId, emission:[f32;3],
@@ -58,15 +58,28 @@ fn FogFields.synthesize(mut fog:FogFields,key:FogKey) {
     let offset = phase_offset(key.seed)
     let coords = [0.0f32;32]
     for i in 0..FOG_SIDE { coords[i] = (i.to_f32()+0.5)*(2.0/FOG_SIDE.to_f32())-1.0 }
-    if key.pattern == mycelium.api.FogFieldPattern3d.DriftingMist.tag() {
-        let drift = [0.0f32;32]
-        for i in 0..FOG_SIDE { drift[i] = std.f32.sin(coords[i]*4.0-t) }
-        fog_rows(t,offset,coords) { base,y,_,waves =>
-            let fade = smooth(1.0-y.abs())
-            for i in 0..FOG_SIDE {
-                let layer = std.f32.cos(17.0*y+2.0*waves[i]+drift[i])
-                let w = fade*smooth(0.45+0.5*layer+0.3*waves[i])
-                rgba8(mut fog.bytes,base+4*i,[w;4])
+    if scrolling(key.pattern) {
+        // Integer harmonics wrap exactly on the translated axes. Keep the
+        // mist's height envelope and the steam's radial falloff stationary.
+        let mist = key.pattern == mycelium.api.FogFieldPattern3d.DriftingMist.tag()
+        let at = 0u64
+        for z in coords {
+            for y in coords {
+                let phase = 3.14159265f32*y
+                for x in coords {
+                    let wave = std.f32.sin(3.14159265*(2.0*x+z)+offset)*std.f32.cos(6.2831853*z-phase)
+                    let w = if mist {
+                        let layer = std.f32.cos(17.0*y+2.0*wave+std.f32.sin(3.14159265*x))
+                        smooth(1.0-y.abs())*smooth(0.45+0.5*layer+0.3*wave)
+                    } else {
+                        let eddy = std.f32.sin(3.0*phase+2.0*wave+offset)
+                        let u = x+0.12*wave
+                        let v = z+0.09*eddy
+                        smooth(1.0-std.f32.sqrt(u*u+v*v)/(0.46+0.13*eddy))*(0.8+0.2*wave)
+                    }
+                    rgba8(mut fog.bytes,at,[w;4])
+                    at += 4
+                }
             }
         }
     } else if key.pattern == mycelium.api.FogFieldPattern3d.Fireball.tag() {
@@ -157,7 +170,16 @@ priv fn fog_matches(a:FogBound,texture:sgl.r3d.ShaderResourceId,emission:[f32;3]
         a.rotation == rotation && a.size == size && a.density == density &&
         a.albedo == albedo && a.edge_fade == edge_fade
 }
+priv fn scrolling(pattern:u32) -> bool {
+    pattern == mycelium.api.FogFieldPattern3d.DriftingMist.tag() || pattern == mycelium.api.FogFieldPattern3d.RisingSteam.tag()
+}
+priv fn fog_translation(pattern:u32,phase:f32) -> math.Vec3 {
+    if pattern == mycelium.api.FogFieldPattern3d.DriftingMist.tag() { return math.Vec3.new(0.06*phase,0.0,0.04*phase) }
+    if pattern == mycelium.api.FogFieldPattern3d.RisingSteam.tag() { return math.Vec3.new(0.0,-0.25*phase,0.0) }
+    math.Vec3.ZERO
+}
 priv fn fog_key(v:mycelium.api.FogField3d) -> FogKey {
+    if scrolling(v.pattern) { return FogKey {pattern:v.pattern,seed:v.seed,tick:0.0} }
     let tick = std.num.clamp(std.f32.floor(v.phase*30.0),std.i32.MIN.to_f32(),std.i32.MAX.to_f32())
     FogKey {pattern:v.pattern,seed:v.seed,tick}
 }
@@ -221,13 +243,15 @@ fn FogFields.sync(mut fog:FogFields,mut s:sgl.r3d.Scene,f:Presentation,origin:my
         let albedo = rgb(v.albedo)
         let emission = rgb(v.emission)
         let texture = slot.id
+        let uvw_offset = fog_translation(slot.key.pattern,v.phase)
         // SGL's bulk replacement allocates a fresh slot table. Preserve its dense
         // order by replacing only the changed suffix, retaining the slot capacity.
-        if count >= fog.bound.len() || !fog_matches(fog.bound[count],texture,emission,center,rotation,size,v.density,albedo,v.edge_fade) {
+        if count >= fog.bound.len() || fog.bound[count].uvw_offset != uvw_offset ||
+            !fog_matches(fog.bound[count],texture,emission,center,rotation,size,v.density,albedo,v.edge_fade) {
             fog.trim(mut s,count)?
-            let field = sgl.r3d.FogField {volume:sgl.r3d.FogVolume {center,rotation,size,density:v.density,albedo,edge_fade:v.edge_fade},
+            let field = sgl.r3d.FogField {volume:sgl.r3d.FogVolume {uvw_offset,center,rotation,size,density:v.density,albedo,edge_fade:v.edge_fade},
                 texture,emission}
-            fog.bound.push(FogBound {id:s.add_fog_field(move field)?,center,rotation,size,density:v.density,albedo,edge_fade:v.edge_fade,
+            fog.bound.push(FogBound {uvw_offset,id:s.add_fog_field(move field)?,center,rotation,size,density:v.density,albedo,edge_fade:v.edge_fade,
                 texture,emission})
         }
     }

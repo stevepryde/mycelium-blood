@@ -23,16 +23,17 @@ fn Canvas.texture(mut c:Canvas,mut r:sgl.r2d.Renderer,id:mycelium.schema.AssetId
     let handle = if id == mycelium.schema.AssetId.NONE {
         if !budget.admits(status.upload_bytes,4) { status.pending += 1; return .None }
         let h = try { r.white_texture(mut c.assets)? } catch { _ => fail .GpuAllocation }
-        status.upload_bytes += 4
+        status.charge_asset(4)
         h
     } else {
         let .Some(bytes) = assets.resolve_bytes(id) else { fail .MissingImage }
         let path = "${id.value}"
+        if !status.loading_gate { status.mid_game_decodes += 1 }
         let pixels = decode_texture(bytes)?
         let tex = sgl.r2d.Texture {width:pixels.w,height:pixels.h,rgba:move pixels.pixels}
         let cost = tex.width.to_u64()*tex.height.to_u64()*4
         if !budget.admits(status.upload_bytes,cost) { status.pending += 1; return .None }
-        status.upload_bytes += cost
+        status.charge_asset(cost)
         // SGL reuses the slot for the same path. Upload replaces its atlas
         // contents and releases dedicated pages when dimensions change.
         let h = c.assets.insert(path,move tex)
@@ -46,6 +47,22 @@ fn Canvas.texture(mut c:Canvas,mut r:sgl.r2d.Renderer,id:mycelium.schema.AssetId
 fn Canvas.prepare(mut c:Canvas,mut r:sgl.r2d.Renderer,assets:mycelium.render.AssetSource,f:Presentation,camera:Camera2d,size:[u32;2],
     budget:UploadBudget,mut status:RenderStatus,hide_hud:bool = false) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     c.draws.clear()
+    if status.loading_gate {
+        for entry in f.preloads {
+            match mycelium.api.PreloadAssetKind3d.from_u32(entry.kind) {
+                .Sprite2d => {
+                    if (try c.texture(mut r,entry.asset,assets,budget,mut status)).is_err() { status.reject_asset(entry.asset,.Image) }
+                },
+                .Font => {
+                    if c.font(entry.asset,true,assets,budget,mut status) is .Some(i) {
+                        c.fonts.with_value_mut(i,{ mut font => font.warm_ascii() })
+                    }
+                },
+                _ => {},
+            }
+        }
+        let _ = c.texture(mut r,mycelium.schema.AssetId.NONE,assets,budget,mut status)?
+    }
     let cam = sgl.r2d.Camera.new(size[0],size[1])
     cam.center = camera.center
     cam.zoom = camera.zoom
