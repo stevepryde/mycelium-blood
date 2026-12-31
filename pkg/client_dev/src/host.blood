@@ -123,9 +123,28 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
     needs { std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native } {
     match msg {
         .Request { id,tool,args } => {
+            let req_start = std.sys.Clock.now()
+            // Host work between submissions is included in the next frame's dt.
+            defer {
+                let elapsed = std.sys.Clock.now().saturating_sub(req_start)
+                let poll = tool == "get_director_focus" || tool == "build_status" || tool == "list_annotations" || tool == "list_processes"
+                if !poll || elapsed >= 5_000_000 { s.hitches.grace = RESUME_FRAMES }
+            }
             s.session.request_timing = true
             let target = if args.get_view("target") is .Some(v) { v.as_str() ?? "" } else { "live" }
             let forked = target != "live" && target != s.tools.process_id
+            if tool == "set_history_recording" {
+                let outcome:mycelium.protocol.ToolOutcome = if forked || target.is_empty() { .Error("live only") }
+                    else if args.get_view("enabled") is .Some(.Bool(enabled)) {
+                        s.set_history_recording(enabled)
+                        let result = std.json.object()
+                        result.push("recording",.Bool(s.session.sim.is_recording_history()))
+                        result.push("tick",std.json.Value.from_u64(s.session.sim.world.tick()))
+                        .Ok([.Text(result.finish().encode())])
+                    } else { .Error("expected boolean enabled") }
+                s.outgoing.push(.Response {id,outcome})
+                return
+            }
             let still = tool == "observe_view" || (tool == "pick_pixel" &&
                 !(s.observation(target) is .Some(last) && last.matches_pick(args)))
             if !target.is_empty() && (still || tool == "capture_clip" || tool == "sim_batch" || tool == "replay_tape" ||
@@ -134,7 +153,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
                 s.submit(id,tool,target,args)
                 return
             }
-            let request = mycelium.director.Request { tool:tool.clone(),args:args.clone(),now_seconds:std.sys.Clock.now()/1000000000,
+            let request = mycelium.director.Request { tool:tool.clone(),args:args.clone(),now_seconds:req_start/1000000000,
                 inspected:.Some(s.tick()),status:s.session.bridge.render_status().to_owned() }
             if !forked && (tool == "run_sequence" || tool == "step_sim" || tool == "patch_world" || tool == "commit_tuners") { s.scene_serial += 1 }
             if tool == "run_sequence" && !forked && !target.is_empty() && s.director.mode != .HistoryPreview &&
@@ -145,6 +164,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
             if !forked && s.review is .Some(player) { request.bind_archive(player) }
             let outcome = if request.inspection() && (target == "live" || target == s.tools.process_id) && s.preview.take() is .Some(p) {
                 request.preview_bound = true
+                request.live_recording = s.session.sim.is_recording_history()
                 let response = dispatch(mut s.tools,mut p.snapshot,s.session.assets,mut s.pool,mut s.director,mut s.drawer,mut s.loader,mut s.outgoing,request,run,probe,generate,capture)
                 let previous = std.mem.replace(mut s.preview,.Some(move p))
                 if move previous is .Some(old) { mycelium.director.HistoryPreview.release(move old) }
@@ -167,6 +187,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
             s.outgoing.push(.Response { id,outcome })
         },
         .SwapLogic { generation,dylib_path } => {
+            s.hitches.grace = RESUME_FRAMES
             s.invalidate_hover()
             match try s.loader.swap_and_migrate(mut s.session.sim.world,generation,dylib_path) {
                 .Ok(report) => {
@@ -178,7 +199,11 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
                     s.session.sim.refresh_bindings()
                     if (try s.drawer.discover(s.tools.root,mut s.session.sim.world)) is .Err(e) { s.diagnostic(e.message,.None) }
                     if s.drawer.open { s.drawer.sync_values(s.session.sim.world) }
-                    mycelium.director.record_history(mut s.session.sim)
+                    if s.session.sim.is_recording_history() {
+                        s.mark = .None
+                        s.scrubbing = false
+                        mycelium.director.record_history(mut s.session.sim)
+                    }
                     let slugs = Vec.new<str>()
                     for c in s.session.sim.world.manifest().components { slugs.push(c.slug.clone()) }
                     s.outgoing.push(.LogicSwapped { generation,tick:s.session.sim.world.tick(),migrated_components:slugs,notices:report.notices.clone() })
@@ -187,6 +212,7 @@ pub fn DevSession.handle_host(mut s: DevSession,msg: mycelium.protocol.HostMessa
             }
         },
         .FilesChanged(paths) => {
+            s.hitches.grace = RESUME_FRAMES
             s.scene_serial += 1
             s.session.request_timing = true
             let cache = if paths.any({ path => !runtime_extension(path).is_empty() }) { LiveAssetCache.load(s.tools.root) } else { LiveAssetCache {} }

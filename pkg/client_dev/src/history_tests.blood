@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+priv fn history_request(mut s:DevSession,tool:str,args:str) -> std.json.Value
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,sgl.gpu.Driver,mycelium.loader.Native }
+    fails { mycelium.director.Error } {
+    s.outgoing.clear()
+    host_message(mut s,.Request {id:8,tool:tool.clone(),args:std.json.Value.parse(args) ?? fail error("arguments")})
+    for m in s.outgoing {
+        if m is .Response {id:8,outcome:.Ok(items)} && items[0] is .Text(t) {
+            return std.json.Value.parse(t) ?? fail error("response")
+        }
+    }
+    fail error("no response from $tool")
+}
+
+test "history stays off across ticks, focus queries and live forks until the agent opts in" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        assert !s.session.sim.is_recording_history()
+        for _ in 0..120 { s.session.sim.step_tick({ _,_,_,_,_ => }) }
+        assert s.tick() == 120 && s.session.sim.recording.is_none()
+        let copy = s.session.sim.fork()
+        defer copy.release()
+        assert !copy.restore_streaming(s.session.sim,0)
+        let focus = history_request(mut s,"get_director_focus","{}")?
+        assert focus.get("history_recording")? == .Bool(false)
+        let fork = history_request(mut s,"fork_world","{}")?
+        assert fork.get("fork_id")?.as_str().is_some() && !s.session.sim.is_recording_history()
+        host_message(mut s,.Request {id:9,tool:"set_history_recording",args:std.json.Value.parse(r#"{"enabled":1}"#)?})
+        assert s.outgoing.any({ m => m is .Response {id:9,outcome:.Error(_)} }) && s.session.sim.recording.is_none()
+        let on = history_request(mut s,"set_history_recording",r#"{"enabled":true}"#)?
+        assert on.get("recording")? == .Bool(true) && on.get("tick")?.as_u64() == .Some(120)
+        assert copy.restore_streaming(s.session.sim,120)
+        for _ in 0..5 { s.session.sim.step_tick({ _,_,_,_,_ => }) }
+        s.set_history_recording(true)
+        s.toggle()
+        s.scrub_history(120,{ _,_,_,_,_ => })?
+        s.mark = .Some(123)
+        s.scrubbing = true
+        let preview = history_request(mut s,"get_director_focus","{}")?
+        assert preview.get("history_recording")? == .Bool(true) && preview.get("tick")?.as_u64() == .Some(120)
+        let off = history_request(mut s,"set_history_recording",r#"{"enabled":false}"#)?
+        assert off.get("recording")? == .Bool(false) && off.get("tick")?.as_u64() == .Some(125)
+        assert s.director.mode == .Director && s.preview.is_none() && s.mark.is_none() && !s.scrubbing
+        assert s.session.sim.recording.is_none() && !copy.restore_streaming(s.session.sim,120)
+    }
+}
+
+test "the Tools checkbox enables and disables timeline recording through pointer events" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let f = frame()
+        f.target.size = [960,540]
+        let _ = s.step_frame([],.None,[],f,{ _,_,_,_,_ => })?
+        s.toggle()
+        for (x,y) in [(382.0f32,23.0f32),(692.0,237.0),(692.0,237.0)] {
+            let was = s.session.sim.is_recording_history()
+            let events = [mycelium.client.Event.MouseButton {button:0,x,y,down:true},.MouseButton {button:0,x,y,down:false}]
+            assert s.step_frame(events,.None,[],f,{ _,_,_,_,_ => })? == .Rendered && s.settle_frame(true)
+            assert s.director.editor.menu == .Tools
+            if y > 100.0 { assert s.session.sim.is_recording_history() != was }
+        }
+    }
+}
+
+test "the inactive timeline leaves its full track available for scene picks" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let _ = s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })?
+        s.toggle()
+        assert !s.session.sim.is_recording_history() && s.review.is_none()
+        let y = mycelium.director.gpu.track_y(math.Vec2.new(320.0,180.0))
+        let hit = mycelium.render.gpu.PickHit {entity:.None,lineage:mycelium.schema.LineageId.DYNAMIC,
+            world_pos:mycelium.api.WorldPos3d {local:math.Vec3.new(2.0,1.0,3.0)},normal:math.Vec3.Y,depth:5.0}
+        s.apply_hover_sample(mycelium.render.gpu.HoverSample {epoch:s.hover_epoch(),scene_serial:s.scene_serial,
+            x:160,y:y.to_u32(),hit:.Some(hit),source:.None})
+        cycle(mut s,[.MouseButton {button:0,x:160.0,y,down:true},.MouseButton {button:0,x:160.0,y,down:false}])?
+        assert s.director.pins.len() == 1 && s.director.pins[0].local_pos == hit.world_pos.local
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "a successful logic swap starts fresh history without the previous mark or drag" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        s.set_history_recording(true)
+        s.session.sim.step_tick({ _,_,_,_,_ => })
+        s.toggle()
+        s.scrub_history(0,{ _,_,_,_,_ => })?
+        s.mark = .Some(0)
+        s.scrubbing = true
+        host_message(mut s,.SwapLogic {generation:1,dylib_path:mycelium.loader.fixture(dir,"SYSTEM_VALID")?})
+        assert s.loader.generation() == 1 && s.session.sim.is_recording_history()
+        assert s.preview.is_none() && s.mark.is_none() && !s.scrubbing && s.tick() == 1
+    }
+}

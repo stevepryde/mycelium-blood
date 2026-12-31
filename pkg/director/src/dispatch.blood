@@ -7,7 +7,7 @@ pub struct ToolDispatcher {
 }
 pub struct Request {
     pub tool: str, pub args: std.json.Value, pub now_seconds: u64,
-    pub preview_bound:bool = false, pub inspected: Option<u64> = .None, pub status: mycelium.render.gpu.RenderStatus = mycelium.render.gpu.RenderStatus {},
+    pub live_recording:bool = false, pub preview_bound:bool = false, pub inspected: Option<u64> = .None, pub status: mycelium.render.gpu.RenderStatus = mycelium.render.gpu.RenderStatus {},
     archive:Option<TapePlayer> = .None,
     pub replay:Option<SequenceReplay> = .None,
 }
@@ -75,8 +75,10 @@ priv fn ToolDispatcher.route(mut t: ToolDispatcher,mut live: mycelium.sim.Simula
             let tick = for c in d.clips { if c.name == source[5..] { break c.start_tick } } else { fail invalid("unknown clip") }
             source = "tick:$tick"
         }
-        if live.recording.is_none() { record_history(mut live) }
-        let .Some(ring) = live.recording else { fail invalid("history disabled") }
+        // A current-tick fork needs no retained history on the player's world.
+        let empty = mycelium.ecs.RewindRing.new(live.world.tick_hz())
+        defer empty.release()
+        let ring:view mycelium.ecs.RewindRing = if live.recording is .Some(r) { r } else { empty }
         let id = pool.fork_world_with(live,ring,q.inspected ?? live.world.tick(),source,q.now_seconds,run,generate)?
         return result(obj([("fork_id",.Str(id))]))
     }
@@ -102,12 +104,14 @@ priv fn ToolDispatcher.execute(mut t: ToolDispatcher,mut s: mycelium.sim.Simulat
     -> mycelium.protocol.ToolOutcome needs { std.sys.Fs,std.sys.Process } fails { Error } {
     let a = q.args
     let tool = q.tool
-    if s.recording.is_none() && q.archive.is_none() && q.replay.is_none() { record_history(mut s) }
     if tool == "query_entities" || tool == "inspect_entity" || tool == "spatial_query" || tool == "audit_region" || tool == "observe_view" { s.prewarm(0,0,0) }
     if tool == "get_director_focus" || tool == "inspect_entity" || tool == "present_tuners" { d.bind_anchors(mut s) }
     match tool {
         "get_director_focus" => {
             let focus = d.focus_state(s.world,if d.mode == .HistoryPreview { q.inspected ?? s.world.tick() } else { s.world.tick() })
+            // Unbound previews were just reconstructed from a live ring.
+            focus.history_recording = if q.preview_bound { q.live_recording }
+                else { d.mode == .HistoryPreview || s.is_recording_history() }
             let target = string(a,"target")
             if d.mode != .HistoryPreview && (target.is_empty() || target == "live" || target == t.process_id) {
                 drawer.append_components(mut focus.dirty_tuners)
@@ -190,13 +194,15 @@ pub fn Request.record_live_sequence(q:Request,mut s:mycelium.sim.Simulation,d:Di
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> SequenceReplay fails { Error } {
     q.validate()?
-    if s.recording.is_none() { record_history(mut s) }
     record_sequence(mut s,d,q.args,run,generate)?
 }
 priv fn record_sequence(mut s:mycelium.sim.Simulation,d:Director,a:std.json.Value,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> SequenceReplay fails { Error } {
+    let temporary = !s.is_recording_history()
+    if temporary { record_history(mut s) }
+    defer { if temporary { stop_history(mut s) } }
     let start = s.world.tick()
     let report = sequence(mut s,d,a,run,generate)?
     if report.ticks_run > MAX_CLIP_TICKS { fail invalid("invalid duration_ticks") }

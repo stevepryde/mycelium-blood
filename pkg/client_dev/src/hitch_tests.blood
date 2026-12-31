@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+test "inactive or interrupted frames suppress hitch reports through four resumed frames" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let active = s.session.status()
+        active.loading_gate = false
+        active.focused = true
+        for _ in 0..4 { s.observe_frame(16.0,0,.Rendered,active,FrameSample {}) }
+        for reason in ["blur","hidden","paused","loading","director","preview","skipped","sleep","negative","nan","swap","files"] {
+            let status = active.clone()
+            status.focused = reason != "blur"
+            status.occluded = reason == "hidden"
+            status.paused = reason == "paused"
+            status.loading_gate = reason == "loading"
+            if reason == "director" { s.director.mode = .Director }
+            if reason == "preview" { s.director.mode = .HistoryPreview }
+            if reason == "files" {
+                host_message(mut s,.FilesChanged([]))
+            } else if reason == "swap" {
+                host_message(mut s,.SwapLogic {generation:1,dylib_path:"missing.dylib"})
+                s.outgoing.clear()
+            } else {
+                let dt = match reason { "sleep" => 5001.0,"negative" => -1.0,"nan" => std.f64.NAN,_ => 300.0 }
+                s.observe_frame(dt,0,
+                    if reason == "skipped" { .SkippedOccluded } else { .Rendered },status,FrameSample {})
+            }
+            s.director.mode = .Playing
+            for _ in 0..4 { s.observe_frame(0.0,0,.Rendered,active,FrameSample {}) }
+            for _ in 0..4 { s.observe_frame(100.0,0,.Rendered,active,FrameSample {}) }
+            assert s.outgoing.is_empty()
+        }
+        s.observe_frame(100.0,0,.Rendered,active,FrameSample {})
+        assert s.outgoing.len() == 1
+    }
+}
+
+test "active hitches use the previous submission, GPU frame ID and a one second warning cooldown" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let status = s.session.status()
+        status.loading_gate = false
+        status.focused = true
+        s.director.error = "compiler failed"
+        for _ in 0..4 { s.observe_frame(16.0,0,.Rendered,status,FrameSample {}) }
+        let now = 0u64
+        status.render.gpu_ms = .Some(85.0)
+        status.render.timed_frame = 7
+        for (cause,sample) in [("sim",FrameSample {sim_ms:79.0,sim_ticks:3,render_ms:10.0}),
+            ("render",FrameSample {render_ms:70.0,upload_bytes:65535}),("hydrate",FrameSample {hydrate_ms:78.0}),
+            ("upload",FrameSample {render_ms:71.0,upload_bytes:65536}),
+            ("gpu/present",FrameSample {frame:7,render_ms:62.0}),("gpu/present",FrameSample {})] {
+            s.observe_frame(49.0,now,.Rendered,status,sample)
+            assert s.outgoing.is_empty()
+            s.observe_frame(90.0,now,.Rendered,status,FrameSample {})
+            s.observe_frame(90.0,now+999999999,.Rendered,status,FrameSample {})
+            assert s.outgoing.len() == 1 && s.director.last_hitch.starts_with(cause)
+            assert s.outgoing[0] is .Diagnostic(d) && d.severity == .Warning && d.file.is_none() && d.message.contains(cause)
+            s.outgoing.clear()
+            now += 1000000000
+        }
+        assert s.director.hitch_count == 6 && s.director.error == "compiler failed"
+    }
+}
+
+test "step_frame reports host hydration automatically and honors a custom hitch threshold" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let _ = s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })?
+        for _ in 0..5 { cycle(mut s,[])? }
+        s.hitch_threshold_ms = 100.0
+        let f = frame()
+        f.dt_seconds = 0.08
+        s.record_frame_work(2.0,90.0,1)
+        assert s.step_frame([],.None,[],f,{ _,_,_,_,_ => })? == .Rendered && s.settle_frame(true)
+        assert s.outgoing.is_empty()
+        f.dt_seconds = 0.11
+        assert s.step_frame([],.None,[],f,{ _,_,_,_,_ => })? == .Rendered && s.settle_frame(true)
+        assert s.outgoing.len() == 1 && s.outgoing[0] is .Diagnostic(d) && d.message.contains("hydrate 90 ms")
+        assert s.director.last_hitch.starts_with("hydrate") && s.director.error.is_empty()
+    }
+}
+
+test "invalid thresholds disable warnings and invalid work and GPU samples count as zero" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let status = s.session.status()
+        status.focused = true
+        status.loading_gate = false
+        for _ in 0..4 { s.observe_frame(16.0,0,.Rendered,status,FrameSample {}) }
+        for threshold in [std.f64.NAN,0.0,-5.0] {
+            s.hitch_threshold_ms = threshold
+            s.observe_frame(100.0,0,.Rendered,status,FrameSample {})
+            assert s.outgoing.is_empty()
+        }
+        s.hitch_threshold_ms = 50.0
+        let now = 0u64
+        for invalid in [-80.0f64,std.f64.NAN,std.f64.INFINITY] {
+            s.record_frame_work(invalid,invalid,2)
+            let sample = s.hitches.external
+            sample.render_ms = 75.0
+            sample.frame = 8
+            status.render.timed_frame = 8
+            status.render.gpu_ms = .Some(invalid)
+            s.observe_frame(16.0,now,.Rendered,status,sample)
+            s.observe_frame(100.0,now,.Rendered,status,FrameSample {})
+            assert s.outgoing.len() == 1 && s.outgoing[0] is .Diagnostic(d) && d.message.contains("likely render") &&
+                d.message.contains("sim 0 ms (2 ticks), hydrate 0 ms") && d.message.contains("GPU 0 ms")
+            s.outgoing.clear()
+            now += 1000000000
+        }
+    }
+}
+
+test "slow focus polling and mutations suppress subsequent hitches but quick polling does not" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let s = session(.Standalone)?
+        defer s.release()
+        let status = s.session.status()
+        status.focused = true
+        status.loading_gate = false
+        for _ in 0..4 { s.observe_frame(16.0,0,.Rendered,status,FrameSample {}) }
+        provide { std.sys.Clock.Test } {
+            for (tool,ms) in [("get_director_focus",5i64),("set_history_recording",0),("get_director_focus",4)] {
+                std.sys.Clock.Test.set_step(std.time.millis(ms))
+                let args = if ms == 0 { r#"{"enabled":true}"# } else { "{}" }
+                host_message(mut s,.Request {id:1,tool:tool.clone(),args:std.json.Value.parse(args)?})
+                assert s.outgoing.any({ m => m is .Response {id:1,outcome:.Ok(_)} })
+                s.outgoing.clear()
+                for _ in 0..4 { s.observe_frame(100.0,0,.Rendered,status,FrameSample {}) }
+                if ms == 4 { assert s.outgoing.len() == 1 && s.outgoing[0] is .Diagnostic(_) }
+                else { assert s.outgoing.is_empty() }
+            }
+        }
+    }
+}

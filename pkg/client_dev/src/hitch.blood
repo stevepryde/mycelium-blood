@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client_dev
+
+// begin-to-begin dt belongs to the preceding submission. Keep its phase
+// measurements until the next frame, including any wait for presentation.
+@derive(Copy)
+struct FrameSample {
+    sim_ms:f64 = 0.0, hydrate_ms:f64 = 0.0, render_ms:f64 = 0.0,
+    tick:u64 = 0, sim_ticks:u64 = 0, upload_bytes:u64 = 0, frame:u64 = 0,
+}
+const RESUME_FRAMES:u32 = 4
+struct HitchMonitor {
+    grace:u32 = RESUME_FRAMES, last_ns:Option<u64> = .None,
+    previous:FrameSample = FrameSample {}, external:FrameSample = FrameSample {},
+}
+
+priv fn duration_ms(v:f64) -> f64 {
+    if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+}
+
+/// Supply work performed outside step_with_capture, once before that frame.
+pub fn DevSession.record_frame_work(mut s:DevSession,sim_ms:f64,hydrate_ms:f64,sim_ticks:u64) {
+    s.hitches.external = FrameSample {sim_ms:duration_ms(sim_ms),hydrate_ms:duration_ms(hydrate_ms),sim_ticks}
+}
+
+fn FrameSample.culprit(p:FrameSample,dt:f64,gpu:f64) -> str {
+    // The unmeasured remainder includes presentation and host scheduling.
+    let wait = dt-p.sim_ms-p.hydrate_ms-p.render_ms
+    let cpu = std.num.max(p.sim_ms,std.num.max(p.render_ms,p.hydrate_ms))
+    if std.num.max(gpu,wait) >= cpu { return "gpu/present" }
+    if p.sim_ms == cpu { return "sim" }
+    if p.hydrate_ms == cpu { return "hydrate" }
+    if p.upload_bytes >= 65536 { "upload" } else { "render" }
+}
+
+fn DevSession.observe_frame(mut s:DevSession,dt:f64,now:u64,outcome:mycelium.client.FrameOutcome,
+    status:mycelium.client.Status,current:FrameSample) {
+    let p = s.hitches.previous
+    s.hitches.previous = current
+    if !status.focused || status.occluded || status.paused || status.loading_gate || s.director.paused ||
+        s.director.mode != .Playing || outcome != .Rendered || !dt.is_finite() || dt < 0.0 || dt > 5000.0 {
+        s.hitches.grace = RESUME_FRAMES
+        return
+    }
+    if dt == 0.0 { return }
+    if s.hitches.grace > 0 { s.hitches.grace -= 1; return }
+    if !s.hitch_threshold_ms.is_finite() || s.hitch_threshold_ms <= 0.0 || dt < s.hitch_threshold_ms { return }
+    if s.hitches.last_ns is .Some(last) && now.saturating_sub(last) < 1000000000 { return }
+    s.hitches.last_ns = .Some(now)
+    let gpu:Option<f64> = if status.render.timed_frame == p.frame && status.render.gpu_ms is .Some(ms) {
+        .Some(duration_ms(ms))
+    } else { .None }
+    let cause = p.culprit(dt,gpu ?? 0.0)
+    s.director.hitch_count += 1
+    s.director.last_hitch = "$cause  ${dt.to_u64()} ms at tick ${p.tick}"
+    let message = "Hitch, likely ${s.director.last_hitch}, sim ${p.sim_ms.to_u64()} ms (${p.sim_ticks} ticks), hydrate ${p.hydrate_ms.to_u64()} ms, render ${p.render_ms.to_u64()} ms, upload ${p.upload_bytes} bytes"
+    if gpu is .Some(ms) { message.push(", GPU ${ms.to_u64()} ms") }
+    s.outgoing.push(.Diagnostic(mycelium.protocol.WireDiagnostic {severity:.Warning,message,file:.None}))
+}

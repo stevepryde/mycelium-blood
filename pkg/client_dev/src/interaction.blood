@@ -9,6 +9,7 @@ fn DevSession.publish_focus(mut s:DevSession) {
     } else { s.director.bind_anchors(mut s.session.sim) }
     let inner = if s.preview is .Some(p) { s.director.focus_state(p.world(),tick) }
         else { s.director.focus_state(s.session.sim.world,tick) }
+    inner.history_recording = s.session.sim.is_recording_history()
     if s.preview.is_none() { s.drawer.append_components(mut inner.dirty_tuners) }
     s.outgoing.push(.DirectorFocus { inner })
     s.focus_clips = s.director.clips.len()
@@ -67,14 +68,15 @@ pub fn DevSession.has_control_down(s:DevSession) -> bool { s.modifiers & CONTROL
 pub fn DevSession.prime_paste(mut s:DevSession,text:str) { s.paste = .Some(text.clone()) }
 
 fn DevSession.history(s:DevSession) -> mycelium.director.gpu.History {
+    let recording = s.session.sim.is_recording_history()
     if s.review is .Some(player) {
         let first = player.tape.start_tick
-        return mycelium.director.gpu.History {first,latest:first+player.tape.total_ticks,tick:s.tick(),playing:s.playing_back,mark:.None,archived:true}
+        return mycelium.director.gpu.History {first,latest:first+player.tape.total_ticks,tick:s.tick(),playing:s.playing_back,mark:.None,archived:true,recording}
     }
     let latest = s.session.sim.world.tick()
     let first = if s.session.sim.recording is .Some(r) { std.num.max(r.oldest_tick() ?? latest,std.u64.saturating_sub(latest,r.window_ticks)) }
         else { latest }
-    mycelium.director.gpu.History {first,latest,tick:s.tick(),playing:s.playing_back,mark:s.mark,
+    mycelium.director.gpu.History {first,latest,tick:s.tick(),playing:s.playing_back,mark:s.mark,recording,
         game_paused:s.session.status().paused || (s.director.prior_paused() && s.director.paused)}
 }
 priv fn DevSession.install_preview(mut s:DevSession,move preview:mycelium.director.HistoryPreview) {
@@ -279,6 +281,7 @@ fn DevSession.perform(mut s:DevSession,action:mycelium.director.Action,run:(u64,
             } else if s.session.sim.world.role() == .Standalone { s.director.paused = !s.director.paused }
             s.focus_dirty = true
         },
+        .ToggleHistory => s.set_history_recording(!s.session.sim.is_recording_history()),
         .Latest => {
             s.leave_preview()
             s.mark = .None
@@ -286,6 +289,7 @@ fn DevSession.perform(mut s:DevSession,action:mycelium.director.Action,run:(u64,
         },
         .Step {forward} => {
             let h = s.history()
+            if !h.archived && !h.recording { return }
             let step = if s.director.flight.boost { s.session.sim.world.tick_hz().to_u64() } else { 1u64 }
             let tick = if forward { std.num.min(h.latest,std.u64.saturating_add(h.tick,step)) }
                 else { std.num.max(h.first,std.u64.saturating_sub(h.tick,step)) }
@@ -293,6 +297,7 @@ fn DevSession.perform(mut s:DevSession,action:mycelium.director.Action,run:(u64,
         },
         .SelectClip => {
             if s.review.is_some() { fail error("Return to Latest to mark a new clip") }
+            if !s.session.sim.is_recording_history() { return }
             if s.mark.is_some() { s.mark = .None }
             else { s.mark = .Some(s.tick()) }
             s.playing_back = false

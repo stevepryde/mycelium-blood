@@ -47,13 +47,14 @@ Only **Send**, **Reply** and **Retry** request delivery. The host accepts up to 
 
 ## Game routing and inspection
 
-All remaining tools accept optional `process` and `target`. Select a native development client for the [Director dispatcher](../pkg/director/src/dispatch.blood). A [browser process](#browser-director) serves `get_director_focus` and `present_tuners` alongside the host annotation tools. Use a native process for forks, probes, captures and source commits. `target` defaults to `"live"`. **Fork before experiments**, pass the returned `fork_id` as `target` on the same process, then dispose of it. History preview redirects live inspection to the inspected tick and blocks live changes.
+All remaining tools accept optional `process` and `target`. Select a native development client for the [Director dispatcher](../pkg/director/src/dispatch.blood). A [browser process](#browser-director) serves `get_director_focus`, `set_history_recording` and `present_tuners` alongside the host annotation tools. Use a native process for forks, probes, captures and source commits. `target` defaults to `"live"`. **Fork before experiments**, pass the returned `fork_id` as `target` on the same process, then dispose of it. History preview redirects live inspection to the inspected tick and blocks live changes.
 
 A vector is `[x,y,z]` with finite numbers. A chunk is three signed i32s. A point is `{"chunk":[0,0,0],"local":[1,2,3]}`. Omitting `chunk` or passing a bare vector uses chunk zero. Use the object form in `patch_world.fields`.
 
 | Tool | Arguments and effect |
 | --- | --- |
-| `get_director_focus` | `{}` → camera, tick, pause, pins, zones, clips, annotations and `dirty_tuners`. |
+| `get_director_focus` | `{}` → camera, tick, pause, `history_recording`, pins, zones, clips, annotations and `dirty_tuners`. |
+| `set_history_recording` | `{"enabled":true}` starts recording at the live tick. `false` exits preview and drops retained history. Returns `recording` and `tick`. Live only. |
 | `describe_schemas` | `filter?` substring on slugs. Returns components, events, intents, tuners, systems, probes, generation stages, prefab and region slugs. |
 | `query_entities` | `components?` (all required slugs), `without?` (excluded slugs), both arrays. `name?` and `lineage?` substring, `limit=100` (positive), `near?` e.g. `{"pin":"@1","radius":10}` or `{"chunk":[0,0,0],"local":[2,0,3],"radius":4}`. |
 | `inspect_entity` | `entity` or `pin` bound to an entity. Returns component values, hierarchy links, pose when available and `lineage_info`. |
@@ -181,7 +182,7 @@ Director takes input while the game HUD and menus remain visible underneath. **G
 | Fly | Hold the right mouse button to look. Use **WASD** to fly, **Q/E** to descend or rise, **Shift** for 4× speed and the wheel to change speed. |
 | Select | Click a surface to open Compose. **Shift-click** toggles additional targets. **Inspect** shows the last pin's name, local coordinates and available entity ID. **Focus** glides toward the first pin. **Teleport** moves the local player or active camera to that surface in live standalone play. In Detail, use **F** or **T** for the same actions on a saved pin. |
 | Mark an area | Choose **Area** or press **Z**, choose **Box** or **Cylinder**, then drag between two hits. Adjust dimensions in the draft. Pins and zones become persistent on save or send. |
-| Display | **?** or **F1** opens help. **Tools** toggles markers, the game HUD and the last agent view (**P**). Open **Diagnostics** for ticks, input ownership and build errors. **H** hides or restores only Director controls. Hiding the game HUD in **Tools** lasts until you exit Director. |
+| Display | **?** or **F1** opens help. **Tools** toggles markers, the game HUD and the last agent view (**P**). Open **Diagnostics** for ticks, input ownership, hitches and build errors. **H** hides or restores only Director controls. Hiding the game HUD in **Tools** lasts until you exit Director. |
 | Tune | **F2** or **Tools → Live tuning** opens the drawer. Scrub values, toggle switches or select options. **Commit to Source** writes dirty values and **Revert** restores source values. |
 
 ### Compose, detail, edit and reply
@@ -196,6 +197,10 @@ Use **Ctrl** or **Cmd** for shortcuts. **Shift+Enter** inserts a line break. Dra
 ### Revisit a view or clip
 
 **View** restores the saved camera in the live world, falling back to the first pin when available. **Compare** alternates a saved PNG and the current scene at that viewpoint using **Show current** and **Show before**.
+
+Native dev sessions report active gameplay frames of 50 ms or longer in **Diagnostics** and `build_status.runtime_diagnostics`, at most once per second. The likely cause uses measured simulation and render time, upload volume and available GPU timings. Unaccounted time includes presentation and host scheduling. Hosts that advance gameplay or hydrate media before stepping can call `DevSession.record_frame_work(sim_ms, hydrate_ms, sim_ticks)` before each frame. Set `DevSession.hitch_threshold_ms` to adjust the threshold.
+
+History starts off. Turn on **Tools → Record history** before the event you want to inspect. Turning it off discards the recorded window. Saved tapes remain available.
 
 Drag the timeline through up to 60 seconds of read-only history. Blue marks show events, gold marks show annotations and green bars show clips. **Left/Right** steps one tick, or one second with **Shift**. **Space** plays or pauses. Cycle replay speed from 0.25× to 2×. **Latest** returns to the live tick and leaves standalone paused.
 
@@ -212,7 +217,7 @@ Press **Tab** or choose **Director** to open the [shared inbox](../pkg/dev/src/b
 - **Fly** moves independently with **WASD**, **Q/E**, **Shift** to boost, right-drag or arrows to look, and the wheel to change speed. **Done** holds that view while you work. **Player view** restores the gameplay camera. **Pause game** keeps a local game paused after closing the panel.
 - **Add pin** highlights and picks a visible opaque or masked WebGPU surface. Shift-click to toggle several targets. For keyboard selection, use arrows and **Enter**, holding **Shift** for single-pixel steps. **Zone** accepts a click or a drag between surfaces. Choose a cylinder or box and edit its size in metres.
 - **Tools** can show saved pins, inspect an entity, hide the game HUD until you close Director, or teleport the local player to a selected surface in live standalone play. New annotations retain the inspected tick, camera and field of view. **View** restores the saved camera or approaches the first pin.
-- **Timeline** opens read-only local history. Step, scrub or play it at 0.25× to 2×. Choose **Clip start**, move to the other endpoint, then **Save clip** for a session bookmark or **Attach clip** for a draft. **Annotate** starts a note at the inspected tick. **Latest** returns to the live world. Replay requires this tab’s recording and the range to remain in history. A reload ends that recording.
+- Enable **Tools → Record history** before playing. **Timeline** opens read-only local history. Step, scrub or play it at 0.25× to 2×. Choose **Clip start**, move to the other endpoint, then **Save clip** for a session bookmark or **Attach clip** for a draft. **Annotate** starts a note at the inspected tick. **Latest** returns to the live world. Replay requires this tab’s recording and the range to remain in history. A reload ends that recording.
 - **F2** or **Tune** shows live standalone controls. A pin can select one component instance. **Revert all** restores mounted resource values and the original instance fields. Browser edits are temporary. Use the native Director for source commits, screenshot comparison and archived tape playback.
 
 **Undo** reverses the last saved change in the connected session. **Cancel** discards the draft. **Close** or **Esc** from the inbox returns to play. A pending build reload waits for draft text and attachments to be saved or cancelled.

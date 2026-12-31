@@ -7,6 +7,7 @@ pub linear struct DevSession {
     pub loader: mycelium.loader.LogicLoader, pub drawer: mycelium.director.TunerDrawer = mycelium.director.TunerDrawer {},
     pub preview: Option<mycelium.director.HistoryPreview> = .None, pub control: Option<mycelium.director.ControlClient> = .None,
     pub tools: mycelium.director.ToolDispatcher,
+    pub hitch_threshold_ms:f64 = 50.0, priv hitches:HitchMonitor = HitchMonitor {},
     priv header:mycelium.api.LogicModuleHeader,
     pub agent: mycelium.protocol.AgentStatus = mycelium.protocol.AgentStatus {}, pub shutdown: bool = false,
     priv delivery_error: Option<(str,str)> = .None,
@@ -41,7 +42,6 @@ pub fn DevSession.new(gpu: sgl.r3d.UploadContext,config: mycelium.client.Config,
     let session = mycelium.client.Session.with_simulation(gpu,inner,move sim) ?? fail error("client initialization failed")
     session.input.tab_releases_lock = true
     session.sim.world.enable_trace()
-    mycelium.director.record_history(mut session.sim)
     let actions = Vec.new<str>()
     config.actions.for_each { name,_ => actions.push(name.clone()) }
     let drawer = mycelium.director.TunerDrawer {}
@@ -63,6 +63,17 @@ pub fn DevSession.release(move s: DevSession) needs { sgl.gpu.Driver,sgl.audio.D
     mycelium.loader.LogicLoader.release(move loader)
     mycelium.director.gpu.DirectorHud.release(move hud)
     mycelium.client.Session.release(move session)
+}
+pub fn DevSession.set_history_recording(mut s:DevSession,enabled:bool) {
+    if enabled {
+        if !s.session.sim.is_recording_history() { mycelium.director.record_history(mut s.session.sim) }
+    } else {
+        s.leave_preview()
+        s.mark = .None
+        s.scrubbing = false
+        mycelium.director.stop_history(mut s.session.sim)
+    }
+    s.focus_dirty = true
 }
 pub fn DevSession.leave_preview(mut s: DevSession) {
     s.review = .None
@@ -129,7 +140,7 @@ pub fn DevSession.toggle(mut s: DevSession) {
 priv fn DevSession.widgets(mut s:DevSession,event:mycelium.director.gpu.Gesture,encoder:Option<u64> = .None)
     -> mycelium.director.Action needs { sgl.gpu.Driver } {
     let h = s.history()
-    if !h.archived { s.hud.record_markers(s.session.sim.world.trace,h.first) }
+    if h.recording && !h.archived { s.hud.record_markers(s.session.sim.world.trace,h.first) }
     s.hud.update(mut s.director,mut s.drawer,h,s.agent,s.session.sim.world.chunk_size(),event,encoder)
 }
 priv fn DevSession.key_action(mut s:DevSession,k:mycelium.schema.KeyToken,down:bool,repeat:bool)
@@ -180,8 +191,9 @@ priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycel
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
     -> mycelium.director.Action needs { std.sys.Fs,sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.director.Error } {
     if e is .Resize {..} { s.invalidate_hover() }
+    if e is .Occluded {occluded:true} { s.hitches.grace = RESUME_FRAMES }
     if e is .Focus {focused} {
-        if !focused { s.invalidate_hover(); s.discard_game_input() }
+        if !focused { s.hitches.grace = RESUME_FRAMES; s.invalidate_hover(); s.discard_game_input() }
         let _ = s.session.handle_event(e)
         if focused { return .Ignore }
         s.modifiers = 0
@@ -255,7 +267,8 @@ priv fn DevSession.event(mut s:DevSession,e:mycelium.client.Event,run:(u64,mycel
                     s.director.hover = .None
                     return action
                 }
-                if down && (y-mycelium.director.gpu.track_y(math.Vec2.new(s.session.size[0].to_f32(),s.session.size[1].to_f32()))).abs() <= 7.0 {
+                if down && (s.review.is_some() || s.session.sim.is_recording_history()) &&
+                    (y-mycelium.director.gpu.track_y(math.Vec2.new(s.session.size[0].to_f32(),s.session.size[1].to_f32()))).abs() <= 7.0 {
                     s.timeline(x,run,generate)?
                     s.scrubbing = true
                     return .Ignore
@@ -300,7 +313,10 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
     capture:(mycelium.director.CaptureFrame,mycelium.director.ViewRequest,mycelium.render.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     -> mycelium.client.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Fs,std.sys.Clock } fails { mycelium.director.Error } {
     if s.pending { fail error("unsettled frame") }
-    s.pool.expire(std.sys.Clock.now()/1000000000)
+    errdefer { s.hitches.grace = RESUME_FRAMES }
+    let now = std.sys.Clock.now()
+    let work = std.mem.replace(mut s.hitches.external,FrameSample {})
+    s.pool.expire(now/1000000000)
     s.events.clear()
     let old_pose = s.director.camera.pose
     let old_lens = s.director.camera.lens
@@ -308,7 +324,7 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
     let replica_changed = network && s.preview.is_none() && s.session.presentation.tick != old_tick
     let was_playing_back = s.playing_back
     let was_loading = s.session.is_loading()
-    if was_loading { s.invalidate_hover() }
+    if was_loading { s.hitches.grace = RESUME_FRAMES; s.invalidate_hover() }
     if s.playing_back && (try s.play_history(frame.dt_seconds,run,generate)) is .Err(e) {
         s.playing_back = false
         s.director.editor.error = e.message.clone()
@@ -328,11 +344,12 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
         if (try s.director.refresh_annotations(s.tools.root)) is .Err(e) { s.director.editor.error = e.message.clone() }
     }
     if old_pose != s.director.camera.pose { s.camera_changed = true }
-    if s.shutdown { return .Closed }
+    if s.shutdown { s.hitches.grace = RESUME_FRAMES; return .Closed }
     let hidden = s.session.status().occluded
     for e in s.events { if e is .Occluded {occluded} { hidden = occluded } }
     if hidden || frame.target.size[0] == 0 || frame.target.size[1] == 0 {
         s.session.apply_events(s.events,if s.director.mode == .Playing && !s.director.locked { pad } else { .None },frame.dt_seconds)
+        s.hitches.grace = RESUME_FRAMES
         return .SkippedOccluded
     }
     let f = frame.clone()
@@ -349,7 +366,7 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
     f.elapsed_seconds = s.material_seconds()
     let start = s.outgoing.len()
     let outcome = encode(mut s.session,mut s.loader,mut s.outgoing,mut s.director,mut s.preview,mut s.history_frame,
-        s.events,pad,chunks,f,frame.dt_seconds,network,mut s.interactive,run,generate)?
+        s.events,pad,chunks,f,frame.dt_seconds,network,mut s.interactive,mut work,run,generate)?
     if outcome == .LoadingGate || outcome == .Rendered {
         s.report_chunks()
         s.report_shaders()
@@ -369,6 +386,11 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client.E
         }
         s.hud.present(frame.encoder,frame.target)
     }
+    let status = s.session.status()
+    work.tick = status.tick
+    work.frame = status.render.frame
+    work.upload_bytes = status.render.upload_bytes
+    s.observe_frame(frame.dt_seconds*1000.0,now,outcome,status,work)
     outcome
 }
 /// Only a failure without a native trap needs a generic rollback notification.
@@ -456,9 +478,9 @@ priv fn advance_dev(mut session:mycelium.client.Session,mut loader:mycelium.load
 priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.LogicLoader,mut outgoing:Vec<mycelium.protocol.GameMessage>,mut d: mycelium.director.Director,
     mut preview: Option<mycelium.director.HistoryPreview>,mut history: mycelium.render.gpu.Presentation,
     events: [mycelium.client.Event],pad: Option<view sgl.input.Gamepad>,chunks: [mycelium.api.ChunkVisualMesh],
-    frame: mycelium.client.Frame,dt:f64,network:bool,mut interactive: bool,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
+    frame: mycelium.client.Frame,dt:f64,network:bool,mut interactive: bool,mut work:FrameSample,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
-    -> mycelium.client.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.director.Error } {
+    -> mycelium.client.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Clock } fails { mycelium.director.Error } {
     interactive = d.mode != .Playing && !session.is_loading()
     if !interactive {
         let active_pad: Option<view sgl.input.Gamepad> = if d.mode == .Playing && !d.locked { pad } else { .None }
@@ -473,11 +495,17 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
     // presentation path as a load already in progress at frame start.
     if !interactive || (session.is_loading() && preview.is_none()) {
         if !network {
+            let start = std.sys.Clock.now()
+            let tick = session.sim.world.tick()
             let step_dt = if session.is_loading() { 0.0 } else { frame.dt_seconds }
             let failure = if interactive { "director load tick failed" } else { "client tick failed" }
             if !advance_dev(mut session,mut loader,mut outgoing,mut d,step_dt,run,generate,failure)? { return .SkippedOccluded }
+            work.sim_ms += std.sys.Clock.now().saturating_sub(start).to_f64()/1e6
+            work.sim_ticks += session.sim.world.tick().saturating_sub(tick)
         }
+        let start = std.sys.Clock.now()
         let outcome = try present_game(mut session,loader,chunks,frame,generate)
+        work.render_ms = std.sys.Clock.now().saturating_sub(start).to_f64()/1e6
         if !interactive { d.camera = session.presentation.primary.clone(); d.camera.lens.camera_cut = false }
         if outcome is .Ok(value) { return value }
         fail error(if interactive { "director load failed" } else { "client frame failed" })
