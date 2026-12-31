@@ -49,6 +49,12 @@ fn web_adapter(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, name: str
     read_text("$dir/web.mjs")?
 }
 
+fn engine_capture_cursor(root: str) -> bool needs { std.sys.Fs } {
+    let text = read_text("$root/engine.ron") ?? return false
+    let cfg = mycelium.schema.EngineConfig.from_ron_str(text) ?? return false
+    cfg.input.capture_cursor_on_start
+}
+
 pub fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: str, packs: Vec<str>, env: Option<Vec<str>>, overlay: WebDevOverlay = WebDevOverlay {})
     -> str needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let out = web_adapter(root,locked,"sgl.net",env)?
@@ -56,8 +62,10 @@ pub fn web_module(root: str, locked: std.BTreeMap<str,mycelium.ron.Node>, wasm: 
         out.push("\n")
         out.push(web_adapter(root,locked,adapter,env)?)
     }
+    let capture_cursor = if engine_capture_cursor(root) { "true" } else { "false" }
     out.push("\nconst wasmURL = ${std.json.encode(wasm)};\n")
     out.push("const shaderPacks = ${std.json.encode(packs)};\n")
+    out.push("const captureCursor = $capture_cursor;\n")
     out.push(overlay.preamble_js)
     out.push(WEB_START)
     let controls = overlay.controls_expr
@@ -448,6 +456,11 @@ async function start(openControls) {
   listen(globalThis,"focus",() => { focused = true; focus(); });
   listen(document,"visibilitychange",() => document.hidden ? releaseInputs() : focus());
   listen(document,"pointerlockchange",focus);
+  function pointerLockMode() {
+    if (control?.active) return 0;
+    if (game?.mycelium_wants_pointer_lock) return game.mycelium_wants_pointer_lock();
+    return captureCursor ? 1 : 0;
+  }
   const px = e => (e.offsetX || 0) * canvas.width / (canvas.clientWidth || canvas.width);
   const py = e => (e.offsetY || 0) * canvas.height / (canvas.clientHeight || canvas.height);
   listen(canvas,"pointermove",e => game.mycelium_pointer(px(e),py(e),e.movementX,e.movementY));
@@ -455,9 +468,15 @@ async function start(openControls) {
   listen(canvas,"pointerdown",e => {
     if (document.hidden || suspended) return;
     wakeAudio();
-    canvas.setPointerCapture?.(e.pointerId);
-    dragPointer = e.pointerId;
-    focus();
+    if (e.button === 0 && pointerLockMode() > 0 && document.pointerLockElement !== canvas && typeof canvas.requestPointerLock === "function") {
+      Promise.resolve(canvas.requestPointerLock()).catch(() => {});
+      return;
+    }
+    if (document.pointerLockElement !== canvas) {
+      canvas.setPointerCapture?.(e.pointerId);
+      dragPointer = e.pointerId;
+      focus();
+    }
     edge(buttons[e.button],true,px(e),py(e));
   });
   function releasePointer(e) {
@@ -507,6 +526,9 @@ async function start(openControls) {
       }
       control?.beforeFrame();
       const compilation = render(last === undefined ? 0 : now-last,now);
+      if (document.pointerLockElement === canvas && pointerLockMode() !== 1) {
+        document.exitPointerLock?.();
+      }
       control?.afterFrame(!!compilation);
       if (device) control?.reportScene();
       // Standalone excludes compilation time. Online prediction and polling keep ticking.
