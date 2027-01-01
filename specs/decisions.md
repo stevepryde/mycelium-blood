@@ -116,3 +116,6 @@ Durable architectural decisions for Mycelium Engine for Blood (ported from [myce
 
 - **D-60** Plan hidden and translucent draws, HUD glyphs and declared effects inside the loading gate. Count uploads, decodes and pipeline compiles after the gate. Animate mist and steam by translating coordinates in a repeating volume.
   *Why* First use during play can otherwise trigger image decoding and pipeline creation. Translating a periodic field preserves motion without regenerating or uploading 32³ texels per phase update.
+
+- **D-61** Keep assets, input and audio in `mycelium.media` and the [custom session](custom-renderer.md) in `mycelium.client_custom`. Keep their public render and client namespaces. Pass a borrowed ECS view to an inline callback and settle after host submission.
+  *Why* A game can own its GPU passes without importing either retained renderer or copying gameplay columns. Blood callbacks preserve driver effects and return typed errors through the read lease.

@@ -149,7 +149,7 @@ pub fn AssetSource.source_key(a:AssetSource,id:mycelium.schema.AssetId) -> mycel
     }
     id
 }
-fn AssetSource.stem_revision(a:AssetSource,stem:mycelium.schema.AssetId) -> u64 {
+pub fn AssetSource.stem_revision(a:AssetSource,stem:mycelium.schema.AssetId) -> u64 {
     if a.stems.get_view(stem) is .Some(set) { return set.revision }
     0
 }
@@ -175,3 +175,50 @@ pub fn AssetSource.asset_path(a:AssetSource,id:mycelium.schema.AssetId) -> Optio
     a.paths.get_view(key)
 }
 pub fn AssetSource.new() -> AssetSource { AssetSource {} }
+
+pub fn display_scale(scale: f32) -> f32 {
+    if scale.is_finite() { std.num.clamp(scale, 1.0, 8.0) } else { 1.0 }
+}
+
+@derive(Eq)
+pub struct KitDiscovery {
+    pub direct_only: Option<mycelium.schema.AssetId> = .None,
+    pub track_stem: bool = false,
+    pub stem: mycelium.schema.AssetId = mycelium.schema.AssetId.NONE,
+    pub stem_revision: u64 = 0,
+    pub maps: [mycelium.schema.AssetId; 4] = [mycelium.schema.AssetId.NONE; 4],
+}
+
+pub fn AssetSource.discover_kit(a: AssetSource, raw_key: mycelium.schema.AssetId) -> Option<KitDiscovery> {
+    let key = a.source_key(raw_key)
+    let stem = key
+    if a.revisions.contains(key) {
+        let image = a.images.get_view(key)?
+        stem = image.stem
+        if a.stem_revision(stem) == 0 {
+            return .Some(KitDiscovery { direct_only: .Some(key), track_stem: true, stem })
+        }
+    }
+    let set = a.stems.get_view(stem)?
+    if set.revision == 0 { return .None }
+    .Some(KitDiscovery { stem, track_stem: true, stem_revision: set.revision, maps: set.maps })
+}
+
+/// Verify the entire archive before replacing any live assets.
+pub fn mount_bundle_assets(mut assets: mycelium.render.AssetSource, bytes: [u8]) -> u64 fails { mycelium.schema.BundleError } {
+    let reader = mycelium.schema.BundleReader.from_bytes(bytes)?
+    reader.verify_hashes()?
+    let seen = std.BTreeSet.new<u64>()
+    for entry in reader.entries() {
+        let id = mycelium.schema.AssetId.from_path(entry.path)
+        if id == mycelium.schema.AssetId.NONE { fail .InvalidPath }
+        if seen.contains(id.value) { fail .DuplicatePath }
+        seen.insert(id.value)
+    }
+    for entry in reader.entries() {
+        if entry.path.ends_with(".collision.json") || entry.path.ends_with(".collision.bin") { continue }
+        let data = bytes[entry.offset..entry.offset + entry.len]
+        assets.put_path(entry.path,std.slice.to_vec(data))
+    }
+    reader.entries().len()
+}

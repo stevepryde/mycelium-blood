@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client
+
+/// One reusable offscreen attachment and one independently sized staging buffer.
+/// The host owns submission, mapping and synchronization before reuse.
+pub linear struct CustomReadback {
+    priv target_device: u64 = 0,
+    priv target: CustomTarget = CustomTarget { format:.Rgba8Unorm },
+    priv staging_device: u64 = 0,
+    priv buffer: u64 = 0,
+    priv staging_capacity: u64 = 0,
+    priv copy_size: [u32;2] = [0,0],
+    priv copy_bytes: u64 = 0,
+    priv copy_format: sgl.gpu.TextureFormat = .Rgba8Unorm,
+}
+
+pub fn CustomReadback.new() -> CustomReadback { CustomReadback {} }
+
+priv fn release_target(target: CustomTarget) needs { sgl.gpu.Driver } {
+    if target.view_id != 0 { sgl.gpu.Driver.release(sgl.gpu.VIEW,target.view_id) }
+    if target.texture != 0 { sgl.gpu.Driver.release(sgl.gpu.TEXTURE,target.texture) }
+}
+
+pub fn CustomReadback.release(move r: CustomReadback) needs { sgl.gpu.Driver } {
+    let CustomReadback { target, buffer, .. } = move r
+    release_target(target)
+    if buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,buffer) }
+}
+
+// Bound pitch to u32 before multiplying by height so the entire copy fits u64.
+priv fn row_pitch(size: [u32;2]) -> Option<u64> {
+    let row = size[0].to_u64()*4
+    if row == 0 || size[1] == 0 || row > 0xffffff00 { return .None }
+    .Some(((row+255)/256)*256)
+}
+
+priv fn device_pitch(device: u64, size: [u32;2]) -> Option<u64> needs { sgl.gpu.Driver } {
+    let pitch = row_pitch(size)?
+    if device == 0 || std.num.max(size[0],size[1]).to_u64() > sgl.gpu.Driver.limit(device,0) ||
+        pitch*size[1].to_u64() > sgl.gpu.Driver.limit(device,1) { return .None }
+    .Some(pitch)
+}
+
+pub fn CustomReadback.ensure_target(mut r: CustomReadback, device: u64, size: [u32;2])
+    -> Option<CustomTarget> needs { sgl.gpu.Driver } {
+    let _ = device_pitch(device,size)?
+    if r.target_device == device && r.target.size == size && r.target.texture != 0 && r.target.view_id != 0 {
+        return .Some(r.target)
+    }
+    let format = sgl.gpu.TextureFormat.Rgba8Unorm
+    let texture = sgl.gpu.Driver.texture(device,size[0],size[1],1,format.code(),1,
+        sgl.gpu.TEX_RENDER_ATTACHMENT | sgl.gpu.TEX_COPY_SRC | sgl.gpu.TEX_SAMPLED)
+    if texture == 0 { return .None }
+    let view_id = sgl.gpu.Driver.view(texture,0,1)
+    if view_id == 0 {
+        sgl.gpu.Driver.release(sgl.gpu.TEXTURE,texture)
+        return .None
+    }
+    release_target(r.target)
+    r.target_device = device
+    r.target = CustomTarget { texture, view_id, size, format }
+    .Some(r.target)
+}
+
+pub fn CustomReadback.encode_copy(mut r: CustomReadback, device: u64, encoder: u64,
+    target: CustomTarget) -> bool needs { sgl.gpu.Driver } {
+    if encoder == 0 || target.texture == 0 ||
+        !(target.format is .Rgba8Unorm | .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb) { return false }
+    let pitch = device_pitch(device,target.size) ?? return false
+    let h = target.size[1]
+    let needed = pitch*h.to_u64()
+    if r.staging_device != device || needed > r.staging_capacity {
+        let buffer = sgl.gpu.Driver.buffer(device,needed,9) // MAP_READ | COPY_DST
+        if buffer == 0 { return false }
+        if r.buffer != 0 { sgl.gpu.Driver.release(sgl.gpu.BUFFER,r.buffer) }
+        r.buffer = buffer
+        r.staging_device = device
+        r.staging_capacity = needed
+    }
+    sgl.gpu.Driver.copy_texture_to_buffer(encoder,target.texture,0,0,0,0,target.size[0],h,r.buffer,0,pitch.to_u32(),h)
+    r.copy_size = target.size
+    r.copy_bytes = needed
+    r.copy_format = target.format
+    true
+}
+
+pub fn CustomReadback.staging_buffer(r: CustomReadback) -> u64 { r.buffer }
+pub fn CustomReadback.staging_bytes(r: CustomReadback) -> u64 { r.copy_bytes }
+
+pub fn CustomReadback.unpack_rgba(r: CustomReadback, padded: [u8], size: [u32;2], mut rgba: [u8]) -> bool {
+    let pitch = row_pitch(size) ?? return false
+    let row = size[0].to_u64()*4
+    let h = size[1].to_u64()
+    if (r.copy_bytes > 0 && size != r.copy_size) || rgba.len() < row*h || padded.len() < pitch*(h-1)+row {
+        return false
+    }
+    let bgra = r.copy_format is .Bgra8Unorm | .Bgra8UnormSrgb
+    for y in 0..h {
+        let src = y*pitch
+        let dst = y*row
+        if bgra {
+            for x in 0..size[0].to_u64() {
+                let i = src+x*4
+                let j = dst+x*4
+                rgba[j] = padded[i+2]
+                rgba[j+1] = padded[i+1]
+                rgba[j+2] = padded[i]
+                rgba[j+3] = padded[i+3]
+            }
+        } else {
+            let _ = std.slice.copy_bytes(mut rgba[dst..dst+row],padded[src..src+row])
+        }
+    }
+    true
+}

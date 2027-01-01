@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client
+
+@derive(Copy)
+pub enum Event {
+    Key { token: mycelium.schema.KeyToken, down: bool, repeat: bool }
+    Text { codepoint: u32 }
+    PointerMove { x: f32, y: f32, dx: f32, dy: f32 }
+    MouseButton { button: u8, down: bool, x: f32, y: f32 }
+    Scroll { dx: f32, dy: f32 }
+    Resize { width: u32, height: u32, scale_factor: f32 = 1.0 }
+    Focus { focused: bool }
+    Occluded { occluded: bool }
+    PointerLockChanged { locked: bool }
+    CloseRequested
+}
+
+@derive(Copy, Eq)
+pub enum FrameOutcome { Rendered, LoadingGate, SkippedOccluded, Closed }
+
+/// Physical macOS virtual key codes, independent of the active keyboard layout.
+pub fn macos_key_token(code: u32) -> Option<mycelium.schema.KeyToken> {
+    match code {
+        0 => .Some(.KeyA), 1 => .Some(.KeyS), 2 => .Some(.KeyD), 3 => .Some(.KeyF),
+        4 => .Some(.KeyH), 5 => .Some(.KeyG), 6 => .Some(.KeyZ), 7 => .Some(.KeyX),
+        8 => .Some(.KeyC), 9 => .Some(.KeyV), 11 => .Some(.KeyB), 12 => .Some(.KeyQ),
+        13 => .Some(.KeyW), 14 => .Some(.KeyE), 15 => .Some(.KeyR), 16 => .Some(.KeyY),
+        17 => .Some(.KeyT), 18 => .Some(.Digit1), 19 => .Some(.Digit2), 20 => .Some(.Digit3),
+        21 => .Some(.Digit4), 22 => .Some(.Digit6), 23 => .Some(.Digit5), 24 => .Some(.Equal),
+        25 => .Some(.Digit9), 26 => .Some(.Digit7), 27 => .Some(.Minus), 28 => .Some(.Digit8),
+        29 => .Some(.Digit0), 30 => .Some(.BracketRight), 31 => .Some(.KeyO), 32 => .Some(.KeyU),
+        33 => .Some(.BracketLeft), 34 => .Some(.KeyI), 35 => .Some(.KeyP), 36 | 76 => .Some(.Enter),
+        37 => .Some(.KeyL), 38 => .Some(.KeyJ), 39 => .Some(.Quote), 40 => .Some(.KeyK),
+        41 => .Some(.Semicolon), 42 => .Some(.Backslash), 43 => .Some(.Comma), 44 => .Some(.Slash),
+        45 => .Some(.KeyN), 46 => .Some(.KeyM), 47 => .Some(.Period), 48 => .Some(.Tab),
+        49 => .Some(.Space), 50 => .Some(.Backquote), 51 => .Some(.Backspace), 53 => .Some(.Escape),
+        54 => .Some(.SuperRight), 55 => .Some(.SuperLeft), 56 => .Some(.ShiftLeft), 58 => .Some(.AltLeft),
+        59 => .Some(.ControlLeft), 60 => .Some(.ShiftRight), 61 => .Some(.AltRight), 62 => .Some(.ControlRight),
+        96 => .Some(.F5), 97 => .Some(.F6), 98 => .Some(.F7), 99 => .Some(.F3),
+        100 => .Some(.F8), 101 => .Some(.F9), 103 => .Some(.F11), 109 => .Some(.F10),
+        111 => .Some(.F12), 115 => .Some(.Home), 116 => .Some(.PageUp), 117 => .Some(.Delete),
+        118 => .Some(.F4), 119 => .Some(.End), 120 => .Some(.F2), 121 => .Some(.PageDown),
+        122 => .Some(.F1), 123 => .Some(.ArrowLeft), 124 => .Some(.ArrowRight),
+        125 => .Some(.ArrowDown), 126 => .Some(.ArrowUp), _ => .None,
+    }
+}
+
+pub struct MediaState {
+    pub player_id:u32, pub headless:bool, pub setup_tick:bool,
+    pub pointer:mycelium.schema.PresentationInput = mycelium.schema.PresentationInput {},
+    pub focused:bool = true, pub occluded:bool = false, pub closed:bool = false,
+    pub paused:bool = false, pub alpha:f32 = 1.0,
+    pub reset_clock:sgl.core.FixedClock, pub fraction_ns:f64 = 0.0,
+}
+fn mouse_token(button: u8) -> Option<mycelium.schema.MouseButtonToken> {
+    match button {
+        0 => .Some(.Left), 1 => .Some(.Right), 2 => .Some(.Middle),
+        3 => .Some(.Back), 4 => .Some(.Forward), _ => .None,
+    }
+}
+
+pub fn handle_event(mut state:MediaState,mut sim:mycelium.sim.Simulation,mut input:mycelium.render.InputBridge,mut size:[u32;2],mut scale_factor:f32,network_player:Option<u32>,
+    event: Event, bind_world: bool = true) -> (bool,bool) {
+    match event {
+        .Key { token, down, repeat } => {
+            if repeat { return (false,false) }
+            return (input.button(.Key(token), down),false)
+        }
+        .PointerMove { x, y, dx, dy } => {
+            if !state.focused { return (false,false) }
+            state.pointer.cursor_position = math.Vec2.new(x, y)
+            input.motion(dx, dy)
+            return (input.locked,false)
+        }
+        .MouseButton { button, down, x, y } => {
+            if !state.focused { return (false,false) }
+            state.pointer.cursor_position = math.Vec2.new(x, y)
+            let .Some(token) = mouse_token(button) else { return (false,false) }
+            if down && button == 0 && !input.locked && !state.paused && !state.headless {
+                input.capture(true)
+                return (true,false)
+            }
+            return (input.button(.MouseButton { token }, down),false)
+        }
+        .Scroll { .. } | .Text { .. } => return (false,false)
+        .Resize { width, height, scale_factor:scale } => {
+            if width == 0 || height == 0 { return (false,false) }
+            size = [width, height]
+            scale_factor = mycelium.render.display_scale(scale)
+            return (true,true)
+        }
+        .Focus { focused } => {
+            state.focused = focused
+            input.focus(focused)
+            if !focused {
+                // A suspended window may receive no more frames or fixed ticks.
+                input.consume_tick()
+                if bind_world {
+                    if sim.world.role() != .Client { input.apply(mut sim.world, state.player_id) }
+                    else if network_player is .Some(player) { input.apply(mut sim.world, player) }
+                }
+            }
+        }
+        .Occluded { occluded } => { state.occluded = occluded }
+        .PointerLockChanged { locked } => input.capture(locked)
+        .CloseRequested => { state.closed = true }
+    }
+    (true,false)
+}
+pub fn safe_dt(dt: f64) -> f64 {
+    if !dt.is_finite() || dt <= 0.0 { 0.0 } else { std.num.min(dt, 1.0) }
+}
+
+pub fn apply_events(mut state:MediaState,mut sim:mycelium.sim.Simulation,mut input:mycelium.render.InputBridge,mut size:[u32;2],mut scale_factor:f32,network_player:Option<u32>,
+    events: [Event],
+    pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) -> bool {
+    let dt = safe_dt(dt_seconds).to_f32()
+    let resized = false
+    input.begin_frame()
+    for event in events {
+        if handle_event(mut state,mut sim,mut input,mut size,mut scale_factor,network_player,event,bind_world).1 { resized = true }
+        if state.closed { return resized }
+    }
+    input.gamepad(pad, dt)
+    if !bind_world { return resized }
+    // Network prediction binds the server-assigned player when it ticks.
+    if sim.world.role() != .Client { input.apply(mut sim.world, state.player_id) }
+    state.pointer.viewport_size = math.Vec2.new(size[0].to_f32(), size[1].to_f32())
+    state.pointer.frame_time_ms = dt * 1000.0
+    sim.world.set_presentation_input(state.pointer)
+    resized
+}
+pub fn gameplay_paused(world: mycelium.ecs.World) -> bool {
+    let paused = false
+    world.read_view({ v =>
+        mycelium.api.GameplayPause.ROWS.each(v, { id, pause =>
+            if !id.is_local() && pause.active { paused = true }
+        })
+    })
+    paused
+}

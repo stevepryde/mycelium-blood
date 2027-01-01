@@ -30,6 +30,88 @@ pub fn ReadView.read_raw(v: ReadView, entity: mycelium.schema.EntityId, id: myce
     v.state.read(v.pools.slots, frozen_slots(v.frozen), v.pools.pages, frozen_pages(v.frozen), entity, id, mut row)
 }
 
+pub fn ReadView.tick(v: ReadView) -> u64 { v.state.tick }
+pub fn ReadView.tick_hz(v: ReadView) -> u32 { v.state.tick_hz }
+pub fn ReadView.role(v: ReadView) -> mycelium.api.SimRole { v.state.role }
+pub fn ReadView.chunk_size(v: ReadView) -> f32 { v.state.chunk_size }
+
+pub fn ReadView.component_row(v: ReadView, entity: mycelium.schema.EntityId,
+    id: mycelium.schema.ComponentId) -> Option<[u8]> from { v } {
+    let h = v.header(entity)?
+    v.state.storage.read(v.pools.pages, frozen_pages(v.frozen), h.location, id)
+}
+
+pub fn ReadView.tuner_override(v: ReadView, slug: str) -> Option<[u8]> from { v } {
+    let hash = mycelium.schema.fnv1a_64(slug)
+    let source = pool_get(v.pools.tuners, frozen_tuners(v.frozen), v.state.tuners)
+    for t in source.rows {
+        if t.schema.slug_hash != hash { continue }
+        if !t.dirty && std.bytes.eq(t.live, t.schema.default_bytes) { return .None }
+        return .Some(t.live.view_of())
+    }
+    .None
+}
+
+pub fn ReadView.visit_sounds_since(v: ReadView, cursor: u64,
+    visit: mycelium.api.PlaySoundEvent -> ()) -> u64 {
+    v.pools.sounds.entries[v.state.sounds].data.read_since(cursor, visit)
+}
+
+// Read leases support the same typed columns as systems but cannot mutate the world.
+impl mycelium.api.WorldView for ReadView {
+    fn is_alive(w: ReadView, entity: mycelium.schema.EntityId) -> bool { w.state.directory.lookup(w.pools.slots, frozen_slots(w.frozen), entity).is_some() }
+    fn entity_flags(w: ReadView, entity: mycelium.schema.EntityId) -> Option<mycelium.schema.EntityFlags> {
+        let h = w.header(entity)?
+        .Some(h.flags)
+    }
+    fn component_id(w: ReadView, slug: str) -> Option<mycelium.schema.ComponentId> { generation_schema(w.pools.generations, frozen_schemas(w.frozen), w.state.generation).registry.resolve_id(slug) }
+    fn component_id_hashed(w: ReadView, slug: str, hash: u64) -> Option<mycelium.schema.ComponentId> {
+        generation_schema(w.pools.generations, frozen_schemas(w.frozen), w.state.generation).registry.resolve_hashed(slug, hash)
+    }
+    fn read_component(w: ReadView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, mut row: [u8]) -> bool {
+        let .Some(data) = w.component_row(entity, id) else { return false }
+        if data.len() != row.len() { return false }
+        let _ = std.slice.copy_bytes(mut row, data)
+        true
+    }
+    fn with_component(w: ReadView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, visit: [u8] -> ()) -> bool {
+        let .Some(data) = w.component_row(entity, id) else { return false }
+        visit(data)
+        true
+    }
+    fn write_component(mut w: ReadView, entity: mycelium.schema.EntityId, id: mycelium.schema.ComponentId, row: [u8]) -> bool { false }
+    fn read_pages(w: ReadView, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], [u8]) -> ()) {
+        w.read_dirty_pages(id, ChangeCursor {}, visit)
+    }
+    fn write_pages(mut w: ReadView, id: mycelium.schema.ComponentId, visit: ([mycelium.schema.EntityId], mut [u8]) -> ()) {}
+    fn read_events(w: ReadView, slug_hash: u64, visit: [u8] -> ()) {
+        pool_get(w.pools.events, frozen_events(w.frozen), w.state.events).read_raw(slug_hash, { data => visit(data) })
+    }
+    fn read_intents(w: ReadView, slug_hash: u64, visit: (u32, [u8]) -> ()) {
+        pool_get(w.pools.intents, frozen_intents(w.frozen), w.state.intents).read(slug_hash, { player, data => visit(player, data) })
+    }
+    fn read_tuner(w: ReadView, slug_hash: u64, mut row: [u8]) -> bool {
+        let .Some(data) = pool_get(w.pools.tuners, frozen_tuners(w.frozen), w.state.tuners).read(slug_hash) else { return false }
+        if data.len() != row.len() { return false }
+        let _ = std.slice.copy_bytes(mut row, data)
+        true
+    }
+    fn resolve_symbol(w: ReadView, id: mycelium.schema.SymbolId) -> Option<view str> { w.pools.arenas.entries[w.state.arena].data.resolve_symbol(id) }
+    fn read_blob(w: ReadView, id: mycelium.schema.BlobId) -> Option<[u8]> { w.pools.arenas.entries[w.state.arena].data.read_blob(w.pools.blobs, frozen_blobs(w.frozen), id) }
+    fn players(w: ReadView) -> [u32] { w.pools.inputs.entries[w.state.inputs].data.ids.view_of() }
+    fn player_avatar(w: ReadView, player: u32) -> Option<mycelium.schema.EntityId> {
+        let input = w.pools.inputs.entries[w.state.inputs].data
+        let .Ok(i) = try input.ids.index_of(player) else { return .None }
+        let id = input.frames[i].avatar ?? return .None
+        if w.is_alive(id) { .Some(id) } else { .None }
+    }
+    fn player_aim(w: ReadView, player: u32) -> mycelium.api.PlayerAim { w.pools.inputs.entries[w.state.inputs].data.aim(player) }
+    fn action_held(w: ReadView, player: u32, action: u64) -> bool { w.pools.inputs.entries[w.state.inputs].data.action(player, action).held }
+    fn action_value(w: ReadView, player: u32, action: u64) -> f32 { w.pools.inputs.entries[w.state.inputs].data.action(player, action).value }
+    fn presentation_input(w: ReadView) -> mycelium.schema.PresentationInput { w.pools.inputs.entries[w.state.inputs].data.presentation }
+    fn random_u64(mut w: ReadView) -> u64 { 0 }
+}
+
 /// Valid only during dispatch. The writable columns and RNG move into this
 /// adapter for the call, along with the host-owned lookup tables.
 pub struct SystemView {

@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.ecs
+
+test "read view resolves typed rows and tuner overrides on frozen pages without granting writes or RNG" {
+    let w = World.new(41,60,.Standalone)
+    defer w.release()
+    let id = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let pause = w.resolve_id("gameplay_pause").get()?
+    assert w.insert_raw(id,pause,[1u8])
+    w.read_view({ v => assert v.tuner_override("audio_settings_tuner").is_none() })
+    w.visit({ _,mut q => mycelium.api.AudioSettings.TUNER.write(mut q,.{master_volume:0.25}) })
+
+    let fork = w.fork_isolated()
+    defer fork.release()
+    assert w.insert_raw(id,pause,[0u8])
+    w.revert_tuner(mycelium.schema.fnv1a_64("audio_settings_tuner"))
+    let before = fork.state_digest()
+    fork.read_view({ v =>
+        assert mycelium.api.GameplayPause.ROWS.get(v,id) is .Some(p) && p.active
+        let found = false
+        mycelium.api.GameplayPause.ROWS.each(v,{ entity,p =>
+            if entity == id && p.active { found = true }
+        })
+        assert found
+        assert mycelium.api.AudioSettings.TUNER.get(v) is .Some(settings) && settings.master_volume == 0.25
+        let .Some(row) = v.tuner_override("audio_settings_tuner") else { assert false; return }
+        assert mycelium.api.AudioSettings.read_bytes(row).master_volume == 0.25
+        let read = v
+        assert !read.write_component(id,pause,[0u8])
+        read.write_pages(pause,{ _,mut _rows => assert false })
+        assert read.random_u64() == 0
+    })
+    assert fork.state_digest() == before
+    w.read_view({ v =>
+        assert mycelium.api.GameplayPause.ROWS.get(v,id) is .Some(p) && !p.active
+        assert v.tuner_override("audio_settings_tuner").is_none()
+    })
+}
+
+test "read view sound cursor separates the frozen fork from later live events" {
+    let w = World.new(42,60,.Standalone)
+    defer w.release()
+    w.visit({ _,mut q => mycelium.api.PlaySoundEvent {clip:.{value:3}}.emit(mut q) })
+    let fork = w.fork_isolated()
+    defer fork.release()
+    w.visit({ _,mut q => mycelium.api.PlaySoundEvent {clip:.{value:4}}.emit(mut q) })
+    let clips = Vec.new<u64>()
+    let cursor = fork.read_view({ v => v.visit_sounds_since(0,{ cue => clips.push(cue.clip.value) }) })
+    assert clips.len() == 1 && clips[0] == 3
+    fork.read_view({ v => let _ = v.visit_sounds_since(cursor,{ _ => assert false }) })
+    w.read_view({ v => let _ = v.visit_sounds_since(cursor,{ cue => clips.push(cue.clip.value) }) })
+    assert clips.len() == 2 && clips[1] == 4
+}

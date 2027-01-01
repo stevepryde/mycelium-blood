@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render
+
+/// Zero-steady-state-allocation extractor reading AudioSettings, Camera3d listener,
+/// enabled AudioEmitter3d rows, audio PreloadAsset3d rows, and fresh PlaySoundEvent
+/// cues directly from `mycelium.ecs.ReadView` without `Presentation`.
+pub struct AudioWorldExtractor {
+    pub listener: Listener3d = Listener3d {},
+    pub has_listener: bool = false,
+    pub settings: Option<mycelium.api.AudioSettings> = .None,
+    pub preloads: Vec<mycelium.api.PreloadAsset3d> = [],
+    pub emitters: Vec<Emitter> = [],
+    pub sounds: Vec<mycelium.api.PlaySoundEvent> = [],
+    priv last_sound_tick: Option<u64> = .None,
+    priv sound_cursor: u64 = 0,
+    priv network_sound_cursor: u64 = 0,
+}
+
+pub fn AudioWorldExtractor.new() -> AudioWorldExtractor { AudioWorldExtractor {} }
+pub fn AudioWorldExtractor.reset_network(mut e: AudioWorldExtractor) { e.network_sound_cursor = 0 }
+
+pub fn AudioWorldExtractor.extract(mut e: AudioWorldExtractor,
+    world: mycelium.ecs.ReadView, hierarchy: mycelium.world.HierarchyTransformCache,
+    listener_override: Option<mycelium.api.WorldTransform3d> = .None) {
+    e.emitters.clear()
+    e.preloads.clear()
+    e.sounds.clear()
+    e.settings = .None
+    e.has_listener = listener_override.is_some()
+    e.listener = Listener3d { pose: listener_override ?? mycelium.api.WorldTransform3d {} }
+    if !e.has_listener {
+        let priority = std.i32.MIN
+        mycelium.api.Camera3d.ROWS.each(world, { id, lens =>
+            let flags = world.entity_flags(id) ?? return
+            let visible = mycelium.schema.EntityFlags.DEFAULT_ACTOR.value
+            if !lens.active || flags.value & visible != visible || (e.has_listener && priority >= lens.priority) { return }
+            let p = hierarchy.pose(id) ?? return
+            e.listener.pose = mycelium.api.WorldTransform3d { chunk:p.chunk,
+                local:mycelium.api.Transform3d { position:p.position.local, rotation:p.rotation, scale:p.scale } }
+            e.has_listener = true
+            priority = lens.priority
+        })
+    }
+    let first = std.u64.MAX
+    mycelium.api.AudioSettings.ROWS.each(world, { id, value =>
+        let flags = world.entity_flags(id) ?? return
+        if id.raw() < first && flags.value & mycelium.schema.EntityFlags.ENABLED.value != 0 {
+            first = id.raw()
+            e.settings = .Some(value)
+        }
+    })
+    if e.settings.is_none() && world.tuner_override("audio_settings_tuner") is .Some(row) &&
+        row.len() == mycelium.api.AudioSettings.ROW_SIZE {
+        e.settings = .Some(mycelium.api.AudioSettings.read_bytes(row))
+    }
+    mycelium.api.PreloadAsset3d.ROWS.each(world, { _, value =>
+        if value.kind == mycelium.api.PreloadAssetKind3d.Audio.tag() && !value.asset.is_none() {
+            e.preloads.push(value)
+        }
+    })
+    mycelium.api.AudioEmitter3d.ROWS.each(world, { id, sound =>
+        let flags = world.entity_flags(id) ?? return
+        if flags.value & mycelium.schema.EntityFlags.ENABLED.value == 0 { return }
+        let position = hierarchy.world_pos(id) ?? mycelium.api.WorldPos3d {}
+        e.emitters.push(Emitter { id, position, sound })
+    })
+    let tick = world.tick()
+    if world.role() == .Client {
+        e.network_sound_cursor = world.visit_sounds_since(e.network_sound_cursor,{ event => e.sounds.push(event) })
+    } else if e.last_sound_tick != .Some(tick) {
+        let rewind = e.last_sound_tick is .Some(last) && tick < last
+        e.sound_cursor = world.visit_sounds_since(e.sound_cursor,{ event => if !rewind { e.sounds.push(event) } })
+        e.last_sound_tick = .Some(tick)
+    }
+}
+
+pub fn AudioWorldExtractor.sync_bridge(e: AudioWorldExtractor, mut audio: AudioBridge,
+    assets: AssetSource, chunk_size: f32, preload_budget: u64, dt_seconds: f64) -> AudioPreloads {
+    audio.apply_settings(e.settings)
+    let before = audio.decode_count()
+    let result = audio.preload_scene(assets,e.preloads,preload_budget,e.emitters.len())
+    let dt = if dt_seconds.is_finite() && dt_seconds > 0.0 { std.num.min(dt_seconds, 1.0).to_f32() } else { 0.0 }
+    audio.sync(assets,e.listener,chunk_size,e.emitters,e.sounds,dt)
+    result.decodes = audio.decode_count()-before
+    result
+}

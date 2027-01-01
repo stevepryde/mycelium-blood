@@ -213,5 +213,5 @@ Use `myce dev --web --no-open` to serve the browser build and print its URL. `my
 | --- | --- |
 | `myce export native` | Release `client.main` executable named from the title with adjacent bundle, shader runtime libraries and notices. |
 | `myce export macos-app` | App with executable in `Contents/MacOS/` with the Slang library in `Contents/Frameworks/` and resources in `Contents/Resources/`. Uses `assets/icon.icns` if present. Ad hoc signed on macOS. |
-| `myce export web` | `client_web` Wasm, `index.html`, `mycelium-web.mjs`, four `*.shaders.gz` packs and `_headers`. Serve the whole directory. Send shader packs as binary files without `Content-Encoding: gzip`. The [browser adapter](../pkg/build/src/export_web.blood) tries WebGPU and falls back to Canvas 2D during initialization. |
+| `myce export web` | `client_web` Wasm, `index.html`, `mycelium-web.mjs`, nine `*.shaders.gz` packs and `_headers`. Serve the whole directory. Send shader packs as binary files without `Content-Encoding: gzip`. The [browser adapter](../pkg/build/src/export_web.blood) tries WebGPU and falls back to Canvas 2D during initialization. |
 | `myce export server` | `server.main` as `<slug>-server`. Headless simulation with collision data instead of presentation assets. Use `--port 8801` for the default client endpoint. |

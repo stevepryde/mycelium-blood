@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.render
+
+test "audio extraction chooses the highest active camera, honors an override and filters preloads" {
+    let w = mycelium.ecs.World.new(1,60,.Standalone)
+    defer w.release()
+    let hierarchy = mycelium.world.HierarchyTransformCache.new()
+    let e = AudioWorldExtractor.new()
+    let clip = mycelium.schema.AssetId {value:9}
+    w.visit({ mut v,mut q =>
+        for priority in [2i32,5,3,8] {
+            let id = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            let pose = mycelium.api.WorldTransform3d {local:.{position:math.Vec3.new(priority.to_f32(),0.0,0.0)}}
+            mycelium.api.WorldTransform3d.ROWS.insert(v,mut q,id,pose)
+            mycelium.api.Camera3d.ROWS.insert(v,mut q,id,.{priority,active:priority != 8})
+        }
+        for preload in [mycelium.api.PreloadAsset3d.model(clip),mycelium.api.PreloadAsset3d.audio(clip),
+            mycelium.api.PreloadAsset3d.audio(mycelium.schema.AssetId.NONE)] {
+            let id = q.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+            mycelium.api.PreloadAsset3d.ROWS.insert(v,mut q,id,preload)
+        }
+    })
+    hierarchy.update(mut w,32.0)
+    w.read_view({ v => e.extract(v,hierarchy) })
+    assert e.has_listener && e.listener.pose.local.position.x == 5.0
+    assert e.preloads.len() == 1 && e.preloads[0] == mycelium.api.PreloadAsset3d.audio(clip)
+    let override_pose = mycelium.api.WorldTransform3d {chunk:mycelium.schema.ChunkCoord.new(6,0,0)}
+    w.read_view({ v => e.extract(v,hierarchy,.Some(override_pose)) })
+    assert e.has_listener && e.listener.pose == override_pose
+}
+
+test "audio settings use the lowest enabled entity before the live tuner" {
+    let w = mycelium.ecs.World.new(2,60,.Standalone)
+    defer w.release()
+    let hierarchy = mycelium.world.HierarchyTransformCache.new()
+    let e = AudioWorldExtractor.new()
+    w.read_view({ v => e.extract(v,hierarchy) })
+    assert e.settings.is_none()
+    let first = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    let second = w.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+    w.visit({ mut v,mut q =>
+        mycelium.api.AudioSettings.TUNER.write(mut q,.{master_volume:0.25})
+        mycelium.api.AudioSettings.ROWS.insert(v,mut q,second,.{master_volume:0.5})
+        mycelium.api.AudioSettings.ROWS.insert(v,mut q,first,.{master_volume:0.75})
+    })
+    w.read_view({ v => e.extract(v,hierarchy) })
+    assert e.settings.get()?.master_volume == 0.75
+    assert w.set_flags(first,mycelium.schema.EntityFlags.NONE)
+    w.read_view({ v => e.extract(v,hierarchy) })
+    assert e.settings.get()?.master_volume == 0.5
+    assert w.despawn(second)
+    w.read_view({ v => e.extract(v,hierarchy) })
+    assert e.settings.get()?.master_volume == 0.25
+}
+
+test "standalone sound extraction consumes each tick once and skips unread cues on rewind" {
+    let w = mycelium.ecs.World.new(3,60,.Standalone)
+    defer w.release()
+    let hierarchy = mycelium.world.HierarchyTransformCache.new()
+    let e = AudioWorldExtractor.new()
+    w.visit({ _,mut q => mycelium.api.PlaySoundEvent {clip:.{value:1}}.emit(mut q) })
+    let past = w.fork()
+    defer past.release()
+    w.step_with({ _,_,_,_,_ => })
+    w.read_view({ v => e.extract(v,hierarchy) })
+    assert e.sounds.len() == 1 && e.sounds[0].clip.value == 1
+    w.visit({ _,mut q => mycelium.api.PlaySoundEvent {clip:.{value:2}}.emit(mut q) })
+    w.read_view({ v => e.extract(v,hierarchy) })
+    assert e.sounds.is_empty()
+    w.step_with({ _,_,_,_,_ => })
+    w.read_view({ v => e.extract(v,hierarchy) })
+    assert e.sounds.len() == 1 && e.sounds[0].clip.value == 2
+    // This earlier branch has a cue beyond the live cursor. Suppress it and
+    // advance the cursor so it cannot leak into the next forward tick.
+    past.visit({ _,mut q =>
+        mycelium.api.PlaySoundEvent {clip:.{value:3}}.emit(mut q)
+        mycelium.api.PlaySoundEvent {clip:.{value:4}}.emit(mut q)
+    })
+    past.read_view({ v => e.extract(v,hierarchy) })
+    assert e.sounds.is_empty()
+    past.step_with({ _,_,_,_,_ => })
+    past.visit({ _,mut q => mycelium.api.PlaySoundEvent {clip:.{value:5}}.emit(mut q) })
+    past.read_view({ v => e.extract(v,hierarchy) })
+    assert e.sounds.len() == 1 && e.sounds[0].clip.value == 5
+}
+
+test "network sound extraction follows arrivals within a tick and restarts on reconnect" {
+    let w = mycelium.ecs.World.new(4,60,.Client)
+    defer w.release()
+    let hierarchy = mycelium.world.HierarchyTransformCache.new()
+    let e = AudioWorldExtractor.new()
+    let row = Vec.zeroed_u8(mycelium.api.PlaySoundEvent.ROW_SIZE)
+    for value in [7u64,8] {
+        mycelium.api.PlaySoundEvent {clip:.{value},replicated:true}.write_bytes(mut row)
+        assert w.ingest_sounds(row)
+        w.read_view({ v => e.extract(v,hierarchy) })
+        assert e.sounds.len() == 1 && e.sounds[0].clip.value == value
+        w.read_view({ v => e.extract(v,hierarchy) })
+        assert e.sounds.is_empty()
+    }
+    let next = mycelium.ecs.World.new(5,60,.Client)
+    defer next.release()
+    mycelium.api.PlaySoundEvent {clip:.{value:9},replicated:true}.write_bytes(mut row)
+    assert next.ingest_sounds(row)
+    e.reset_network()
+    next.read_view({ v => e.extract(v,hierarchy) })
+    assert e.sounds.len() == 1 && e.sounds[0].clip.value == 9
+}

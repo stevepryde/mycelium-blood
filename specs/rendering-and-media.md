@@ -2,6 +2,8 @@
 
 `mycelium.render` bridges the authoritative world to `sgl.r3d`, `sgl.r2d`, `sgl.audio` and `sgl.input` (`sgl-blood`), managing floating-origin streaming, shared `AssetSource` resolution, single-view rendering, deferred window picking and worker-isolated capture, and spatial/offline audio. `mycelium.director` uses `sgl.capture` for deterministic MP4 video capture (`D-15`, `D-20`, `D-21`, `D-24`, `D-31`, `D-56`).
 
+Games that own the render passes use [Custom renderer](custom-renderer.md) (`D-61`). The host submits the encoder and settles the frame. The game reads live ECS columns while the session supplies input, interpolated poses and audio.
+
 ## `sgl.r3d` & `sgl.r2d` Presentation Bridge
 
 - **REN-1 — Host-Owned GPU Device & Linear Lifecycle.** `mycelium.render` never opens windows or creates devices internally. The executable facade (`mycelium.host` / `mycelium.host_dev` via `sgl.host` on macOS or the browser WebGPU bridge on `wasm32`, or `sgl.gpu_mock` in headless unit tests) owns `sgl.gpu.Driver`, device, queue, surface, and command encoders. Configure surfaces and 8-bit capture targets as non-sRGB (`Bgra8Unorm` / `Rgba8Unorm`) so `sgl.r3d` sRGB transfer and dithering apply without banding. Honor `View.output_encodes_srgb()` when compositing `sgl.r2d`. Release all GPU owners explicitly (`Type.release(move owner)` / `errdefer`) before releasing the device, and strictly follow `sgl.r3d` frame settlement (`finish_frame` after submission, `discard_frame` on rollback).

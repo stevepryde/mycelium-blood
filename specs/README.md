@@ -12,10 +12,11 @@ Every boundary has one owning contract below. Keep requirement and decision iden
 | Pure-Blood RON, schema reflection, CoW ECS, dylib hot-reload, rollback, rewind, forks, and causal trace | [ECS and Hot Reload](ecs-and-hot-reload.md) | `RON-1`..`RON-4`, `ECS-1`..`ECS-12`, `HOT-1`..`HOT-5` |
 | Chunked large-world coordinates, `ProcGen ⊕ Stamps`, prefabs, partitioned `sgl.physics`, and tiled NavMesh | [World and Procedural Generation](world-and-procgen.md) | `WORLD-1`..`WORLD-5`, `PG-1`..`PG-4`, `PHYS-1`..`PHYS-5`, `NAV-1`..`NAV-3` |
 | `sgl.r3d`/`sgl.r2d` bridge, floating origin, isolated worker capture, GPU readback rings, offline PCM audio, and MP4 capture | [Rendering and Media](rendering-and-media.md) | `REN-1`..`REN-13`, `CAP-1`..`CAP-6` |
+| Game-owned rendering and frame settlement | [Custom renderer](custom-renderer.md) | `CREN-1`..`CREN-6` |
 | Out-of-process `mycelium.dev` MCP host, Director Mode (`@pin`/`@zone`, rewind, `@tune`), `audit_region`, forks, and autonomous play | [Director and Agent Loop](director-and-agent.md) | `DEV-1`..`DEV-4`, `DIR-1`..`DIR-7`, `AGT-1`..`AGT-12` |
 | `standalone` / `server` / `client` roles, `sgl.core` prediction, and chunk-AOI quantized replication over `sgl.net` | [Multiplayer](multiplayer.md) | `NET-1`..`NET-10` |
 | Game workspace layout, `myce` CLI, automated asset daemon, `game.bundle`, licence notices, and release exports | [Projects and Export](projects-and-export.md) | `PROJ-1`..`PROJ-8` |
-| Durable architectural decisions and rationale | [Decisions](decisions.md) | `D-1`..`D-58` |
+| Durable architectural decisions and rationale | [Decisions](decisions.md) | `D-1`..`D-61` |
 
 ---
 

@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client
+
+fn test_input(dt:f64) -> CustomPresentInput {
+    CustomPresentInput {encoder:0,target:CustomTarget {},dt_seconds:dt,elapsed_seconds:0.0}
+}
+fn no_system(_i:u64,_f:mycelium.api.SystemFrame,_ctx:mycelium.sim.SystemContext,
+    mut _w:mycelium.ecs.SystemView,mut _q:mycelium.ecs.CommandBuffer) {}
+
+test "settle enforces one recording, propagates renderer errors and consumes a cut only on submission" {
+    provide { sgl.audio.Driver } {
+        let s = CustomSession.new(.{},.{seed:1,headless:true})?
+        defer s.release()
+        let p = test_input(1.0/60.0)
+        let rejected:Result<FrameOutcome,u32> = s.encode_frame([],.None,p,no_system,{ f =>
+            assert f.camera_cut
+            .Err(42)
+        })?
+        assert rejected is .Err(42) && !s.status().pending_settlement
+        assert !s.settle_frame(false,{ _ => assert false })
+        let render = s.present_frame(p,mycelium.sim.no_generator,{ f =>
+            assert f.camera_cut
+            Result<(),u32>.Ok(())
+        })?
+        assert render is .Ok(.Rendered)
+        let digest = s.sim.world.state_digest()
+        let preview = s.sim.fork()
+        defer preview.release()
+        assert (try s.advance_frame(0.1,no_system)) is .Err(.InvalidState)
+        assert (try s.advance_frame_with(0.1,no_system,mycelium.sim.no_generator)) is .Err(.InvalidState)
+        assert (try s.present_preview(mut preview,p,mycelium.sim.no_generator,{ _ => Result<(),u32>.Ok(()) })) is .Err(.InvalidState)
+        assert (try s.present_frame(p,mycelium.sim.no_generator,{ _ => Result<(),u32>.Ok(()) })) is .Err(.InvalidState)
+        assert (try s.encode_frame([.CloseRequested],.None,p,no_system,{ _ => Result<(),u32>.Ok(()) })) is .Err(.InvalidState)
+        assert (try s.encode_frame_with([.CloseRequested],.None,p,no_system,mycelium.sim.no_generator,
+            { _ => Result<(),u32>.Ok(()) })) is .Err(.InvalidState)
+        assert s.sim.world.state_digest() == digest && !s.status().closed
+        let callbacks = 0u32
+        assert s.settle_frame(false,{ ok => assert !ok; callbacks += 1 })
+        assert callbacks == 1 && s.status().frame == 0
+        for i in 0..2 {
+            let result = s.encode_frame([],.None,p,no_system,{ f =>
+                assert f.camera_cut == (i == 0)
+                Result<(),u32>.Ok(())
+            })?
+            assert result is .Ok(.Rendered)
+            assert s.settle_frame(true,{ ok => assert ok; callbacks += 1 })
+            assert !s.settle_frame(true,{ _ => assert false })
+        }
+        assert s.status().frame == 2 && callbacks == 3
+        for submit in [false,true] {
+            let history = s.present_preview(mut preview,p,mycelium.sim.no_generator,{ f =>
+                assert f.history_preview && f.camera_cut && f.interp_alpha == 1.0 && f.tick == 1
+                Result<(),u32>.Ok(())
+            })?
+            assert history is .Ok(.Rendered)
+            assert s.settle_frame(submit,{ ok => assert ok == submit })
+            for i in 0..2 {
+                let live = s.encode_frame([],.None,p,no_system,{ f =>
+                    assert !f.history_preview && f.camera_cut == (submit && i == 0)
+                    Result<(),u32>.Ok(())
+                })?
+                assert live is .Ok(.Rendered)
+                assert s.settle_frame(true,{ _ => })
+            }
+        }
+    }
+}
+
+fn animate(_i:u64,f:mycelium.api.SystemFrame,_ctx:mycelium.sim.SystemContext,
+    mut w:mycelium.ecs.SystemView,mut q:mycelium.ecs.CommandBuffer) {
+    mycelium.api.WorldTransform3d.ROWS.each(w,{ id,_ =>
+        let pose = mycelium.api.WorldTransform3d {local:.{position:math.Vec3.new(29.0+f.tick.to_f32(),0.0,0.0)}}
+        pose.normalize(f.chunk_size)
+        mycelium.api.WorldTransform3d.ROWS.insert(w,mut q,id,pose)
+    })
+}
+
+test "settle catch-up uses the last two ticks across a chunk boundary and snaps static and recycled rows" {
+    provide { sgl.audio.Driver } {
+        let s = CustomSession.new(.{},.{seed:2,headless:true})?
+        defer s.release()
+        let _ = s.sim.apply_module_manifest(.{systems:[mycelium.api.SystemDescriptor {slug:"animate"}]})?
+        let id = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let fixed = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_STATIC)
+        let row = [0u8;52]
+        mycelium.api.WorldTransform3d {}.write_bytes(mut row)
+        let cid = s.sim.world.resolve_id("world_transform3d").get()?
+        assert s.sim.world.insert_raw(id,cid,row) && s.sim.world.insert_raw(fixed,cid,row)
+        for dt in [1.0f64,2.25,0.5] {
+            let result = s.encode_frame([],.None,test_input(dt/60.0),animate,{ f =>
+                if !f.camera_cut {
+                    let .Some(p) = f.interpolated_pose(id) else { return .Err(1u32) }
+                    let .Some(q) = f.interpolated_pose(fixed) else { return .Err(2u32) }
+                    let expected = if dt > 1.0 {31.25f32} else {31.75f32}
+                    assert p.chunk.x == 0 && (p.local.position.x-expected).abs() < 0.00001
+                    assert (f.relative_position(p,mycelium.schema.ChunkCoord.ZERO).x-expected).abs() < 0.00001
+                    assert f.relative_position(q,mycelium.schema.ChunkCoord.ZERO).x == 32.0
+                    let .Some(live) = mycelium.api.WorldTransform3d.ROWS.get(f.world,id) else { return .Err(3u32) }
+                    assert live.chunk.x == 1 && live.local.position.x == 0.0
+                    let start = f.poses.sample(f.hierarchy,f.world,id,-0.25,false)
+                    assert start is .Some(prev) && prev.chunk.x == 0 && prev.local.position.x == 31.0
+                    assert f.poses.sample(f.hierarchy,f.world,id,std.f32.NAN,false) == .Some(live)
+                }
+                .Ok(())
+            })?
+            assert result is .Ok(.Rendered)
+            assert s.settle_frame(true,{ _ => })
+        }
+        assert s.sim.world.despawn(id)
+        let replacement = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        assert s.sim.world.insert_raw(replacement,cid,row)
+        s.advance_frame(1.0/60.0,animate)?
+        let (a,b) = s.poses.tick_bounds(replacement).get()?
+        assert a == b && s.poses.tick_bounds(id).is_none()
+    }
+}
+
+fn moving_audio_frame(mut s:CustomSession, camera:mycelium.schema.EntityId, emitter:mycelium.schema.EntityId)
+    fails { CustomError } {
+    let r = s.encode_frame([],.None,test_input(1.0/60.0),{ i,frame,ctx,mut w,mut q =>
+        animate(i,frame,ctx,mut w,mut q)
+        mycelium.api.PlaySoundEvent {clip:.{value:7}}.emit(mut q)
+    },{ f =>
+        for id in [camera,emitter] {
+            let .Some(pose) = f.interpolated_pose(id) else { return .Err(1u32) }
+            if !f.camera_cut {
+                let x = f.relative_position(pose,mycelium.schema.ChunkCoord.ZERO).x
+                assert (x-(28.0+f.tick.to_f32()+f.interp_alpha)).abs() < 0.00001
+            }
+        }
+        .Ok(())
+    })?
+    assert r is .Ok(.Rendered)
+    assert s.settle_frame(true,{ _ => })
+    let pcm = [0.0f32;1600]
+    s.mix_offline(mut pcm)
+    assert pcm[0] != 0.0 && pcm[1599] != 0.0
+}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+fn measured_frames(mut s:CustomSession, camera:mycelium.schema.EntityId, emitter:mycelium.schema.EntityId)
+    fails { CustomError } {
+    for _ in 0..20 { moving_audio_frame(mut s,camera,emitter)? }
+}
+test "session encodes settles and mixes twenty warmed frames without allocations" {
+    provide { sgl.audio.Driver } {
+        let s = CustomSession.new(.{},.{seed:3,headless:true})?
+        defer s.release()
+        let _ = s.sim.apply_module_manifest(.{systems:[mycelium.api.SystemDescriptor {slug:"animate_audio"}]})?
+        let camera = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let emitter = s.sim.world.spawn(mycelium.schema.EntityFlags.DEFAULT_ACTOR)
+        let clip = mycelium.schema.AssetId {value:7}
+        s.audio.load_pcm(clip,[0.25f32;64],.Mono,48000)?
+        s.sim.world.visit({ mut w,mut q =>
+            for id in [camera,emitter] {
+                mycelium.api.WorldTransform3d.ROWS.insert(w,mut q,id,.{})
+            }
+            mycelium.api.Camera3d.ROWS.insert(w,mut q,camera,.{})
+            mycelium.api.AudioEmitter3d.ROWS.insert(w,mut q,emitter,.{clip})
+            mycelium.api.PreloadAsset3d.ROWS.insert(w,mut q,emitter,mycelium.api.PreloadAsset3d.audio(clip))
+        })
+        // Warm the bounded sound ring as well as the renderer and mixer.
+        for _ in 0..mycelium.ecs.SOUND_EVENT_RING_CAP { moving_audio_frame(mut s,camera,emitter)? }
+        assert s.playback.has_listener && s.playback.emitters.len() == 1 && s.playback.preloads.len() == 1
+        let before = std.perf.heap_allocs()
+        measured_frames(mut s,camera,emitter)?
+        assert before == std.perf.heap_allocs() && s.status().frame == mycelium.ecs.SOUND_EVENT_RING_CAP+20
+        assert s.playback.sounds.len() == 1
+    }
+}
+
+// The workspace graph ends at Git/Blood edges. Follow their actual locked
+// production dependencies with pkg info, keeping test_deps out of the walk.
+test "custom session and media production dependency closure excludes stock rendering" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("blood")
+        cmd.args = ["pkg","graph","--json"]
+        let graph = std.json.Value.parse(std.sys.Process.run(cmd)?.stdout)?
+        let .List {items} = graph.get("members")? else { assert false; return }
+        let pending:Vec<str> = ["mycelium.client_custom","mycelium.media"]
+        let seen = std.Set.new<str>()
+        while pending.try_pop() is .Some(name) {
+            if !seen.insert(name.clone()) { continue }
+            assert !(name is "sgl.r3d" | "sgl.r2d" | "sgl.r3d.asset" | "sgl.post_fx" | "mycelium.render" | "mycelium.client")
+            let local = false
+            for item in items.view_of() {
+                if item.get("name")?.as_str().get()? != name { continue }
+                local = true
+                let .List {items:deps} = item.get("deps")? else { assert false; return }
+                for dep in deps.view_of() { pending.push(dep.get("name")?.as_str().get()?) }
+                break
+            }
+            if !local {
+                cmd.args = ["pkg","info",name.clone(),"--json"]
+                let info = std.json.Value.parse(std.sys.Process.run(cmd)?.stdout)?
+                let .List {items:deps} = info.get("deps")? else { assert false; return }
+                for dep in deps.view_of() { pending.push(dep.as_str().get()?) }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+fn unpack_rows(r:CustomReadback, padded:[u8], mut rgba:[u8]) {
+    assert r.unpack_rgba(padded,[65,3],mut rgba)
+}
+
+test "readback records aligned copies and unpacks RGBA and BGRA without row padding" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(4096)
+        let r = CustomReadback.new()
+        errdefer r.release()
+        let target = r.ensure_target(1,[65,3]).get()?
+        assert r.encode_copy(1,2,target)
+        let copy = sgl.gpu_mock.CopyRegion {}
+        sgl.gpu_mock.Record.copy_region(0,mut copy)
+        assert copy.src == target.texture && copy.dst == r.staging_buffer()
+        assert copy.w == 65 && copy.h == 3 && copy.pitch == 512 && copy.rows == 3
+        assert r.staging_bytes() == 1536
+        let created = sgl.gpu_mock.Record.created()
+        for _ in 0..8 {
+            assert r.ensure_target(1,[65,3]) == .Some(target)
+            assert r.encode_copy(1,2,target)
+        }
+        assert sgl.gpu_mock.Record.created() == created
+        // Last row ends at the last pixel, with no trailing padding.
+        let padded = [255u8;1284]
+        padded[0] = 12
+        padded[512] = 21
+        padded[514] = 42
+        padded[1280] = 10
+        padded[1281] = 20
+        padded[1282] = 30
+        padded[1283] = 40
+        let rgba = [0u8;780]
+        assert !r.unpack_rgba(padded[..1283],[65,3],mut rgba)
+        assert !r.unpack_rgba(padded,[65,3],mut rgba[..779])
+        assert !r.unpack_rgba(padded,[64,3],mut rgba)
+        unpack_rows(r,padded,mut rgba)
+        assert rgba[0] == 12 && rgba[260] == 21 && rgba[262] == 42 && rgba[776] == 10 && rgba[779] == 40
+        let format = sgl.gpu.TextureFormat.Bgra8Unorm
+        let texture = sgl.gpu.Driver.texture(1,65,3,1,format.code(),1,sgl.gpu.TEX_COPY_SRC)
+        assert r.encode_copy(1,2,.{texture,format,size:[65,3]})
+        unpack_rows(r,padded,mut rgba)
+        assert rgba[2] == 12 && rgba[260] == 42 && rgba[262] == 21
+        assert rgba[776] == 30 && rgba[777] == 20 && rgba[778] == 10 && rgba[779] == 40
+        sgl.gpu.Driver.release(sgl.gpu.TEXTURE,texture)
+        r.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}
+
+test "readback keeps working resources on failed growth and respects device limits" {
+    provide { sgl.gpu.Driver, sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(2048)
+        let r = CustomReadback.new()
+        errdefer r.release()
+        assert r.ensure_target(1,[65,5]).is_none()
+        assert r.ensure_target(1,[0,1]).is_none()
+        sgl.gpu_mock.Record.limit(0,128)
+        assert r.ensure_target(1,[129,1]).is_none()
+        let old = r.ensure_target(1,[64,2]).get()?
+        assert r.encode_copy(1,2,old)
+        let small = r.staging_buffer()
+        for offset in [1u32,2] {
+            sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+offset)
+            assert r.ensure_target(1,[65,3]).is_none()
+            assert r.ensure_target(1,[64,2]) == .Some(old) && r.encode_copy(1,2,old)
+            assert sgl.gpu_mock.Record.created()-sgl.gpu_mock.Record.released() == 3
+        }
+        let larger = r.ensure_target(1,[65,3]).get()?
+        assert larger.texture != old.texture && larger.view_id != old.view_id
+        sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+1)
+        assert !r.encode_copy(1,2,larger)
+        assert r.staging_buffer() == small && r.staging_bytes() == 512
+        assert r.encode_copy(1,2,larger)
+        let grown = r.staging_buffer()
+        assert grown != small && r.staging_bytes() == 1536
+        let smaller = r.ensure_target(1,[1,1]).get()?
+        assert r.encode_copy(1,2,smaller) && r.staging_buffer() == grown && r.staging_bytes() == 256
+        let other = r.ensure_target(3,[1,1]).get()?
+        assert other.texture != smaller.texture && r.encode_copy(3,4,other) && r.staging_buffer() != grown
+        r.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

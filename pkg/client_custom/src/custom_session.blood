@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client
+
+pub linear struct CustomSession {
+    pub gpu: GpuContext,
+    pub sim: mycelium.sim.Simulation,
+    pub poses: PoseInterpolator = PoseInterpolator.new(),
+    pub assets: mycelium.render.AssetSource = mycelium.render.AssetSource.new(),
+    pub input: mycelium.render.InputBridge,
+    pub audio: mycelium.render.AudioBridge = mycelium.render.AudioBridge.offline(),
+    pub audio_preloads_per_frame: u64 = 24,
+    pub size: [u32; 2],
+    pub scale_factor: f32 = 1.0,
+    pub request_timing: bool = true,
+    pub network_player: Option<u32> = .None,
+    priv state: MediaState,
+    priv playback: mycelium.render.AudioWorldExtractor = mycelium.render.AudioWorldExtractor.new(),
+    priv preloads: mycelium.render.AudioPreloads = mycelium.render.AudioPreloads {},
+    priv director_paused: bool = false,
+    priv pending_settlement: bool = false,
+    priv in_flight_preview: bool = false,
+    priv resume_from_preview: bool = false,
+    priv cut_pending: bool = true,
+    priv frame: u64 = 0,
+    priv timed_frame: u64 = 0,
+    priv gpu_ms: Option<f64> = .None,
+    priv retry_seconds:f64,
+    priv audio_output: Option<sgl.audio.Output> = .None,
+    priv retry_in: f64 = 0.0, priv audio_drain_rem: f64 = 0.0, priv audio_scratch: [f32;1600] = [0.0;1600],
+}
+
+pub fn CustomSession.new(gpu: GpuContext, config: Config) -> CustomSession fails { CustomError } {
+    let _ = config.validate_clock() ?? fail .InvalidConfig
+    let sim = mycelium.sim.Simulation.with_header(config.seed,config.tick_hz,.Standalone,config.chunk_size,config.header)
+    CustomSession.with_simulation(gpu,config,move sim)?
+}
+pub fn CustomSession.with_simulation(gpu: GpuContext, config: Config, move sim: mycelium.sim.Simulation) -> CustomSession fails { CustomError } {
+    errdefer mycelium.sim.Simulation.release(move sim)
+    let clock = config.validate_clock() ?? fail .InvalidConfig
+    if sim.world.tick_hz() != config.tick_hz || sim.world.chunk_size() != config.chunk_size { fail .InvalidConfig }
+    sim.clock = clock
+    let input = mycelium.render.InputBridge.new(config.input,config.actions) catch { e => fail .Binding(e) }
+    let state = MediaState { reset_clock:clock, player_id:config.player_id, headless:config.headless, setup_tick:config.setup_tick }
+    CustomSession { gpu, sim:move sim, input:move input, state:move state, size:config.size,
+        scale_factor:mycelium.render.display_scale(config.scale_factor), retry_seconds:config.audio_retry_seconds }
+}
+pub fn CustomSession.release(move s: CustomSession) needs { sgl.audio.Driver } {
+    let CustomSession { sim, audio_output, .. } = move s
+    if move audio_output is .Some(out) { out.release() }
+    mycelium.sim.Simulation.release(move sim)
+}
+
+// SGL compares notifications with its last configured surface. A round trip
+// between polls can leave only the intermediate resize in the event stream.
+pub fn CustomSession.reconcile_surface(s:CustomSession,mut events:Vec<Event>,acquired:[u32;2],backing:f32) {
+    let resize = Event.Resize {width:acquired[0],height:acquired[1],scale_factor:backing}
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        if events[i] is .Resize {..} {
+            events[i] = resize
+            return
+        }
+    }
+    if s.size != acquired || s.scale_factor != mycelium.render.display_scale(backing) { events.push(resize) }
+}
+
+pub fn CustomSession.handle_event(mut s:CustomSession,event: Event, bind_world: bool = true) -> bool {
+    let (handled,resized) = handle_event(mut s.state,mut s.sim,mut s.input,mut s.size,mut s.scale_factor,s.network_player,event,bind_world)
+    if resized { s.request_timing = true }
+    handled
+}
+
+pub fn CustomSession.apply_events(mut s:CustomSession,events: [Event],
+    pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) {
+    if apply_events(mut s.state,mut s.sim,mut s.input,mut s.size,mut s.scale_factor,s.network_player,events,pad,dt_seconds,bind_world) { s.request_timing = true }
+}
+
+pub fn CustomSession.set_director_paused(mut s: CustomSession, paused: bool) {
+    if s.director_paused != paused { s.request_camera_cut() }
+    s.director_paused = paused
+    s.audio.set_paused(paused)
+}
+pub fn CustomSession.request_camera_cut(mut s: CustomSession) { s.cut_pending = true }
+
+pub fn CustomSession.advance_frame(mut s: CustomSession, dt_seconds: f64,
+    step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> ()) fails { CustomError } {
+    s.advance_frame_with(dt_seconds,step_fn,mycelium.sim.no_generator)?
+}
+pub fn CustomSession.advance_frame_with(mut s: CustomSession, dt_seconds: f64,
+    step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate: (u64, mycelium.api.ChunkGenCtx, u64, mut mycelium.api.ChunkGenOutput) -> bool) fails { CustomError } {
+    if s.pending_settlement { fail .InvalidState }
+    if s.state.closed || s.director_paused { return }
+    s.poses.capture_tick(mut s.sim)
+    let ns = safe_dt(dt_seconds)*s.sim.world.tick_hz().to_f64()*s.sim.clock.fixed_step().ns.to_f64()+s.state.fraction_ns
+    let rounded = (ns+0.5).to_u64()
+    s.state.fraction_ns = ns-rounded.to_f64()
+    s.sim.clock.begin_frame(std.time.nanos(rounded))
+    while s.sim.clock.step() {}
+    let steps = s.sim.clock.steps_this_frame
+    if s.state.setup_tick && steps == 0 && s.sim.world.tick() == 0 &&
+        s.sim.world.role() == .Standalone && !s.sim.world.manifest().systems.is_empty() { steps = 1 }
+    for i in 0..steps {
+        if i > 0 && i+1 == steps { s.poses.capture_tick(mut s.sim) }
+        if i == 0 { s.input.apply_taps(mut s.sim.world,s.state.player_id) }
+        s.sim.step_tick_with(step_fn,generate)
+        if s.sim.faulted { fail .SimulationFault }
+        if i == 0 {
+            s.input.consume_tick()
+            if steps > 1 { s.input.apply(mut s.sim.world,s.state.player_id) }
+        }
+    }
+    s.sim.clock.finish()
+    s.state.setup_tick = false
+    s.state.paused = gameplay_paused(s.sim.world)
+    s.state.alpha = if s.state.paused { 1.0 } else { s.sim.clock.alpha }
+    s.poses.capture_tick(mut s.sim)
+}
+
+pub fn CustomSession.encode_frame<E: std.Storable>(mut s: CustomSession,
+    events: [Event],
+    pad: Option<view sgl.input.Gamepad>,
+    present: CustomPresentInput,
+    step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    render_fn: CustomFrame -> Result<(), E>) -> Result<FrameOutcome, E>
+    fails { CustomError } {
+    s.encode_frame_with(events,pad,present,step_fn,mycelium.sim.no_generator,render_fn)?
+}
+pub fn CustomSession.encode_frame_with<E: std.Storable>(mut s: CustomSession,
+    events: [Event],
+    pad: Option<view sgl.input.Gamepad>,
+    present: CustomPresentInput,
+    step_fn: (u64, mycelium.api.SystemFrame, mycelium.sim.SystemContext,
+        mut mycelium.ecs.SystemView, mut mycelium.ecs.CommandBuffer) -> (),
+    generate: (u64, mycelium.api.ChunkGenCtx, u64, mut mycelium.api.ChunkGenOutput) -> bool,
+    render_fn: CustomFrame -> Result<(), E>) -> Result<FrameOutcome, E>
+    fails { CustomError } {
+    if s.pending_settlement { fail .InvalidState }
+    s.apply_events(events,pad,present.dt_seconds,!s.director_paused)
+    s.advance_frame_with(present.dt_seconds,step_fn,generate)?
+    s.present_frame(present,generate,render_fn)?
+}
+
+pub fn CustomSession.present_frame<E: std.Storable>(mut s: CustomSession,
+    present: CustomPresentInput,
+    generate: (u64, mycelium.api.ChunkGenCtx, u64, mut mycelium.api.ChunkGenOutput) -> bool,
+    render_fn: CustomFrame -> Result<(), E>) -> Result<FrameOutcome, E>
+    fails { CustomError } {
+    if s.pending_settlement { fail .InvalidState }
+    if s.state.closed { return .Ok(.Closed) }
+    let size = s.sim.world.chunk_size()
+    s.sim.hierarchy.update(mut s.sim.world,size)
+    let listener: Option<mycelium.api.WorldTransform3d> = if present.camera_override is .Some(camera) { .Some(camera.pose) } else { .None }
+    if !present.options.history_preview {
+        extract_audio(mut s.playback,s.sim,listener)
+        s.preloads = s.playback.sync_bridge(mut s.audio,s.assets,size,s.audio_preloads_per_frame,safe_dt(present.dt_seconds))
+    }
+    let anchor = present.stream_anchor ?? s.playback.listener.pose.chunk
+    if present.options.stream_chunks && !s.sim.stream_visuals(anchor,generate,mycelium.sim.VISUAL_JOBS_PER_FRAME) {
+        fail .ChunkStreamFailed
+    }
+    if s.state.occluded { return .Ok(.SkippedOccluded) }
+    s.poses.capture_tick(mut s.sim)
+    s.prepare_cut(present,present.options.history_preview)
+    let result = s.render(s.sim,present,present.options.history_preview,render_fn)
+    if result.is_ok() {
+        s.pending_settlement = true
+        s.in_flight_preview = present.options.history_preview
+    }
+    move result
+}
+pub fn CustomSession.present_preview<E: std.Storable>(mut s: CustomSession,
+    mut preview_sim: mycelium.sim.Simulation,
+    present: CustomPresentInput,
+    generate: (u64, mycelium.api.ChunkGenCtx, u64, mut mycelium.api.ChunkGenOutput) -> bool,
+    render_fn: CustomFrame -> Result<(), E>) -> Result<FrameOutcome, E>
+    fails { CustomError } {
+    if s.pending_settlement { fail .InvalidState }
+    if s.state.closed { return .Ok(.Closed) }
+    if s.state.occluded { return .Ok(.SkippedOccluded) }
+    let size = preview_sim.world.chunk_size()
+    preview_sim.hierarchy.update(mut preview_sim.world,size)
+    let anchor = present.stream_anchor ?? if present.camera_override is .Some(cam) { cam.pose.chunk } else { mycelium.schema.ChunkCoord.ZERO }
+    if present.options.stream_chunks && !preview_sim.stream_visuals(anchor,generate,mycelium.sim.VISUAL_JOBS_PER_FRAME) {
+        fail .ChunkStreamFailed
+    }
+    s.prepare_cut(present,true)
+    let result = s.render(preview_sim,present,true,render_fn)
+    if result.is_ok() {
+        s.pending_settlement = true
+        s.in_flight_preview = true
+    }
+    move result
+}
+
+priv fn extract_audio(mut playback: mycelium.render.AudioWorldExtractor, sim: mycelium.sim.Simulation,
+    listener: Option<mycelium.api.WorldTransform3d>) {
+    sim.world.read_view({ world => playback.extract(world,sim.hierarchy,listener) })
+}
+priv fn CustomSession.prepare_cut(mut s: CustomSession, present: CustomPresentInput, history: bool) {
+    if !history && s.resume_from_preview {
+        s.cut_pending = true
+        s.resume_from_preview = false
+    }
+    s.cut_pending = s.cut_pending || present.options.camera_cut ||
+        (present.camera_override is .Some(cam) && cam.camera_cut)
+    if s.cut_pending && !history {
+        s.poses.reset()
+        s.poses.capture_tick(mut s.sim)
+    }
+}
+priv fn CustomSession.render<E: std.Storable>(s: CustomSession, sim: mycelium.sim.Simulation,
+    present: CustomPresentInput, history: bool, render_fn: CustomFrame -> Result<(), E>) -> Result<FrameOutcome, E> {
+    let paused = s.state.paused || s.director_paused || history
+    let alpha = if paused || present.options.snap_interpolation { 1.0 } else { s.state.alpha }
+    let dt = safe_dt(present.dt_seconds)
+    let elapsed = if present.elapsed_seconds.is_finite() && present.elapsed_seconds >= 0.0 { present.elapsed_seconds } else { 0.0 }
+    let result = sim.world.read_view({ world =>
+        render_fn(CustomFrame { gpu_device:s.gpu.device, gpu_queue:s.gpu.queue, encoder:present.encoder,
+            target:present.target, scale_factor:s.scale_factor, world, hierarchy:sim.hierarchy,
+            poses:s.poses, assets:s.assets, tick:world.tick(), chunk_size:world.chunk_size(),
+            interp_alpha:alpha, dt_seconds:dt, frame_time_ms:(dt*1000.0).to_f32(), elapsed_seconds:elapsed,
+            paused, history_preview:history, camera_cut:s.cut_pending || history, camera_override:present.camera_override.clone(),
+            timestamp_query_set:present.timestamp_query_set, timestamp_capacity:present.timestamp_capacity })
+    })
+    if move result is .Err(e) { return .Err(move e) }
+    .Ok(.Rendered)
+}
+pub fn CustomSession.settle_frame(mut s: CustomSession, submitted: bool, settle_fn: bool -> ()) -> bool {
+    if !s.pending_settlement { return false }
+    let was_preview = s.in_flight_preview
+    s.in_flight_preview = false
+    settle_fn(submitted)
+    s.pending_settlement = false
+    if submitted {
+        s.frame += 1
+        if was_preview {
+            s.resume_from_preview = true
+        } else {
+            s.cut_pending = false
+            s.resume_from_preview = false
+        }
+    }
+    true
+}
+pub fn CustomSession.record_gpu_timing(mut s: CustomSession, frame: u64, gpu_ms: f64) {
+    if frame >= s.timed_frame && gpu_ms.is_finite() && gpu_ms >= 0.0 {
+        s.timed_frame = frame
+        s.gpu_ms = .Some(gpu_ms)
+    }
+}
+pub fn CustomSession.status(s: CustomSession) -> CustomStatus {
+    CustomStatus { tick:s.sim.world.tick(), frame:s.frame, alpha:if s.director_paused { 1.0 } else { s.state.alpha },
+        paused:s.state.paused, director_paused:s.director_paused, focused:s.state.focused, occluded:s.state.occluded,
+        closed:s.state.closed, pending_settlement:s.pending_settlement, pointer_locked:s.input.locked,
+        audio_connected:s.audio_output.is_some(), audio_preloads:s.preloads, timed_frame:s.timed_frame, gpu_ms:s.gpu_ms }
+}
+
+fn custom_audio_dt(dt: f64) -> f64 {
+    if !dt.is_finite() || dt <= 0.0 { 0.0 } else { std.num.min(dt, 60.0) }
+}
+
+fn CustomSession.drain_audio(mut s: CustomSession, dt: f64) {
+    let total = s.audio_drain_rem + dt * 48000.0
+    let whole = (total + 0.000000001).floor()
+    let frames = whole.to_u64()
+    s.audio_drain_rem = std.num.max(0.0, total - whole)
+    let samples = frames * 2
+    while samples > 0 {
+        let n = std.num.min(samples, s.audio_scratch.len())
+        s.audio.mix(mut s.audio_scratch[..n])
+        samples -= n
+    }
+}
+
+/// Offline PCM belongs exclusively to mix_offline. Skip missed live cues
+/// before a reconnect, including the interval that expires the retry timer.
+pub fn CustomSession.pump_audio(mut s: CustomSession, dt_seconds: f64) needs { sgl.audio.Driver } {
+    if s.state.headless { return }
+    let dt = custom_audio_dt(dt_seconds)
+    let retrying = s.retry_in > 0.0
+    if retrying {
+        s.drain_audio(dt)
+        s.retry_in -= dt
+        if s.retry_in > 0.0 { return }
+    }
+    let output: Option<sgl.audio.Output> = if s.audio_output.take() is .Some(device) {
+        .Some(move device)
+    } else { mycelium.render.AudioBridge.open_output() }
+    let old = std.mem.replace(mut s.audio_output, s.audio.pump(move output))
+    if move old is .Some(device) { device.release() }
+    if s.audio_output.is_none() {
+        if !retrying { s.drain_audio(dt) }
+        s.retry_in = s.retry_seconds
+    } else {
+        s.audio_drain_rem = 0.0
+    }
+}
+
+pub fn CustomSession.mix_offline(mut s: CustomSession, mut stereo: [f32]) { s.audio.mix(mut stereo) }

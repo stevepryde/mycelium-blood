@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace mycelium.client
+
+priv struct PosePair {
+    entity: mycelium.schema.PodEntityId = mycelium.schema.PodEntityId.NONE,
+    tick: u64 = 0,
+    prev: mycelium.api.WorldTransform3d = mycelium.api.WorldTransform3d {},
+    curr: mycelium.api.WorldTransform3d = mycelium.api.WorldTransform3d {},
+}
+pub struct PoseInterpolator {
+    priv pairs: Vec<PosePair> = [],
+    priv captured: Option<u64> = .None,
+}
+pub fn PoseInterpolator.new() -> PoseInterpolator { PoseInterpolator {} }
+pub fn PoseInterpolator.reset(mut p: PoseInterpolator) {
+    p.pairs.clear()
+    p.captured = .None
+}
+priv fn pose_index(id: mycelium.schema.EntityId) -> u64 {
+    id.table_slot().to_u64()*2 + if id.is_local() { 1 } else { 0 }
+}
+priv fn resolved_pose(h: mycelium.world.HierarchyTransformCache, id: mycelium.schema.EntityId) -> Option<mycelium.api.WorldTransform3d> {
+    let v = h.pose(id)?
+    .Some(mycelium.api.WorldTransform3d { chunk:v.position.chunk,
+        local:mycelium.api.Transform3d { position:v.position.local, rotation:v.rotation, scale:v.scale } })
+}
+pub fn PoseInterpolator.capture_tick(mut p: PoseInterpolator, mut sim: mycelium.sim.Simulation) {
+    let tick = sim.world.tick()
+    if p.captured == .Some(tick) { return }
+    let size = sim.world.chunk_size()
+    sim.hierarchy.update(mut sim.world,size)
+    let h = sim.hierarchy
+    sim.world.read_view({ world =>
+        for slug in ["world_transform3d","transform3d"] {
+            let .Some(cid) = world.component_id(slug) else { continue }
+            world.read_pages(cid,{ ids,_ =>
+                for id in ids {
+                    let .Some(value) = resolved_pose(h,id) else { continue }
+                    let index = pose_index(id)
+                    if index >= p.pairs.len() {
+                        p.pairs.reserve(index+1-p.pairs.len())
+                        while index >= p.pairs.len() { p.pairs.push(PosePair {}) }
+                    }
+                    let flags = world.entity_flags(id) ?? mycelium.schema.EntityFlags.NONE
+                    let pair = p.pairs[index]
+                    if pair.entity.get() == .Some(id) && pair.tick == tick { continue }
+                    let consecutive = pair.entity.get() == .Some(id) && tick > pair.tick && tick-pair.tick == 1
+                    let prev = if consecutive && flags.value & mycelium.schema.EntityFlags.STATIC.value == 0 { pair.curr } else { value }
+                    p.pairs[index] = PosePair { entity:mycelium.schema.PodEntityId.some(id), tick, prev, curr:value }
+                }
+            })
+        }
+    })
+    p.captured = .Some(tick)
+}
+pub fn PoseInterpolator.tick_bounds(p: PoseInterpolator, id: mycelium.schema.EntityId)
+    -> Option<(mycelium.api.WorldTransform3d, mycelium.api.WorldTransform3d)> {
+    let v = p.pairs.get_view(pose_index(id))?
+    if v.entity.get() != .Some(id) || p.captured != .Some(v.tick) { return .None }
+    .Some((v.prev,v.curr))
+}
+pub fn PoseInterpolator.sample(p: PoseInterpolator, hierarchy: mycelium.world.HierarchyTransformCache,
+    world: mycelium.ecs.ReadView, id: mycelium.schema.EntityId, alpha: f32, cut: bool)
+    -> Option<mycelium.api.WorldTransform3d> {
+    let pose = resolved_pose(hierarchy,id)?
+    if cut || !alpha.is_finite() || alpha >= 1.0 || p.captured != .Some(world.tick()) { return .Some(pose) }
+    let t = std.num.max(alpha, 0.0)
+    let .Some((prev,curr)) = p.tick_bounds(id) else { return .Some(pose) }
+    if curr != pose || prev == curr { return .Some(pose) }
+    let start = mycelium.api.WorldPos3d { chunk:prev.chunk, local:prev.local.position }
+    pose.local.position = start.relative_to(curr.chunk,world.chunk_size()).lerp(curr.local.position,t)
+    pose.local.rotation = prev.local.rotation.slerp(curr.local.rotation,t)
+    pose.local.scale = prev.local.scale.lerp(curr.local.scale,t)
+    pose.normalize(world.chunk_size())
+    .Some(pose)
+}

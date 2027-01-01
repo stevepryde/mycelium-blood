@@ -4,13 +4,6 @@ namespace mycelium.client
 @derive(Copy, Eq)
 enum LoadingHud { Progress, Requested, Game }
 
-struct MediaState {
-    player_id:u32, headless:bool, setup_tick:bool,
-    pointer:mycelium.schema.PresentationInput = mycelium.schema.PresentationInput {},
-    focused:bool = true, occluded:bool = false, closed:bool = false,
-    paused:bool = false, alpha:f32 = 1.0,
-    reset_clock:sgl.core.FixedClock, fraction_ns:f64 = 0.0,
-}
 @derive(Copy)
 struct FrameState {
     peak_pending:u64 = 0, loading_gate:bool = true, pending_frame:bool = false,
@@ -52,7 +45,7 @@ pub linear struct Session {
 }
 
 pub fn ClientMedia.new(config:Config) -> ClientMedia fails { Error } {
-    let clock = config.clock()?
+    let clock = config.validate_clock() ?? fail .InvalidConfig
     let input = try { mycelium.render.InputBridge.new(config.input, config.actions)? }
         catch { e => fail .Binding(e) }
     ClientMedia {input:move input,size:config.size,scale_factor:mycelium.render.gpu.display_scale(config.scale_factor),
@@ -70,7 +63,7 @@ pub fn GpuPresenter.release(move g:GpuPresenter) needs { sgl.gpu.Driver } {
 }
 pub fn Session.new(gpu: sgl.r3d.UploadContext, config: Config) -> Session
     needs { sgl.gpu.Driver } fails { Error } {
-    let _ = config.clock()?
+    let _ = config.validate_clock() ?? fail .InvalidConfig
     let sim = mycelium.sim.Simulation.with_header(config.seed, config.tick_hz, .Standalone, config.chunk_size,config.header)
     Session.with_simulation(gpu,config,move sim)?
 }
@@ -124,54 +117,6 @@ pub fn Session.request_scene_load(mut s:Session,game_hud:bool = false) {
 pub fn Session.is_loading(s:Session) -> bool { s.frames.loading_gate }
 pub fn GpuPresenter.is_loading(g:GpuPresenter) -> bool { g.frames.loading_gate }
 
-priv fn handle_event(mut state:MediaState,mut sim:mycelium.sim.Simulation,mut input:mycelium.render.InputBridge,mut size:[u32;2],mut scale_factor:f32,network_player:Option<u32>,
-    event: Event, bind_world: bool = true) -> (bool,bool) {
-    match event {
-        .Key { token, down, repeat } => {
-            if repeat { return (false,false) }
-            return (input.button(.Key(token), down),false)
-        }
-        .PointerMove { x, y, dx, dy } => {
-            if !state.focused { return (false,false) }
-            state.pointer.cursor_position = math.Vec2.new(x, y)
-            input.motion(dx, dy)
-            return (input.locked,false)
-        }
-        .MouseButton { button, down, x, y } => {
-            if !state.focused { return (false,false) }
-            state.pointer.cursor_position = math.Vec2.new(x, y)
-            let .Some(token) = mouse_token(button) else { return (false,false) }
-            if down && button == 0 && !input.locked && !state.paused && !state.headless {
-                input.capture(true)
-                return (true,false)
-            }
-            return (input.button(.MouseButton { token }, down),false)
-        }
-        .Scroll { .. } | .Text { .. } => return (false,false)
-        .Resize { width, height, scale_factor:scale } => {
-            if width == 0 || height == 0 { return (false,false) }
-            size = [width, height]
-            scale_factor = mycelium.render.gpu.display_scale(scale)
-            return (true,true)
-        }
-        .Focus { focused } => {
-            state.focused = focused
-            input.focus(focused)
-            if !focused {
-                // A suspended window may receive no more frames or fixed ticks.
-                input.consume_tick()
-                if bind_world {
-                    if sim.world.role() != .Client { input.apply(mut sim.world, state.player_id) }
-                    else if network_player is .Some(player) { input.apply(mut sim.world, player) }
-                }
-            }
-        }
-        .Occluded { occluded } => { state.occluded = occluded }
-        .PointerLockChanged { locked } => input.capture(locked)
-        .CloseRequested => { state.closed = true }
-    }
-    (true,false)
-}
 pub fn Session.handle_event(mut s:Session,event: Event, bind_world: bool = true) -> bool {
     let (handled,resized) = handle_event(mut s.state,mut s.sim,mut s.input,mut s.size,mut s.scale_factor,s.network_player,event,bind_world)
     if resized { s.request_timing = true }
@@ -181,29 +126,6 @@ pub fn ClientMedia.handle_event(mut m:ClientMedia,mut sim:mycelium.sim.Simulatio
     handle_event(mut m.state,mut sim,mut m.input,mut m.size,mut m.scale_factor,m.network_player,event,bind_world)
 }
 
-fn safe_dt(dt: f64) -> f64 {
-    if !dt.is_finite() || dt <= 0.0 { 0.0 } else { std.num.min(dt, 1.0) }
-}
-
-priv fn apply_events(mut state:MediaState,mut sim:mycelium.sim.Simulation,mut input:mycelium.render.InputBridge,mut size:[u32;2],mut scale_factor:f32,network_player:Option<u32>,
-    events: [Event],
-    pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) -> bool {
-    let dt = safe_dt(dt_seconds).to_f32()
-    let resized = false
-    input.begin_frame()
-    for event in events {
-        if handle_event(mut state,mut sim,mut input,mut size,mut scale_factor,network_player,event,bind_world).1 { resized = true }
-        if state.closed { return resized }
-    }
-    input.gamepad(pad, dt)
-    if !bind_world { return resized }
-    // Network prediction binds the server-assigned player when it ticks.
-    if sim.world.role() != .Client { input.apply(mut sim.world, state.player_id) }
-    state.pointer.viewport_size = math.Vec2.new(size[0].to_f32(), size[1].to_f32())
-    state.pointer.frame_time_ms = dt * 1000.0
-    sim.world.set_presentation_input(state.pointer)
-    resized
-}
 pub fn Session.apply_events(mut s:Session,events: [Event],
     pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) {
     if apply_events(mut s.state,mut s.sim,mut s.input,mut s.size,mut s.scale_factor,s.network_player,events,pad,dt_seconds,bind_world) { s.request_timing = true }
@@ -211,23 +133,6 @@ pub fn Session.apply_events(mut s:Session,events: [Event],
 pub fn ClientMedia.apply_events(mut m:ClientMedia,mut sim:mycelium.sim.Simulation,events: [Event],
     pad: Option<view sgl.input.Gamepad>, dt_seconds: f64, bind_world:bool = true) -> bool {
     apply_events(mut m.state,mut sim,mut m.input,mut m.size,mut m.scale_factor,m.network_player,events,pad,dt_seconds,bind_world)
-}
-
-fn gameplay_paused(mut world: mycelium.ecs.World) -> bool {
-    let paused = false
-    world.visit({ mut v, _ =>
-        let .Some(id) = v.component_id("gameplay_pause") else { return }
-        v.read_pages(id, { ids, rows =>
-            let n = mycelium.api.GameplayPause.ROW_SIZE
-            for i in 0..ids.len() {
-                if !ids[i].is_local() && mycelium.api.GameplayPause.read_bytes(rows[i*n..(i+1)*n]).active {
-                    paused = true
-                    break
-                }
-            }
-        })
-    })
-    paused
 }
 
 /// After apply_events, advance once. Synchronize scene assets and chunks
@@ -274,7 +179,7 @@ priv fn advance_frame(mut state:MediaState,mut sim:mycelium.sim.Simulation,mut i
     }
     state.setup_tick = false
     if !requested && !loading_gate { sim.clock.finish() }
-    state.paused = gameplay_paused(mut sim.world)
+    state.paused = gameplay_paused(sim.world)
     state.alpha = if state.paused || loading_gate || requested { 1.0 } else { sim.clock.alpha }
     requested
 }
