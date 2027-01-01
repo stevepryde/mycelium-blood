@@ -25,35 +25,32 @@ outside the original failure.
 
 ### First-principles architecture & review workflow
 
-For non-trivial rendering, ECS, physics, worldgen, netcode, or subsystem changes,
-pair the `coordinator` workflow with distinct architect/reviewer and implementer
-roles when multi-model delegation is available:
+Default to **Direct Implementer + Single Fresh-Context Cross-Model Review** so
+routine and multi-phase work avoids unnecessary coordinator and design-gate hops
+while keeping strict architectural and adversarial verification:
 
-1. **Coordinator (Neon)** owns requirements, scope, contract gates, end-to-end
-   verification, and integration. Apply small, already-specified drop-in fixes
-   directly rather than adding an extra delegation hop; delegate substantial or
-   multi-file implementation work. **Pass the architect's exact, verbatim
-   findings, contracts, and review blockers directly to the implementer (and
-   record them verbatim in GitHub issues when filed) — never paraphrase,
-   summarize, or substitute simplified formulas during handover.** Add only
-   repo/verification commands, existing test invariants, and settled user
-   decisions alongside the verbatim architect text.
-2. **Principal Architect & Adversarial Reviewer (Carbon, `thought_level: "high"`)**:
-   - *Design gate (before coding):* trace the reference implementation and
-     current path from first principles, state the mathematical model and
-     invariants, and produce a concrete contract.
-   - *Adversarial review (fresh context after coding, plus delta re-reviews):*
-     actively try to break the change — probe invariants, coordinate/precision
-     edge cases, boundary clamping, hot-loop CPU/GPU allocations, native vs
-     `wasm32`/WebGPU parity, linear ownership/error paths, and regression test
-     falsifiability (confirm new tests would actually fail without the fix) —
-     until verdict is `APPROVE`.
-3. **Implementer (Astra, `reasoningEffort: "high"`, or whichever model
-   implements)** reads the full GitHub issue (when present) and the architect's
-   verbatim contract directly, implements against it, and runs the required
-   Blood check, lint, budget, and test suites. On any unexpected failure, stop
-   and report the exact measurement instead of weakening assertions or
-   improvising patches; return to the architect to revisit the model.
+1. **Direct Implementer (default — `gpt-6.3-astra` or `gemini-4-neon` at
+   `medium` effort; or `gpt-6.2-sol` at `medium` for tightly-scoped,
+   well-specified edits):** Read the owning spec and target files, state the
+   model and invariants up front, implement directly in one warm context, and
+   run the required Blood check, lint, budget, and test suites. On any
+   unexpected failure, stop and report the exact measurement instead of
+   weakening assertions or improvising patches.
+2. **Fresh-Context Cross-Model Adversarial Review (at milestone/PR boundaries —
+   `high` effort):** Launch **one** zero-history reviewer on the opposite model
+   (`Astra` reviews `Neon`, `Neon` reviews `Astra`) with the `git diff` range,
+   invariants, and concrete attack vectors (coordinate/precision edge cases,
+   boundary clamping, hot-loop CPU/GPU allocations, native vs `wasm32`/WebGPU
+   parity, linear ownership/error paths, and regression test falsifiability).
+   Fix localized blockers directly in the primary thread; run a delta re-review
+   only if a blocker required substantial rework.
+3. **Targeted Escalation (`gemini-4-carbon` or `gpt-6.3-astra` at
+   `high`/`xhigh`):** Reserve pre-coding design gates, full `coordinator` loops,
+   and `gemini-4-carbon` passes strictly for genuinely novel rendering/physics
+   math, complex concurrency/ABI/hot-reload contracts, or unresolved failures—
+   not routine engine wiring, plumbing, or feature-parity work. When escalating
+   or delegating, pass file paths, issue links, and diff ranges rather than
+   pasting multi-thousand-token briefs verbatim.
 
 ## Non-Negotiable Invariants
 
