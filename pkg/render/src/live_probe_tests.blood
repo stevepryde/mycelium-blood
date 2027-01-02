@@ -188,3 +188,41 @@ test "live probes from RON rotate local boxes, restore offsets across rebases an
         assert (try b.scene.live_specular_probe(probe)) is .Err(.UnknownLiveSpecularProbe)
     }
 }
+
+test "custom probe scheduling skips previews and retries discarded submissions" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let gpu = sgl.r3d.UploadContext {device:1,queue:2}
+        let settings = mycelium.api.GraphicsSettings3d {preset:.Low,antialiasing:.Off,dynamic_gi:.Off,ambient_occlusion:.Off}
+        let b = RenderBridge.new_custom(gpu,.Rgba8Unorm,[64;2],settings)?
+        defer b.release()
+        let a = mycelium.media.AssetSource.new()
+        let f = Presentation {}
+        let id = mycelium.schema.EntityId.new(1,1).get()?
+        f.live_probes.push(Placed {id,pose:mycelium.api.WorldTransform3d {},value:mycelium.api.LiveSpecularProbe3d {
+            face_size:64,warmup_refreshes:1,refresh_pace:mycelium.api.ProbeRefreshPace3d.Whole.tag()}})
+        // Supply a real camera and capture as the application callback so
+        // the scene's dirty bit independently tracks the bridge's schedule.
+        let camera = sgl.r3d.Renderer.new(gpu)?
+        defer camera.release()
+        let views = Vec.new<sgl.r3d.ViewFrame>()
+        defer sgl.r3d.release_views(move views)
+        views.push(new_view(camera,test_frame().target,graphics(settings))?)
+        for i in 0..3 {
+            f.history_preview = i == 1
+            b.render_frame_with(f,a,[],test_frame(),{ mut sc,cf =>
+                if (try camera.render(mut sc,cf.encoder,mut views)) is .Err(e) { return .Err(e) }
+                let stats = views[0].view.stats()
+                if cf.probe is .Some(p) {
+                    let step = try camera.refresh_specular_probe(sc,cf.encoder,cf.input,cf.settings,p.id,p.pace)
+                    match step { .Ok(v) => stats.probe_refresh = .Some(v), .Err(e) => return .Err(e) }
+                }
+                .Ok(stats)
+            })?
+            if i == 0 { assert b.discard_frame_with({ mut sc => camera.discard_frame(mut sc,mut views) }) }
+            else { assert b.finish_frame_with({ mut sc => camera.finish_frame(mut sc,mut views) }) }
+            assert b.scene.probe_needs_refresh(b.probes[0].id)? == (i != 2)
+            assert b.published_probe_count() == (if i == 2 { 1u64 } else { 0u64 })
+        }
+    }
+}

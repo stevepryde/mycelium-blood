@@ -1,5 +1,13 @@
 # Custom renderer
 
+For a game that composes SGL stages and uses Mycelium's retained scene, follow
+[Game-owned renderers](../docs/README.md#game-owned-renderers). Use one shared
+`mycelium.client.Session` factory and render callback across release, web,
+development, Director and captures. That path uses `mycelium.render` and
+`sgl.r3d`. The dependency limits below apply to the direct ECS path only.
+
+## Direct ECS rendering
+
 A host can pair `mycelium.client_custom.CustomSession` in `mycelium.client_custom` with a game renderer.
 The host owns the GPU, queue, encoder and submission. The session owns simulation, pose history,
 input and audio. The renderer borrows the current ECS read view and the target only during the
@@ -13,7 +21,7 @@ The session never submits work or keeps a renderer reference.
 - **`CREN-3` (Post-encode settlement & camera-cut survival)** Only `Ok(.Rendered)` sets `pending_settlement`. Call `settle_frame(submitted, settle_fn)` once per recording. It invokes `settle_fn(submitted)`, increments the frame count only on submission and consumes a pending live cut only on live submission. Repeated calls return `false` without invoking the callback. Every preview forces a cut for its own frame. Submitting a preview requires a cut on the next live submission. Discarding or failing a preview preserves live pose history and does not itself request a live cut.
 - **`CREN-4` (Sub-tick & multi-tick interpolation):** `PoseInterpolator` captures penultimate tick poses right before the final `step_tick_with` whenever `steps_this_frame >= 2`, updates `(prev, curr)` once per newly committed tick (`O(1)` no-op on `steps_this_frame == 0`), snaps `prev = curr` on `EntityFlags.STATIC`, newly spawned/recycled slots, tick gaps `> 1`, or `camera_cut`, and evaluates chunk-relative `lerp` (position, scale) and `slerp` (rotation) at `interp_alpha` (`1.0` when `paused`, `director_paused`, `snap_interpolation`, or `history_preview`). Sampling clamps negative alpha to zero, uses the current pose for non-finite alpha or alpha ≥ 1, and normalizes the result into its owning chunk.
 - **`CREN-5` (Zero steady-state allocations):** Once warmed at target resolution and entity high-water mark, `CustomSession.encode_frame*` + `PoseInterpolator` + `AudioWorldExtractor` + `CustomSession.settle_frame` + `CustomSession.mix_offline` MUST perform **0 CPU heap allocations** (`@budget(max_heap_allocs: 0)`) and **0 GPU resource/PSO creations**.
-- **`CREN-6` (Zero `sgl.r3d` / `sgl.r2d` closure):** `mycelium.media`, `mycelium.client_custom`, and custom-renderer game packages MUST have zero direct or transitive dependency on `sgl.r3d`, `sgl.r2d`, `sgl.r3d.asset`, `sgl.post_fx`, `mycelium.render`, or `mycelium.client`.
+- **`CREN-6` (Zero `sgl.r3d` / `sgl.r2d` closure):** `mycelium.media`, `mycelium.client_custom`, and direct ECS renderer packages using this path MUST have zero direct or transitive dependency on `sgl.r3d`, `sgl.r2d`, `sgl.r3d.asset`, `sgl.post_fx`, `mycelium.render`, or `mycelium.client`.
 
 ## Callback types and ownership
 

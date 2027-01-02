@@ -5,12 +5,16 @@ fn manifest(path: str) -> mycelium.ron.Node needs { std.sys.Fs } fails { Error }
     try { mycelium.build.read_manifest(path)? } catch { e => fail problem(e.message) }
 }
 
-fn allowed(parent: str, child: str, testing: bool) -> bool {
+fn allowed(parent: str, child: str, testing: bool, members: Vec<str>) -> bool {
     match child {
         "mycelium.api" | "mycelium.schema" | "sgl.core" | "sgl.physics" | "math" | "std" => true,
-        "mycelium.ron" => testing || parent == "mycelium.schema",
+        "mycelium.ron" => testing || parent == "mycelium.schema" || members.contains(parent),
+        "image" => members.contains(parent),
         "mycelium.sim" | "mycelium.world" | "mycelium.ecs" | "verify" => testing,
-        _ => false,
+        // Project helpers go through the same caps, FFI and transitive checks
+        // as game_logic. Engine namespaces keep their explicit allowlist.
+        _ => members.contains(parent) && members.contains(child) &&
+            !child.starts_with("mycelium.") && !child.starts_with("sgl."),
     }
 }
 
@@ -26,11 +30,11 @@ fn reject_ffi(n: mycelium.ron.Node, name: str) fails { Error } {
     }
 }
 
-priv fn dependencies(n: mycelium.ron.Node, local: bool, testing: bool, mut queue: Vec<(str,bool)>) fails { Error } {
+priv fn dependencies(n: mycelium.ron.Node, members: Vec<str>, testing: bool, mut queue: Vec<(str,bool)>) fails { Error } {
     let name = package_name(n)?
     reject_ffi(n, name)?
     // Omitted caps grant all locally. Locked dependencies omit empty grants.
-    if local && n.field("caps").is_none() { fail problem("ARCH-2: $name requires explicit caps: []") }
+    if members.contains(name) && n.field("caps").is_none() { fail problem("ARCH-2: $name requires explicit caps: []") }
     for key in ["caps", "test_caps"] {
         if n.field(key) is .Some(field) {
             if !(field.as_list() is .Some(items) && items.len == 0) {
@@ -45,7 +49,7 @@ priv fn dependencies(n: mycelium.ron.Node, local: bool, testing: bool, mut queue
         for dep in deps {
             let child = if dep.as_str() is .Some(s) { s.to_owned() } else { package_name(dep)? }
             reject_ffi(dep, child)?
-            if !allowed(name,child,test_edge) { fail problem("ARCH-2: $name depends on $child") }
+            if !allowed(name,child,test_edge,members) { fail problem("ARCH-2: $name depends on $child") }
             queue.push((move child,test_edge))
         }
     }
@@ -76,7 +80,7 @@ fn boundary(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     while queue.try_pop() is .Some((name,testing)) {
         // A test path cannot exempt a later production path to the same package.
         if !seen.insert("$testing:$name") { continue }
-        if packages.get_view(name) is .Some(package) { dependencies(package,members.contains(name),testing,mut queue)? }
+        if packages.get_view(name) is .Some(package) { dependencies(package,members,testing,mut queue)? }
         else if name != "std" && name != "math" { fail problem("ARCH-2: unresolved dependency $name") }
     }
     members.sort()

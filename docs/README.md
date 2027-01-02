@@ -30,7 +30,7 @@ myce call list_processes
 
 For native GPU builds (including headless), web builds and custom shaders, point `SGL_BLOOD_DIR` at a Git checkout of `sgl-blood` containing the locked commit, or set `BLOOD_CC` to its `scripts/sgl-cc`. Fetch missing commits there with `git fetch origin main`. Mycelium extracts the pinned tools under `out/game-tools/` in that checkout without switching branches.
 
-Follow the [pinned SGL setup](https://github.com/stevepryde/sgl-blood/blob/46f1bcbffab38fa290f6a778991013e1b08969e0/docs/getting-started.md#2-slang-shaders) for platform tools and Slang 2026.24.2. Keep the complete SDK at `$SGL_BLOOD_DIR/.local/slang` or set `SGL_SLANG_ROOT` to its absolute path. The asset importer uses the SDK to compile [custom callbacks](gameplay-api.md#water-shaders-and-procedural-models) for both native and web.
+Follow the [pinned SGL setup](https://github.com/stevepryde/sgl-blood/blob/4f59934061b3a3ccf7cf3e5d85e9ed0fe4c4ac43/docs/getting-started.md#2-slang-shaders) for platform tools and Slang 2026.24.2. Keep the complete SDK at `$SGL_BLOOD_DIR/.local/slang` or set `SGL_SLANG_ROOT` to its absolute path. The asset importer uses the SDK to compile [custom callbacks](gameplay-api.md#water-shaders-and-procedural-models) for both native and web.
 
 Use `myce dev` from the game to attach and launch standalone. Read the reported URL, especially after a port override.
 
@@ -93,6 +93,7 @@ Choose the renderer once in the game's shared client package. Mycelium can own s
 1. Share a factory taking the GPU context, config and simulation role. Construct `mycelium.client.Session.with_simulation_custom` and pass the same factory to `mycelium.client_dev.DevSession.with_client`. Use the supplied intermediate format for the Director HUD. Keep the game renderer alive for the lifetime of the GPU. Use `RenderBridge.new_custom` for scene resets and offscreen capture.
 2. Give the same drawing callback to `Session.present_frame_with` and `DevSession.step_with_renderer`. Handle all three custom phases. Compile on a disposable encoder for `Plan`, return pipeline counts and discard the plan. For `Draw`, record one frame. For `Discard`, roll back that draw immediately because HUD encoding failed. A rendered frame must settle exactly once with `settle_frame_with`, after the host reports submission or discard. Director and history use the same callback.
 3. For picking honor `capture_source_id`, full resolution and the unjittered lens. Supply matching ID, normal and depth attachments via `RenderBridge.set_pick_targets` after a successful draw. Capture with `render_prepared_with` using the same pipeline. Borrow and return host timing with `take_timing`. Verify actual pixels, picking and submission after a reload.
+4. For live reflections, honor `CustomRenderFrame.probe` on the primary draw. Encode the requested ID and pace through `sgl.r3d.LiveProbeStage.refresh` using the camera's existing stages. Return the step in `FrameStats.probe_refresh` and the camera work from `sgl.r3d.raster_stages_counters`. Settle the probe stage with the camera before finishing the local shadow pool. On scene replacement reset scene-local lighting and probe state. The bridge schedules the next step after submission and skips history previews.
 
 ## Updating an existing game
 

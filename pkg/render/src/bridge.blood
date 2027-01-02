@@ -38,6 +38,7 @@ pub struct CustomRenderFrame {
     pub settings:sgl.r3d.Settings,
     pub scale_factor:f32 = 1.0,
     pub phase:CustomRenderPhase = .Draw,
+    pub probe:Option<ProbeRequest> = .None,
 }
 pub linear struct RenderBridge {
     priv preload:PreloadState = PreloadState {},
@@ -243,13 +244,16 @@ pub fn RenderBridge.render_prepared(mut b:RenderBridge,f:Presentation,frame:Fram
     b.recording = true
     b.status.primary = views[0].view.stats()
 }
-pub fn RenderBridge.render_prepared_with(mut b:RenderBridge,_f:Presentation,frame:Frame,
+pub fn RenderBridge.render_prepared_with(mut b:RenderBridge,f:Presentation,frame:Frame,
     render_fn:(mut sgl.r3d.Scene,CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     if frame.loading_gate { fail .InvalidFrame }
     let before = sgl.gpu.Driver.pipeline_creations()
     if !b.is_custom() || b.recording || b.custom.phase != .Draw { fail .InvalidFrame }
     b.custom.encoder = frame.encoder
+    let schedule = !f.history_preview && !b.probes.is_empty()
+    let index:Option<u64> = if schedule { b.next_probe()? } else { .None }
+    b.custom.probe = if index is .Some(i) { .Some(b.probe_request(i)) } else { .None }
     let stats = match render_fn(mut b.scene,b.custom) { .Ok(s) => s, .Err(e) => fail e }
     errdefer {
         b.custom.phase = .Discard
@@ -260,6 +264,9 @@ pub fn RenderBridge.render_prepared_with(mut b:RenderBridge,_f:Presentation,fram
     if !b.canvas.draws.screen.is_empty() {
         if (try b.overlay.try_encode_overlay(b.gpu.queue,frame.encoder,frame.target.view_id,
             frame.target.size[0],frame.target.size[1],mut b.canvas.draws)).is_err() { fail .GpuAllocation }
+    }
+    if schedule {
+        b.refresh.pending = .Some(if index is .Some(i) && stats.probe_refresh is .Some(step) { probe_step(i,step) } else { .Idle })
     }
     b.recording = true
     b.status.primary = stats

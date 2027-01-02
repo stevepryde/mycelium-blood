@@ -18,7 +18,7 @@ my-game/
   CLAUDE.md                   # `@AGENTS.md`
   pkg/
     game_logic/               # Pure Blood (caps: [], no ffi): components, systems, procgen, probes
-      package.blood           # Depends only on mycelium.api, mycelium.schema, sgl.core, sgl.physics, math (ARCH-2)
+      package.blood           # Pure gameplay and project helpers (ARCH-2)
       src/game.blood          # Annotated declarations and pure gameplay
       src/generated_manifest.blood  # Produced by myce gen
     game_logic_hot/           # Auto-managed thin cdylib export wrapper compiled only by `myce dev` (HOT-1)

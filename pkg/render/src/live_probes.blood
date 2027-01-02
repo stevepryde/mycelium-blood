@@ -7,6 +7,13 @@ pub struct LiveSpecularProbe3d {
     pub position:mycelium.api.WorldPos3d, pub half_extent:math.Vec3, pub blend:math.Vec3 = math.Vec3.ZERO,
     pub face_size:u32 = 128, pub hidden_groups:u32 = 0,
 }
+/// Scheduled by the bridge for a submitted primary view. A custom renderer
+/// can encode this request with sgl.r3d.LiveProbeStage and report the step
+/// in FrameStats.probe_refresh. Ignored requests remain eligible.
+@derive(Copy)
+pub struct ProbeRequest {
+    pub id:sgl.r3d.LiveSpecularProbeId, pub pace:sgl.r3d.ProbeRefreshPace,
+}
 struct ProbeSlot {
     id:sgl.r3d.LiveSpecularProbeId, owner:mycelium.schema.PodEntityId,
     pose:mycelium.api.WorldTransform3d, value:mycelium.api.LiveSpecularProbe3d,
@@ -161,7 +168,7 @@ fn RenderBridge.sync_live_probes(mut b:RenderBridge,f:Presentation)
 priv fn ProbeSlot.order(p:ProbeSlot,i:u64) -> u64 {
     if p.owner.is_none() { i+1 } else { p.owner.value }
 }
-priv fn RenderBridge.next_probe(b:RenderBridge) -> Option<u64> fails { sgl.r3d.SceneError } {
+fn RenderBridge.next_probe(b:RenderBridge) -> Option<u64> fails { sgl.r3d.SceneError } {
     let first:Option<u64> = .None
     let next:Option<u64> = .None
     for i in 0..b.probes.len() {
@@ -186,14 +193,20 @@ fn RenderBridge.refresh_live_probe(mut b:RenderBridge,frame:Frame,input:sgl.r3d.
         return
     }
     let .Some(i) = b.next_probe()? else { b.refresh.pending = .Some(.Idle); return }
+    let request = b.probe_request(i)
+    b.refresh.pending = .Some(probe_step(i,r.refresh_specular_probe(b.scene,frame.encoder,input,settings,request.id,request.pace)?))
+}
+fn RenderBridge.probe_request(b:RenderBridge,i:u64) -> ProbeRequest {
     let p = b.probes[i]
     let pace:sgl.r3d.ProbeRefreshPace = match mycelium.api.ProbeRefreshPace3d.from_u32(p.value.refresh_pace) {
         .FacePerCall => .FacePerCall, .FacesThenFilter => .FacesThenFilter, .Whole => .Whole,
     }
-    let result = r.refresh_specular_probe(b.scene,frame.encoder,input,settings,p.id,pace)?
-    b.refresh.pending = .Some(match result {
-        .InFlight => ProbeStep.InFlight(i), .Published => ProbeStep.Published(i), .Waiting => ProbeStep.Idle,
-    })
+    ProbeRequest {id:p.id,pace}
+}
+fn probe_step(i:u64,result:sgl.r3d.ProbeRefresh) -> ProbeStep {
+    match result {
+        .InFlight => .InFlight(i), .Published => .Published(i), .Waiting => .Idle,
+    }
 }
 fn RenderBridge.finish_live_probe(mut b:RenderBridge) {
     let .Some(step) = b.refresh.pending.take() else { return }
