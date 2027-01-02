@@ -51,6 +51,72 @@ test "playing and moving director frames reuse allocations and release every GPU
 }
 
 
+// Exercise the real nonblocking socket but keep heartbeats and explicit tool
+// requests out of the steady-state sample.
+priv fn quiet_control(listener:std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    while !(rx.to_str() ?? "").contains("\r\n\r\n") {
+        if std.sys.Net.recv_upto(fd,mut rx,4096)? == 0 { fail std.sys.io(.Invalid,"upgrade failed") }
+    }
+    let key = ""
+    for line in (rx.to_str() ?? "").lines() {
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..].trim().clone() }
+    }
+    let tx = std.bytes.Bytes.new()
+    assert http.write_websocket_upgrade(mut tx,key,"",[])
+    let welcome = mycelium.protocol.HostMessage.Welcome.to_json() ?? fail std.sys.io(.Invalid,"welcome")
+    tx.push_bytes(http.ws_encode_frame(true,1,welcome,.None))
+    std.sys.Net.send(fd,tx)?
+    loop {
+        rx.clear()
+        if std.sys.Net.recv_upto(fd,mut rx,4096)? == 0 { break }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn connected_frames(mut s:DevSession)
+    needs { std.sys.Net,std.sys.Random,std.sys.Fs,std.sys.Process,std.sys.Clock,sgl.gpu.Driver,mycelium.loader.Native }
+    fails { mycelium.director.Error, std.sys.IoError } {
+    for _ in 0..20 {
+        cycle(mut s,[])?
+        s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })?
+    }
+}
+
+test "camera motion through the connected Director pump reuses heap and GPU storage" {
+    provide { mycelium.tls_backend.TlsBackend,std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { try quiet_control(listener) }
+            defer { assert std.tasks.Task.join_ok(move server).is_ok() }
+            let s = session(.Standalone)?
+            defer s.release()
+            let c = mycelium.director.ControlClient.connect("ws://127.0.0.1:$port/control",
+                mycelium.protocol.Hello {role:"standalone",title:"allocations"})?
+            if move std.mem.replace(mut s.control,.Some(move c)) is .Some(old) { old.close() }
+            assert s.step_frame([],.None,[],frame(),{ _,_,_,_,_ => })? == .LoadingGate
+            s.toggle()
+            s.director.flight.forward = true
+            for _ in 0..8 {
+                cycle(mut s,[])?
+                s.pump({ _,_,_,_,_ => },{ _,_,_ => .None },{ _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) })?
+            }
+            let pose = s.director.camera.pose
+            let gpu = sgl.gpu_mock.Record.resources()
+            let heap = std.perf.heap_allocs()
+            connected_frames(mut s)?
+            assert std.perf.heap_allocs() == heap
+            assert sgl.gpu_mock.Record.resources() == gpu
+            assert s.director.camera.pose != pose && s.control.is_some()
+        }
+    }
+}
+
 @tag("slow")
 @timeout(ms: 120000)
 test "loaded causal tracing allocates nothing across steady frames after history eviction" {
@@ -82,4 +148,43 @@ test "loaded causal tracing allocates nothing across steady frames after history
 
 priv fn steady_tick(mut sim:mycelium.sim.Simulation,mut loader:mycelium.loader.LogicLoader) needs { mycelium.loader.Native } {
     sim.step_tick({ i,f,ctx,mut v,mut q => let _ = run_loaded_system(mut loader,i,f,ctx,mut v,mut q) })
+}
+
+test "a custom dev session compiles, renders, rolls back and picks through the game renderer" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host,std.tasks.PoolTasks,sgl.gpu.Driver,sgl.gpu_mock.Record,sgl.audio.Driver,mycelium.loader.Native } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let cfg = mycelium.client_custom.Config {seed:7,size:[320,180],headless:true}
+        let s = DevSession.with_client(sgl.r3d.UploadContext {device:1,queue:2},cfg,.Standalone,
+            { gpu,inner,_ => try mycelium.client.Session.new_custom(gpu,inner) })?
+        errdefer s.release()
+        let compiled = false
+        let attempt = 0u64
+        for i in 0..4 {
+            if i == 3 { s.toggle() }
+            let outcome = s.step_with_renderer([],.None,[],frame(),{ _,_,_,_,_ => },false,
+                { _,_,_,_ => false },{ _,_,_,_ => .Err(error("no capture")) },
+                { mut scene,cf =>
+                    assert cf.target.format == .Rgba8Unorm
+                    if cf.phase == .Plan { compiled = true }
+                    else if cf.phase == .Discard { assert scene.discard_frame(attempt) }
+                    else {
+                        assert compiled && cf.settings.diagnostics.capture_source_id == (i == 3)
+                        attempt = scene.begin_frame()
+                        if (try scene.prepare_frame(cf.encoder)) is .Err(e) {
+                            let _ = scene.discard_frame(attempt)
+                            return .Err(e)
+                        }
+                    }
+                    .Ok(sgl.r3d.FrameStats {})
+                })?
+            if i == 0 { assert outcome == .LoadingGate; continue }
+            assert outcome == .Rendered
+            assert s.settle_frame_with(i != 1,{ mut scene,submitted =>
+                if submitted { scene.finish_frame(attempt) } else { scene.discard_frame(attempt) }
+            })
+            assert s.session.bridge.render_status().frame == i-1
+        }
+        s.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
 }

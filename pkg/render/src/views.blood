@@ -72,9 +72,9 @@ fn RenderBridge.configure_view(mut b:RenderBridge,f:Presentation,frame:Frame) ne
         settings.scene_resolution = .Full
         if settings.antialiasing != .Off { settings.antialiasing = .Smaa }
     }
-    let effect = if b.views.is_empty() { b.custom_input.hdr_effect.take() } else { b.views[0].input.hdr_effect.take() }
+    let effect = if b.views.is_empty() { b.custom.input.hdr_effect.take() } else { b.views[0].input.hdr_effect.take() }
     defer {
-        if b.views.is_empty() { b.custom_input.hdr_effect = move effect }
+        if b.views.is_empty() { b.custom.input.hdr_effect = move effect }
         else { b.views[0].input.hdr_effect = move effect }
     }
     let is_director = frame.director.is_some()
@@ -85,26 +85,39 @@ fn RenderBridge.configure_view(mut b:RenderBridge,f:Presentation,frame:Frame) ne
     let lighting = b.resolve_lighting(f,settings)
     // Pick coordinates and the diagnostic projection must share the exact output grid.
     let scale = if frame.picking { 1.0 } else { frame.scale_factor }
-    if b.views.is_empty() {
+    let outline:Option<sgl.r3d.Outline> = if (frame.picking || is_director) && frame.hover is .Some(hit) { b.highlight(hit)? } else { .None }
+    if b.is_custom() {
         let input = sgl.r3d.FrameInput.new(lens(primary,b.render_origin_chunk,f.size,target.size))
         input.camera_cut = b.cut
         input.visibility_mask = primary.lens.visibility_mask
         input.elapsed_seconds = frame.elapsed_seconds
         input.frame_time_ms = frame.frame_time_ms
+        input.outline = outline
         illuminate(mut input,lighting,b.render_origin_chunk.y.to_f32()*f.size)
-        b.custom_input = move input
-        b.custom_settings = settings
-        b.custom_scale = mycelium.media.display_scale(scale)
-        b.custom_target = target
+        b.custom = CustomRenderFrame { encoder:frame.encoder, target, output:sgl.r3d.PostOutput.texture(target),
+            input:move input, settings, scale_factor:mycelium.media.display_scale(scale), phase:if frame.loading_gate { .Plan } else { .Draw } }
     } else {
         configure(mut b.views[0],target,primary,b.render_origin_chunk,f.size,lighting,frame,settings,b.cut,scale)?
-        if (frame.picking || is_director) && frame.hover is .Some(hit) {
-            let outline = b.highlight(hit)?
-            b.views[0].input.outline = outline
-        }
+        b.views[0].input.outline = outline
+    }
+}
+/// Borrow the game renderer's matching attachments for hover and capture readback.
+/// Texture ownership stays with the game. A new prepare or discarded frame invalidates them.
+pub struct PickTargets {
+    pub source_id:sgl.r3d.ViewTarget, pub normal:sgl.r3d.ViewTarget, pub depth:sgl.r3d.ViewTarget,
+}
+pub fn RenderBridge.set_pick_targets(mut b:RenderBridge,move targets:PickTargets) {
+    if b.is_custom() && b.recording && b.custom.settings.diagnostics.capture_source_id {
+        b.pick_targets = .Some(move targets)
     }
 }
 pub fn RenderBridge.diagnostic_target(b:RenderBridge,kind:sgl.r3d.DiagnosticTarget) -> Option<sgl.r3d.ViewTarget> {
-    if b.views.is_empty() { return .None }
+    if b.is_custom() {
+        let .Some(t) = b.pick_targets else { return .None }
+        return match kind {
+            .SourceId => .Some(t.source_id), .Normal => .Some(t.normal), .Depth => .Some(t.depth),
+            _ => .None,
+        }
+    }
     b.views[0].view.diagnostic_target(kind)
 }

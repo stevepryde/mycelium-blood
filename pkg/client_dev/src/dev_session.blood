@@ -27,19 +27,30 @@ pub linear struct DevSession {
     priv mark:Option<u64> = .None, priv playing_back:bool = false, priv play_until:u64 = 0, priv play_time:f64 = 0.0,
     priv pointer_held:bool = false, priv refresh:bool = false,
     priv paste:Option<str> = .None,
-    priv modifiers:u8 = 0, priv scrubbing:bool = false, priv focus_dirty:bool = false, priv camera_changed:bool = false,
+    priv modifiers:u8 = 0, priv scrubbing:bool = false, priv focus_dirty:bool = false,
     priv logic_path: str = "", priv events: Vec<mycelium.client_custom.Event> = [], priv interactive: bool = false, priv pending: bool = false,
     priv history_frame: mycelium.render.gpu.Presentation = mycelium.render.gpu.Presentation.new(),
 }
 priv fn error(move message: str) -> mycelium.director.Error { mycelium.director.Error { message } }
 pub fn DevSession.new(gpu: sgl.r3d.UploadContext,config: mycelium.client_custom.Config,role: mycelium.api.SimRole)
     -> DevSession needs { sgl.gpu.Driver,std.sys.Fs } fails { mycelium.director.Error } {
+    DevSession.with_client(gpu,config,role,{ context,inner,sim_role =>
+        let sim = mycelium.sim.Simulation.with_header(inner.seed,inner.tick_hz,sim_role,inner.chunk_size,inner.header)
+        try mycelium.client.Session.with_simulation(context,inner,move sim)
+    })?
+}
+/// Create the same game session as a release client, targeting the Director's intermediate texture.
+pub fn DevSession.with_client(gpu:sgl.r3d.UploadContext,config:mycelium.client_custom.Config,role:mycelium.api.SimRole,
+    create:(sgl.r3d.UploadContext,mycelium.client_custom.Config,mycelium.api.SimRole) -> Result<mycelium.client.Session,mycelium.client.Error>)
+    -> DevSession needs { sgl.gpu.Driver,std.sys.Fs } fails { mycelium.director.Error } {
     let hud = mycelium.director.gpu.DirectorHud.new(gpu,config.size,config.format)?
     errdefer mycelium.director.gpu.DirectorHud.release(move hud)
     let inner = config.clone()
     inner.format = .Rgba8Unorm
-    let sim = mycelium.sim.Simulation.with_header(config.seed,config.tick_hz,role,config.chunk_size,config.header)
-    let session = mycelium.client.Session.with_simulation(gpu,inner,move sim) ?? fail error("client initialization failed")
+    let session = match move create(gpu,inner,role) {
+        .Ok(client) => move client,
+        .Err(_) => fail error("client initialization failed"),
+    }
     session.input.tab_releases_lock = true
     session.sim.world.enable_trace()
     let actions = Vec.new<str>()
@@ -312,6 +323,24 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client_c
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
     capture:(mycelium.director.CaptureFrame,mycelium.director.ViewRequest,mycelium.media.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>)
     -> mycelium.client_custom.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Fs,std.sys.Clock } fails { mycelium.director.Error } {
+    if s.session.bridge.is_custom() { fail error("game renderer required") }
+    s.step_inner(events,pad,chunks,frame,run,network,generate,capture,{ mut _,_ => .Err(.InvalidFrame) })?
+}
+pub fn DevSession.step_with_renderer(mut s: DevSession,events: [mycelium.client_custom.Event],pad: Option<view sgl.input.Gamepad>,
+    chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),network:bool,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    capture:(mycelium.director.CaptureFrame,mycelium.director.ViewRequest,mycelium.media.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>,
+    draw_fn:(mut sgl.r3d.Scene,mycelium.render.gpu.CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>)
+    -> mycelium.client_custom.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Fs,std.sys.Clock } fails { mycelium.director.Error } {
+    if !s.session.bridge.is_custom() { fail error("expected a custom game session") }
+    s.step_inner(events,pad,chunks,frame,run,network,generate,capture,draw_fn)?
+}
+priv fn DevSession.step_inner(mut s: DevSession,events: [mycelium.client_custom.Event],pad: Option<view sgl.input.Gamepad>,
+    chunks: [mycelium.api.ChunkVisualMesh],frame: mycelium.client.Frame,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),network:bool,
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    capture:(mycelium.director.CaptureFrame,mycelium.director.ViewRequest,mycelium.media.AssetSource,mut [u8]) -> Result<mycelium.director.Readback,mycelium.director.Error>,
+    draw_fn:(mut sgl.r3d.Scene,mycelium.render.gpu.CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>)
+    -> mycelium.client_custom.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Fs,std.sys.Clock } fails { mycelium.director.Error } {
     if s.pending { fail error("unsettled frame") }
     errdefer { s.hitches.grace = RESUME_FRAMES }
     let now = std.sys.Clock.now()
@@ -343,7 +372,6 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client_c
         s.refresh = false
         if (try s.director.refresh_annotations(s.tools.root)) is .Err(e) { s.director.editor.error = e.message.clone() }
     }
-    if old_pose != s.director.camera.pose { s.camera_changed = true }
     if s.shutdown { s.hitches.grace = RESUME_FRAMES; return .Closed }
     let hidden = s.session.status().occluded
     for e in s.events { if e is .Occluded {occluded} { hidden = occluded } }
@@ -366,7 +394,7 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client_c
     f.elapsed_seconds = s.material_seconds()
     let start = s.outgoing.len()
     let outcome = encode(mut s.session,mut s.loader,mut s.outgoing,mut s.director,mut s.preview,mut s.history_frame,
-        s.events,pad,chunks,f,frame.dt_seconds,network,mut s.interactive,mut work,run,generate)?
+        s.events,pad,chunks,f,frame.dt_seconds,network,mut s.interactive,mut work,run,generate,draw_fn)?
     if outcome == .LoadingGate || outcome == .Rendered {
         s.report_chunks()
         s.report_shaders()
@@ -374,7 +402,6 @@ pub fn DevSession.step_with_capture(mut s: DevSession,events: [mycelium.client_c
     }
     if !network { s.report_rollback(start) }
     let moved = old_pose != s.director.camera.pose || old_lens != s.director.camera.lens
-    if moved { s.camera_changed = true }
     // Network hosts poll before this function. Their replica may have advanced before old_tick.
     if moved || old_tick != s.tick() || replica_changed { s.scene_serial += 1 }
     if !was_loading && (outcome == .LoadingGate || s.session.is_loading()) { s.invalidate_hover() }
@@ -406,11 +433,20 @@ pub fn DevSession.report_rollback(mut s:DevSession,start:u64) {
     s.outgoing.push(.SystemPanicked { tick:s.session.sim.world.tick(),system_slug:"simulation",message:s.director.error.clone(),rolled_back:true })
 }
 pub fn DevSession.settle_frame(mut s: DevSession,submitted: bool) -> bool needs { sgl.gpu.Driver } {
+    s.settle_frame_with(submitted,{ mut _,_ => false })
+}
+pub fn DevSession.settle_frame_with(mut s: DevSession,submitted: bool,
+    settle_fn:(mut sgl.r3d.Scene,bool) -> bool) -> bool needs { sgl.gpu.Driver } {
     if s.hover_inflight && !submitted { s.hover_sent = .None }
     s.hover_inflight = false
     if !s.pending { return false }
-    let ok = if !s.interactive { s.session.settle_frame(submitted) } else if submitted { s.session.bridge.finish_frame() }
-        else { s.session.bridge.discard_frame() }
+    let custom = s.session.bridge.is_custom()
+    let ok = if !s.interactive {
+        if custom { s.session.settle_frame_with(submitted,settle_fn) } else { s.session.settle_frame(submitted) }
+    } else if custom {
+        if submitted { s.session.bridge.finish_frame_with({ mut sc => settle_fn(mut sc,true) }) }
+        else { s.session.bridge.discard_frame_with({ mut sc => settle_fn(mut sc,false) }) }
+    } else if submitted { s.session.bridge.finish_frame() } else { s.session.bridge.discard_frame() }
     if ok { s.pending = false }
     ok
 }
@@ -431,11 +467,17 @@ priv fn stream_director(mut sim:mycelium.sim.Simulation,loader:mycelium.loader.L
 
 priv fn present_game(mut session:mycelium.client.Session,loader:mycelium.loader.LogicLoader,
     chunks:[mycelium.api.ChunkVisualMesh],frame:mycelium.client.Frame,
-    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool) -> mycelium.client_custom.FrameOutcome
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    draw_fn:(mut sgl.r3d.Scene,mycelium.render.gpu.CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>) -> mycelium.client_custom.FrameOutcome
     needs { sgl.gpu.Driver,mycelium.loader.Native } fails { mycelium.client.Error } {
-    session.present_frame(chunks,frame,{ _ => .None },
+    let options = mycelium.client.PresentOptions {recover_visuals:true}
+    if !session.bridge.is_custom() {
+        return session.present_frame(chunks,frame,{ _ => .None },
+            { i,ctx,seed,mut out => generate_meshes(loader,generate,i,ctx,seed,mut out) },.None,.None,options)?
+    }
+    session.present_frame_with(chunks,frame,{ _ => .None },
         { i,ctx,seed,mut out => generate_meshes(loader,generate,i,ctx,seed,mut out) },
-        .None,.None,mycelium.client.PresentOptions {recover_visuals:true})?
+        draw_fn,.None,.None,options)?
 }
 
 /// Both callbacks borrow the same generation for the duration of one host
@@ -479,7 +521,8 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
     mut preview: Option<mycelium.director.HistoryPreview>,mut history: mycelium.render.gpu.Presentation,
     events: [mycelium.client_custom.Event],pad: Option<view sgl.input.Gamepad>,chunks: [mycelium.api.ChunkVisualMesh],
     frame: mycelium.client.Frame,dt:f64,network:bool,mut interactive: bool,mut work:FrameSample,run: (u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
-    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
+    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    draw_fn:(mut sgl.r3d.Scene,mycelium.render.gpu.CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>)
     -> mycelium.client_custom.FrameOutcome needs { sgl.gpu.Driver,mycelium.loader.Native,std.sys.Clock } fails { mycelium.director.Error } {
     interactive = d.mode != .Playing && !session.is_loading()
     if !interactive {
@@ -504,7 +547,7 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
             work.sim_ticks += session.sim.world.tick().saturating_sub(tick)
         }
         let start = std.sys.Clock.now()
-        let outcome = try present_game(mut session,loader,chunks,frame,generate)
+        let outcome = try present_game(mut session,loader,chunks,frame,generate,draw_fn)
         work.render_ms = std.sys.Clock.now().saturating_sub(start).to_f64()/1e6
         if !interactive { d.camera = session.presentation.primary.clone(); d.camera.lens.camera_cut = false }
         if outcome is .Ok(value) { return value }
@@ -526,12 +569,12 @@ priv fn encode(mut session: mycelium.client.Session,mut loader: mycelium.loader.
         let old = std.mem.replace(mut preview,.Some(move p))
         if move old is .Some(prev) { mycelium.director.HistoryPreview.release(move prev) }
         let .Some(showing) = preview else { fail error("missing historical world") }
-        if (try mycelium.client.draw_residents(mut session.bridge,history,session.assets,showing.simulation(),chunks,render,false)).is_err() { fail error("history render failed") }
+        if (try mycelium.client.draw_residents_with(mut session.bridge,history,session.assets,showing.simulation(),chunks,render,false,draw_fn)).is_err() { fail error("history render failed") }
     } else {
         session.presentation.extract(mut session.sim,d.paused,.Snap)
         render.audio = session.sync_audio(frame.dt_seconds)
         if chunks.is_empty() && !stream_director(mut session.sim,loader,d.camera.pose.chunk,generate) { fail error("Director chunk generation failed") }
-        if (try mycelium.client.draw_residents(mut session.bridge,session.presentation,session.assets,session.sim,chunks,render,false)).is_err() { fail error("director render failed") }
+        if (try mycelium.client.draw_residents_with(mut session.bridge,session.presentation,session.assets,session.sim,chunks,render,false,draw_fn)).is_err() { fail error("director render failed") }
     }
     .Rendered
 }

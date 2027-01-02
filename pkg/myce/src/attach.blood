@@ -6,6 +6,13 @@ namespace myce
 fn call_tool(addr: str, name: str, args: std.json.Value, timeout: u64 = 120000000000) -> std.json.Value
     needs { std.sys.Net, std.sys.Clock } fails { Error } {
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":${args.encode()}}}"
+    let result = request_mcp(addr,name,body,timeout)?
+    if (result.get("isError") ?? .Bool(true)) != .Bool(false) { fail problem("MCP $name failed: ${result.encode()}") }
+    result
+}
+
+fn request_mcp(addr: str, name: str, body: str, timeout: u64) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
     let socket = std.sys.SocketAddr.parse(addr) ?? fail problem("bad MCP address")
     try {
         let fd = std.sys.Net.connect(socket, std.sys.poll_timespec(.Some(timeout)))?
@@ -26,10 +33,34 @@ fn call_tool(addr: str, name: str, args: std.json.Value, timeout: u64 = 12000000
         let reply = http.parse_reply(rx, false) ?? fail bad
         if reply.status != 200 { fail bad }
         let rpc = std.json.Value.parse_bytes(reply.body) ?? fail bad
-        let result = rpc.get("result") ?? fail bad
-        if (result.get("isError") ?? .Bool(true)) != .Bool(false) { fail problem("MCP $name failed: ${result.encode()}") }
-        result
+        rpc.get("result") ?? fail bad
     } catch { std.sys.IoError { path, kind } => fail problem("$path: $kind"), _ => ? }
+}
+
+// Always ask this checkout's actual host. The CLI and the pinned server
+// can be at different revisions, and editor integrations can cache schemas.
+fn session_tool(root: str, o: Options) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if kind("$root/.mycelium/session.json")?.is_none() { fail problem("No active session. Run myce dev in this project.") }
+    let s = try { mycelium.dev.read_session(root)? } catch { e => fail problem(e.message) }
+    if o.command == "call" {
+        let args = try { std.json.Value.parse(o.arguments ?? "{}")? } catch { e => fail problem(e.format()) }
+        if !args.is_object() { fail problem("tool arguments must be a JSON object") }
+        return call_tool(s.mcp_addr,o.operand,args)?.encode()
+    }
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#
+    let result = request_mcp(s.mcp_addr,"tools/list",body,5000000000)?
+    let bad = problem("invalid MCP tool list")
+    let .List(items) = result.get("tools") ?? fail bad else { fail bad }
+    let lines = Vec.new<str>()
+    for tool in items.view_of() {
+        let name = (tool.get("name") ?? .Null).as_str() ?? fail bad
+        if o.operand == name { return tool.encode() }
+        let description = (tool.get("description") ?? .Null).as_str() ?? ""
+        lines.push("$name  $description")
+    }
+    if !o.operand.is_empty() { fail problem("unknown tool ${o.operand}. Run myce tools to list this host's tools.") }
+    std.text.join(lines,"\n")
 }
 
 fn processes(addr: str,timeout:u64 = 120000000000) -> std.json.Value needs { std.sys.Net, std.sys.Clock } fails { Error } {

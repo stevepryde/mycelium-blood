@@ -32,7 +32,10 @@ test "entity inspection and Director bookmarks save spatial context and reject a
                 zones: [mycelium.protocol.DirectorZone { name: "@river", half_extents: math.Vec3.new(2.0, 3.0, 4.0) }],
                 clips: [mycelium.protocol.DirectorClip { name: "@fall", start_tick: 70, end_tick: 82 }],
             }
-            game_send(fd, .DirectorFocus(focus.clone()))?
+            let stale = focus.clone()
+            stale.tick = 490
+            stale.camera_local = math.Vec3.ZERO
+            game_send(fd, .DirectorFocus(stale))?
             for valid in [true, false] {
                 scope {
                     let request = fork { try invoke(addr, "add_annotation", entity) }
@@ -55,7 +58,21 @@ test "entity inspection and Director bookmarks save spatial context and reject a
             assert pin.name == "Old bridge" && pin.asset_path == .Some("bridge.glb")
             assert pin.lineage is .Prefab { file, .. } && file == "bridge.ron"
             assert pin.components is .Some(v) && field(v, "hp") == num(9)
-            let _ = data(addr, "add_annotation", json(r#"{"text":"Look","pin":"bridge","zone":"river","clip":"fall"}"#)?)?
+            let response = focus.to_json()?
+            let bookmarks = json(r#"{"text":"Look","pin":"bridge","zone":"river","clip":"fall"}"#)?
+            scope {
+                let request = fork { try data(addr, "add_annotation", bookmarks) }
+                let received = try {
+                    let message = game_read(fd, mut rx)?
+                    if message is .Request { id, .. } {
+                        game_send(fd, .Response { id, outcome: .Ok([.Text(response)]) })?
+                    }
+                    message
+                }
+                let result = std.tasks.Task.join_ok(move request)
+                assert received is .Ok(.Request { tool, .. }) && tool == "get_director_focus"
+                assert result.is_ok()
+            }
             let after = load_notes(t.path())?
             let saved = after.records()[1].clone()
             assert saved.tick == 504 && saved.camera_chunk == focus.camera_chunk && saved.camera_local == focus.camera_local

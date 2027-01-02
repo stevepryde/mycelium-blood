@@ -294,3 +294,42 @@ test "a timed clip releases its query before a still reuses the capture bridge" 
         assert b.take_timing(sgl.r3d.GpuTiming.new(0,0)).query == 0
     }
 }
+
+test "a failed overlay cancels a custom recording before the next draw" {
+    provide { sgl.gpu.Driver,sgl.gpu_mock.Record } {
+        sgl.gpu_mock.Record.reset(67108864)
+        let b = RenderBridge.new_custom(sgl.r3d.UploadContext {device:1,queue:2},.Rgba8Unorm,[64;2],mycelium.api.GraphicsSettings3d {})?
+        errdefer b.release()
+        let a = mycelium.media.AssetSource.new()
+        let f = Presentation {}
+        f.sprites.push(Sprite {pose:mycelium.api.Transform2d {},sprite:mycelium.api.Sprite2d {}})
+        let attempt = 0u64
+        let pending = false
+        for i in 0..2 {
+            let result = try b.render_frame_with(f,a,[],test_frame(),{ mut sc,cf =>
+                match cf.phase {
+                    .Plan => return .Err(.InvalidFrame),
+                    .Draw => {
+                        assert !pending
+                        attempt = sc.begin_frame()
+                        if (try sc.prepare_frame(cf.encoder)) is .Err(e) { return .Err(e) }
+                        pending = true
+                        if i == 0 { sgl.gpu_mock.Record.fail_at(sgl.gpu_mock.Record.created()+1) }
+                    },
+                    .Discard => {
+                        assert pending && sc.discard_frame(attempt)
+                        pending = false
+                    },
+                }
+                .Ok(sgl.r3d.FrameStats {})
+            })
+            if i == 0 { assert result is .Err(.GpuAllocation) && !pending }
+            else {
+                assert result.is_ok() && pending
+                assert b.finish_frame_with({ mut sc => sc.finish_frame(attempt) })
+            }
+        }
+        b.release()
+        assert sgl.gpu_mock.Record.created() == sgl.gpu_mock.Record.released()
+    }
+}

@@ -13,6 +13,7 @@ my-game/
   engine.ron                  # Project manifest: title, mcp_port, chunk_size, tick_hz, roles, input actions
   .mcp.json                   # MCP server URL (`http://127.0.0.1:<mcp_port>/mcp`)
   world.annotations.json      # Tracked Director notes, rules & instructions (excluded from exports)
+  .agents/skills/mycelium/SKILL.md  # Project development and upgrade workflow
   AGENTS.md                   # Concise agent guide with refreshable Mycelium section
   CLAUDE.md                   # `@AGENTS.md`
   pkg/
@@ -42,7 +43,7 @@ my-game/
 - **PROJ-1 — Version-Pinned Dev Host Delegation.** Running `myce dev` (or bare `myce`) inside a game repo builds and executes `shells/dev` so the MCP server, asset compiler, and `LogicVTable` ABI always match the exact `mycelium-blood` revision pinned in `package.lock`.
 - **PROJ-2 — Non-Interactive Agent & CI Subcommands.**
   - `myce new <dir> [--engine <url|path>] [--port <n>] [--2d | --showcase]` scaffolds a complete Blood workspace copying the engine's pinned `sgl-blood` revision. Git projects resolve the engine’s `main` once at creation, pin every engine package to that commit and run `blood pkg lock` before reporting success. They grant each transitive target once and declare direct permissions on package edges. Local projects copy the filtered runtime lock. `myce check` checks the full workspace and omits engine snapshots from game lint targets. Keep raw browser audio output in the game’s local Wasm shells. The installed `mycelium.web` package mixes into a borrowed stereo slice.
-  - `myce init [dir] [--2d | --showcase]` initializes or refreshes the marked Mycelium section in `AGENTS.md`, `.mcp.json`, `CLAUDE.md`, and `.gitignore` idempotently while preserving user files.
+  - `myce init [dir] [--2d | --showcase]` initializes or refreshes the marked workflow in `.agents/skills/mycelium/SKILL.md`, the project link in `AGENTS.md`, `.mcp.json`, `CLAUDE.md`, and `.gitignore` idempotently while preserving user files.
   - `myce dev [--web | --host-only] [--headless] [--port <n>] [--no-open]` starts or reuses the checkout's background `mycelium.dev` supervisor and game process. The native game normally opens a resizable window. `--headless` or `MYCELIUM_HEADLESS=1` renders to an offscreen texture on the same GPU. The dev client connects to the control WebSocket, runs the Director tools and hot reload, and services both experiment lanes. `--host-only` runs the supervisor without starting a game.
   - `myce status` and `myce stop` inspect or stop only this checkout's supervised session without invoking a rebuild.
   - `myce gen` uses `mycelium.codegen` (`D-58`) to scan [game declarations](ecs-and-hot-reload.md#game-declarations-and-generated-registration) and updates the manifest, typed component access, tuner reads, event emitters, row codecs, static dispatch and native hot bridge. It replaces only changed files by atomic rename. `myce gen --check` exits nonzero for missing or stale output without writing. With no directives, manual projects keep their registration and bridge. If either the manifest or the hot adapter still carries the generator header, removing the final directive generates an empty registration.

@@ -2,6 +2,8 @@
 
 Use the HTTP endpoint printed by `myce status` (normally `http://127.0.0.1:7801/mcp`). For JSON-RPC `tools/call`, pass `params` as `{"name":"list_processes","arguments":{}}`. Check `result.isError`. Host replies include `structuredContent`. Game replies use `content` text blocks containing JSON or PNG image blocks.
 
+Discover the current inventory with `myce tools` or MCP `tools/list` whenever you attach. Read the schema with `myce tools <name>` and call through your MCP client or `myce call <name> '<arguments>'`, replacing the placeholder with a JSON object. Both CLI commands use the running checkout's verified host. For example, `myce call read_logs '{"process":"standalone","tail":5}'` fetches recent output.
+
 The [host](../pkg/dev/src/mcp.blood) exposes **32 tools**. It adds seven host tools to the [25 protocol definitions](../pkg/protocol/src/tools.blood), replacing the four annotation definitions. Use the host shapes below. `?` marks optional inputs and `=` gives defaults. Names, slugs, paths and process IDs are strings. Use raw unsigned 64-bit entity numbers without rounding.
 
 ## Host supervision

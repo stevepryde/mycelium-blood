@@ -1,27 +1,28 @@
 ---
 name: mycelium
-description: Create, edit, run and playtest Mycelium games in Blood 0.0.30 using myce, the Director MCP server, world annotations and regression tapes. Use for Blood game workspaces with engine.ron and pkg/game_logic.
+description: Create, recognize, repair, upgrade and run Mycelium games in Blood. Use for engine.ron workspaces, myce development, hot reload, renderer integration, Director, MCP and supervised playtests.
 ---
 
 # Mycelium for Blood
 
-Use the matching mycelium-blood checkout. The links here resolve from its `skills/mycelium/` directory. If installed separately, open the same `docs/` paths in that checkout.
+Use this skill to integrate Mycelium with the project in front of you. The game owns its launch roles, renderer and build choices. Keep durable project details in the game repository so a new agent can resume with no chat history.
 
-## Start or attach
+## Discover the project
 
-1. Read the game’s `AGENTS.md` and `world.annotations.json` if present. For a new game, follow the [CLI guide](../../docs/README.md). Build `myce` in the engine with `blood build myce.main -o out/myce` after creating `out/`. Put that directory on PATH. Run `myce new <dir> --engine <checkout>` or `myce init` in the intended directory. Use `myce new <dir> --showcase` from the engine root for the lit courtyard, movement probe and replay. For an existing project, `init` refreshes integrations. When upgrading a game, follow the [upgrade notes](../../docs/README.md#updating-an-existing-game). Update both web shells and rebuild the server and clients together.
-2. Run `myce status` at the game root. Reuse the reported host. Choose `myce dev` for native, `myce dev --headless` for offscreen GPU work, `myce dev --web --no-open` for a browser URL or `myce dev --host-only` to supervise roles explicitly. Match the endpoint to `.mcp.json`.
-3. Call `list_annotations`, `list_processes` and `build_status`. Select the intended `process`. Work on the instruction delivered to this thread or explicitly selected by the user. A queued record may already be going to another thread. Report `working` with `update_annotation` and its current revision. Re-read after a conflict. Preserve human wording and anchors. Use `reply` and `needs_input` for a material blocker.
+1. Find the game root from `engine.ron`, `workspace.blood`, and the owning Git checkout. Read its instructions, annotations, package graph and launch roles. Check the Blood version and the actual engine revisions with `package.lock` and `blood pkg why`. Distinguish Git pins from a local engine and generated adapters from handwritten ones.
+2. Use the matching Blood CLI. From the matching engine checkout, `mkdir -p out && blood build myce.main -o out/myce` builds it. Run that binary from the game root. Inspect the [CLI guide](../../docs/README.md) for SGL compiler and SDK requirements. If installed separately, open these paths from the corresponding engine checkout.
+3. If the game already has `.agents/skills/mycelium/SKILL.md`, read it. Run `myce status` before starting anything. Match the returned endpoint to this checkout, especially with simultaneous worktrees. Preserve live sessions and human edits.
 
-## Inspect and change
+## Initialize or upgrade
 
-- Read [Director tools](../../docs/mcp-and-director.md). On web, use `get_director_focus` and `present_tuners` with the host annotation tools. Use native for forks, captures and source commits. Start with `get_director_focus`, `describe_schemas` and `inspect_entity` or `query_entities`. Follow lineage to the owning file. Use `observe_view` and `pick_pixel` without moving the player.
-- Use the [gameplay API](../../docs/gameplay-api.md) for pure `pkg/game_logic` systems, probes and generators. Keep `caps: []` and zero FFI. Run `myce gen` after directive or layout edits. Leave generated files to the CLI. Prefer [typed component access](../../docs/gameplay-api.md#typed-component-access) over byte buffers. Use `T.get`, `T.each`, `T.each_mut`, `value.insert` and `T.remove` for game components and `T.ROWS` for built-ins. Read tuners with `T.get(world)` and emit game events with `event.emit(mut q)`.
-- Follow [world and content](../../docs/world-and-content.md) for chunk coordinates, authored RON, media and export. Check `build_status` after reload and use `read_logs` for failures.
+- For a new game, use `myce new <dir>` with the intended engine source, or `myce init` in an empty project. A Git URL pins published packages. A path copies a local snapshot. Respect the project's source policy. For existing games, run `myce init` from the directory containing `engine.ron` without creation flags. It refreshes managed integrations and preserves the game code.
+- Read the diff. Resolve duplicated or stale instructions in context. Keep the project's working CLI path or discovery rule, native tools, web and server roles, required launch flags, custom adapters, gameplay and rendering entry points, test commands and task-specific constraints outside the managed blocks. Preserve other servers, unrelated team guidance, notes and file permissions. If markers conflict, understand who owns the content before merging. Run init again to verify the result is stable.
+- For a dependency upgrade, follow [the upgrade notes](../../docs/README.md#updating-an-existing-game). Update the requested pins and regenerate the lock. Diff the matching starter against each maintained shell and adapt only relevant changes. Do not overwrite bespoke clients, game systems or hand-authored hot adapters. Keep the host and logic plugin on compatible ABIs. For a game-owned SGL renderer, use one session factory for native, web and dev through `DevSession.with_client`. Use the same renderer for play, load, Director, capture, scene reset and hot reload. Review [renderer integration](../../docs/README.md#game-owned-renderers).
+- Match the project's `.mcp.json` and editor's registered Mycelium HTTP endpoint to `myce status`. Use the editor's project-scoped integration interface when necessary. In T3 Code use its MCP server tools for authorized registration, and verify Director routing to the active thread. Never print session credentials. Avoid changing unrelated workspaces.
 
-## Prove and finish
+## Prove the running workflow
 
-1. Call `fork_world` with `{"from":"director"}` for the inspected tick or `{"from":"live"}` for current state. Keep the same `process` and use the returned `fork_id` as `target` for patches, steps, sequences, probes and inspection. Omitting it selects live state.
-2. Reproduce the behavior, check the result against the request and compare the same view or seed after edits. For a requested regression recording, `save_tape` under `tapes/` and `replay_tape` with verification. Always `dispose_fork` with that target, including on errors.
-3. Persist accepted edits in source. Review all dirty values before any authorized live `commit_tuners`. Run `myce check` and `myce test`. Report evidence in a reply and mark completed instructions `ready` at the latest revision. Leave resolution to the owner.
-4. Stop only processes you launched. Use `myce stop` for a host you started when the user does not need it left running. Preserve an attached session.
+1. Use the installed project skill for normal work. Reuse the running game or launch `myce dev`. Discover live tools on attach and on resume through MCP `tools/list` or `myce tools`. Inspect individual inputs with `myce tools <name>`. If a client caches schemas or lacks a tool, use `myce call <name> '<JSON object>'` from the checkout. Consult [Director tools](../../docs/mcp-and-director.md) for semantics and role limits.
+2. Call `list_processes`, `build_status` and `list_annotations`. Check the correct role, data directory, PID, connection, generation and diagnostics. Follow the current human submission and its revision only. For selections, use `get_director_focus`, inspect lineage and compare the same view with `observe_view`. Run experiments on an isolated `fork_world` target and always `dispose_fork`.
+3. Confirm an actual logic change reaches the running process in a newer generation with the same PID. Verify the behavior through the host. Asset changes require the corresponding paths, diagnostics and observable content. Shell changes require a supervised rebuild. Review `read_logs` for runtime faults. Check warm game frames including the control connection. Preserve the play window unless shutdown was requested.
+4. Use the [gameplay API](../../docs/gameplay-api.md) and [world and content guide](../../docs/world-and-content.md) as needed. Run targeted probes, tapes and the relevant checks. Record outcomes in the appropriate human instruction and leave resolution to its author.

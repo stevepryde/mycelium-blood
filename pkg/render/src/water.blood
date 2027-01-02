@@ -10,6 +10,7 @@ struct WaterState {
     pose:mycelium.api.WorldPos3d = mycelium.api.WorldPos3d {},
     body:Option<sgl.r3d.WaterBodyId> = .None, entity:Option<mycelium.schema.EntityId> = .None,
     reset:u32 = 0, serial:Option<u32> = .None, mask:Vec<bool> = [], scratch:Vec<bool> = [],
+    footprints:Vec<[u64;4]> = [], mask_dirty:bool = false,
     elapsed:f64 = 0.0, pending_steps:u64 = 0,
     impulses:Vec<sgl.r3d.WaterImpulse> = [], ocean:Option<sgl.r3d.OceanId> = .None,
     patch:Option<Patch> = .None, planes:Vec<Plane> = [],
@@ -47,10 +48,11 @@ fn RenderBridge.drop_users(mut b:RenderBridge,ocean:bool) needs { sgl.gpu.Driver
         b.objects.retire_model(mut b.scene,i)?
     }
 }
-fn WaterState.rasterize(mut w:WaterState,f:Presentation,center:math.Vec3,origin:mycelium.schema.ChunkCoord,v:mycelium.api.WaterField3d) {
+// A moving waterline can enter or leave obstacles. Compare the clipped cell
+// rectangles first so a stable shoreline never touches the full grid.
+fn WaterState.rasterize(mut w:WaterState,f:Presentation,center:math.Vec3,origin:mycelium.schema.ChunkCoord,v:mycelium.api.WaterField3d,rebuild:bool) {
     let n = v.resolution.to_u64()
-    if w.scratch.len() != n*n { w.scratch = Vec.filled(n*n,false) }
-    else { std.slice.fill(mut w.scratch.view_of_mut(),false) }
+    let count = 0u64
     let scale = n.to_f32()/v.extent
     for item in f.obstacles {
         if !item.value.active { continue }
@@ -63,7 +65,18 @@ fn WaterState.rasterize(mut w:WaterState,f:Presentation,center:math.Vec3,origin:
         let z0 = std.num.clamp(std.f32.floor(lo.z),0.0,n.to_f32()).to_u64()
         let x1 = std.num.clamp(std.f32.ceil(hi.x),0.0,n.to_f32()).to_u64()
         let z1 = std.num.clamp(std.f32.ceil(hi.z),0.0,n.to_f32()).to_u64()
-        for z in z0..z1 { for x in x0..x1 { w.scratch[z*n+x] = true } }
+        if x0 >= x1 || z0 >= z1 { continue }
+        let rect = [x0,z0,x1,z1]
+        if count == w.footprints.len() { w.footprints.push(rect); w.mask_dirty = true }
+        else if w.footprints[count] != rect { w.footprints[count] = rect; w.mask_dirty = true }
+        count += 1
+    }
+    if count < w.footprints.len() { w.footprints.truncate(count); w.mask_dirty = true }
+    if !rebuild && !w.mask_dirty { return }
+    if w.scratch.len() != n*n { w.scratch = Vec.filled(n*n,false) }
+    else { std.slice.fill(mut w.scratch.view_of_mut(),false) }
+    for r in w.footprints {
+        for z in r[1]..r[3] { for x in r[0]..r[2] { w.scratch[z*n+x] = true } }
     }
 }
 priv fn water_box(origin:math.Vec3,extent:f32,depths:[f32;2]) -> bool {
@@ -108,20 +121,26 @@ fn RenderBridge.sync_water(mut b:RenderBridge,f:Presentation,dt:f32) needs { sgl
         b.retire_water()?
         return
     }
-    b.water.rasterize(f,center,b.render_origin_chunk,v)
     let world_pos = mycelium.api.WorldPos3d.from_chunk_and_local_normalized(item.pose.chunk,item.pose.local.position,f.size)
     let previous = b.water.body
     let rebuild = previous.is_none() || b.water.entity != .Some(item.id) || b.water.reset != v.reset_revision
+    let move_pose = false
     if previous is .Some(id) {
         let basin = b.scene.water_body(id)?.basin
         // Authored translation is exact. Tolerate small differences in the order
         // of f32 subtractions on a rebase, but re-anchor after large cancellation.
         let drift = basin.origin.sub(origin).abs()
         let tol = center.abs().add(half).max(math.Vec3.ONE).scale(1.0e-3f32)
-        rebuild = rebuild || basin.resolution != v.resolution || basin.extent != v.extent || basin.depth != v.depth ||
-            basin.displacement_bound != v.displacement_bound || b.water.pose != world_pos ||
-            drift.x > tol.x || drift.y > tol.y || drift.z > tol.z
+        let old = b.water.pose
+        // A horizontal move changes the world footprint of every simulated cell.
+        // Raising or draining the same basin changes only its hydrostatic inputs.
+        rebuild = rebuild || basin.resolution != v.resolution || basin.extent != v.extent ||
+            basin.displacement_bound != v.displacement_bound || old.chunk.x != world_pos.chunk.x ||
+            old.chunk.z != world_pos.chunk.z || old.local.x != world_pos.local.x || old.local.z != world_pos.local.z ||
+            drift.x > tol.x || drift.z > tol.z
+        move_pose = !rebuild && (basin.depth != v.depth || old != world_pos || drift.y > tol.y)
     }
+    b.water.rasterize(f,center,b.render_origin_chunk,v,rebuild)
     if rebuild {
         let basin = sgl.r3d.WaterBasin {origin,extent:v.extent,resolution:v.resolution,depth:v.depth,
             displacement_bound:v.displacement_bound,foam:v.foam}
@@ -151,12 +170,17 @@ fn RenderBridge.sync_water(mut b:RenderBridge,f:Presentation,dt:f32) needs { sgl
         b.water.entity = .Some(item.id)
         b.water.pose = world_pos
         b.water.reset = v.reset_revision
+    } else if move_pose {
+        let id = b.water.body ?? fail .UnknownWaterBody
+        b.scene.set_water_pose(id,origin,v.depth)?
+        b.water.pose = world_pos
     }
     let id = b.water.body ?? fail .UnknownWaterBody
-    if !rebuild && b.water.mask != b.water.scratch {
+    if !rebuild && b.water.mask_dirty && b.water.mask != b.water.scratch {
         b.scene.set_water_obstacles(id,b.water.scratch)?
         std.mem.swap(mut b.water.mask,mut b.water.scratch)
     }
+    b.water.mask_dirty = false
     if b.scene.water_body(id)?.basin.foam != v.foam { b.scene.set_water_foam(id,v.foam)? }
     if dt <= 0.0 { return }
     if b.water.serial != .Some(v.impulse_serial) {

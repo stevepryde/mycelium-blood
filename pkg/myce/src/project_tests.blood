@@ -109,9 +109,23 @@ test "refresh preserves project notes, user instructions, imports and unrelated 
         let servers = m.get("mcpServers")?
         assert servers.get("other")?.get("command")? == .Str("custom")
         assert servers.get("mycelium")?.get("url")? == .Str("http://127.0.0.1:8809/mcp")
+        let skill = "$root/.agents/skills/mycelium/SKILL.md"
+        let local = "Local renderer workflow — keep mine"
+        let original = read(skill)?
+        std.sys.Fs.write_atomic(skill, "$original\n$local\n")?
+        set_mode(skill, 0o600)?
+        let skill_id = std.sys.Fs.stat(skill)?.file_id()
         let before = std.sys.Fs.stat("$root/AGENTS.md")?.file_id()
         assert dispatch(root, ["init"])? == "No changes"
         assert std.sys.Fs.stat("$root/AGENTS.md")?.file_id() == before
+        assert std.sys.Fs.stat(skill)?.file_id() == skill_id
+        std.sys.Fs.write_atomic(skill, "$local\n<!-- myce:begin -->old<!-- myce:end -->\n尾")?
+        set_mode(skill, 0o600)?
+        let _ = dispatch(root, ["init"])?
+        let updated = read(skill)?
+        assert updated.contains(local) && updated.ends_with("\n尾") && updated != "$local\n<!-- myce:begin -->old<!-- myce:end -->\n尾"
+        assert std.sys.Fs.stat(skill)?.mode & 0o777 == 0o600
+        assert dispatch(root, ["init"])? == "No changes"
         assert (try dispatch(root, ["init", "--port", "78"])) is .Err(_)
         assert (try dispatch(root, ["init", "--engine", "."])) is .Err(_)
         assert (try dispatch(root, ["init", "--2d"])) is .Err(_)
@@ -143,6 +157,19 @@ test "invalid markers and MCP conflicts leave earlier planned edits untouched" {
             assert read("$root/AGENTS.md")? == "custom"
             assert !std.sys.Fs.exists("$root/CLAUDE.md")?
         }
+    }
+}
+
+test "init cannot follow a redirected project skill directory or leave partial integrations" {
+    provide { mycelium.tls_backend.TlsBackend, std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close()?
+        let root = t.path()
+        std.sys.Fs.write_atomic("$root/engine.ron", "(title: \"test\")")?
+        std.sys.Fs.make_dir_all("$root/elsewhere")?
+        std.sys.Fs.symlink("elsewhere","$root/.agents")?
+        assert (try dispatch(root, ["init"])) is .Err(_)
+        assert entries("$root/elsewhere")?.is_empty() && !std.sys.Fs.exists("$root/AGENTS.md")?
     }
 }
 

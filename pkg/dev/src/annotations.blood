@@ -116,19 +116,22 @@ fn list_notes(store: mycelium.protocol.AnnotationStore, args: std.json.Value, si
     .List(out)
 }
 
-fn Host.entity_pin(h: Host, process: str, id: u64) -> mycelium.protocol.DirectorPin fails { Error } {
+fn Host.inspect_anchor(h: Host, process: str, tool: str, args: std.json.Value) -> str fails { Error } {
     let build = h.compiler.build_status()
     if !build.last_build_ok { fail problem(build.failure()) }
-    let result = h.forward_tool(process, "inspect_entity", obj([("entity", num(id))]))?
-    let data = match result {
+    match h.forward_tool(process, tool, args)? {
         .Ok(items) => {
-            if items.is_empty() { fail problem("empty entity description") }
-            let .Text(text) = items[0] else { fail problem("expected entity description") }
-            json(text)?
+            if items.is_empty() { fail problem("empty response from $tool") }
+            let .Text(text) = items[0] else { fail problem("expected text from $tool") }
+            text.clone()
         },
         .Error(message) => fail problem(message),
-        .NotImplemented => fail problem("inspect_entity unavailable"),
+        .NotImplemented => fail problem("$tool unavailable"),
     }
+}
+
+fn Host.entity_pin(h: Host, process: str, id: u64) -> mycelium.protocol.DirectorPin fails { Error } {
+    let data = json(h.inspect_anchor(process, "inspect_entity", obj([("entity", num(id))]))?)?
     let pos = position(field(field(data, "world_pose"), "global_pos")) ?? fail problem("entity $id has no 3D position")
     let pin = point_pin(pos, h.config.chunk_size.to_f64())?
     pin.entity = .Some(id)
@@ -173,7 +176,9 @@ fn Host.new_note(h: Host, args: std.json.Value) -> mycelium.protocol.DirectorAnn
         note.pins.push(h.entity_pin(process, id)?)
     }
     if !focused { return note }
-    let .Some(focus) = h.director_focus(process) else { fail problem("no Director focus for process") }
+    // The last selection notification may predate a camera or entity move.
+    let text = h.inspect_anchor(process, "get_director_focus", obj([]))?
+    let focus = try { mycelium.protocol.DirectorFocusState.from_json(text)? } catch { e => fail problem(e.message) }
     note.tick = focus.tick
     note.camera_chunk = focus.camera_chunk
     note.camera_local = focus.camera_local

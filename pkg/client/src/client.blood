@@ -73,10 +73,11 @@ pub fn Session.new(gpu: sgl.r3d.UploadContext, config: mycelium.client_custom.Co
     let sim = mycelium.sim.Simulation.with_header(config.seed, config.tick_hz, .Standalone, config.chunk_size,config.header)
     Session.with_simulation(gpu,config,move sim)?
 }
-pub fn Session.new_custom(gpu: sgl.r3d.UploadContext, config: mycelium.client_custom.Config) -> Session
+pub fn Session.new_custom(gpu: sgl.r3d.UploadContext, config: mycelium.client_custom.Config,
+    role: mycelium.api.SimRole = .Standalone) -> Session
     needs { sgl.gpu.Driver } fails { Error } {
     let _ = config.validate_clock() ?? fail .InvalidConfig
-    let sim = mycelium.sim.Simulation.with_header(config.seed, config.tick_hz, .Standalone, config.chunk_size,config.header)
+    let sim = mycelium.sim.Simulation.with_header(config.seed, config.tick_hz, role, config.chunk_size,config.header)
     Session.with_simulation_custom(gpu,config,move sim)?
 }
 pub fn Session.new_raw(device:u64,queue:u64,config:mycelium.client_custom.Config) -> Session
@@ -300,6 +301,7 @@ priv fn present_frame(mut frames:FrameState,mut bridge:mycelium.render.gpu.Rende
     chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
     fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>,
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
+    draw_fn:(mut sgl.r3d.Scene,mycelium.render.gpu.CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>,
     camera:Option<mycelium.render.gpu.Camera3d> = .None,
     history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
     options:PresentOptions = PresentOptions {}) -> mycelium.client_custom.FrameOutcome
@@ -350,14 +352,14 @@ priv fn present_frame(mut frames:FrameState,mut bridge:mycelium.render.gpu.Rende
     if frames.loading_gate {
         // The shell supplies a throwaway encoder for loading and never submits it.
         // On .LoadingGate it presents the loading HUD in a separate pass.
-        try { draw_residents(mut bridge, f, assets, source, chunks, render, true)? } catch { e => fail .Scene(e) }
+        try { draw_residents_with(mut bridge, f, assets, source, chunks, render, true, draw_fn)? } catch { e => fail .Scene(e) }
         let status = bridge.render_status()
         frames.peak_pending = std.num.max(frames.peak_pending,status.pending)
         frames.loading_gate = status.pending != 0 || status.failed_uploads != 0
         return .LoadingGate
     }
     if state.occluded { return .SkippedOccluded }
-    try { draw_residents(mut bridge, f, assets, source, chunks, render, false)? } catch { e => fail .Scene(e) }
+    try { draw_residents_with(mut bridge, f, assets, source, chunks, render, false, draw_fn)? } catch { e => fail .Scene(e) }
     frames.pending_frame = true
     .Rendered
 }
@@ -368,77 +370,7 @@ pub fn Session.present_frame(mut s:Session,chunks: [mycelium.api.ChunkVisualMesh
     history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
     options:PresentOptions = PresentOptions {}) -> mycelium.client_custom.FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
-    present_frame(mut s.frames,mut s.bridge,s.state,mut s.sim,mut s.presentation,mut s.audio,s.assets,s.audio_preloads_per_frame,s.scale_factor,chunks,frame,fallback,generate,camera,history,options)?
-}
-priv fn present_frame_with(mut frames:FrameState,mut bridge:mycelium.render.gpu.RenderBridge,state:mycelium.client_custom.MediaState,mut sim:mycelium.sim.Simulation,mut presentation:mycelium.render.gpu.Presentation,mut audio_bridge:mycelium.media.AudioBridge,assets:mycelium.media.AssetSource,audio_preloads_per_frame:u64,scale_factor:f32,
-    chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
-    fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>,
-    generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool,
-    draw_fn:(mut sgl.r3d.Scene,mycelium.render.gpu.CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>,
-    camera:Option<mycelium.render.gpu.Camera3d> = .None,
-    history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
-    options:PresentOptions = PresentOptions {}) -> mycelium.client_custom.FrameOutcome
-    needs { sgl.gpu.Driver } fails { Error } {
-    if frames.pending_frame { fail .InvalidState }
-    if state.closed { return .Closed }
-    let dt = mycelium.client_custom.safe_dt(frame.dt_seconds)
-    if frames.loading_hud == .Requested {
-        if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
-        try { bridge.prepare_loading_hud(mut presentation,mut sim.world,assets,frame.target.size)? }
-            catch { e => fail .Scene(e) }
-        frames.loading_hud = .Game
-        return .LoadingGate
-    }
-    let live_load = frames.loading_gate
-    let preview = !live_load && history.is_some()
-    let audio = mycelium.media.AudioPreloads {}
-    if !preview {
-        presentation.extract(mut sim, state.paused || live_load || options.snap, .Clock, live_load)
-        let origin = if !live_load && camera is .Some(c) { c.pose.chunk } else { presentation.primary.pose.chunk }
-        if chunks.is_empty() && !sim.stream_visuals(origin,generate,mycelium.sim.VISUAL_JOBS_PER_FRAME)
-            && (!options.recover_visuals || sim.visual_failure().is_none()) { fail .InvalidState }
-        if (!live_load || frames.loading_hud == .Progress) && !presentation.has_camera &&
-            presentation.actors.is_empty() && presentation.sprites.is_empty() && presentation.texts.is_empty()
-            && fallback(mut sim.world) is .Some(sprite) {
-            presentation.sprites.push(sprite)
-        }
-        audio = sync_audio(presentation,mut audio_bridge,assets,audio_preloads_per_frame,frames.loading_gate,dt)
-    }
-    let (f,source): (view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation) =
-        if !live_load && history is .Some(pair) { pair } else { (presentation,sim) }
-    if frame.target.size[0] == 0 || frame.target.size[1] == 0 { return .SkippedOccluded }
-    let picking = options.picking && !live_load
-    let render = mycelium.render.gpu.Frame {
-        encoder: frame.encoder, target: frame.target, scale_factor: if picking { 1.0 } else { scale_factor },
-        loading_gate: frames.loading_gate, audio,
-        pending_chunks:if chunks.is_empty() { source.visual_pending() } else { 0 },
-        hide_hud:options.hide_hud && !live_load,hover:if live_load { .None } else { options.hover },
-        director:if live_load { .None } else { camera.clone() }, picking, camera2d: frame.camera2d, frame_time_ms: dt.to_f32() * 1000.0,
-        elapsed_seconds: if frame.elapsed_seconds.to_f32().is_finite() && frame.elapsed_seconds >= 0.0 {
-            frame.elapsed_seconds
-        } else { 0.0 },
-    }
-    if frames.loading_gate {
-        let res = source.with_visual_meshes({ meshes =>
-            let visible = if chunks.is_empty() { meshes } else { chunks }
-            try bridge.prepare_custom(f,assets,visible,render,{ mut sc,cf =>
-                match draw_fn(mut sc,cf) { .Ok(st) => .Ok(st.pipelines), .Err(e) => .Err(e) }
-            })
-        })
-        if res is .Err(e) { fail .Scene(e) }
-        let status = bridge.render_status()
-        frames.peak_pending = std.num.max(frames.peak_pending,status.pending)
-        frames.loading_gate = status.pending != 0 || status.failed_uploads != 0
-        return .LoadingGate
-    }
-    if state.occluded { return .SkippedOccluded }
-    let res = source.with_visual_meshes({ meshes =>
-        let visible = if chunks.is_empty() { meshes } else { chunks }
-        try bridge.render_frame_with(f,assets,visible,render,draw_fn)
-    })
-    if res is .Err(e) { fail .Scene(e) }
-    frames.pending_frame = true
-    .Rendered
+    present_frame(mut s.frames,mut s.bridge,s.state,mut s.sim,mut s.presentation,mut s.audio,s.assets,s.audio_preloads_per_frame,s.scale_factor,chunks,frame,fallback,generate,{ mut _,_ => .Err(.InvalidFrame) },camera,history,options)?
 }
 pub fn Session.present_frame_with(mut s:Session,chunks: [mycelium.api.ChunkVisualMesh], frame: Frame,
     fallback: (mut mycelium.ecs.World) -> Option<mycelium.render.gpu.Sprite>,
@@ -448,7 +380,8 @@ pub fn Session.present_frame_with(mut s:Session,chunks: [mycelium.api.ChunkVisua
     history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
     options:PresentOptions = PresentOptions {}) -> mycelium.client_custom.FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
-    present_frame_with(mut s.frames,mut s.bridge,s.state,mut s.sim,mut s.presentation,mut s.audio,s.assets,s.audio_preloads_per_frame,s.scale_factor,chunks,frame,fallback,generate,draw_fn,camera,history,options)?
+    if !s.bridge.is_custom() { fail .InvalidState }
+    present_frame(mut s.frames,mut s.bridge,s.state,mut s.sim,mut s.presentation,mut s.audio,s.assets,s.audio_preloads_per_frame,s.scale_factor,chunks,frame,fallback,generate,draw_fn,camera,history,options)?
 }
 pub fn Session.settle_frame_with(mut s:Session,submitted: bool,
     settle_fn:(mut sgl.r3d.Scene,bool) -> bool) -> bool needs { sgl.gpu.Driver } {
@@ -465,7 +398,7 @@ pub fn GpuPresenter.present_frame(mut g:GpuPresenter,mut m:ClientMedia,mut sim:m
     history:Option<(view mycelium.render.gpu.Presentation,view mycelium.sim.Simulation)> = .None,
     options:PresentOptions = PresentOptions {}) -> mycelium.client_custom.FrameOutcome
     needs { sgl.gpu.Driver } fails { Error } {
-    present_frame(mut g.frames,mut g.bridge,m.state,mut sim,mut m.presentation,mut m.audio,m.assets,m.audio_preloads_per_frame,m.scale_factor,chunks,frame,fallback,generate,camera,history,options)?
+    present_frame(mut g.frames,mut g.bridge,m.state,mut sim,mut m.presentation,mut m.audio,m.assets,m.audio_preloads_per_frame,m.scale_factor,chunks,frame,fallback,generate,{ mut _,_ => .Err(.InvalidFrame) },camera,history,options)?
 }
 
 priv fn draw_loading(mut bridge:mycelium.render.gpu.RenderBridge,frames:FrameState,
@@ -562,12 +495,19 @@ pub fn Session.status(s: Session) -> Status {
     }
 }
 
-fn draw_residents(mut bridge:mycelium.render.gpu.RenderBridge,f:mycelium.render.gpu.Presentation,
+pub fn draw_residents_with(mut bridge:mycelium.render.gpu.RenderBridge,f:mycelium.render.gpu.Presentation,
     assets:mycelium.media.AssetSource,source:mycelium.sim.Simulation,chunks:[mycelium.api.ChunkVisualMesh],
-    frame:mycelium.render.gpu.Frame,prepare:bool) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    frame:mycelium.render.gpu.Frame,prepare:bool,
+    draw_fn:(mut sgl.r3d.Scene,mycelium.render.gpu.CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
     let result = source.with_visual_meshes({ meshes =>
         let visible = if chunks.is_empty() { meshes } else { chunks }
-        if prepare { try bridge.prepare(f,assets,visible,frame) }
+        if bridge.is_custom() {
+            if prepare {
+                try bridge.prepare_custom(f,assets,visible,frame,{ mut sc,cf =>
+                    match draw_fn(mut sc,cf) { .Ok(st) => .Ok(st.pipelines), .Err(e) => .Err(e) }
+                })
+            } else { try bridge.render_frame_with(f,assets,visible,frame,draw_fn) }
+        } else if prepare { try bridge.prepare(f,assets,visible,frame) }
         else { try bridge.render_frame(f,assets,visible,frame) }
     })
     if result is .Err(e) { fail e }
