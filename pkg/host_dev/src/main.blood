@@ -54,7 +54,7 @@ priv fn display(mut gpu:mycelium.host.NativeGpu,move frame:mycelium.host.ActiveF
 @inline
 fn drive<G:Game>(mut dev:mycelium.client_dev.DevSession,mut n:mycelium.host.NativeGpu,game:G,o:mycelium.host.Launch,
     poll:(mut mycelium.client_dev.DevSession) -> Result<bool,std.sys.IoError>)
-    needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Stdio,mycelium.loader.Native,
+    needs { mycelium.host.Renderer,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Stdio,mycelium.loader.Native,
         sgl.host.Native,sgl.gpu.Driver,sgl.audio.Driver,sgl.input.Driver } fails { std.sys.IoError } {
     let hover_ring = mycelium.render.gpu.HoverRing.new()
     defer hover_ring.release()
@@ -77,10 +77,20 @@ fn drive<G:Game>(mut dev:mycelium.client_dev.DevSession,mut n:mycelium.host.Nati
         let active = n.begin(mut dev.session,network)?
         let dt = active.frame.dt_seconds
         prime_clipboard(mut dev,n.events)
-        let result = try dev.step_with_capture(n.events,n.pad(),[],active.frame,{ i,f,ids,mut v,mut q =>
-            Game.system(game,i,f,ids,mut v,mut q)
-        },network,{ i,ctx,_,mut out => Game.generate(game,i,ctx,mut out); true },
-            { frame,r,assets,mut pixels => capture(mut still,assets,frame,r,mut pixels) })
+        let _ = mycelium.host.Renderer.exchange(.Live,mut dev.session.bridge)
+        let result = if dev.session.bridge.is_custom() {
+            try dev.step_with_renderer(n.events,n.pad(),[],active.frame,{ i,f,ids,mut v,mut q =>
+                Game.system(game,i,f,ids,mut v,mut q)
+            },network,{ i,ctx,_,mut out => Game.generate(game,i,ctx,mut out); true },
+                { frame,r,assets,mut pixels => capture(mut still,assets,frame,r,mut pixels) },
+                { mut sc,f => try mycelium.host.Renderer.draw(.Live,mut sc,f) })
+        } else {
+            try dev.step_with_capture(n.events,n.pad(),[],active.frame,{ i,f,ids,mut v,mut q =>
+                Game.system(game,i,f,ids,mut v,mut q)
+            },network,{ i,ctx,_,mut out => Game.generate(game,i,ctx,mut out); true },
+                { frame,r,assets,mut pixels => capture(mut still,assets,frame,r,mut pixels) })
+        }
+        let _ = mycelium.host.Renderer.exchange(.Live,mut dev.session.bridge)
         if dev.shutdown || dev.director.mode != .Playing || dev.director.locked { dev.session.input.capture(false) }
         if !o.headless && result is .Ok(.Rendered) && dev.hover_request() is .Some(req) {
             if !hover_ring.encode(n.context.device,active.frame.encoder,dev.session.bridge,req) {
@@ -92,7 +102,7 @@ fn drive<G:Game>(mut dev:mycelium.client_dev.DevSession,mut n:mycelium.host.Nati
         if result is .Ok(.LoadingGate) && !submitted { fail std.sys.io(.Invalid,"loading display") }
         if result is .Err(e) { fail std.sys.io(.Invalid,e.message) }
         if result is .Ok(.Rendered) {
-            if !dev.settle_frame(submitted) || !submitted { fail std.sys.io(.Invalid,"GPU submission") }
+            if !dev.settle_frame_with(submitted,{ mut sc,ok => mycelium.host.Renderer.settle(.Live,mut sc,ok) }) || !submitted { fail std.sys.io(.Invalid,"GPU submission") }
         }
         service_clipboard(mut dev)
         dev.session.pump_audio(dt)
@@ -123,7 +133,7 @@ fn drive<G:Game>(mut dev:mycelium.client_dev.DevSession,mut n:mycelium.host.Nati
 }
 
 fn start<G:Game + std.Shareable + std.Copy>(manifest:mycelium.api.ModuleManifest,game:G)
-    needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Stdio,std.tasks.Tasks,mycelium.loader.Native,
+    needs { mycelium.host.Renderer,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Stdio,std.tasks.Tasks,mycelium.loader.Native,
         sgl.host.Native,sgl.gpu.Driver,sgl.audio.Driver,sgl.input.Driver } fails { std.sys.IoError } {
     let o = mycelium.host.launch()?
     let text = std.sys.Fs.read_text("engine.ron") ?? fail std.sys.io(.Invalid,"engine.ron")
@@ -140,8 +150,14 @@ fn start<G:Game + std.Shareable + std.Copy>(manifest:mycelium.api.ModuleManifest
     let n = mycelium.host.NativeGpu.open(project.title,mut project.config)?
     defer n.release()
     let role:mycelium.api.SimRole = if o.connect.is_empty() { .Standalone } else { .Client }
-    let s = mycelium.client_dev.DevSession.new(n.context,project.config,role) ?? fail std.sys.io(.Invalid,"dev session")
+    let s = mycelium.client_dev.DevSession.with_client(n.context,project.config,role,{ gpu,cfg,r =>
+        let sim = mycelium.sim.Simulation.with_header(cfg.seed,cfg.tick_hz,r,cfg.chunk_size,cfg.header)
+        if mycelium.host.Renderer.custom() { try mycelium.client.Session.with_simulation_custom(gpu,cfg,move sim) }
+        else { try mycelium.client.Session.with_simulation(gpu,cfg,move sim) }
+    }) ?? fail std.sys.io(.Invalid,"dev session")
     defer s.release()
+    mycelium.host.Renderer.open(.Live,n.context) ?? fail std.sys.io(.Invalid,"game renderer")
+    defer mycelium.host.Renderer.close(.Live)
     s.session.sim.configure_visuals(project.sim_radius,project.render_radius)
     if !mycelium.host.mount(mut s.session.sim,project.world,module,role == .Standalone) { fail std.sys.io(.Invalid,"project world") }
     s.session.sim.physics.set_model_collisions(move project.collisions)
@@ -168,7 +184,7 @@ fn start<G:Game + std.Shareable + std.Copy>(manifest:mycelium.api.ModuleManifest
 }
 
 pub fn run_dev<G:Game + std.Shareable + std.Copy>(manifest:mycelium.api.ModuleManifest,game:G)
-    needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Stdio,std.tasks.Tasks,
+    needs { mycelium.host.Renderer,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Stdio,std.tasks.Tasks,
         mycelium.loader.Native,sgl.host.Native,sgl.gpu.Driver,sgl.audio.Driver,sgl.input.Driver } {
     if std.os.args() == ["--capture-worker"] {
         if (try clip_worker()) is .Err(e) { std.sys.Stdio.eprintln(e.path); std.sys.Process.exit(1) }

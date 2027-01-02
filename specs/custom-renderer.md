@@ -51,3 +51,21 @@ and returns `false` for a mismatched size or short slice. It performs no color c
 Finish reading and unmap before reusing the buffer. Keep the device alive until its
 resources have been released. Call `release(move readback)` to free the view, texture
 and staging buffer.
+
+## Native clients using the retained scene
+
+For an SGL r3d pipeline, select the renderer once in `pkg/game_renderer`. Both
+native entry points must provide `game_renderer.Native`. New games bind
+`mycelium.host.Renderer.Stock` there. Existing native projects upgrading from
+the implicit stock host must add this shared package and provide its layer in
+both shells. A missing binding is a compile error.
+
+To own the passes, implement `mycelium.host.Renderer` in the shared package.
+Return true from `custom`. Open independent state for Live and Capture.
+On capture reset, replace the previous state only after successful creation.
+Exchange timing with the bridge before and after recording. Publish the
+source ID, normal and depth targets after recording and return the render
+size. Encode geometry counters from the same camera list. Settle once after
+submission or discard, and release before the device closes. The Director,
+historical previews and capture worker use the same layer. Initialization
+and draw errors must propagate without retrying through the stock renderer.

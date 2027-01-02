@@ -4,20 +4,29 @@ namespace mycelium.host
 priv fn draw(mut n:NativeGpu,mut s:mycelium.client.Session,fixed:bool,network:bool,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
-    -> bool needs { sgl.host.Native,sgl.gpu.Driver,sgl.input.Driver,sgl.audio.Driver } fails { std.sys.IoError } {
+    -> bool needs { Renderer,sgl.host.Native,sgl.gpu.Driver,sgl.input.Driver,sgl.audio.Driver } fails { std.sys.IoError } {
     let active = n.begin(mut s,fixed)?
     let dt = active.frame.dt_seconds
     // NetClient already advanced the predicted world.
     s.apply_events(n.events,n.pad(),dt)
-    let result = if network { try s.present_frame([],active.frame,{ _ => .None },generate) }
-        else { try s.encode_after_input([],active.frame,{ _ => .None },run,generate) }
+    let _ = Renderer.exchange(.Live,mut s.bridge)
+    let result = try {
+        if !network { s.advance_frame_with(active.frame.dt_seconds,run,generate)? }
+        if s.bridge.is_custom() {
+            s.present_frame_with([],active.frame,{ _ => .None },generate,{ mut sc,f => try Renderer.draw(.Live,mut sc,f) })?
+        } else { s.present_frame([],active.frame,{ _ => .None },generate)? }
+    }
+    let _ = Renderer.exchange(.Live,mut s.bridge)
     let submitted = n.end(move active,mut s,result is .Ok(.Rendered),result is .Ok(.LoadingGate),
         { mut game,encoder,target => game.draw_loading(encoder,target) })
     if result is .Ok(.LoadingGate) && !submitted { fail std.sys.io(.Invalid,"loading display") }
     let .Ok(outcome) = result else { fail std.sys.io(.Invalid,"client render") }
     if outcome == .Closed { return false }
     if outcome == .Rendered {
-        if !s.settle_frame(submitted) || !submitted { fail std.sys.io(.Invalid,"GPU submission") }
+        let settled = if s.bridge.is_custom() {
+            s.settle_frame_with(submitted,{ mut sc,ok => Renderer.settle(.Live,mut sc,ok) })
+        } else { s.settle_frame(submitted) }
+        if !settled || !submitted { fail std.sys.io(.Invalid,"GPU submission") }
     }
     if s.bridge.render_status().failed_uploads > 0 { fail std.sys.io(.Invalid,"game.bundle GPU upload") }
     if outcome == .LoadingGate && s.is_loading() { n.loading_progress(if s.sim.visual_pending() > 0 { 0 } else { s.bridge.render_status().pending })? }
@@ -33,7 +42,7 @@ fn multiplayer(mut n:NativeGpu,mut s:mycelium.client.Session,o:Launch,
     mut peer:Network,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
-    needs { std.sys.Clock,std.sys.Stdio,sgl.host.Native,sgl.gpu.Driver,sgl.input.Driver,sgl.audio.Driver } fails { std.sys.IoError } {
+    needs { Renderer,std.sys.Clock,std.sys.Stdio,sgl.host.Native,sgl.gpu.Driver,sgl.input.Driver,sgl.audio.Driver } fails { std.sys.IoError } {
     let hz = s.sim.world.tick_hz()
     let steps = 0u64
     while steps < (o.ticks ?? std.u64.MAX) {
@@ -50,7 +59,7 @@ fn multiplayer(mut n:NativeGpu,mut s:mycelium.client.Session,o:Launch,
 fn play(game:mycelium.api.ModuleManifest,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
-    needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Net,std.sys.Random,std.sys.Dns,std.sys.Poll,
+    needs { Renderer,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Net,std.sys.Random,std.sys.Dns,std.sys.Poll,
         std.tasks.Tasks,sgl.host.Native,sgl.gpu.Driver,sgl.audio.Driver,sgl.input.Driver } fails { std.sys.IoError } {
     let o = launch()?
     let path = bundle_path(o)?
@@ -60,8 +69,12 @@ fn play(game:mycelium.api.ModuleManifest,
     let role:mycelium.api.SimRole = if o.connect.is_empty() { .Standalone } else { .Client }
     let cfg = project.config
     let sim = mycelium.sim.Simulation.with_header(cfg.seed,cfg.tick_hz,role,cfg.chunk_size,cfg.header)
-    let s = mycelium.client.Session.with_simulation(native.context,project.config,move sim) ?? fail std.sys.io(.Invalid,"client initialization")
+    let s = if Renderer.custom() {
+        mycelium.client.Session.with_simulation_custom(native.context,project.config,move sim) ?? fail std.sys.io(.Invalid,"game session")
+    } else { mycelium.client.Session.with_simulation(native.context,project.config,move sim) ?? fail std.sys.io(.Invalid,"client initialization") }
     defer s.release()
+    Renderer.open(.Live,native.context) ?? fail std.sys.io(.Invalid,"game renderer")
+    defer Renderer.close(.Live)
     s.sim.configure_visuals(project.sim_radius,project.render_radius)
     if !mount(mut s.sim,project.world,game,role == .Standalone) { fail std.sys.io(.Invalid,path) }
     s.sim.physics.set_model_collisions(move project.collisions)
@@ -84,7 +97,7 @@ fn play(game:mycelium.api.ModuleManifest,
 pub fn run_client(game:mycelium.api.ModuleManifest,
     run:(u64,mycelium.api.SystemFrame,mycelium.sim.SystemContext,mut mycelium.ecs.SystemView,mut mycelium.ecs.CommandBuffer) -> (),
     generate:(u64,mycelium.api.ChunkGenCtx,u64,mut mycelium.api.ChunkGenOutput) -> bool)
-    needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Net,std.sys.Random,std.sys.Dns,std.sys.Poll,std.tasks.Tasks,
+    needs { Renderer,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Net,std.sys.Random,std.sys.Dns,std.sys.Poll,std.tasks.Tasks,
         sgl.host.Native,sgl.gpu.Driver,sgl.audio.Driver,sgl.input.Driver } {
     if (try play(game,run,generate)) is .Err(e) {
         std.sys.Stdio.eprintln("game.bundle: ${e.path}: ${e.kind}")
