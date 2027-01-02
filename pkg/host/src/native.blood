@@ -25,6 +25,7 @@ pub linear struct NativeGpu {
     priv raw:Vec<sgl.host.Event> = [], pub events:Vec<mycelium.client_custom.Event> = [],
     priv timed:bool, priv pending:u32 = 0, priv slot:Option<sgl.host.TimingSlot> = .None,
     priv frames:[u64;4] = [0;4],
+    priv timestamps:Vec<u64>,
     priv previous_pending:u64 = std.u64.MAX, priv stalled:u32 = 0,
     priv last:u64 = 0, priv start:u64 = 0,
 }
@@ -47,6 +48,9 @@ pub fn release_target(t:sgl.r3d.ViewTarget) needs { sgl.gpu.Driver } {
     if t.texture != 0 { sgl.gpu.Driver.release(sgl.gpu.TEXTURE,t.texture) }
 }
 pub const TIMING_CAPACITY:u32 = sgl.r3d.MAX_TIMED_PASSES*2
+priv fn timestamp_storage(enabled:bool) -> Vec<u64> {
+    if enabled { Vec.filled(TIMING_CAPACITY.to_u64(),0u64) } else { [] }
+}
 pub fn NativeGpu.open(title:str,mut config:mycelium.client_custom.Config) -> NativeGpu
     needs { sgl.host.Native,sgl.gpu.Driver,sgl.input.Driver } fails { std.sys.IoError } {
     if config.headless {
@@ -56,7 +60,7 @@ pub fn NativeGpu.open(title:str,mut config:mycelium.client_custom.Config) -> Nat
         config.format = target.format
         let timed = gpu.has_timestamps() && (try gpu.init_timings(TIMING_CAPACITY)).is_ok()
         let context = sgl.r3d.UploadContext {device:gpu.device(),queue:gpu.queue()}
-        return NativeGpu {context,timed,target,gpu:.Some(move gpu)}
+        return NativeGpu {context,timed,timestamps:timestamp_storage(timed),target,gpu:.Some(move gpu)}
     }
     let window = sgl.host.Window.open(sgl.host.WindowConfig {title:title.clone(),width:config.size[0],height:config.size[1]})
         ?? fail std.sys.io(.Invalid,"native window initialization")
@@ -67,7 +71,7 @@ pub fn NativeGpu.open(title:str,mut config:mycelium.client_custom.Config) -> Nat
     let context = sgl.r3d.UploadContext {device:window.device(),queue:window.queue()}
     let pads = Vec.new<sgl.input.NativeGamepads>()
     if move (try sgl.input.Gamepads.open_native()) is .Ok(p) { pads.push(move p) }
-    NativeGpu {context,timed,pads:move pads,window:.Some(move window)}
+    NativeGpu {context,timed,timestamps:timestamp_storage(timed),pads:move pads,window:.Some(move window)}
 }
 
 pub fn NativeGpu.release(move n:NativeGpu) needs { sgl.host.Native,sgl.gpu.Driver,sgl.input.Driver } {
@@ -104,12 +108,15 @@ fn NativeGpu.poll(mut n:NativeGpu,mut session:mycelium.client.Session) needs { s
     let ready = if n.window is .Some(w) { w.poll_timings() }
         else if n.gpu is .Some(g) { g.poll_timings() } else { false }
     if !ready { return }
-    let sample:Option<sgl.host.TimingSample> = if n.window is .Some(w) { w.read_timing(TIMING_CAPACITY) }
-        else if n.gpu is .Some(g) { g.read_timing(TIMING_CAPACITY) } else { .None }
-    if sample is .Some(s) {
-        n.pending -= 1
-        if elapsed_gpu(s.ticks,s.period_ns) is .Some(ms) { session.record_gpu_timing(n.frames[s.slot],ms) }
-    }
+    let slot = 0u32
+    let (count,period) = if n.window is .Some(w) {
+        (w.read_timing_into(mut slot,mut n.timestamps),w.timestamp_period_ns())
+    } else if n.gpu is .Some(g) {
+        (g.read_timing_into(mut slot,mut n.timestamps),g.timestamp_period_ns())
+    } else { return }
+    if count == 0 { return }
+    n.pending -= 1
+    if elapsed_gpu(n.timestamps[..count.to_u64()],period) is .Some(ms) { session.record_gpu_timing(n.frames[slot],ms) }
 }
 
 pub fn elapsed_gpu(ticks:[u64],period:f32) -> Option<f64> {
@@ -154,8 +161,7 @@ pub fn NativeGpu.begin(mut n:NativeGpu,mut session:mycelium.client.Session,fixed
         if frame.encoder == 0 { fail bad }
         .None
     } else { fail bad }
-    // SGL read_timing owns its returned vector. Sample on startup and
-    // on demand, keeping heap traffic out of warmed presentation frames.
+    // Sample on startup and on demand. Poll reads into fixed storage.
     if n.timed && session.request_timing && !session.is_loading() && frame.encoder != 0 {
         n.slot = if surface is .Some(pair) { pair.window.acquire_timing() }
             else if n.gpu is .Some(g) { g.acquire_timing() } else { .None }
