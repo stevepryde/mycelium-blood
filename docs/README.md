@@ -30,7 +30,7 @@ myce call list_processes
 
 For native GPU builds (including headless), web builds and custom shaders, point `SGL_BLOOD_DIR` at a Git checkout of `sgl-blood` containing the locked commit, or set `BLOOD_CC` to its `scripts/sgl-cc`. Fetch missing commits there with `git fetch origin main`. Mycelium extracts the pinned tools under `out/game-tools/` in that checkout without switching branches.
 
-Follow the [pinned SGL setup](https://github.com/stevepryde/sgl-blood/blob/c3584219023d3f8bb1820e23abc8f7c77e9bdfd5/docs/getting-started.md#2-slang-shaders) for platform tools and Slang 2026.24.2. Keep the complete SDK at `$SGL_BLOOD_DIR/.local/slang` or set `SGL_SLANG_ROOT` to its absolute path. The asset importer uses the SDK to compile [custom callbacks](gameplay-api.md#water-shaders-and-procedural-models) for both native and web.
+Follow the [pinned SGL setup](https://github.com/stevepryde/sgl-blood/blob/2f4292a410a283d294cf66683e823f22d2cb236e/docs/getting-started.md#2-slang-shaders) for platform tools and Slang 2026.24.2. Keep the complete SDK at `$SGL_BLOOD_DIR/.local/slang` or set `SGL_SLANG_ROOT` to its absolute path. The asset importer uses the SDK to compile [custom callbacks](gameplay-api.md#water-shaders-and-procedural-models) for both native and web.
 
 Use `myce dev` from the game to attach and launch standalone. Read the reported URL, especially after a port override.
 
