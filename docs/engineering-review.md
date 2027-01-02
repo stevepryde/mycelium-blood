@@ -1,35 +1,14 @@
 # Engineering review
 
-Protect output quality first—never weaken review rigor or reasoning effort in
-ways that cause extra rework rounds:
+Follow global `MODEL_ROUTING.md` for model/effort selection; protect output quality without cold-start waste:
 
 1. **Direct Implementer vs. Design Gate:**
-   - For **complex rendering, ECS/CoW/hot-reload, physics, worldgen, netcode, or
-     ABI architecture**, run a pre-coding **Design Gate (`gemini-4-carbon` at
-     `high`, or `gpt-6.3-astra` at `high`/`xhigh`)** to pin down the model,
-     invariants, and a **numbered contract checklist (3–6 items per pass)**.
-   - For **routine engine wiring, plumbing, or well-specified fixes**, implement
-     directly in one warm session without an extra coordinator hop.
-   - Keep **`high` effort** for complex Blood engine/rendering/concurrency
-     implementation; use `medium` only for straightforward, well-specified
-     plumbing (or `gpt-6.2-sol` at `medium` for tightly-scoped mechanical
-     checklists), and escalate immediately to `high` on any non-obvious failure.
+   - When implementing a settled spec or porting a known reference, write the **numbered contract checklist (3–6 items)** in-session and implement directly without an extra delegate hop.
+   - Spawn a separate pre-coding **Design Gate** (`gpt-6.3-astra` at `high`/`xhigh`; `gemini-4-carbon` at `high` **only** for novel math derivations with no reference or irreversible foundational ABI sign-offs) only when the mathematical model or cross-subsystem invariants (such as ECS/CoW/hot-reload, physics, worldgen, netcode, or ABI architecture) are genuinely unresolved.
+   - Run well-specified implementation at `medium` (or `gpt-6.2-sol` at `medium` for tightly-scoped checklists); keep `high` for ambiguous/complex Blood engine, rendering, or concurrency work, and escalate immediately to `high` on any non-obvious failure.
 2. **100% Verbatim Handover + Completion Matrix:**
-   - Save the architect's or reviewer's **exact, verbatim** contract, math, and
-     blockers to a `.md` file and pass that file path directly—**never summarize
-     or paraphrase**.
-   - Before declaring an implementation or remediation pass done, the implementer
-     must emit a **Completion Matrix** mapping every numbered requirement
-     `#1..#N` → exact `file:line` → exact test/assertion name (or `BLOCKED`), so
-     nothing is silently dropped before review.
-3. **Mandatory Fresh-Context Adversarial Review & Delta Re-Review until `APPROVE`:**
-   - For non-trivial rendering, ECS, physics, worldgen, netcode, or engine
-     changes, run a **fresh, zero-history adversarial reviewer at `high` effort**
-     (`Carbon` for core rendering/physics/math/ABI parity; cross-model `Astra` ↔
-     `Neon` for general engine work) scoped to the exact diff range and target
-     files—probing invariants, coordinate/precision edge cases, boundary clamping,
-     hot-loop CPU/GPU allocations, native vs `wasm32`/WebGPU parity, linear
-     ownership/error paths, and test falsifiability.
-   - After fixing any blockers, **always run a fresh delta re-review until
-     verdict is `APPROVE`**. On any unexpected failure, stop and report the exact
-     measurement instead of weakening assertions or improvising patches.
+   - When handing off a multi-item contract or review blockers, save the **exact, verbatim** text to a `.md` file and pass that file path directly—**never summarize or paraphrase**.
+   - Before declaring a multi-item implementation or remediation pass done, emit a **Completion Matrix** mapping every numbered requirement `#1..#N` → exact `file:line` → exact test/assertion name (or `BLOCKED`).
+3. **Fresh-Context Adversarial Review & Targeted Delta Re-Review:**
+   - For non-trivial rendering, shader, ECS, physics, worldgen, netcode, or engine changes, run a **fresh, zero-history cross-model adversarial reviewer at `high` effort** (`gpt-6.3-astra` ↔ `gemini-4-neon`; reserve `Carbon` strictly for novel math or numerical/precision bugs that already stumped `Astra`/`Neon`). Bound its context to the exact diff range, changed files, and relevant contract excerpts (trust already-passed test exit results)—probing invariants, coordinate/precision edge cases, boundary clamping, hot-loop CPU/GPU allocations, native vs `wasm32`/WebGPU parity, linear ownership/error paths, and test falsifiability.
+   - After fixing blockers: verify localized 1–3 file fixes directly with an independent failing-then-passing check; run a fresh **delta re-review** (`medium`/`high` on `Neon`/`Astra`, never Carbon) only for multi-file or algorithmic remediation. On any unexpected failure, stop and report the exact measurement instead of weakening assertions or improvising patches.

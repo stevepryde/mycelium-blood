@@ -5,7 +5,7 @@ Use `workspace.blood` and `package.lock` for pins. Keep builds, inspection, play
 ## Engineering
 
 - State the model, invariants and falsifiable prediction before experimenting. Trace ports end to end. Revisit contradictory evidence and remove experiments. Verify isolated and real workloads.
-- Implement routine fixes directly. Before complex design, handoff or nontrivial engine work, follow the mandatory [design, review and delta rules](docs/engineering-review.md).
+- Implement settled designs directly with a 3–6 item contract. For design gates, handoffs, multi-item changes and nontrivial engine work, follow the mandatory [review rules](docs/engineering-review.md).
 - Use Blood for code, RON for content, Slang for shaders and JSON for annotations, MCP and control messages. No embedded scripting. Keep modules focused. Consult `blood guide`, `blood map --sig` and `blood show`. Use `std.SecureMap` for untrusted keys.
 
 ## Boundaries
