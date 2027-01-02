@@ -4,7 +4,7 @@ Use the HTTP endpoint printed by `myce status` (normally `http://127.0.0.1:7801/
 
 Discover the current inventory with `myce tools` or MCP `tools/list` whenever you attach. Read the schema with `myce tools <name>` and call through your MCP client or `myce call <name> '<arguments>'`, replacing the placeholder with a JSON object. Both CLI commands use the running checkout's verified host. For example, `myce call read_logs '{"process":"standalone","tail":5}'` fetches recent output.
 
-The [host](../pkg/dev/src/mcp.blood) exposes **32 tools**. It adds seven host tools to the [25 protocol definitions](../pkg/protocol/src/tools.blood), replacing the four annotation definitions. Use the host shapes below. `?` marks optional inputs and `=` gives defaults. Names, slugs, paths and process IDs are strings. Use raw unsigned 64-bit entity numbers without rounding.
+The [host](../pkg/dev/src/mcp.blood) adds supervision and export tools to the [protocol definitions](../pkg/protocol/src/tools.blood) and replaces the annotation definitions. Use the running host’s schemas for the current set of tools and arguments. Below, `?` marks optional inputs and `=` gives defaults. Names, slugs, paths and process IDs are strings. Use raw unsigned 64-bit entity numbers without rounding.
 
 ## Host supervision
 
