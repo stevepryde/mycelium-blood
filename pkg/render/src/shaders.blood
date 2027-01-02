@@ -67,13 +67,23 @@ fn RenderBridge.sync_sky(mut b:RenderBridge,assets:mycelium.media.AssetSource,la
         b.sky_state.from_scene = false
     }
 }
+fn RenderBridge.take_hdr_effect(mut b:RenderBridge) -> Option<sgl.r3d.HdrEffect> {
+    if b.views.is_empty() { b.custom_input.hdr_effect.take() } else { b.views[0].input.hdr_effect.take() }
+}
+fn RenderBridge.set_hdr_effect(mut b:RenderBridge,move effect:Option<sgl.r3d.HdrEffect>) {
+    if b.views.is_empty() { b.custom_input.hdr_effect = move effect } else { b.views[0].input.hdr_effect = move effect }
+}
+fn RenderBridge.has_hdr_effect(b:RenderBridge) -> bool {
+    if b.views.is_empty() { b.custom_input.hdr_effect.is_some() } else { b.views[0].input.hdr_effect.is_some() }
+}
 // A dormant effect keeps both its registered shader and its parameter buffer.
 // Move the buffer between the bridge and the primary view without cloning it.
 fn RenderBridge.show_effect(mut b:RenderBridge,enabled:bool) {
     if enabled && b.dormant_effect.is_some() {
-        b.views[0].input.hdr_effect = b.dormant_effect.take()
-    } else if !enabled && b.views[0].input.hdr_effect.is_some() {
-        b.dormant_effect = b.views[0].input.hdr_effect.take()
+        let next = b.dormant_effect.take()
+        b.set_hdr_effect(move next)
+    } else if !enabled && b.has_hdr_effect() {
+        b.dormant_effect = b.take_hdr_effect()
     }
 }
 pub fn RenderBridge.load_effect(mut b:RenderBridge,assets:mycelium.media.AssetSource,key:mycelium.schema.AssetId) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -84,8 +94,8 @@ pub fn RenderBridge.load_effect(mut b:RenderBridge,assets:mycelium.media.AssetSo
         errdefer { let _ = try b.scene.remove_hdr_effect(id) }
         let size = b.scene.hdr_effect_parameters_layout(id)?.size
         b.show_effect(true)
-        if b.views[0].input.hdr_effect is .Some(old) { b.scene.remove_hdr_effect(old.effect)? }
-        b.views[0].input.hdr_effect = .Some(sgl.r3d.HdrEffect {effect:id,parameters:Vec.zeroed_u8(size.to_u64())})
+        if b.take_hdr_effect() is .Some(old) { b.scene.remove_hdr_effect(old.effect)? }
+        b.set_hdr_effect(move .Some(sgl.r3d.HdrEffect {effect:id,parameters:Vec.zeroed_u8(size.to_u64())}))
         b.effect_state.current = .Some(version)
     } else { b.show_effect(true) }
     b.effect_state.from_scene = false
@@ -110,7 +120,7 @@ fn RenderBridge.sync_effect(mut b:RenderBridge,assets:mycelium.media.AssetSource
             }
             b.effect_state.from_scene = true
         }
-        if b.views[0].input.hdr_effect.take() is .Some(current) {
+        if b.take_hdr_effect() is .Some(current) {
             if current.parameters.len() >= 16 {
                 let values = rgba(e.params)
                 for i in 0..4 {
@@ -118,12 +128,11 @@ fn RenderBridge.sync_effect(mut b:RenderBridge,assets:mycelium.media.AssetSource
                     current.parameters.put_u32_le(i*4,v.to_bits())
                 }
             }
-            b.views[0].input.hdr_effect = .Some(move current)
+            b.set_hdr_effect(move .Some(move current))
         }
     } else if b.effect_state.from_scene || effect.is_some() {
         b.show_effect(true)
-        if b.views[0].input.hdr_effect is .Some(old) { b.scene.remove_hdr_effect(old.effect)? }
-        b.views[0].input.hdr_effect = .None
+        if b.take_hdr_effect() is .Some(old) { b.scene.remove_hdr_effect(old.effect)? }
         b.effect_state.current = .None
         b.effect_state.from_scene = false
     }
@@ -133,11 +142,19 @@ fn RenderBridge.sync_effect(mut b:RenderBridge,assets:mycelium.media.AssetSource
 fn RenderBridge.plan_shaders(mut b:RenderBridge,f:Presentation,planning:bool) {
     if f.hdr_effect is .Some(e) && !e.enabled { b.show_effect(planning) }
     if f.sky_layer is .Some(v) && !v.enabled && b.sky is .Some(id) {
-        for i in 0..b.views.len() {
-            if b.views[i].input.environment is .Sky(current) {
+        if b.views.is_empty() {
+            if b.custom_input.environment is .Sky(current) {
                 let sky = current.clone()
                 sky.layer = if planning { .Some(sgl.r3d.SkyLayer {id,parameters:b.sky_parameters}) } else { .None }
-                b.views[i].input.environment = .Sky(move sky)
+                b.custom_input.environment = .Sky(move sky)
+            }
+        } else {
+            for i in 0..b.views.len() {
+                if b.views[i].input.environment is .Sky(current) {
+                    let sky = current.clone()
+                    sky.layer = if planning { .Some(sgl.r3d.SkyLayer {id,parameters:b.sky_parameters}) } else { .None }
+                    b.views[i].input.environment = .Sky(move sky)
+                }
             }
         }
     }

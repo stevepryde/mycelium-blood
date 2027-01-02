@@ -26,11 +26,25 @@ fn RenderStatus.reject_asset(mut status:RenderStatus,key:mycelium.schema.AssetId
     status.failed_uploads += count
     if status.failed_asset.is_none() && !key.is_none() { status.failed_asset = key; status.failed_kind = kind }
 }
+pub struct CustomRenderFrame {
+    pub encoder:u64,
+    pub target:sgl.r3d.ViewTarget,
+    pub output:sgl.r3d.PostOutput,
+    pub input:sgl.r3d.FrameInput,
+    pub settings:sgl.r3d.Settings,
+    pub scale_factor:f32 = 1.0,
+    pub planning:bool = false,
+}
 pub linear struct RenderBridge {
     priv preload:PreloadState = PreloadState {},
     priv water:WaterState = WaterState {},
     priv fx:Effects = Effects {},
-    priv scene:sgl.r3d.Scene, priv renderer:sgl.r3d.Renderer, priv views:Vec<sgl.r3d.ViewFrame>,
+    priv gpu:sgl.r3d.UploadContext,
+    priv scene:sgl.r3d.Scene, priv renderer:Option<sgl.r3d.Renderer>, priv views:Vec<sgl.r3d.ViewFrame>,
+    priv custom_input:sgl.r3d.FrameInput = sgl.r3d.FrameInput.new(sgl.r3d.Camera {eye:math.Vec3.ZERO,view:math.Mat4.IDENTITY,projection:math.Mat4.IDENTITY}),
+    priv custom_settings:sgl.r3d.Settings = sgl.r3d.Settings.default(),
+    priv custom_scale:f32 = 1.0,
+    priv custom_target:sgl.r3d.ViewTarget = sgl.r3d.ViewTarget {},
     priv overlay:sgl.r2d.Renderer, priv canvas:Canvas = Canvas {},
     priv settings:mycelium.api.GraphicsSettings3d, priv format:sgl.gpu.TextureFormat,
     priv was_preview:bool = false,
@@ -48,13 +62,20 @@ pub linear struct RenderBridge {
     pub budget:UploadBudget = UploadBudget {}, pub render_origin_chunk:mycelium.schema.ChunkCoord = mycelium.schema.ChunkCoord.ZERO,
     priv status:RenderStatus = RenderStatus {}, priv recording:bool = false,
 }
+fn RenderBridge.put_renderer(mut b:RenderBridge,move r:sgl.r3d.Renderer) needs { sgl.gpu.Driver } {
+    if move std.mem.replace(mut b.renderer,.Some(move r)) is .Some(old) { sgl.r3d.Renderer.release(move old) }
+}
 pub fn RenderBridge.render_status(b:RenderBridge) -> view RenderStatus { b.status }
 pub fn RenderBridge.release(move b:RenderBridge) needs { sgl.gpu.Driver } {
     let RenderBridge {scene,renderer,views,overlay,..} = move b
-    let _ = renderer.discard_frame(mut scene,mut views)
-    sgl.r3d.release_views(move views)
+    if move renderer is .Some(r) {
+        let _ = r.discard_frame(mut scene,mut views)
+        sgl.r3d.release_views(move views)
+        sgl.r3d.Renderer.release(move r)
+    } else {
+        sgl.r3d.release_views(move views)
+    }
     sgl.r2d.Renderer.release(move overlay)
-    sgl.r3d.Renderer.release(move renderer)
     sgl.r3d.Scene.release(move scene)
 }
 pub fn RenderBridge.new(gpu:sgl.r3d.UploadContext,format:sgl.gpu.TextureFormat,size:[u32;2],
@@ -74,7 +95,26 @@ pub fn RenderBridge.new(gpu:sgl.r3d.UploadContext,format:sgl.gpu.TextureFormat,s
     }
     let overlay = try { sgl.r2d.Renderer.try_with_scene_format(gpu.device,gpu.queue,1,1,format,.Gamma,scene_format)? }
         catch { _ => fail .GpuAllocation }
-    RenderBridge {scene:move scene,renderer:move renderer,views:move views,overlay:move overlay,format,settings}
+    RenderBridge {gpu,scene:move scene,renderer:.Some(move renderer),views:move views,overlay:move overlay,format,settings}
+}
+/// Create a RenderBridge backed by `sgl.r3d.Scene` and `sgl.r2d.Renderer` without
+/// allocating the general-purpose `sgl.r3d.Renderer`. Pair with `prepare_custom`,
+/// `render_frame_with`, `finish_frame_with`, and `discard_frame_with`.
+pub fn RenderBridge.new_custom(gpu:sgl.r3d.UploadContext,format:sgl.gpu.TextureFormat,size:[u32;2],
+    settings:mycelium.api.GraphicsSettings3d,scale_factor:f32 = 1.0) -> RenderBridge needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if !(format is .Rgba8Unorm | .Bgra8Unorm | .Rgba8UnormSrgb | .Bgra8UnormSrgb) { fail .InvalidFrame }
+    let scene = sgl.r3d.Scene.new(gpu,sgl.r3d.SceneOptions {})?
+    errdefer sgl.r3d.Scene.release(move scene)
+    let scene_format:sgl.gpu.TextureFormat = match format {
+        .Bgra8Unorm | .Bgra8UnormSrgb => .Bgra8Unorm,
+        _ => .Rgba8Unorm,
+    }
+    let overlay = try { sgl.r2d.Renderer.try_with_scene_format(gpu.device,gpu.queue,1,1,format,.Gamma,scene_format)? }
+        catch { _ => fail .GpuAllocation }
+    RenderBridge {gpu,scene:move scene,renderer:.None,views:Vec.new<sgl.r3d.ViewFrame>(),
+        custom_scale:mycelium.media.display_scale(scale_factor),
+        custom_target:sgl.r3d.ViewTarget {size,format},
+        overlay:move overlay,format,settings}
 }
 pub fn RenderBridge.new_raw(device:u64,queue:u64,format:sgl.gpu.TextureFormat,size:[u32;2],
     settings:mycelium.api.GraphicsSettings3d,scale_factor:f32 = 1.0) -> RenderBridge needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -137,14 +177,72 @@ pub fn RenderBridge.prepare(mut b:RenderBridge,f:Presentation,assets:mycelium.me
         errdefer { b.preload.warmed = 0; let _ = try b.retire_bootstraps() }
         b.plan_shaders(f,true)
         defer b.plan_shaders(f,false)
-        let views = std.mem.replace(mut b.views,Vec.new<sgl.r3d.ViewFrame>())
-        defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
-        let compilation = b.renderer.compile(mut b.scene,frame.encoder,mut views)?
-        b.status.pipelines = compilation.pipelines
+        if b.renderer.take() is .Some(r) {
+            defer b.put_renderer(move r)
+            let views = std.mem.replace(mut b.views,Vec.new<sgl.r3d.ViewFrame>())
+            defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
+            let compilation = r.compile(mut b.scene,frame.encoder,mut views)?
+            b.status.pipelines = compilation.pipelines
+        }
         b.retire_bootstraps()?
         // A discarded first frame must retry the cut. Only finish_frame clears it.
         if b.status.pending == 0 && b.status.failed_uploads == 0 { b.cut = true }
     }
+}
+priv fn RenderBridge.custom_frame(b:RenderBridge,frame:Frame,planning:bool) -> CustomRenderFrame {
+    CustomRenderFrame {
+        encoder:frame.encoder, target:b.custom_target, output:sgl.r3d.PostOutput.texture(b.custom_target),
+        input:b.custom_input.clone(), settings:b.custom_settings, scale_factor:b.custom_scale, planning,
+    }
+}
+pub fn RenderBridge.prepare_custom(mut b:RenderBridge,f:Presentation,assets:mycelium.media.AssetSource,chunks:[mycelium.api.ChunkVisualMesh],
+    frame:Frame,compile_fn:(mut sgl.r3d.Scene,CustomRenderFrame) -> Result<u64,sgl.r3d.SceneError>)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    let was_loading = frame.loading_gate
+    if !was_loading { b.prepare(f,assets,chunks,frame)?; return }
+    let pass = frame
+    pass.loading_gate = false
+    if f.size <= 0.0 { fail .InvalidFrame }
+    b.begin_prepare(true,frame.audio)?
+    let decodes = b.fx.decodes
+    defer { let _ = decodes }
+    b.status.pending += frame.pending_chunks
+    let camera = frame.director.clone() ?? f.primary.clone()
+    let previous_origin = b.render_origin_chunk
+    if f.history_preview && !b.was_preview { b.objects.save_live(b.scene.render_origin()) }
+    b.was_preview = f.history_preview
+    if !f.history_preview { b.objects.retain_live(f,assets) }
+    b.shift(camera.pose.chunk,f.size)?
+    b.release_preloads(f)?
+    b.objects.sweep(mut b.scene,mut b.sources,f.actors)?
+    b.sync_water(f,0.0)?
+    b.sync_ocean(f,assets)?
+    b.sync_preloads(f,assets)?
+    b.stream.update(mut b.scene,mut b.sources,mut b.objects.kits,assets,chunks,camera.pose,b.render_origin_chunk,f.size,b.budget,mut b.status)?
+    let reset_motion = frame.camera_cut || previous_origin != b.render_origin_chunk || (camera.lens.camera_cut && b.cut_tick != .Some(f.tick))
+    b.objects.update(mut b.scene,mut b.sources,f,assets,b.budget,mut b.status,0.0,reset_motion)?
+    b.sync_emissions(f,assets)?
+    b.sync_planes(f)?
+    b.sync_optics(f)?
+    b.fx.decals(mut b.scene,assets,f,b.render_origin_chunk,b.budget,mut b.status)?
+    b.fx.glow_batches(mut b.scene,f,b.render_origin_chunk,camera)?
+    b.fx.sync_fields(mut b.scene,assets,f,b.render_origin_chunk,b.budget,mut b.status)?
+    b.fx.particles(mut b.scene,f,b.render_origin_chunk,0.0,mut b.status)?
+    sync_lights(mut b.lights,mut b.scene,f,mut b.fx,assets,b.budget,mut b.status)?
+    b.sync_effect(assets,f.hdr_effect)?
+    b.sync_sky(assets,f.sky_layer)?
+    b.configure_view(f,frame)?
+    b.sync_live_probes(f)?
+    b.canvas.prepare(mut b.overlay,assets,f,frame.camera2d,frame.target.size,b.budget,mut b.status,false)?
+    b.bootstrap_preloads(camera,f)?
+    errdefer { b.preload.warmed = 0; let _ = try b.retire_bootstraps() }
+    b.plan_shaders(f,true)
+    defer b.plan_shaders(f,false)
+    let cf = b.custom_frame(frame,true)
+    let pipelines = match compile_fn(mut b.scene,cf) { .Ok(n) => n, .Err(e) => fail e }
+    b.status.pipelines = pipelines
+    b.retire_bootstraps()?
+    if b.status.pending == 0 && b.status.failed_uploads == 0 { b.cut = true }
 }
 pub fn RenderBridge.render_frame(mut b:RenderBridge,f:Presentation,assets:mycelium.media.AssetSource,chunks:[mycelium.api.ChunkVisualMesh],
     frame:Frame) needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
@@ -154,30 +252,69 @@ pub fn RenderBridge.render_frame(mut b:RenderBridge,f:Presentation,assets:myceli
     b.prepare(f,assets,chunks,frame)?
     b.render_prepared(f,frame)?
 }
+pub fn RenderBridge.render_frame_with(mut b:RenderBridge,f:Presentation,assets:mycelium.media.AssetSource,chunks:[mycelium.api.ChunkVisualMesh],
+    frame:Frame,render_fn:(mut sgl.r3d.Scene,CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if frame.loading_gate { fail .InvalidFrame }
+    b.prepare(f,assets,chunks,frame)?
+    b.render_prepared_with(f,frame,render_fn)?
+}
 pub fn RenderBridge.copy_geometry_stats(b:RenderBridge,mut stats:sgl.r3d.StatisticsReadback,encoder:u64)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if b.views.is_empty() { fail .InvalidFrame }
     b.views[0].view.copy_geometry_stats(mut stats,encoder)?
 }
 pub fn RenderBridge.render_prepared(mut b:RenderBridge,f:Presentation,frame:Frame)
     needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if frame.loading_gate { fail .InvalidFrame }
     let views = std.mem.replace(mut b.views,Vec.new<sgl.r3d.ViewFrame>())
     defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
-    if frame.loading_gate { fail .InvalidFrame }
-    b.renderer.render(mut b.scene,frame.encoder,mut views)?
-    b.status.mid_game_pso_compiles += b.renderer.frame_pso_compiles()
-    errdefer { let _ = b.renderer.discard_frame(mut b.scene,mut views) }
-    if !b.canvas.draws.screen.is_empty() {
-        if (try b.overlay.try_encode_overlay(b.renderer.gpu.queue,frame.encoder,frame.target.view_id,
-            frame.target.size[0],frame.target.size[1],mut b.canvas.draws)).is_err() { fail .GpuAllocation }
+    {
+        let .Some(r) = b.renderer.take() else { fail .InvalidFrame }
+        defer b.put_renderer(move r)
+        r.render(mut b.scene,frame.encoder,mut views)?
+        b.status.mid_game_pso_compiles += r.frame_pso_compiles()
+        errdefer { let _ = r.discard_frame(mut b.scene,mut views) }
+        if !b.canvas.draws.screen.is_empty() {
+            if (try b.overlay.try_encode_overlay(b.gpu.queue,frame.encoder,frame.target.view_id,
+                frame.target.size[0],frame.target.size[1],mut b.canvas.draws)).is_err() { fail .GpuAllocation }
+        }
     }
     if !frame.loading_gate && !f.history_preview { b.refresh_live_probe(frame,views[0].input,views[0].settings)? }
     b.recording = true
     b.status.primary = views[0].view.stats()
 }
+pub fn RenderBridge.render_prepared_with(mut b:RenderBridge,_f:Presentation,frame:Frame,
+    render_fn:(mut sgl.r3d.Scene,CustomRenderFrame) -> Result<sgl.r3d.FrameStats,sgl.r3d.SceneError>)
+    needs { sgl.gpu.Driver } fails { sgl.r3d.SceneError } {
+    if frame.loading_gate { fail .InvalidFrame }
+    let before = sgl.gpu.Driver.pipeline_creations()
+    let cf = b.custom_frame(frame,false)
+    let stats = match render_fn(mut b.scene,cf) { .Ok(s) => s, .Err(e) => fail e }
+    b.status.mid_game_pso_compiles += sgl.gpu.Driver.pipeline_creations()-before
+    if !b.canvas.draws.screen.is_empty() {
+        if (try b.overlay.try_encode_overlay(b.gpu.queue,frame.encoder,frame.target.view_id,
+            frame.target.size[0],frame.target.size[1],mut b.canvas.draws)).is_err() { fail .GpuAllocation }
+    }
+    b.recording = true
+    b.status.primary = stats
+}
 pub fn RenderBridge.finish_frame(mut b:RenderBridge) -> bool needs { sgl.gpu.Driver } {
+    let .Some(r) = b.renderer.take() else { return false }
+    defer b.put_renderer(move r)
     let views = std.mem.replace(mut b.views,Vec.new<sgl.r3d.ViewFrame>())
     defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
-    if !b.recording || !b.renderer.finish_frame(mut b.scene,mut views) { return false }
+    if !b.recording || !r.finish_frame(mut b.scene,mut views) { return false }
+    b.recording = false
+    b.water.pending_steps = 0
+    b.cut = false
+    b.finish_live_probe()
+    b.status.frame += 1
+    b.status.rays = b.scene.ray_tracing_stats()
+    true
+}
+pub fn RenderBridge.finish_frame_with(mut b:RenderBridge,finish_fn:(mut sgl.r3d.Scene) -> bool) -> bool needs { sgl.gpu.Driver } {
+    if !b.recording || !finish_fn(mut b.scene) { return false }
     b.recording = false
     b.water.pending_steps = 0
     b.cut = false
@@ -187,9 +324,17 @@ pub fn RenderBridge.finish_frame(mut b:RenderBridge) -> bool needs { sgl.gpu.Dri
     true
 }
 pub fn RenderBridge.discard_frame(mut b:RenderBridge) -> bool needs { sgl.gpu.Driver } {
+    let .Some(r) = b.renderer.take() else { return false }
+    defer b.put_renderer(move r)
     let views = std.mem.replace(mut b.views,Vec.new<sgl.r3d.ViewFrame>())
     defer { let empty = std.mem.replace(mut b.views,move views); sgl.r3d.release_views(move empty) }
-    if !b.recording || !b.renderer.discard_frame(mut b.scene,mut views) { return false }
+    if !b.recording || !r.discard_frame(mut b.scene,mut views) { return false }
+    b.refresh.pending = .None
+    b.recording = false
+    true
+}
+pub fn RenderBridge.discard_frame_with(mut b:RenderBridge,discard_fn:(mut sgl.r3d.Scene) -> bool) -> bool needs { sgl.gpu.Driver } {
+    if !b.recording || !discard_fn(mut b.scene) { return false }
     b.refresh.pending = .None
     b.recording = false
     true
