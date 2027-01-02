@@ -1,6 +1,6 @@
 # Mycelium Engine for Blood
 
-**Mycelium Engine** ported to [Blood](https://github.com/anomalyco/blood) (`0.0.30`) — an AI-first game engine built on [SGL for Blood](https://github.com/stevepryde/sgl-blood).
+**Mycelium Engine** ported to [Blood](https://github.com/anomalyco/blood) — an AI-first game engine built on [SGL for Blood](https://github.com/stevepryde/sgl-blood).
 
 AI coding agents author all gameplay Blood, RON data, procedural generators, and Slang shaders while the game runs; the human owner steers visually and spatially from inside the live game window via Director Mode (`@pin` / `@zone` spatial deixis, 60-second read-only rewind preview, and `@tune` feel sliders).
 
@@ -20,7 +20,7 @@ AI coding agents author all gameplay Blood, RON data, procedural generators, and
 
 ## Quick Start
 
-Install **Blood `0.0.30`** and ensure `blood` is on your `PATH`, then verify the workspace:
+Install the Blood toolchain pinned in [workspace.blood](workspace.blood) and ensure `blood` is on your `PATH`, then verify the workspace:
 
 ```sh
 blood check

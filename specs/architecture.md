@@ -1,6 +1,6 @@
 # Architecture
 
-Mycelium Engine for Blood is a modular Blood `0.0.30` game engine workspace and out-of-process MCP development supervisor built on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents build and verify large 3D and 2D games in typed Blood, RON data, and Slang shaders while the game runs (`D-1`, `D-3`), and export standalone native, browser (`wasm32` + WebGPU), and headless server executables (`D-25`, `D-27`).
+Mycelium Engine for Blood is a modular Blood game engine workspace and out-of-process MCP development supervisor built on [SGL for Blood](https://github.com/stevepryde/sgl-blood). AI coding agents build and verify large 3D and 2D games in typed Blood, RON data, and Slang shaders while the game runs (`D-1`, `D-3`), and export standalone native, browser (`wasm32` + WebGPU), and headless server executables (`D-25`, `D-27`).
 
 Games that own their render passes can [compose SGL stages with the retained scene](../docs/README.md#game-owned-renderers) or [read ECS columns directly](custom-renderer.md#direct-ecs-rendering) (`D-61`). In both cases the host submits the encoder and settles the frame. Use the same pipeline for each client.
 
@@ -104,7 +104,7 @@ Dependencies flow strictly downward. Cycles, upward imports, and GPU/FFI/network
   - **Simulation Execution:** Runs deterministic fixed steps between frames (or on a dedicated tick loop in `server` and `fork_world` workers); parallel read-only archetype work uses `std.tasks` (`PoolTasks` on native, single-threaded inline on `wasm32`) with canonical write ordering.
   - **Background Compute Pool:** Native bounded `std.tasks` worker pool executes off-thread chunk procedural generation, mesh/tangent construction, tiled `sgl.physics` & NavMesh building, and background shader/asset preparation. On `wasm32`, compute tasks execute in frame-budgeted slices.
 - **ARCH-9 — Standard Blood build modes.**
-  - **Dev hot-reload:** `blood build <entry> --dev --emit dylib` (or `--emit cdylib` with `--emit-header`) for fast incremental `game_logic` swaps, while engine hosts run optimized (`--release` / `--opt 2`). Blood 0.0.30 `hot_state_abi` v15 and `hot_box_tag` v3 require rebuilding `--export-rt` hosts and `--dylib`/`cdylib` plugins (including `game_logic_hot`) together.
+  - **Dev hot-reload:** `blood build <entry> --dev --emit dylib` (or `--emit cdylib` with `--emit-header`) for fast incremental `game_logic` swaps, while engine hosts run optimized (`--release` / `--opt 2`). After compiler or ABI changes, rebuild `--export-rt` hosts and `--dylib`/`cdylib` plugins (including `game_logic_hot`) together.
   - **Release native & server:** `blood build <entry> --release --opt 3 --lto thin` links `game_logic` statically. Native builds using `sgl-cc` or another driver whose name does not start with `clang` use `--lto off` (`D-39`).
   - **Release web:** `blood build <entry> --release --target wasm32-unknown-unknown --emit cdylib --opt s --lto thin`.
 - **ARCH-10 — Native and Browser parity (`D-25`).** Native desktop (macOS via `sgl.host`, plus Linux/Windows as `sgl-blood` support matures) and browser (`wasm32-unknown-unknown` + `sgl.gpu` WebGPU bridge) are both first-class targets. Platform-specific capabilities (`dev-hot` dylib, native FFmpeg capture, hardware ray queries) degrade cleanly by target contract.

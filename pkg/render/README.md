@@ -32,7 +32,7 @@ an encoder.
 
 ## Live edits
 
-Edit the game’s [Slang callback](../../docs/gameplay-api.md#water-shaders-and-procedural-models).
+Edit the game’s [Slang callback](../../docs/shaders.md#water-shaders-and-procedural-models).
 The daemon compiles it for desktop and WebGPU before publishing. Custom hosts
 pass the compiled artifact to `AssetSource.put` under the authored path.
 After preparation, inspect

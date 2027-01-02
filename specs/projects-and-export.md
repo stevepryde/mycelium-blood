@@ -4,11 +4,11 @@ How a Blood game workspace is structured, how the automated asset daemon prepare
 
 ## Game Repository Layout
 
-One Git repository holds one game (`D-27`). `myce new <name>` scaffolds a self-contained Blood `0.0.30` workspace that compiles, opens a 3D window, and serves MCP with zero manual edits.
+One Git repository holds one game (`D-27`). `myce new <name>` scaffolds a self-contained Blood workspace that compiles, opens a 3D window, and serves MCP with zero manual edits.
 
 ```text
 my-game/
-  workspace.blood             # Pins Blood 0.0.30; members: ["pkg/*", "shells/*"]
+  workspace.blood             # Pins the Blood toolchain, members: ["pkg/*", "shells/*"]
   package.lock                # Committed; pins exact mycelium-blood & sgl-blood revisions
   engine.ron                  # Project manifest: title, mcp_port, chunk_size, tick_hz, roles, input actions
   .mcp.json                   # MCP server URL (`http://127.0.0.1:<mcp_port>/mcp`)
@@ -60,7 +60,7 @@ my-game/
 `mycelium.build` (`D-58`) compiles raw assets in `assets/` into content-addressed cached runtime artifacts under `.mycelium/cache/assets/` (Git-ignored) for checks, exports and live reload by `mycelium.dev`.
 
 - **PROJ-3 — 3D models.** Import GLB and glTF with local or embedded buffers and images. Check geometry and skinning budgets, finite values and indices. Track external dependencies and publish a self-contained runtime model. Convert DirectX normal slots to green-up without changing the image seen by color slots. Preserve the previous runtime payload when an input is incomplete or invalid.
-- **PROJ-4 — Textures and environments.** Compile PNG and JPEG to mipmapped KTX2. Infer color space from the slot, keep data maps linear, and validate authored KTX2 and Radiance HDR payloads. Keep the authored path as the runtime key. See [material kits](../docs/world-and-content.md#material-kits) for map discovery, channel conventions, overrides and fallbacks.
+- **PROJ-4 — Textures and environments.** Compile PNG and JPEG to mipmapped KTX2. Infer color space from the slot, keep data maps linear, and validate authored KTX2 and Radiance HDR payloads. Keep the authored path as the runtime key. See [material kits](../docs/media.md#material-kits) for map discovery, channel conventions, overrides and fallbacks.
 - **PROJ-5 — Audio and fonts.** Validate mono and stereo WAV samples and TTF or OTF font tables. Decode MP3 and Ogg with FFmpeg at import time. Store validated PCM WAV in the cache and bundle so desktop and web use the same SGL playback path. Import errors preserve the previous published asset and appear in the build diagnostics.
 
 ## Native GPU host
