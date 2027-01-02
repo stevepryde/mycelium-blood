@@ -1,6 +1,6 @@
 # Custom renderer
 
-A host can pair `mycelium.client.CustomSession` in `mycelium.client_custom` with a game renderer.
+A host can pair `mycelium.client_custom.CustomSession` in `mycelium.client_custom` with a game renderer.
 The host owns the GPU, queue, encoder and submission. The session owns simulation, pose history,
 input and audio. The renderer borrows the current ECS read view and the target only during the
 callback. Typed component and tuner reads see the current tick. Only transforms interpolate.
@@ -30,7 +30,7 @@ default without a Copy derive. `CustomError` derives only `Show`. `KitDiscovery`
 
 ## Offscreen readback
 
-`mycelium.client.CustomReadback` is a linear owner in `mycelium.client_custom`.
+`mycelium.client_custom.CustomReadback` is a linear owner in `mycelium.client_custom`.
 Create it with `CustomReadback.new()`. Call `ensure_target(device, size)` to borrow a
 reusable, single-sample `Rgba8Unorm` render attachment with sampling and copy-source usage.
 Changing the device or dimensions replaces the texture and view together. A failed allocation
