@@ -357,8 +357,9 @@ pub fn World.prewarm_sounds(mut w: World) {
         for i in [s.events, events] {
             for stream in mut p.events.entries[i].data.streams {
                 if stream.schema.slug_hash == mycelium.schema.fnv1a_64("play_sound") {
-                    stream.current.reserve(n)
-                    stream.previous.reserve(n)
+                    // A single shot can emit a weapon sound and several impacts.
+                    stream.current.reserve(n*8)
+                    stream.previous.reserve(n*8)
                 }
             }
         }
@@ -372,6 +373,33 @@ pub fn World.prewarm_sounds(mut w: World) {
         }
         let _ = pool_drop_ref(mut p.sounds, sounds)
     })
+}
+/// A page returned by rollback can next hold a different archetype.
+/// Warm the typed row index on resident pages as well as the free list.
+pub fn World.prewarm_frame(mut w:World) {
+    w.edit({ mut p, _, mut s, mut _trace =>
+        let pages = 0u64
+        let peak = 0u64
+        for table in s.storage.tables {
+            if table.pages.is_empty() { continue }
+            pages += table.pages.len()
+            peak = std.num.max(peak,std.num.min(table.count,table.layout.capacity))
+        }
+        // Clearing pointer deltas at the simulation barrier detaches input
+        // from the rollback state. Warm one copy with the active bindings.
+        pool_retain(mut p.inputs,s.inputs)
+        let spare = detach_input(mut p.inputs,s.inputs)
+        let _ = pool_drop_ref(mut p.inputs,spare)
+        // Keep a bounded working set for the first edits after setup.
+        p.pages.prewarm(std.num.min(pages,12u64))
+        let rows = std.num.min(peak,128u64)
+        for page in mut p.pages.pages {
+            if !page.frozen && page.bytes.len() == PAGE_BYTES && rows > page.entities.len() {
+                page.entities.reserve(rows-page.entities.len())
+            }
+        }
+    })
+    w.prewarm_sounds()
 }
 /// Reserve ordinary pages, typed entity indexes and directory blocks for CoW edits.
 pub fn World.prewarm(mut w: World, count: u64) {

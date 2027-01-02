@@ -5,6 +5,7 @@ pub linear struct ControlClient {
     priv fd: std.os.Fd, priv rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv tx: std.bytes.Bytes = std.bytes.Bytes.new(), priv fragments: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv partial: bool = false,
+    priv mask_key: [u8;32], priv heartbeat_counter:u32 = 0,
 }
 pub fn ControlClient.close(move c: ControlClient) needs { std.sys.Net } {
     let ControlClient { fd,.. } = move c
@@ -50,6 +51,7 @@ priv fn ControlClient.send(mut c: ControlClient, code: u8, data: [u8])
 }
 pub fn ControlClient.send_game_message(mut c: ControlClient, msg: mycelium.protocol.GameMessage)
     needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
+    if msg is .HeartbeatPong { seq,tick } { c.send_heartbeat(seq,tick)?; return }
     let text = try { msg.to_json()? } catch { e => {
         // A rejected local capture still completes its request on the live socket.
         let .Response { id,.. } = msg else { fail std.sys.io(.Invalid,e.message) }
@@ -60,7 +62,35 @@ pub fn ControlClient.send_game_message(mut c: ControlClient, msg: mycelium.proto
 }
 pub fn ControlClient.send_heartbeat(mut c: ControlClient, seq: u64, tick: u64)
     needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
-    c.send_game_message(.HeartbeatPong { seq,tick })?
+    // Two decimal u64s always fit in a short, masked text frame.
+    // The Random service returns a new vector per call. Use an independent
+    // random key per connection and a fresh ChaCha20 block for each mask.
+    if c.heartbeat_counter == std.u32.MAX { fail std.sys.io(.Invalid,"heartbeat counter exhausted") }
+    let block = [0u8;64]
+    std.crypto.chacha20_block(c.mask_key,c.heartbeat_counter,[0u8;12],mut block)
+    c.heartbeat_counter += 1
+    let mask = [block[0],block[1],block[2],block[3]]
+    let start = c.tx.len()
+    c.tx.push_byte(129)
+    c.tx.push_byte(0)
+    c.tx.push_bytes(mask)
+    c.tx.push_str(r#"{"type":"heartbeat_pong","seq":"#)
+    c.tx.push_u64(seq)
+    c.tx.push_str(r#","tick":"#)
+    c.tx.push_u64(tick)
+    c.tx.push_byte(125)
+    let size = c.tx.len()-start-6
+    if start+size > mycelium.protocol.MAX_WIRE_JSON_BYTES {
+        c.tx.truncate(start)
+        fail std.sys.io(.Invalid,"control backlog")
+    }
+    c.tx.set(start+1,128|size.to_u8())
+    for i in 0..size {
+        let at = start+6+i
+        let byte = c.tx.view_of()[at] ^ mask[i%4]
+        c.tx.set(at,byte)
+    }
+    c.flush()?
 }
 priv fn ControlClient.receive(mut c: ControlClient) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     let n = try { std.sys.Net.recv_upto(c.fd,mut c.rx,65536)? } catch {
@@ -69,10 +99,26 @@ priv fn ControlClient.receive(mut c: ControlClient) -> bool needs { std.sys.Net 
     if n == 0 { fail std.sys.io(.Invalid,"closed control connection") }
     true
 }
+// Only accept the supervisor's canonical, complete short frame here.
+// Fragmentation, alternative JSON and malformed input use the full decoder.
+priv fn heartbeat_frame(rx:[u8]) -> Option<u64> {
+    let prefix = r#"{"type":"heartbeat_ping","seq":"#
+    if rx.len() < 2 || rx[0] != 129 || rx[1] >= 126 { return .None }
+    let n = rx[1].to_u64()
+    if n < prefix.len()+2 || rx.len() < n+2 || rx[n+1] != 125 || !std.bytes.starts_with(rx[2..],prefix) { return .None }
+    let digits = rx[2+prefix.len()..n+1]
+    if digits[0] < 48 || digits[0] > 57 || (digits[0] == 48 && digits.len() > 1) { return .None }
+    .Some(std.num.parse_u64_bytes(digits) ?? return .None)
+}
 pub fn ControlClient.poll_host_message(mut c: ControlClient) -> Option<mycelium.protocol.HostMessage>
     needs { std.sys.Net,std.sys.Random } fails { std.sys.IoError } {
     c.flush()?
     for _ in 0..16 {
+        if !c.partial && heartbeat_frame(c.rx.view_of()) is .Some(seq) {
+            let used = c.rx.view_of()[1].to_u64()+2
+            c.rx.consume(used)
+            return .Some(.HeartbeatPing(seq))
+        }
         match http.ws_decode_frame(c.rx,mycelium.protocol.MAX_WIRE_JSON_BYTES) {
             .Incomplete => { if !c.receive()? { return .None } },
             .Frame { frame,consumed } => {
@@ -105,7 +151,10 @@ pub fn ControlClient.connect(url: str, hello: mycelium.protocol.Hello, proof: st
     let target = if host.len()+5 == url.len() { "/" } else { url[host.len()+5..].clone() }
     let addr = std.sys.SocketAddr.parse(host) ?? fail std.sys.io(.Invalid,"control address")
     let key = std.enc.base64_str(std.sys.Random.bytes(16) ?? fail std.sys.io(.Invalid,"random source"),.Standard)
-    let c = ControlClient { fd: std.sys.Net.connect(addr,.None)? }
+    let key_bytes = std.sys.Random.bytes(32) ?? fail std.sys.io(.Invalid,"random source")
+    let mask_key = [0u8;32]
+    let _ = std.slice.copy_bytes(mut mask_key,key_bytes)
+    let c = ControlClient { mask_key, fd: std.sys.Net.connect(addr,.None)? }
     errdefer ControlClient.close(move c)
     std.sys.Net.send(c.fd,"GET $target HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")?
     std.sys.Net.set_nonblocking(c.fd,true)?

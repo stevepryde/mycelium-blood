@@ -62,8 +62,9 @@ pub struct Presentation {
     pub graphics:Option<mycelium.api.GraphicsSettings3d> = .None, pub suns:[Option<Sun>;2] = [.None,.None],
     pub hdr_effect:Option<mycelium.api.HdrEffect3d> = .None,
     pub texts:Vec<Text> = [], pub text_buffer:str = "",
+    light_slots:u64 = 0,
     pub actors:Vec<Actor> = [], pub lights:Vec<Lamp> = [], pub sprites:Vec<Sprite> = [],
-    pub emitters:Vec<mycelium.media.Emitter> = [], pub sounds:Vec<mycelium.api.PlaySoundEvent> = [],
+    pub emitters:Vec<mycelium.media.Emitter> = [], pub sounds:Vec<mycelium.api.PlaySoundEvent> = Vec.with_capacity<mycelium.api.PlaySoundEvent>(8),
     priv history:Vec<History> = [], priv last_sound_tick:Option<u64> = .None, priv sound_cursor:u64 = 0,
     priv network_sound_cursor:u64 = 0,
 }
@@ -97,8 +98,20 @@ pub fn Presentation.capture_previous(mut f:Presentation, mut sim:mycelium.sim.Si
     sim.world.visit({ mut v, _ =>
         for slug in ["camera3d", "mesh3d", "light3d"] {
             let .Some(cid) = v.component_id(slug) else { continue }
-            v.read_pages(cid,{ ids, _ =>
-                for id in ids { let _ = f.pose(hierarchy,id,flags_of(v,id),1.0,false) }
+            v.read_pages(cid,{ ids, rows =>
+                // Hidden pooled effects have no visible interpolation endpoint.
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let flags = flags_of(v,id)
+                    if slug == "mesh3d" {
+                        let n = mycelium.api.Mesh3d.ROW_SIZE
+                        if !visible(flags) || !mycelium.api.Mesh3d.read_bytes(rows[i*n..(i+1)*n]).visible { continue }
+                    } else if slug == "light3d" {
+                        let n = mycelium.api.PointSpotLight3d.ROW_SIZE
+                        if !visible(flags) || !mycelium.api.PointSpotLight3d.read_bytes(rows[i*n..(i+1)*n]).visible { continue }
+                    }
+                    let _ = f.pose(hierarchy,id,flags,1.0,false)
+                }
             })
         }
     })
@@ -179,6 +192,7 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
     f.size = world.chunk_size()
     f.actors.clear()
     f.lights.clear()
+    f.light_slots = 0
     f.emitters.clear()
     f.sounds.clear()
     f.suns = [.None,.None]
@@ -216,22 +230,27 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
                     mesh.visible = mesh.visible && visible(flags)
                     let mobility = if (flags.value & mycelium.schema.EntityFlags.STATIC.value) != 0 { sgl.r3d.Mobility.Static }
                         else if mesh.moving_structure { sgl.r3d.Mobility.MovingStructure } else { sgl.r3d.Mobility.Moving }
+                    if !mesh.visible && loading && slot(id) >= f.history.len() { f.history.reserve(slot(id)+1-f.history.len()) }
                     let motion = f.motion(v,id,animation,bones)
                     let socket = f.socket(v,id,attachment)
-                    f.actors.push(Actor {id,motion,socket,lineage:header.lineage,entity_visible:visible(flags),pose:f.pose(hierarchy,id,flags,alpha,false),mesh,mobility})
+                    f.actors.push(Actor {id,motion,socket,lineage:header.lineage,entity_visible:visible(flags),pose:if mesh.visible { f.pose(hierarchy,id,flags,alpha,false) } else { world_pose(hierarchy,id) },mesh,mobility})
                 }
             })
         }
         if v.component_id("light3d") is .Some(cid) {
+            let lamps = 0u64
             v.read_pages(cid,{ ids,rows =>
+                lamps += ids.len()
                 let n = mycelium.api.PointSpotLight3d.ROW_SIZE
                 for i in 0..ids.len() {
                     let id = ids[i]
                     let flags = flags_of(v,id)
                     let value = mycelium.api.PointSpotLight3d.read_bytes(rows[i*n..(i+1)*n])
+                    f.light_slots = std.num.max(f.light_slots,slot(id)+1)
                     if value.visible && visible(flags) { f.lights.push(Lamp {id,pose:f.pose(hierarchy,id,flags,alpha,false),light:value}) }
                 }
             })
+            if loading { f.lights.reserve(lamps-f.lights.len()) }
         }
         if v.component_id("directional_light3d") is .Some(cid) {
             // Moving a light between archetypes must not retarget a caustic projection.
@@ -294,7 +313,10 @@ pub fn Presentation.read_world(mut f:Presentation, mut world:mycelium.ecs.World,
         f.setting(v,"environment3d","environment3d_tuner",true,{ row => mycelium.api.Environment3d.read_bytes(row) },{ mut p,x => p.environment = x })
         // Loading may span multiple frames. Keep the setup or transition tick's
         // one-shots in the ECS ring until the first live presentation.
-        if loading { return }
+        if loading {
+            if f.light_slots > f.history.len() { f.history.reserve(f.light_slots-f.history.len()) }
+            return
+        }
         // The browser switches from a standalone world to the joined world.
         // A network cue may arrive without advancing the predicted avatar.
         if client {

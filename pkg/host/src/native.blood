@@ -22,7 +22,7 @@ pub linear struct NativeGpu {
     priv window:Option<sgl.host.Window> = .None, priv gpu:Option<sgl.host.Gpu> = .None,
     priv target:sgl.r3d.ViewTarget = sgl.r3d.ViewTarget {},
     priv pads:Vec<sgl.input.NativeGamepads> = [],
-    priv raw:Vec<sgl.host.Event> = [], pub events:Vec<mycelium.client_custom.Event> = [],
+    priv raw:Vec<sgl.host.Event> = [], pub events:Vec<mycelium.client_custom.Event> = Vec.with_capacity<mycelium.client_custom.Event>(16),
     priv timed:bool, priv pending:u32 = 0, priv slot:Option<sgl.host.TimingSlot> = .None,
     priv frames:[u64;4] = [0;4],
     priv timestamps:Vec<u64>,
@@ -103,7 +103,9 @@ fn NativeGpu.poll(mut n:NativeGpu,mut session:mycelium.client.Session) needs { s
         w.poll_gpu(false)
     }
     if !n.pads.is_empty() { let _ = n.pads[0].poll() }
-    if n.gpu is .Some(g) { g.poll(false) }
+    // Offscreen playback has no drawable limit. Bound outstanding frames
+    // before recording another one so transient GPU pages can be reused.
+    if n.gpu is .Some(g) { g.poll(g.queue_in_flight() >= 3) }
     if !n.timed || n.pending == 0 { return }
     let ready = if n.window is .Some(w) { w.poll_timings() }
         else if n.gpu is .Some(g) { g.poll_timings() } else { false }
@@ -198,13 +200,13 @@ pub fn NativeGpu.end(mut n:NativeGpu,move active:ActiveFrame,mut session:myceliu
         }
         n.restore(move window)
     } else if frame.encoder != 0 {
-        if rendered && n.gpu is .Some(g) { submitted = g.encoder_submit(frame.encoder) }
+        if rendered && n.gpu is .Some(g) { submitted = g.encoder_submit_tracked(frame.encoder) }
         else {
             sgl.host.Gpu.encoder_drop(frame.encoder)
             if loading && n.gpu is .Some(g) {
                 let encoder = g.encoder_new()
                 if encoder != 0 {
-                    if display(mut session,encoder,frame.target) { submitted = g.encoder_submit(encoder) }
+                    if display(mut session,encoder,frame.target) { submitted = g.encoder_submit_tracked(encoder) }
                     else { sgl.host.Gpu.encoder_drop(encoder) }
                 }
             }
